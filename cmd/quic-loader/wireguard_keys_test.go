@@ -109,9 +109,32 @@ func TestWireGuardKeyManagerPerWorkerUsesWorkerKey(t *testing.T) {
 	}
 }
 
+func TestWireGuardKeyManagerPerWorkerRequiresCompleteWorkerKey(t *testing.T) {
+	mgr := newWireGuardKeyManager(WireGuardKeyStrategyPerWorker, "static-public", defaultWireGuardPeerPublicKey)
+	incomplete := wireGuardKeyPair{PublicKey: "public-only"}
+	if _, err := mgr.Resolve(User{Username: "alice", DevID: "dev-a"}, &incomplete); err == nil {
+		t.Fatal("per_worker accepted a worker key without a private key")
+	}
+}
+
 func TestWireGuardKeyManagerPerUserRequiresUserIdentity(t *testing.T) {
 	mgr := newWireGuardKeyManager(WireGuardKeyStrategyPerUser, "static-public", defaultWireGuardPeerPublicKey)
 	if _, err := mgr.Resolve(User{}, nil); err == nil {
 		t.Fatal("per_user accepted empty user identity")
+	}
+}
+
+func TestWireGuardKeyManagerPerUserDoesNotCollideOnDelimiter(t *testing.T) {
+	mgr := newWireGuardKeyManager(WireGuardKeyStrategyPerUser, "static-public", defaultWireGuardPeerPublicKey)
+	first, err := mgr.Resolve(User{Username: "a|b", DevID: "c"}, nil)
+	if err != nil {
+		t.Fatalf("first Resolve() error = %v", err)
+	}
+	second, err := mgr.Resolve(User{Username: "a", DevID: "b|c"}, nil)
+	if err != nil {
+		t.Fatalf("second Resolve() error = %v", err)
+	}
+	if first.PublicKey == second.PublicKey {
+		t.Fatal("distinct username/devId pairs collided and reused a key")
 	}
 }

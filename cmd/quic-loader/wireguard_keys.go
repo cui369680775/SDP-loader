@@ -30,7 +30,12 @@ type wireGuardKeyManager struct {
 	staticPublicKey string
 	peerPublicKey   string
 	mu              sync.Mutex
-	perUser         map[string]wireGuardKeyPair
+	perUser         map[wireGuardUserIdentity]wireGuardKeyPair
+}
+
+type wireGuardUserIdentity struct {
+	Username string
+	DevID    string
 }
 
 func normalizeWireGuardKeyStrategy(strategy string) WireGuardKeyStrategy {
@@ -78,7 +83,7 @@ func newWireGuardKeyManager(strategy WireGuardKeyStrategy, staticPublicKey, peer
 		strategy:        strategy,
 		staticPublicKey: strings.TrimSpace(staticPublicKey),
 		peerPublicKey:   peer,
-		perUser:         map[string]wireGuardKeyPair{},
+		perUser:         map[wireGuardUserIdentity]wireGuardKeyPair{},
 	}
 }
 
@@ -97,13 +102,15 @@ func (m *wireGuardKeyManager) Resolve(user User, workerPair *wireGuardKeyPair) (
 	case WireGuardKeyStrategyStatic:
 		return wireGuardKeyPair{PublicKey: m.staticPublicKey}, nil
 	case WireGuardKeyStrategyPerWorker:
-		if workerPair == nil || strings.TrimSpace(workerPair.PublicKey) == "" {
+		if workerPair == nil ||
+			strings.TrimSpace(workerPair.PublicKey) == "" ||
+			strings.TrimSpace(workerPair.PrivateKey) == "" {
 			return wireGuardKeyPair{}, fmt.Errorf("wireguard per_worker strategy requires a worker key")
 		}
 		return *workerPair, nil
 	case WireGuardKeyStrategyPerUser:
-		key := wireGuardUserKey(user)
-		if key == "" {
+		key, ok := wireGuardUserKey(user)
+		if !ok {
 			return wireGuardKeyPair{}, fmt.Errorf("wireguard per_user strategy requires username or devId")
 		}
 		m.mu.Lock()
@@ -122,19 +129,13 @@ func (m *wireGuardKeyManager) Resolve(user User, workerPair *wireGuardKeyPair) (
 	}
 }
 
-func wireGuardUserKey(user User) string {
+func wireGuardUserKey(user User) (wireGuardUserIdentity, bool) {
 	username := strings.TrimSpace(user.Username)
 	devID := strings.TrimSpace(user.DevID)
 	if username == "" && devID == "" {
-		return ""
+		return wireGuardUserIdentity{}, false
 	}
-	if devID == "" {
-		return username
-	}
-	if username == "" {
-		return devID
-	}
-	return username + "|" + devID
+	return wireGuardUserIdentity{Username: username, DevID: devID}, true
 }
 
 func injectWireGuardContext(ctx map[string]string, pair wireGuardKeyPair, peerPublicKey string) {
