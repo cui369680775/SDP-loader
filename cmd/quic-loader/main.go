@@ -39,10 +39,12 @@ const (
 )
 
 type Config struct {
-	Host      string
-	Port      int
-	PublicKey string
-	Username  string
+	Host                   string
+	Port                   int
+	PublicKey              string
+	WireGuardKeyStrategy   WireGuardKeyStrategy
+	WireGuardPeerPublicKey string
+	Username               string
 
 	CSVPath string
 
@@ -80,28 +82,30 @@ type LoadPhase struct {
 }
 
 type ScenarioFileConfig struct {
-	Host                string            `json:"host"`
-	Port                int               `json:"port"`
-	PublicKey           string            `json:"publicKey"`
-	CSVPath             string            `json:"csv"`
-	Username            string            `json:"username"`
-	Duration            string            `json:"duration"`
-	Iterations          int               `json:"iterations"`
-	Concurrency         int               `json:"concurrency"`
-	Timeout             string            `json:"timeout"`
-	Mode                string            `json:"mode"`
-	Scenario            string            `json:"scenario"`
-	Insecure            *bool             `json:"insecure"`
-	Precheck            *bool             `json:"precheck"`
-	PrecheckTarget      int               `json:"precheckTarget"`
-	PrecheckConcurrency int               `json:"precheckConcurrency"`
-	AccessPolicyRPS     int               `json:"accessPolicyRps"`
-	OutputDir           string            `json:"output"`
-	ScenarioRef         string            `json:"scenarioRef"`
-	Phases              []ScenarioPhase   `json:"phases"`
-	Steps               []ScenarioStepDef `json:"steps"`
-	Interfaces          []ScenarioStepDef `json:"interfaces"`
-	Scenarios           []ScenarioDef     `json:"scenarios"`
+	Host                   string            `json:"host"`
+	Port                   int               `json:"port"`
+	PublicKey              string            `json:"publicKey"`
+	WireGuardKeyStrategy   string            `json:"wireguardKeyStrategy"`
+	WireGuardPeerPublicKey string            `json:"wireguardPeerPublicKey"`
+	CSVPath                string            `json:"csv"`
+	Username               string            `json:"username"`
+	Duration               string            `json:"duration"`
+	Iterations             int               `json:"iterations"`
+	Concurrency            int               `json:"concurrency"`
+	Timeout                string            `json:"timeout"`
+	Mode                   string            `json:"mode"`
+	Scenario               string            `json:"scenario"`
+	Insecure               *bool             `json:"insecure"`
+	Precheck               *bool             `json:"precheck"`
+	PrecheckTarget         int               `json:"precheckTarget"`
+	PrecheckConcurrency    int               `json:"precheckConcurrency"`
+	AccessPolicyRPS        int               `json:"accessPolicyRps"`
+	OutputDir              string            `json:"output"`
+	ScenarioRef            string            `json:"scenarioRef"`
+	Phases                 []ScenarioPhase   `json:"phases"`
+	Steps                  []ScenarioStepDef `json:"steps"`
+	Interfaces             []ScenarioStepDef `json:"interfaces"`
+	Scenarios              []ScenarioDef     `json:"scenarios"`
 }
 
 type ScenarioPhase struct {
@@ -227,22 +231,24 @@ type Summary struct {
 }
 
 type ConfigView struct {
-	Host              string   `json:"host"`
-	Port              int      `json:"port"`
-	PublicKey         string   `json:"public_key"`
-	CSVPath           string   `json:"csv_path"`
-	DurationSec       int      `json:"duration_sec"`
-	Iterations        int      `json:"iterations"`
-	Concurrency       int      `json:"concurrency"`
-	TimeoutMs         int64    `json:"timeout_ms"`
-	Mode              Mode     `json:"mode"`
-	Scenario          Scenario `json:"scenario"`
-	InsecureTLS       bool     `json:"insecure_tls"`
-	AccessPolicyRPS   int      `json:"access_policy_rps"`
-	ScenarioFile      string   `json:"scenario_file,omitempty"`
-	StepCount         int      `json:"step_count"`
-	PhaseCount        int      `json:"phase_count"`
-	TargetDurationSec int      `json:"target_duration_sec"`
+	Host                   string   `json:"host"`
+	Port                   int      `json:"port"`
+	PublicKey              string   `json:"public_key"`
+	WireGuardKeyStrategy   string   `json:"wireguard_key_strategy"`
+	WireGuardPeerPublicKey string   `json:"wireguard_peer_public_key"`
+	CSVPath                string   `json:"csv_path"`
+	DurationSec            int      `json:"duration_sec"`
+	Iterations             int      `json:"iterations"`
+	Concurrency            int      `json:"concurrency"`
+	TimeoutMs              int64    `json:"timeout_ms"`
+	Mode                   Mode     `json:"mode"`
+	Scenario               Scenario `json:"scenario"`
+	InsecureTLS            bool     `json:"insecure_tls"`
+	AccessPolicyRPS        int      `json:"access_policy_rps"`
+	ScenarioFile           string   `json:"scenario_file,omitempty"`
+	StepCount              int      `json:"step_count"`
+	PhaseCount             int      `json:"phase_count"`
+	TargetDurationSec      int      `json:"target_duration_sec"`
 }
 
 type StepAgg struct {
@@ -319,6 +325,8 @@ func parseFlags() Config {
 	host := flag.String("host", "10.64.68.95", "controller host")
 	port := flag.Int("port", 60001, "controller port")
 	publicKey := flag.String("public-key", "", "pubkey for accessPolicy request")
+	wireGuardKeyStrategy := flag.String("wireguard-key-strategy", string(WireGuardKeyStrategyStatic), "wireguard key strategy: static, per_user, or per_worker")
+	wireGuardPeerPublicKey := flag.String("wireguard-peer-public-key", defaultWireGuardPeerPublicKey, "fixed SDP server WireGuard public key")
 	username := flag.String("username", "", "only run for specific username (optional)")
 
 	csvPath := flag.String("csv", "sample-users-password.csv", "user csv path")
@@ -341,26 +349,31 @@ func parseFlags() Config {
 	flag.Parse()
 
 	cfg := Config{
-		Host:                *host,
-		Port:                *port,
-		PublicKey:           *publicKey,
-		Username:            *username,
-		CSVPath:             *csvPath,
-		Duration:            *duration,
-		Iterations:          *iterations,
-		Concurrency:         *concurrency,
-		Timeout:             *timeout,
-		Mode:                Mode(*mode),
-		Scenario:            Scenario(*scenario),
-		Insecure:            *insecure,
-		Precheck:            *precheck,
-		PrecheckTarget:      *precheckTarget,
-		PrecheckConcurrency: *precheckConcurrency,
-		AccessPolicyRPS:     *accessPolicyRPS,
-		ScenarioFile:        strings.TrimSpace(*scenarioFile),
-		OutputDir:           *output,
-		LiveSummaryInterval: *liveSummaryInterval,
-		UserContextOutput:   strings.TrimSpace(*userContextOutput),
+		Host:                   *host,
+		Port:                   *port,
+		PublicKey:              *publicKey,
+		WireGuardKeyStrategy:   normalizeWireGuardKeyStrategy(*wireGuardKeyStrategy),
+		WireGuardPeerPublicKey: strings.TrimSpace(*wireGuardPeerPublicKey),
+		Username:               *username,
+		CSVPath:                *csvPath,
+		Duration:               *duration,
+		Iterations:             *iterations,
+		Concurrency:            *concurrency,
+		Timeout:                *timeout,
+		Mode:                   Mode(*mode),
+		Scenario:               Scenario(*scenario),
+		Insecure:               *insecure,
+		Precheck:               *precheck,
+		PrecheckTarget:         *precheckTarget,
+		PrecheckConcurrency:    *precheckConcurrency,
+		AccessPolicyRPS:        *accessPolicyRPS,
+		ScenarioFile:           strings.TrimSpace(*scenarioFile),
+		OutputDir:              *output,
+		LiveSummaryInterval:    *liveSummaryInterval,
+		UserContextOutput:      strings.TrimSpace(*userContextOutput),
+	}
+	if cfg.WireGuardPeerPublicKey == "" {
+		cfg.WireGuardPeerPublicKey = defaultWireGuardPeerPublicKey
 	}
 
 	if cfg.ScenarioFile != "" {
@@ -395,6 +408,12 @@ func mergeScenarioFile(base Config, path string) (Config, error) {
 	}
 	if strings.TrimSpace(sf.PublicKey) != "" {
 		cfg.PublicKey = strings.TrimSpace(sf.PublicKey)
+	}
+	if strings.TrimSpace(sf.WireGuardKeyStrategy) != "" {
+		cfg.WireGuardKeyStrategy = normalizeWireGuardKeyStrategy(sf.WireGuardKeyStrategy)
+	}
+	if strings.TrimSpace(sf.WireGuardPeerPublicKey) != "" {
+		cfg.WireGuardPeerPublicKey = strings.TrimSpace(sf.WireGuardPeerPublicKey)
 	}
 	if strings.TrimSpace(sf.CSVPath) != "" {
 		cfg.CSVPath = strings.TrimSpace(sf.CSVPath)
@@ -974,6 +993,9 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.LiveSummaryInterval < 0 {
 		return errors.New("live-summary-interval must be >= 0")
+	}
+	if err := validateWireGuardKeyStrategy(cfg.WireGuardKeyStrategy); err != nil {
+		return err
 	}
 	if cfg.PrecheckTarget < 0 {
 		return errors.New("precheck-target must be >= 0")
@@ -2071,22 +2093,24 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 
 	return Summary{
 		Config: ConfigView{
-			Host:              cfg.Host,
-			Port:              cfg.Port,
-			PublicKey:         cfg.PublicKey,
-			CSVPath:           cfg.CSVPath,
-			DurationSec:       effectiveDurationSec(cfg),
-			Iterations:        cfg.Iterations,
-			Concurrency:       effectivePeakConcurrency(cfg),
-			TimeoutMs:         cfg.Timeout.Milliseconds(),
-			Mode:              cfg.Mode,
-			Scenario:          cfg.Scenario,
-			InsecureTLS:       cfg.Insecure,
-			AccessPolicyRPS:   cfg.AccessPolicyRPS,
-			ScenarioFile:      cfg.ScenarioFile,
-			StepCount:         len(scenarioStepsForRun(cfg, "")),
-			PhaseCount:        len(resolvePhases(cfg)),
-			TargetDurationSec: effectiveDurationSec(cfg),
+			Host:                   cfg.Host,
+			Port:                   cfg.Port,
+			PublicKey:              cfg.PublicKey,
+			WireGuardKeyStrategy:   string(cfg.WireGuardKeyStrategy),
+			WireGuardPeerPublicKey: cfg.WireGuardPeerPublicKey,
+			CSVPath:                cfg.CSVPath,
+			DurationSec:            effectiveDurationSec(cfg),
+			Iterations:             cfg.Iterations,
+			Concurrency:            effectivePeakConcurrency(cfg),
+			TimeoutMs:              cfg.Timeout.Milliseconds(),
+			Mode:                   cfg.Mode,
+			Scenario:               cfg.Scenario,
+			InsecureTLS:            cfg.Insecure,
+			AccessPolicyRPS:        cfg.AccessPolicyRPS,
+			ScenarioFile:           cfg.ScenarioFile,
+			StepCount:              len(scenarioStepsForRun(cfg, "")),
+			PhaseCount:             len(resolvePhases(cfg)),
+			TargetDurationSec:      effectiveDurationSec(cfg),
 		},
 		RunStartedAt:      start,
 		RunEndedAt:        end,

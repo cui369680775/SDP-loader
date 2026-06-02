@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"testing"
+	"time"
 )
 
 func TestGenerateWireGuardKeyPairProducesBase64Keys(t *testing.T) {
@@ -136,5 +137,62 @@ func TestWireGuardKeyManagerPerUserDoesNotCollideOnDelimiter(t *testing.T) {
 	}
 	if first.PublicKey == second.PublicKey {
 		t.Fatal("distinct username/devId pairs collided and reused a key")
+	}
+}
+
+func TestBuildTemplateVarsUsesContextPublicKeyOverConfigPublicKey(t *testing.T) {
+	cfg := Config{Host: "host", Port: 60001, PublicKey: "static-public"}
+	user := User{Username: "alice"}
+	ctx := map[string]string{
+		"PublicKey": "generated-public",
+		"publicKey": "generated-public",
+	}
+
+	vars := buildTemplateVars(user, cfg, ctx)
+
+	if vars["PublicKey"] != "generated-public" {
+		t.Fatalf("PublicKey = %q, want generated-public", vars["PublicKey"])
+	}
+	if vars["publicKey"] != "generated-public" {
+		t.Fatalf("publicKey = %q, want generated-public", vars["publicKey"])
+	}
+}
+
+func TestExtractWireGuardContextIncludesGeneratedKeys(t *testing.T) {
+	ctx := map[string]string{
+		"wireguard_private_key":     "generated-private",
+		"wireguard_public_key":      "generated-public",
+		"wireguard_peer_public_key": "peer-public",
+	}
+
+	got := extractWireGuardContext(ctx)
+
+	if got["private_key"] != "generated-private" {
+		t.Fatalf("private_key = %q, want generated-private", got["private_key"])
+	}
+	if got["public_key"] != "generated-public" {
+		t.Fatalf("public_key = %q, want generated-public", got["public_key"])
+	}
+	if got["peer_public_key"] != "peer-public" {
+		t.Fatalf("peer_public_key = %q, want peer-public", got["peer_public_key"])
+	}
+}
+
+func TestValidateConfigRejectsUnknownWireGuardKeyStrategy(t *testing.T) {
+	cfg := Config{
+		Host:                   "host",
+		Port:                   60001,
+		Duration:               time.Second,
+		Concurrency:            1,
+		Timeout:                time.Second,
+		Mode:                   ModeReuseConnection,
+		Scenario:               ScenarioFull,
+		PrecheckConcurrency:    1,
+		WireGuardKeyStrategy:   "surprise",
+		WireGuardPeerPublicKey: defaultWireGuardPeerPublicKey,
+	}
+
+	if err := validateConfig(cfg); err == nil {
+		t.Fatal("validateConfig accepted unknown WireGuard key strategy")
 	}
 }
