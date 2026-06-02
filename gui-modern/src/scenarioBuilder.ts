@@ -1,5 +1,7 @@
 import type { AppModel, ScenarioModel, ScenarioStep } from "./types";
 
+const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
+
 export function asJsonBody(bodyTemplate: string): any {
   try {
     return JSON.parse(bodyTemplate);
@@ -71,6 +73,8 @@ export function buildScenarioContent(model: AppModel, runOrder: string[], runEna
     host: model.run.host,
     port: model.run.port,
     publicKey: model.run.publicKey,
+    wireguardKeyStrategy: model.run.wireGuardKeyStrategy || "static",
+    wireguardPeerPublicKey: model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY,
     duration: `${model.run.durationSec}s`,
     concurrency: model.run.concurrency,
     timeout: `${model.run.timeoutSec}s`,
@@ -118,6 +122,8 @@ export function buildCompositeScenarioContent(model: AppModel, phasesOverride?: 
     host: model.run.host,
     port: model.run.port,
     publicKey: model.run.publicKey,
+    wireguardKeyStrategy: model.run.wireGuardKeyStrategy || "static",
+    wireguardPeerPublicKey: model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY,
     duration: `${model.composite.durationSec}s`,
     concurrency: model.composite.virtualUsers,
     timeout: `${model.run.timeoutSec}s`,
