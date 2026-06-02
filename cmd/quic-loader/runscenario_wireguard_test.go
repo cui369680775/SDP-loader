@@ -1,0 +1,163 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+type captureTransport struct {
+	body string
+}
+
+func (t *captureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		bs, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		t.body = string(bs)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{}}`)),
+		Request:    req,
+	}, nil
+}
+
+func wireGuardRenderStep() scenarioStep {
+	return scenarioStep{
+		name:   "renderWireGuard",
+		method: http.MethodPost,
+		path:   "/controller/accessPolicy/test",
+		body: func(user User, cfg Config, ctx map[string]string) any {
+			return map[string]any{
+				"PublicKey":                 renderTemplateString("${PublicKey}", buildTemplateVars(user, cfg, ctx)),
+				"publicKey":                 renderTemplateString("${publicKey}", buildTemplateVars(user, cfg, ctx)),
+				"wireguard_private_key":     renderTemplateString("${wireguard_private_key}", buildTemplateVars(user, cfg, ctx)),
+				"wireguard_peer_public_key": renderTemplateString("${wireguard_peer_public_key}", buildTemplateVars(user, cfg, ctx)),
+			}
+		},
+	}
+}
+
+func TestRunScenarioInjectsWireGuardPerUserKeyBeforeRendering(t *testing.T) {
+	cfg := Config{
+		Host:                   "example.test",
+		Port:                   443,
+		PublicKey:              "static-public",
+		WireGuardKeyStrategy:   WireGuardKeyStrategyPerUser,
+		WireGuardPeerPublicKey: "peer-public",
+	}
+	mgr := newWireGuardKeyManager(cfg.WireGuardKeyStrategy, cfg.PublicKey, cfg.WireGuardPeerPublicKey)
+	transport := &captureTransport{}
+	metricsCh := make(chan StepMetric, 1)
+
+	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, mgr, nil, nil, metricsCh, false)
+
+	if !ok {
+		t.Fatalf("runScenario() returned false")
+	}
+	if ctx["PublicKey"] == "" || ctx["PublicKey"] == cfg.PublicKey {
+		t.Fatalf("ctx PublicKey = %q, want generated key over cfg.PublicKey", ctx["PublicKey"])
+	}
+	if ctx["wireguard_private_key"] == "" {
+		t.Fatal("ctx wireguard_private_key is empty")
+	}
+	if ctx["wireguard_peer_public_key"] != "peer-public" {
+		t.Fatalf("ctx peer key = %q, want peer-public", ctx["wireguard_peer_public_key"])
+	}
+	if !strings.Contains(transport.body, ctx["PublicKey"]) {
+		t.Fatalf("rendered body %s does not include generated public key %q", transport.body, ctx["PublicKey"])
+	}
+	if strings.Contains(transport.body, cfg.PublicKey) {
+		t.Fatalf("rendered body %s still includes cfg.PublicKey", transport.body)
+	}
+}
+
+func TestRunScenarioInjectsWireGuardPerWorkerKey(t *testing.T) {
+	cfg := Config{
+		Host:                 "example.test",
+		Port:                 443,
+		PublicKey:            "static-public",
+		WireGuardKeyStrategy: WireGuardKeyStrategyPerWorker,
+	}
+	mgr := newWireGuardKeyManager(cfg.WireGuardKeyStrategy, cfg.PublicKey, "")
+	workerPair := wireGuardKeyPair{PublicKey: "worker-public", PrivateKey: "worker-private"}
+	transport := &captureTransport{}
+	metricsCh := make(chan StepMetric, 1)
+
+	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, mgr, &workerPair, nil, metricsCh, false)
+
+	if !ok {
+		t.Fatalf("runScenario() returned false")
+	}
+	if ctx["PublicKey"] != workerPair.PublicKey {
+		t.Fatalf("ctx PublicKey = %q, want worker public key", ctx["PublicKey"])
+	}
+	if ctx["wireguard_private_key"] != workerPair.PrivateKey {
+		t.Fatalf("ctx private key = %q, want worker private key", ctx["wireguard_private_key"])
+	}
+	if ctx["wireguard_peer_public_key"] != defaultWireGuardPeerPublicKey {
+		t.Fatalf("ctx peer key = %q, want default", ctx["wireguard_peer_public_key"])
+	}
+	if !strings.Contains(transport.body, workerPair.PublicKey) {
+		t.Fatalf("rendered body %s does not include worker public key", transport.body)
+	}
+}
+
+func TestRunScenarioFailsWireGuardPerWorkerWithoutWorkerKey(t *testing.T) {
+	cfg := Config{
+		Host:                 "example.test",
+		Port:                 443,
+		PublicKey:            "static-public",
+		WireGuardKeyStrategy: WireGuardKeyStrategyPerWorker,
+	}
+	mgr := newWireGuardKeyManager(cfg.WireGuardKeyStrategy, cfg.PublicKey, "")
+	transport := &captureTransport{}
+	metricsCh := make(chan StepMetric, 1)
+
+	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, mgr, nil, nil, metricsCh, false)
+
+	if ok {
+		t.Fatalf("runScenario() returned true without worker key")
+	}
+	if ctx["PublicKey"] != "" {
+		t.Fatalf("ctx PublicKey = %q, want empty on setup failure", ctx["PublicKey"])
+	}
+	if transport.body != "" {
+		t.Fatalf("request body = %s, want no request before setup succeeds", transport.body)
+	}
+}
+
+func TestRunScenarioInjectsWireGuardStaticKey(t *testing.T) {
+	cfg := Config{
+		Host:                 "example.test",
+		Port:                 443,
+		PublicKey:            "static-public",
+		WireGuardKeyStrategy: WireGuardKeyStrategyStatic,
+	}
+	mgr := newWireGuardKeyManager(cfg.WireGuardKeyStrategy, cfg.PublicKey, "")
+	transport := &captureTransport{}
+	metricsCh := make(chan StepMetric, 1)
+
+	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, mgr, nil, nil, metricsCh, false)
+
+	if !ok {
+		t.Fatalf("runScenario() returned false")
+	}
+	if ctx["PublicKey"] != cfg.PublicKey {
+		t.Fatalf("ctx PublicKey = %q, want cfg.PublicKey", ctx["PublicKey"])
+	}
+	if ctx["wireguard_private_key"] != "" {
+		t.Fatalf("ctx private key = %q, want empty for static", ctx["wireguard_private_key"])
+	}
+	if ctx["wireguard_peer_public_key"] != defaultWireGuardPeerPublicKey {
+		t.Fatalf("ctx peer key = %q, want default", ctx["wireguard_peer_public_key"])
+	}
+	if !strings.Contains(transport.body, cfg.PublicKey) {
+		t.Fatalf("rendered body %s does not include static public key", transport.body)
+	}
+}

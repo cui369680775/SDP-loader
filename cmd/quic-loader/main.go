@@ -1303,6 +1303,8 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 		}
 	}
 
+	keyManager := newWireGuardKeyManager(cfg.WireGuardKeyStrategy, cfg.PublicKey, cfg.WireGuardPeerPublicKey)
+
 	var cursor uint64
 
 	metricsCh := make(chan StepMetric, 4096)
@@ -1355,6 +1357,21 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 
 	if cfg.Iterations > 0 {
 		steps := scenarioStepsForRun(cfg, "")
+		var workerPair *wireGuardKeyPair
+		if cfg.WireGuardKeyStrategy == WireGuardKeyStrategyPerWorker {
+			pair, err := generateWireGuardKeyPair()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "generate wireguard worker key failed: %v\n", err)
+				close(metricsCh)
+				collectorDone.Wait()
+				close(stopLive)
+				if sharedTransport != nil {
+					_ = sharedTransport.Close()
+				}
+				return allMetrics
+			}
+			workerPair = &pair
+		}
 		for i := 0; i < cfg.Iterations; i++ {
 			n := atomic.AddUint64(&cursor, 1)
 			user := users[(n-1)%uint64(len(users))]
@@ -1364,7 +1381,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 				transportToClose = newHTTP3Transport(cfg)
 				client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 			}
-			ok, ctx := runScenario(cfg, user, client, steps, nil, metricsCh, true)
+			ok, ctx := runScenario(cfg, user, client, steps, keyManager, workerPair, nil, metricsCh, true)
 			if ok {
 				writeSuccessfulUserContext(contextWriter, user, ctx)
 			}
@@ -1401,6 +1418,15 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
+				var workerPair *wireGuardKeyPair
+				if cfg.WireGuardKeyStrategy == WireGuardKeyStrategyPerWorker {
+					pair, err := generateWireGuardKeyPair()
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "generate wireguard worker key failed: %v\n", err)
+						return
+					}
+					workerPair = &pair
+				}
 				for time.Now().Before(deadline) {
 					n := atomic.AddUint64(&cursor, 1)
 					user := users[(n-1)%uint64(len(users))]
@@ -1412,7 +1438,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 						client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 					}
 
-					ok, ctx := runScenario(cfg, user, client, phaseSteps, accessPolicyLimiter, metricsCh, false)
+					ok, ctx := runScenario(cfg, user, client, phaseSteps, keyManager, workerPair, accessPolicyLimiter, metricsCh, false)
 					if ok {
 						writeSuccessfulUserContext(contextWriter, user, ctx)
 					}
@@ -1519,12 +1545,20 @@ func newHTTP3Transport(cfg Config) *http3.Transport {
 	}
 }
 
-func runScenario(cfg Config, user User, client *http.Client, steps []scenarioStep, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool) (bool, map[string]string) {
+func runScenario(cfg Config, user User, client *http.Client, steps []scenarioStep, keyManager *wireGuardKeyManager, workerPair *wireGuardKeyPair, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool) (bool, map[string]string) {
 	sessionID := newJMeterSessionID()
 	ctx := map[string]string{
 		"token":     user.Token,
 		"preTicket": user.PreTicket,
 		"sessionId": sessionID,
+	}
+	if keyManager != nil {
+		pair, err := keyManager.Resolve(user, workerPair)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "wireguard key setup failed for user=%s devId=%s: %v\n", user.Username, user.DevID, err)
+			return false, ctx
+		}
+		injectWireGuardContext(ctx, pair, keyManager.PeerPublicKey())
 	}
 	if debugOnce {
 		fmt.Printf("[debug] start user=%s steps=%d\n", user.Username, len(steps))
