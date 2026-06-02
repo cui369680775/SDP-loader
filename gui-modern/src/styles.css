@@ -1,0 +1,221 @@
+:root {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  width: 100%;
+  min-height: 100vh;
+  background: #f3f5f9;
+}
+
+.page {
+  max-width: 100%;
+  margin: 0 auto;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.top-card,
+.steps-card {
+  margin-bottom: 0;
+  border-radius: 8px;
+}
+
+.ant-card {
+  border-radius: 8px !important;
+  border: 1px solid #e7ecf3;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+}
+
+.top-card {
+  background: linear-gradient(180deg, #ffffff 0%, #fafcff 100%);
+}
+
+.top-card .ant-typography {
+  margin-bottom: 0;
+}
+
+.modern-steps .ant-steps-item-title {
+  font-weight: 600;
+}
+
+.modern-steps .ant-steps-item-description {
+  color: #64748b;
+}
+
+.tree-layout {
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+  border: 1px solid #e7ecf3;
+  min-height: calc(100vh - 150px);
+}
+
+.tree-sider {
+  background: #f8fafc !important;
+  border-right: 1px solid #e5e7eb;
+}
+
+.tree-sider .ant-menu {
+  border-inline-end: 0 !important;
+  min-height: 100%;
+  background: transparent;
+  padding-top: 8px;
+}
+
+.tree-sider .ant-menu-item {
+  margin: 2px 8px !important;
+  border-radius: 6px;
+  font-weight: 500;
+}
+
+.tree-sider .ant-menu-item-selected {
+  background: #e6f4ff !important;
+}
+
+.tree-content {
+  padding: 12px;
+  min-width: 0;
+  background: #f8fafc;
+}
+
+.tree-content > .ant-card {
+  height: calc(100vh - 198px);
+  border: 1px solid #e7ecf3;
+}
+
+.tree-content > .ant-card > .ant-card-body {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tree-content .ant-table-wrapper {
+  flex: 1;
+  min-height: 0;
+}
+
+.tree-content .ant-table {
+  background: #fff;
+}
+
+.tree-content .ant-table-thead > tr > th {
+  background: #f8fafc !important;
+  font-weight: 600;
+}
+
+.tree-content .ant-space {
+  row-gap: 8px !important;
+}
+
+.drag-row {
+  cursor: move;
+}
+
+.drag-handle {
+  color: #64748b;
+  font-weight: 700;
+}
+
+.selected-row > td {
+  background: #e6f4ff !important;
+}
+
+.run-action-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: #fff;
+  padding: 6px 0;
+}
+
+.agent-row-online > td {
+  background: #f6ffed !important;
+}
+
+.agent-row-offline > td {
+  background: #fff2f0 !important;
+}
+
+.run-action-bar,
+.result-surface .ant-table-wrapper {
+  border-radius: 8px;
+  flex: initial !important;
+  min-height: auto !important;
+}
+
+.result-surface .ant-card {
+  box-shadow: none;
+}
+
+.tree-content .ant-input,
+.tree-content .ant-input-number,
+.tree-content .ant-select-selector,
+.tree-content .ant-btn {
+  border-radius: 6px !important;
+}
+
+.tree-content .ant-alert {
+  border-radius: 6px;
+}
+
+.section-title {
+  margin-top: 4px;
+  margin-bottom: 2px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #334155;
+}
+
+.run-surface .ant-space-item > .ant-space {
+  padding: 10px 12px;
+  border: 1px solid #e8edf4;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.run-status-bar {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 8px 10px;
+  border: 1px solid #d8e6fa;
+  border-radius: 8px;
+  background: #f0f7ff;
+  color: #0f172a;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.run-surface .ant-table-wrapper {
+  border: 1px solid #e8edf4;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+}
+
+.metric-card {
+  border: 1px solid #dbe7f6 !important;
+  background: linear-gradient(180deg, #ffffff 0%, #f8fbff 100%);
+}
+
+.metric-card .ant-typography + div {
+  margin-top: 4px;
+  font-size: 20px;
+  font-weight: 700;
+  color: #0f172a;
+}

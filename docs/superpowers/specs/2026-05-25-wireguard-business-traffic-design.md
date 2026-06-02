@@ -1,0 +1,904 @@
+# WireGuard Business Traffic Design
+
+## Background
+
+The SDP performance tool already covers two areas:
+
+- Control layer: simulate SDP client authentication over QUIC, including authInfo, MFA, login, accessPolicy, variable extraction, and CSV-driven users.
+- Tunnel link layer: use managed iperf3 jobs on local or remote Agents to measure WireGuard tunnel throughput, UDP loss, jitter, TCP retransmits, and stability.
+
+The missing area is business traffic after SDP login. In the real product, a user logs in through the control layer, negotiates security context, and then accesses business resources through a WireGuard tunnel. For the first business-layer implementation, the WireGuard tunnel is treated as a pre-existing Agent environment condition.
+
+Confirmed constraints:
+
+- The Agent machine can have the WireGuard tunnel established before the test starts.
+- The tool does not create WireGuard peers or modify system routes in the first version.
+- Business requests must reuse variables produced by the SDP control-layer login.
+- Business traffic is mixed: API/page requests, file download, and file upload are all required in the first version.
+- Results must start from an overview and allow drill-down by business scenario, interface, and Agent.
+
+## Recommended Approach
+
+Add a separate business execution engine, tentatively named `business-loader`, and let the remote Agent orchestrate it with the existing `quic-loader`.
+
+```text
+CSV users
+  -> quic-loader
+     -> authInfo / mfa / login / accessPolicy
+     -> extract token, username, devId, policy data, and other user variables
+     -> write user_contexts.jsonl
+
+business-loader
+  -> read user_contexts.jsonl
+  -> execute business scenarios through the existing WireGuard route
+  -> support API/page/download/upload requests
+  -> write business-summary.json, business-timeline.csv, failure-samples.jsonl
+
+quic-remote-agent
+  -> start and monitor the control-layer task
+  -> collect successful user contexts
+  -> start and monitor the business-layer task
+  -> stop all child tasks on user stop
+  -> return merged status and summaries to the GUI
+```
+
+This keeps protocol boundaries clean:
+
+- `quic-loader` remains responsible for SDP control-layer QUIC traffic.
+- `business-loader` is responsible for business HTTP/HTTPS traffic through the existing WireGuard tunnel.
+- `quic-remote-agent` is responsible for lifecycle orchestration, result collection, and process cleanup.
+
+## Alternatives Considered
+
+### Option 1: Standalone Business Loader With Manual Tokens
+
+The GUI would configure URLs, headers, body, concurrency, and RPS. Users would manually paste tokens or cookies.
+
+This is fast to implement, but it does not meet the requirement that business traffic must reuse each virtual user's SDP login result. It is not recommended as the main path.
+
+### Option 2: Extend quic-loader Directly
+
+`quic-loader` would run the control-layer flow and then issue business HTTP requests in the same process.
+
+This has direct access to user variables, but it mixes the QUIC control-layer engine and HTTP business traffic engine. It would make the existing control-layer code harder to maintain.
+
+### Option 3: Separate Business Loader Driven by Control Context
+
+`quic-loader` outputs a standard user context file. `business-loader` consumes that context and runs business traffic. This is the recommended approach because it preserves clean boundaries while still modeling the real SDP lifecycle.
+
+## Scope
+
+### First Version Includes
+
+- Business interface library.
+- Business scenario library.
+- API/page HTTP and HTTPS requests.
+- HTTP file download.
+- HTTP multipart file upload.
+- Variable substitution in URL, header, cookie, query, and body.
+- Variables from CSV, control-layer context, and business-layer upstream responses.
+- Sequence mode and weighted-random mode.
+- Control-only and business-after-login virtual user pools.
+- Per-Agent concurrency split.
+- Business summary, timeline, failure samples, and report export.
+
+### First Version Excludes
+
+- Automatic WireGuard tunnel creation.
+- WireGuard peer generation or route injection.
+- Browser JavaScript rendering.
+- WebSocket, SSH, RDP, database, SMB, or private TCP protocol testing.
+- Complex conditional branches in business scenarios.
+- Periodic token refresh during the business phase. The data model reserves this capability, but the first version logs in once and reuses context for the test duration.
+
+## Business Traffic Run Modes
+
+The business layer needs two run modes. The first mode is in scope for the first version. The second mode is a later phase for realistic multi-WireGuard-client simulation.
+
+### Mode 1: Existing Tunnel
+
+`existing_tunnel` uses a WireGuard tunnel that already exists on the Agent machine.
+
+Assumptions:
+
+- The Agent can already reach business resources through the WireGuard route.
+- The tool does not create WireGuard interfaces or modify routes.
+- Business traffic is generated by `business-loader` from the Agent network namespace.
+
+This is the first implementation target because it validates business API/page/upload/download pressure without blocking on WireGuard client lifecycle automation.
+
+### Mode 2: Managed Client Pool
+
+`managed_client_pool` creates many independent WireGuard clients on a Linux Agent after the SDP control-layer login returns WireGuard client configuration.
+
+Confirmed product assumption:
+
+- SDP control-layer login can return or lead to per-user/per-device WireGuard peer configuration.
+- The tool can extract that configuration from control-layer responses.
+
+The target model:
+
+```text
+CSV users
+  -> control-layer login
+  -> extract per-user WireGuard config
+  -> write wireguard_contexts.jsonl
+  -> Agent creates Linux network namespaces
+  -> one namespace = one simulated WireGuard client
+  -> business-loader workers run inside namespaces
+```
+
+This mode is not part of the first business-layer implementation. It should be designed and implemented as a later dedicated phase because it requires Linux root privileges, reliable namespace cleanup, WireGuard tooling, route isolation, and scale validation.
+
+## Business Interface Model
+
+Business interfaces are separate from control-layer interfaces. They can be displayed under a "Control / Business" tab split in the existing interface library.
+
+```json
+{
+  "id": "portal_home",
+  "name": "Portal Home",
+  "domain": "business",
+  "kind": "page",
+  "method": "GET",
+  "url": "https://10.10.10.20/portal?user=${username}",
+  "headers": {
+    "Authorization": "Bearer ${token}",
+    "X-Device-Id": "${devId}"
+  },
+  "cookies": {
+    "sdp_token": "${token}"
+  },
+  "body": "",
+  "timeout_sec": 10,
+  "validation": {
+    "status_codes": [200],
+    "contains": ["Portal"],
+    "json_path": []
+  },
+  "extractors": [
+    {
+      "name": "detailId",
+      "source": "json",
+      "path": "$.data.items[0].id"
+    }
+  ]
+}
+```
+
+Supported `kind` values:
+
+- `api`: HTTP API request.
+- `page`: HTML or page-like request.
+- `download`: file download.
+- `upload`: file upload.
+
+Download-specific fields:
+
+```json
+{
+  "download": {
+    "save_body": false,
+    "expected_min_bytes": 1024,
+    "expected_max_bytes": 104857600,
+    "checksum": ""
+  }
+}
+```
+
+Upload-specific fields:
+
+```json
+{
+  "upload": {
+    "source": "generated",
+    "file_path": "",
+    "generated_size_mb": 10,
+    "field_name": "file",
+    "multipart": true
+  }
+}
+```
+
+Upload `source` values:
+
+- `generated`: generate in-memory or temp-file payload of configured size.
+- `file`: read a file path visible to the Agent.
+
+## Business Scenario Model
+
+```json
+{
+  "id": "office_mixed",
+  "name": "Office Mixed Traffic",
+  "mode": "weighted_random",
+  "think_time_ms": 500,
+  "loop_until_duration": true,
+  "steps": [
+    {
+      "interface_id": "portal_home",
+      "enabled": true,
+      "weight": 30,
+      "timeout_sec": 10,
+      "variable_bindings": []
+    },
+    {
+      "interface_id": "query_list",
+      "enabled": true,
+      "weight": 40,
+      "timeout_sec": 10,
+      "variable_bindings": []
+    },
+    {
+      "interface_id": "file_download",
+      "enabled": true,
+      "weight": 20,
+      "timeout_sec": 60,
+      "variable_bindings": []
+    },
+    {
+      "interface_id": "file_upload",
+      "enabled": true,
+      "weight": 10,
+      "timeout_sec": 60,
+      "variable_bindings": []
+    }
+  ]
+}
+```
+
+Scenario modes:
+
+- `sequence`: execute enabled steps in order, then loop.
+- `weighted_random`: randomly pick enabled steps by weight until the test duration ends.
+
+## Variable Sources
+
+Business templates support `${name}` syntax in URL, query, headers, cookies, and body.
+
+Sources:
+
+- CSV variables: `username`, `devId`, `ipPrivate`, and other CSV fields.
+- Control-layer context variables: `token`, `preTicket`, access policy values, and values extracted by control-layer steps.
+- Business upstream variables: variables extracted by prior business requests.
+
+Variable precedence:
+
+```text
+business upstream variables > control context variables > CSV variables > built-in variables
+```
+
+If a variable is missing:
+
+- The request is not sent.
+- The step is recorded as `variable_missing`.
+- The failure sample includes the missing variable name and the available context keys.
+
+## Execution Model
+
+Execution plan fields:
+
+```text
+total_concurrency
+duration_sec
+control_user_percent
+business_user_percent
+business_rps_limit
+business_scenario_ids
+```
+
+The percentages must add up to 100.
+
+Example:
+
+```text
+total_concurrency = 1000
+control_user_percent = 30
+business_user_percent = 70
+duration = 30m
+```
+
+For each Agent, concurrency is first split by Agent weight, then split inside the Agent by user pool percentage.
+
+```text
+agent-201: 600 total
+  control-only users: 180
+  business users: 420
+
+agent-202: 400 total
+  control-only users: 120
+  business users: 280
+```
+
+Control-only users:
+
+```text
+loop control-layer scenario until duration ends
+```
+
+Business users:
+
+```text
+pick CSV user
+run control-layer login once
+if login fails:
+  record precondition_failed
+  do not enter business traffic
+if login succeeds:
+  write user context
+  execute business scenario loop until duration ends
+```
+
+Token refresh:
+
+- First version: login once and reuse context.
+- Reserved future model:
+
+```json
+{
+  "context_refresh": {
+    "enabled": true,
+    "interval_sec": 1800,
+    "mode": "rerun_control_scenario"
+  }
+}
+```
+
+## WireGuard Multi-Client Simulation
+
+The realistic multi-client model is different from sending large traffic through one tunnel.
+
+Single-tunnel testing measures:
+
+- Link throughput.
+- Packet loss.
+- Jitter.
+- Business traffic throughput through one established WireGuard client.
+
+Multi-client testing measures:
+
+- WireGuard peer/session scale.
+- Handshake and rekey pressure.
+- Gateway peer table pressure.
+- Route and tunnel-IP scale.
+- Many authenticated SDP users accessing business systems concurrently.
+
+### Recommended Technical Path
+
+Use Linux network namespaces on remote Agents.
+
+```text
+Agent Linux host
+  sdpns-001
+    wg0
+    tunnel IP for user 001
+    business-loader worker
+
+  sdpns-002
+    wg0
+    tunnel IP for user 002
+    business-loader worker
+```
+
+Each namespace isolates:
+
+- WireGuard interface.
+- Route table.
+- Source tunnel IP.
+- DNS view.
+- Business traffic process.
+
+This is preferred over creating many WireGuard interfaces in the host namespace because host-level routes and `AllowedIPs` can conflict.
+
+### WireGuard Context Output
+
+Before creating clients automatically, the control-layer flow should first prove that WireGuard configuration can be extracted reliably.
+
+Recommended file:
+
+```text
+wireguard_contexts.jsonl
+```
+
+Example:
+
+```json
+{
+  "user": "sdp001",
+  "devId": "device-001",
+  "token": "token-value",
+  "wg": {
+    "privateKey": "client-private-key",
+    "address": "10.10.1.23/32",
+    "dns": "10.10.0.1",
+    "mtu": 1420,
+    "peerPublicKey": "gateway-public-key",
+    "endpoint": "1.2.3.4:51820",
+    "allowedIPs": ["0.0.0.0/0"],
+    "persistentKeepalive": 25
+  }
+}
+```
+
+The first validation step for this later phase is:
+
+- Extract this file for many users.
+- Confirm each user/device gets complete and unique WireGuard configuration.
+- Manually bring up one extracted config with `wg` or `wg-quick`.
+
+### Managed Client Pool API
+
+Later phase API shape:
+
+```text
+POST /api/wg-client-pool/start
+GET  /api/wg-client-pool/{job_id}/status
+POST /api/wg-client-pool/{job_id}/stop
+```
+
+Configuration fields:
+
+```text
+client_count
+namespace_prefix
+wireguard_interface
+tunnel_ip_pool
+wireguard_contexts_path
+business_probe_url
+cleanup_on_stop
+```
+
+Lifecycle:
+
+```text
+read wireguard_contexts.jsonl
+  -> create namespace
+  -> create WireGuard interface
+  -> configure private key and peer
+  -> configure tunnel address and route
+  -> probe connectivity
+  -> run business-loader worker in namespace
+  -> collect per-client traffic and errors
+  -> cleanup namespace/interface on stop
+```
+
+Key risks:
+
+- Requires root or `CAP_NET_ADMIN`.
+- Requires Linux `ip`, `wg`, and namespace support.
+- Scale is limited by Agent CPU, memory, file descriptors, UDP sockets, and kernel network resources.
+- Cleanup must be robust. Failed cleanup can leave namespaces, interfaces, and routes behind.
+- SDP server may enforce device fingerprint, devId, or same-source-IP limits.
+
+## Remote Agent API
+
+First version can add a combined business run endpoint:
+
+```text
+POST /api/business/start
+GET  /api/business/{job_id}/status
+POST /api/business/{job_id}/stop
+```
+
+`/api/business/start` receives:
+
+- Control-layer payload subset.
+- Business scenario content.
+- User pool percentages.
+- CSV content or CSV path.
+- Duration, concurrency, timeout, RPS limit.
+
+The Agent creates a job directory:
+
+```text
+result/job-id/
+  control/
+    summary.json
+    timeline.csv
+    user_contexts.jsonl
+  business/
+    summary.json
+    timeline.csv
+    failure-samples.jsonl
+  command.json
+```
+
+## Stop and Failure Handling
+
+Stop flow:
+
+```text
+user clicks stop
+  -> GUI calls Agent stop endpoint
+  -> Agent sends stop to control process
+  -> Agent sends stop to business process
+  -> existing result files remain
+  -> final status becomes stopped
+```
+
+Failure handling:
+
+- Control-layer login failure for a business user becomes `precondition_failed`.
+- Business request failure does not stop the whole test by default.
+- Agent failure marks that Agent as failed, while other Agents continue if possible.
+- The merged task can be `partial_failed` when at least one Agent fails but other Agents complete.
+
+## Metrics
+
+Business summary metrics:
+
+- Total requests.
+- Success count.
+- Failure count.
+- RPS.
+- Average response time.
+- P50, P90, P95, P99.
+- Error rate.
+- Status code distribution.
+- Sent bytes.
+- Received bytes.
+- Upload throughput MB/s.
+- Download throughput MB/s.
+
+## Capacity Metrics
+
+The following capacity metrics are required because they map directly to SDP performance acceptance language.
+
+### Maximum Concurrent Connections
+
+This metric must be reported by layer.
+
+Control layer:
+
+```text
+max_control_quic_sessions
+```
+
+Definition:
+
+- Peak number of active QUIC control-layer sessions/transports created by `quic-loader`.
+- This should not be labeled as TCP connections because QUIC runs over UDP.
+
+Business layer:
+
+```text
+max_business_tcp_tls_connections
+```
+
+Definition:
+
+- Peak number of active TCP/TLS client connections created by `business-loader`.
+- Measured by wrapping connection lifecycle in the HTTP transport.
+
+Tunnel layer:
+
+- WireGuard itself should not be forced into a "connection count" metric.
+- For tunnel testing, report WireGuard client count, namespace count, iperf3 stream count, and tunnel throughput instead.
+
+### New Connections Per Second
+
+This also must be reported by layer.
+
+Control layer:
+
+```text
+new_quic_sessions_per_sec
+```
+
+Definition:
+
+- Number of newly created QUIC sessions/transports per second.
+
+Business layer:
+
+```text
+new_business_connections_per_sec
+```
+
+Definition:
+
+- Number of newly created TCP/TLS connections per second.
+
+`business-loader` should support connection behavior configuration:
+
+```text
+keep_alive = true
+  realistic business browsing mode
+
+keep_alive = false
+  connection-establishment pressure mode
+```
+
+The report must show which mode was used, otherwise the new-connection metric is not meaningful.
+
+### Maximum Concurrent Users
+
+Recommended fields:
+
+```text
+max_virtual_users
+max_control_users
+max_business_users
+max_logged_in_context_users
+```
+
+Definitions:
+
+- `max_virtual_users`: peak active virtual users across all pools.
+- `max_control_users`: peak users executing control-layer steps.
+- `max_business_users`: peak users executing business-layer requests.
+- `max_logged_in_context_users`: users that successfully completed control-layer login and hold reusable context.
+
+### Business Throughput
+
+Business throughput is measured from HTTP request and response bytes, not from WireGuard interface bytes.
+
+Recommended fields:
+
+```text
+business_upload_mbps
+business_download_mbps
+business_sent_bytes
+business_received_bytes
+```
+
+Definitions:
+
+- Upload throughput: request body bytes sent by business requests, including generated or file upload payloads.
+- Download throughput: response body bytes received by business requests, including file downloads.
+
+These metrics answer business workload throughput. They do not equal gateway encryption/decryption throughput.
+
+## WireGuard Interface Metrics
+
+The screenshot term "encryption/decryption throughput" needs strict wording.
+
+First version:
+
+- Collect Agent-side WireGuard interface TX/RX throughput.
+- Display it as client-side WireGuard tunnel throughput, not gateway encryption/decryption throughput.
+
+Recommended names:
+
+```text
+wireguard_tx_mbps
+wireguard_rx_mbps
+```
+
+or in Chinese UI:
+
+```text
+客户端侧 WireGuard TX 吞吐
+客户端侧 WireGuard RX 吞吐
+```
+
+Source:
+
+- Linux `/proc/net/dev`
+- `ip -s link show <wg_interface>`
+
+Configuration:
+
+```text
+wireguard_interface = wg0
+collect_interval_sec = 5
+```
+
+Sample row:
+
+```json
+{
+  "timestamp": "2026-05-25T10:00:05+08:00",
+  "agent": "agent-201",
+  "interface": "wg0",
+  "rx_bytes_delta": 104857600,
+  "tx_bytes_delta": 52428800,
+  "rx_mbps": 167.77,
+  "tx_mbps": 83.89
+}
+```
+
+Important report wording:
+
+```text
+This metric is collected from the Agent-side WireGuard network interface.
+It reflects tunnel traffic observed on the load generator.
+It is not the SDP gateway's real encryption/decryption throughput.
+```
+
+Later gateway-side integration:
+
+```text
+gateway_encrypt_mbps
+gateway_decrypt_mbps
+gateway_encrypt_pps
+gateway_decrypt_pps
+gateway_cpu_percent
+gateway_memory_percent
+gateway_peer_count
+gateway_connection_table_usage
+```
+
+These must come from the SDP gateway or monitoring system, such as product API, Prometheus, SNMP, or platform telemetry.
+
+Dimensions:
+
+- Overall.
+- Business scenario.
+- Business interface.
+- Agent.
+- User pool.
+
+Failure sample fields:
+
+```json
+{
+  "time": "2026-05-25T10:00:00+08:00",
+  "agent": "agent-201",
+  "user": "sdp001",
+  "scenario": "office_mixed",
+  "interface": "file_download",
+  "error_type": "status_code_not_expected",
+  "status_code": 500,
+  "error": "expected 200, got 500",
+  "request": {
+    "method": "GET",
+    "url": "https://10.10.10.20/files/report.pdf",
+    "headers": {}
+  },
+  "response": {
+    "headers": {},
+    "body_preview": "..."
+  },
+  "context_keys": ["username", "token", "devId"]
+}
+```
+
+Safety rules:
+
+- Limit failure samples per interface, default 20.
+- Limit response preview, default 4 KB.
+- Mask sensitive fields: `Authorization`, `Cookie`, `token`, `password`, `secret`.
+- Do not save downloaded file bodies by default.
+
+## GUI Changes
+
+Suggested navigation:
+
+```text
+Interface Library
+  - Control Layer tab
+  - Business Layer tab
+
+Scenario Builder
+  - Control Scenarios
+  - Business Scenarios
+
+Execution Plan
+  - Control-layer test card
+  - Business-layer test card
+  - Tunnel-link test card
+  - Agent selection and pressure split
+
+Results
+  - Overview
+  - Control Layer
+  - Business Layer
+  - Tunnel Link
+  - Raw Data
+```
+
+Business-layer execution controls:
+
+- Enable business-layer test.
+- Select business scenarios.
+- Select `sequence` or `weighted_random`.
+- Configure control/business user percentages.
+- Configure business RPS limit.
+- Configure upload source and generated file size.
+- Configure timeout and validation rules.
+
+## Result Display
+
+Overview:
+
+- Task ID.
+- Mode: local or remote.
+- Total concurrency.
+- Control concurrency.
+- Business concurrency.
+- Duration.
+- Agent count.
+- Final status.
+
+Control summary:
+
+- TPS.
+- Average response.
+- P95/P99.
+- Success rate.
+- Error count.
+
+Business summary:
+
+- RPS.
+- Average response.
+- P95/P99.
+- Success rate.
+- Error rate.
+- Upload throughput.
+- Download throughput.
+
+Tunnel summary:
+
+- Sent Mbps.
+- Received Mbps.
+- Loss percent.
+- Jitter.
+
+Business result page:
+
+- Business scenario summary table.
+- Business interface detail table.
+- Agent detail table.
+- Failure samples table.
+
+Charts:
+
+- Business RPS trend.
+- Business average/P95 response trend.
+- Error rate trend.
+- Upload/download throughput trend.
+- Agent RPS comparison.
+- Maximum concurrent users trend.
+- New connections per second trend.
+- WireGuard interface TX/RX throughput trend.
+
+## Report Export
+
+CSV files:
+
+- `control_summary.csv`
+- `business_scenario_summary.csv`
+- `business_interface_detail.csv`
+- `business_agent_detail.csv`
+- `business_failures.csv`
+- `tunnel_samples.csv`
+
+JSON:
+
+- Full structured result for later analysis.
+
+HTML:
+
+- Overview.
+- Control layer.
+- Business layer.
+- Tunnel link.
+- Failure samples.
+- Basic charts.
+
+## Acceptance Criteria
+
+1. With WireGuard already established on an Agent, the business loader can access an internal business URL through the tunnel.
+2. A business virtual user can run control-layer login once, reuse the extracted token/context, and execute business requests.
+3. API/page requests support variable substitution in URL, headers, cookies, and body.
+4. Download requests report received bytes, duration, throughput, and validation result.
+5. Upload requests support multipart upload with generated payload or Agent-visible file path.
+6. Sequence mode executes steps in order and loops until duration ends.
+7. Weighted-random mode chooses enabled steps by configured weight.
+8. Control-only and business-after-login user pools can run in one execution plan.
+9. Multi-Agent execution splits total concurrency by Agent weight and then by user pool percentage.
+10. Stop stops control and business child processes and preserves partial results.
+11. Results include overview, business scenario summary, business interface detail, Agent detail, and failure samples.
+12. CSV, JSON, and HTML reports include business-layer metrics.
+13. Results include maximum concurrent users, maximum control-layer QUIC sessions, maximum business TCP/TLS connections, new QUIC sessions per second, and new business connections per second.
+14. Business throughput reports upload and download throughput based on HTTP request/response bytes.
+15. WireGuard interface metrics report Agent-side TX/RX throughput and clearly state that they are not gateway-side encryption/decryption throughput.
+16. The design preserves a later `managed_client_pool` mode for multi-WireGuard-client simulation using per-user WireGuard configs and Linux network namespaces.
+
+## Open Implementation Notes
+
+- The existing `cmd/wg-loader` can be reused or replaced by `cmd/business-loader`. Before implementation, inspect whether `wg-loader` already has enough request, upload/download, metrics, and summary structure to extend safely.
+- `quic-loader` needs a stable user-context output format. If this is too invasive, the first implementation can make the Agent run a debug/login-only control job internally and transform successful user state into `user_contexts.jsonl`.
+- Long-running tests should avoid keeping all samples in memory. Business timeline should be append-only, and status responses should return summary plus tail-window samples.

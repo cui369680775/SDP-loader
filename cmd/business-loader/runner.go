@@ -1,0 +1,257 @@
+package main
+
+import (
+	"math/rand"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, contexts []UserContext) BusinessRunResult {
+	stats := &runtimeStats{
+		failureLimit:   cfg.FailureSampleLimit,
+		failureSamples: make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),
+	}
+	result := BusinessRunResult{}
+	if cfg.WGInterface != "" {
+		if start, err := readWGInterfaceStats(cfg.WGInterface); err == nil {
+			result.WGStart = start
+		} else {
+			result.WGStatsError = err.Error()
+		}
+	}
+
+	runStartedAt := time.Now()
+	deadline := runStartedAt.Add(cfg.Duration)
+	metricsCh := make(chan BusinessMetric, 4096)
+	var metrics []BusinessMetric
+	var collect sync.WaitGroup
+	collect.Add(1)
+	go func() {
+		defer collect.Done()
+		ticker := time.NewTicker(time.Duration(maxInt(1, cfg.CollectIntervalSec)) * time.Second)
+		defer ticker.Stop()
+		for metric := range metricsCh {
+			metrics = append(metrics, metric)
+		Drain:
+			for {
+				select {
+				case extra, ok := <-metricsCh:
+					if !ok {
+						return
+					}
+					metrics = append(metrics, extra)
+				default:
+					break Drain
+				}
+			}
+			select {
+			case <-ticker.C:
+				writeLiveBusinessSummary(cfg, result, metrics, stats, runStartedAt, time.Now())
+			default:
+			}
+		}
+	}()
+
+	var rate <-chan time.Time
+	var rateTicker *time.Ticker
+	if cfg.RPS > 0 {
+		interval := time.Duration(float64(time.Second) / cfg.RPS)
+		if interval <= 0 {
+			interval = time.Nanosecond
+		}
+		rateTicker = time.NewTicker(interval)
+		rate = rateTicker.C
+		defer rateTicker.Stop()
+	}
+
+	client := newBusinessHTTPClient(cfg, stats)
+	ifaces := interfaceIndex(scenarioFile)
+	scenarios := enabledBusinessScenarios(scenarioFile.Scenarios)
+	var nextContext uint64
+	var workers sync.WaitGroup
+	for i := 0; i < cfg.Concurrency; i++ {
+		workers.Add(1)
+		go func(workerID int) {
+			defer workers.Done()
+			rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(workerID)))
+			for time.Now().Before(deadline) {
+				if rate != nil {
+					select {
+					case <-rate:
+					case <-time.After(time.Until(deadline)):
+						return
+					}
+				}
+				idx := int(atomic.AddUint64(&nextContext, 1)-1) % len(contexts)
+				ctx := cloneUserContext(contexts[idx])
+				curUsers := atomic.AddInt64(&stats.activeUsers, 1)
+				updateMax(&stats.maxUsers, curUsers)
+				runScenarioOnce(client, ctx, pickScenario(scenarios, rng), ifaces, metricsCh, deadline, rng)
+				atomic.AddInt64(&stats.activeUsers, -1)
+			}
+		}(i)
+	}
+	workers.Wait()
+	close(metricsCh)
+	collect.Wait()
+
+	if cfg.WGInterface != "" {
+		if end, err := readWGInterfaceStats(cfg.WGInterface); err == nil {
+			result.WGEnd = end
+		} else if result.WGStatsError == "" {
+			result.WGStatsError = err.Error()
+		}
+	}
+	close(stats.failureSamples)
+	for sample := range stats.failureSamples {
+		if len(result.FailureSample) < cfg.FailureSampleLimit {
+			result.FailureSample = append(result.FailureSample, sample)
+		}
+	}
+	result.Metrics = metrics
+	result.Capacity = BusinessCapacitySummary{
+		MaxVirtualUsers:              int64(cfg.Concurrency),
+		MaxBusinessUsers:             atomic.LoadInt64(&stats.maxUsers),
+		MaxBusinessTCPTLSConnections: atomic.LoadInt64(&stats.maxConn),
+		NewBusinessConnections:       atomic.LoadInt64(&stats.newConn),
+	}
+	return result
+}
+
+func writeLiveBusinessSummary(cfg BusinessConfig, base BusinessRunResult, metrics []BusinessMetric, stats *runtimeStats, start, now time.Time) {
+	if cfg.OutputDir == "" || len(metrics) == 0 {
+		return
+	}
+	snapshot := BusinessRunResult{
+		Metrics:      append([]BusinessMetric(nil), metrics...),
+		WGStart:      base.WGStart,
+		WGEnd:        base.WGEnd,
+		WGStatsError: base.WGStatsError,
+		Capacity: BusinessCapacitySummary{
+			MaxVirtualUsers:              int64(cfg.Concurrency),
+			MaxBusinessUsers:             atomic.LoadInt64(&stats.maxUsers),
+			MaxBusinessTCPTLSConnections: atomic.LoadInt64(&stats.maxConn),
+			NewBusinessConnections:       atomic.LoadInt64(&stats.newConn),
+		},
+	}
+	if cfg.WGInterface != "" {
+		if end, err := readWGInterfaceStats(cfg.WGInterface); err == nil {
+			snapshot.WGEnd = end
+		} else if snapshot.WGStatsError == "" {
+			snapshot.WGStatsError = err.Error()
+		}
+	}
+	_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "live_summary.json"), buildBusinessSummary(cfg, snapshot, start, now))
+}
+
+func runScenarioOnce(client *businessHTTPClient, ctx UserContext, scenario BusinessScenario, ifaces map[string]BusinessInterface, out chan<- BusinessMetric, deadline time.Time, rng *rand.Rand) {
+	if scenario.Mode == "weighted_random" {
+		step := pickStep(scenario.Steps, rng)
+		iface, ok := ifaces[step.InterfaceID]
+		if ok && time.Now().Before(deadline) {
+			out <- client.doStep(ctx, scenario, iface)
+			sleepThink(step.ThinkMs, scenario.ThinkMs, deadline)
+		}
+		return
+	}
+	for _, step := range scenario.Steps {
+		if !time.Now().Before(deadline) {
+			return
+		}
+		iface, ok := ifaces[step.InterfaceID]
+		if !ok {
+			continue
+		}
+		out <- client.doStep(ctx, scenario, iface)
+		sleepThink(step.ThinkMs, scenario.ThinkMs, deadline)
+	}
+}
+
+func enabledBusinessScenarios(scenarios []BusinessScenario) []BusinessScenario {
+	out := make([]BusinessScenario, 0, len(scenarios))
+	for _, item := range scenarios {
+		if !item.Disabled {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func pickScenario(scenarios []BusinessScenario, rng *rand.Rand) BusinessScenario {
+	if len(scenarios) == 1 {
+		return scenarios[0]
+	}
+	total := 0
+	for _, item := range scenarios {
+		total += maxInt(1, item.Weight)
+	}
+	n := rng.Intn(total)
+	for _, item := range scenarios {
+		n -= maxInt(1, item.Weight)
+		if n < 0 {
+			return item
+		}
+	}
+	return scenarios[0]
+}
+
+func pickStep(steps []BusinessScenarioStep, rng *rand.Rand) BusinessScenarioStep {
+	if len(steps) == 1 {
+		return steps[0]
+	}
+	total := 0
+	for _, item := range steps {
+		total += maxInt(1, item.Weight)
+	}
+	n := rng.Intn(total)
+	for _, item := range steps {
+		n -= maxInt(1, item.Weight)
+		if n < 0 {
+			return item
+		}
+	}
+	return steps[0]
+}
+
+func sleepThink(stepMs, scenarioMs int, deadline time.Time) {
+	ms := stepMs
+	if ms <= 0 {
+		ms = scenarioMs
+	}
+	if ms <= 0 {
+		return
+	}
+	d := time.Duration(ms) * time.Millisecond
+	if time.Now().Add(d).After(deadline) {
+		d = time.Until(deadline)
+	}
+	if d > 0 {
+		time.Sleep(d)
+	}
+}
+
+func cloneUserContext(in UserContext) UserContext {
+	return UserContext{
+		User:     in.User,
+		CSV:      cloneMap(in.CSV),
+		Control:  cloneMap(in.Control),
+		Business: cloneMap(in.Business),
+	}
+}
+
+func cloneMap(in map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

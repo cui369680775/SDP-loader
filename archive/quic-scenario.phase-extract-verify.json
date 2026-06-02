@@ -1,0 +1,47 @@
+{
+  "host": "192.168.91.249",
+  "port": 60001,
+  "publicKey": "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=",
+  "csv": ".\\sample-users-password.csv",
+  "username": "cuinan",
+  "timeout": "10s",
+  "mode": "reuse_connection",
+  "insecure": true,
+  "precheck": true,
+  "precheckTarget": 1,
+  "precheckConcurrency": 1,
+  "phases": [
+    {
+      "name": "p1",
+      "duration": "2s",
+      "concurrency": 1,
+      "accessPolicyRps": 0
+    },
+    {
+      "name": "p2",
+      "duration": "2s",
+      "concurrency": 2,
+      "accessPolicyRps": 0
+    }
+  ],
+  "steps": [
+    {
+      "name": "authInfo",
+      "builtin": "authInfo"
+    },
+    {
+      "name": "mfa",
+      "builtin": "mfa",
+      "extract": {
+        "preTicket": "data.preTicket"
+      }
+    },
+    {
+      "name": "login",
+      "builtin": "login",
+      "extract": {
+        "token": "data.token"
+      }
+    }
+  ]
+}
