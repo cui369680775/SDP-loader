@@ -118,6 +118,13 @@ function fileNameFromPath(path: string): string {
   return parts[parts.length - 1] || "users.csv";
 }
 
+function createWireGuardRunFields(model: AppModel) {
+  return {
+    wireguard_key_strategy: model.run.wireGuardKeyStrategy || "static",
+    wireguard_peer_public_key: model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY
+  };
+}
+
 function debugPayloadForDisplay(payload: any): any {
   const { csv_content: _csvContent, scenario_content: scenarioContent, ...rest } = payload || {};
   let scenario: any = scenarioContent;
@@ -681,14 +688,11 @@ sudo rm -rf /opt/quic-remote`}
       });
       const scenarioName = `debug_${Date.now()}`;
       const effectivePublicKey = model.run.publicKey?.trim() || DEFAULT_PUBLIC_KEY;
-      const effectiveWireGuardKeyStrategy = model.run.wireGuardKeyStrategy || "static";
-      const effectiveWireGuardPeerPublicKey = model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY;
       const payload = {
         host: model.run.host || activeEnvironment.controllerHost,
         port: model.run.port || activeEnvironment.controllerPort,
         public_key: effectivePublicKey,
-        wireguard_key_strategy: effectiveWireGuardKeyStrategy,
-        wireguard_peer_public_key: effectiveWireGuardPeerPublicKey,
+        ...createWireGuardRunFields(model),
         username: "",
         duration: "1s",
         iterations: 1,
@@ -1408,8 +1412,7 @@ sudo rm -rf /opt/quic-remote`}
     host: model.run.host || activeEnvironment.controllerHost,
     port: model.run.port || activeEnvironment.controllerPort,
     public_key: model.run.publicKey?.trim() || DEFAULT_PUBLIC_KEY,
-    wireguard_key_strategy: model.run.wireGuardKeyStrategy || "static",
-    wireguard_peer_public_key: model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY,
+    ...createWireGuardRunFields(model),
     username: "",
     duration: `${overrides.durationSec ?? model.run.durationSec}s`,
     concurrency,
