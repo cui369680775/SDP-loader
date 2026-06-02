@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/curve25519"
 )
@@ -22,6 +23,14 @@ const (
 type wireGuardKeyPair struct {
 	PrivateKey string
 	PublicKey  string
+}
+
+type wireGuardKeyManager struct {
+	strategy        WireGuardKeyStrategy
+	staticPublicKey string
+	peerPublicKey   string
+	mu              sync.Mutex
+	perUser         map[string]wireGuardKeyPair
 }
 
 func normalizeWireGuardKeyStrategy(strategy string) WireGuardKeyStrategy {
@@ -58,4 +67,89 @@ func generateWireGuardKeyPair() (wireGuardKeyPair, error) {
 		PrivateKey: base64.StdEncoding.EncodeToString(private[:]),
 		PublicKey:  base64.StdEncoding.EncodeToString(public),
 	}, nil
+}
+
+func newWireGuardKeyManager(strategy WireGuardKeyStrategy, staticPublicKey, peerPublicKey string) *wireGuardKeyManager {
+	peer := strings.TrimSpace(peerPublicKey)
+	if peer == "" {
+		peer = defaultWireGuardPeerPublicKey
+	}
+	return &wireGuardKeyManager{
+		strategy:        strategy,
+		staticPublicKey: strings.TrimSpace(staticPublicKey),
+		peerPublicKey:   peer,
+		perUser:         map[string]wireGuardKeyPair{},
+	}
+}
+
+func (m *wireGuardKeyManager) PeerPublicKey() string {
+	if m == nil {
+		return defaultWireGuardPeerPublicKey
+	}
+	return m.peerPublicKey
+}
+
+func (m *wireGuardKeyManager) Resolve(user User, workerPair *wireGuardKeyPair) (wireGuardKeyPair, error) {
+	if m == nil {
+		return wireGuardKeyPair{}, fmt.Errorf("wireguard key manager is not initialized")
+	}
+	switch m.strategy {
+	case WireGuardKeyStrategyStatic:
+		return wireGuardKeyPair{PublicKey: m.staticPublicKey}, nil
+	case WireGuardKeyStrategyPerWorker:
+		if workerPair == nil || strings.TrimSpace(workerPair.PublicKey) == "" {
+			return wireGuardKeyPair{}, fmt.Errorf("wireguard per_worker strategy requires a worker key")
+		}
+		return *workerPair, nil
+	case WireGuardKeyStrategyPerUser:
+		key := wireGuardUserKey(user)
+		if key == "" {
+			return wireGuardKeyPair{}, fmt.Errorf("wireguard per_user strategy requires username or devId")
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if pair, ok := m.perUser[key]; ok {
+			return pair, nil
+		}
+		pair, err := generateWireGuardKeyPair()
+		if err != nil {
+			return wireGuardKeyPair{}, err
+		}
+		m.perUser[key] = pair
+		return pair, nil
+	default:
+		return wireGuardKeyPair{}, fmt.Errorf("unknown wireguard key strategy: %s", m.strategy)
+	}
+}
+
+func wireGuardUserKey(user User) string {
+	username := strings.TrimSpace(user.Username)
+	devID := strings.TrimSpace(user.DevID)
+	if username == "" && devID == "" {
+		return ""
+	}
+	if devID == "" {
+		return username
+	}
+	if username == "" {
+		return devID
+	}
+	return username + "|" + devID
+}
+
+func injectWireGuardContext(ctx map[string]string, pair wireGuardKeyPair, peerPublicKey string) {
+	if ctx == nil {
+		return
+	}
+	ctx["PublicKey"] = pair.PublicKey
+	ctx["publicKey"] = pair.PublicKey
+	ctx["wireguard_public_key"] = pair.PublicKey
+	ctx["wg_public_key"] = pair.PublicKey
+	ctx["public_key"] = pair.PublicKey
+	ctx["wireguard_private_key"] = pair.PrivateKey
+	ctx["wg_private_key"] = pair.PrivateKey
+	ctx["private_key"] = pair.PrivateKey
+	ctx["wireguard_peer_public_key"] = peerPublicKey
+	ctx["wg_peer_public_key"] = peerPublicKey
+	ctx["peer_public_key"] = peerPublicKey
 }

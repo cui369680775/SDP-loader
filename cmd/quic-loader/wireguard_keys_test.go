@@ -49,3 +49,69 @@ func TestValidateWireGuardKeyStrategy(t *testing.T) {
 		t.Fatal("validateWireGuardKeyStrategy accepted unknown strategy")
 	}
 }
+
+func TestWireGuardKeyManagerStaticUsesConfiguredPublicKey(t *testing.T) {
+	mgr := newWireGuardKeyManager(WireGuardKeyStrategyStatic, "static-public", defaultWireGuardPeerPublicKey)
+	ctx := map[string]string{}
+	pair, err := mgr.Resolve(User{Username: "alice", DevID: "dev-a"}, nil)
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	injectWireGuardContext(ctx, pair, mgr.PeerPublicKey())
+	if ctx["PublicKey"] != "static-public" {
+		t.Fatalf("PublicKey = %q, want static-public", ctx["PublicKey"])
+	}
+	if ctx["wireguard_private_key"] != "" {
+		t.Fatalf("wireguard_private_key = %q, want empty", ctx["wireguard_private_key"])
+	}
+	if ctx["wireguard_peer_public_key"] != defaultWireGuardPeerPublicKey {
+		t.Fatalf("peer key = %q", ctx["wireguard_peer_public_key"])
+	}
+}
+
+func TestWireGuardKeyManagerPerUserReusesUserKey(t *testing.T) {
+	mgr := newWireGuardKeyManager(WireGuardKeyStrategyPerUser, "static-public", defaultWireGuardPeerPublicKey)
+	first, err := mgr.Resolve(User{Username: "alice", DevID: "dev-a"}, nil)
+	if err != nil {
+		t.Fatalf("first Resolve() error = %v", err)
+	}
+	second, err := mgr.Resolve(User{Username: "alice", DevID: "dev-a"}, nil)
+	if err != nil {
+		t.Fatalf("second Resolve() error = %v", err)
+	}
+	other, err := mgr.Resolve(User{Username: "alice", DevID: "dev-b"}, nil)
+	if err != nil {
+		t.Fatalf("other Resolve() error = %v", err)
+	}
+	if first.PublicKey != second.PublicKey {
+		t.Fatal("same user/devId did not reuse public key")
+	}
+	if first.PublicKey == other.PublicKey {
+		t.Fatal("different devId reused public key")
+	}
+}
+
+func TestWireGuardKeyManagerPerWorkerUsesWorkerKey(t *testing.T) {
+	mgr := newWireGuardKeyManager(WireGuardKeyStrategyPerWorker, "static-public", defaultWireGuardPeerPublicKey)
+	workerPair, err := generateWireGuardKeyPair()
+	if err != nil {
+		t.Fatalf("generate worker key: %v", err)
+	}
+	resolved, err := mgr.Resolve(User{Username: "alice", DevID: "dev-a"}, &workerPair)
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if resolved.PublicKey != workerPair.PublicKey {
+		t.Fatalf("resolved public key = %q, want worker key", resolved.PublicKey)
+	}
+	if _, err := mgr.Resolve(User{Username: "alice", DevID: "dev-a"}, nil); err == nil {
+		t.Fatal("per_worker without worker key should fail")
+	}
+}
+
+func TestWireGuardKeyManagerPerUserRequiresUserIdentity(t *testing.T) {
+	mgr := newWireGuardKeyManager(WireGuardKeyStrategyPerUser, "static-public", defaultWireGuardPeerPublicKey)
+	if _, err := mgr.Resolve(User{}, nil); err == nil {
+		t.Fatal("per_user accepted empty user identity")
+	}
+}
