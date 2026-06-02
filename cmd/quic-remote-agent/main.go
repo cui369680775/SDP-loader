@@ -24,22 +24,24 @@ import (
 )
 
 type StartRequest struct {
-	Host                string `json:"host"`
-	Port                int    `json:"port"`
-	PublicKey           string `json:"public_key"`
-	Username            string `json:"username"`
-	Duration            string `json:"duration"`
-	Iterations          int    `json:"iterations"`
-	Concurrency         int    `json:"concurrency"`
-	Timeout             string `json:"timeout"`
-	Mode                string `json:"mode"`
-	Scenario            string `json:"scenario"`
-	Insecure            bool   `json:"insecure"`
-	Precheck            bool   `json:"precheck"`
-	PrecheckTarget      int    `json:"precheck_target"`
-	PrecheckConcurrency int    `json:"precheck_concurrency"`
-	AccessPolicyRPS     int    `json:"access_policy_rps"`
-	PullIntervalSec     int    `json:"pull_interval_sec"`
+	Host                   string `json:"host"`
+	Port                   int    `json:"port"`
+	PublicKey              string `json:"public_key"`
+	WireGuardKeyStrategy   string `json:"wireguard_key_strategy"`
+	WireGuardPeerPublicKey string `json:"wireguard_peer_public_key"`
+	Username               string `json:"username"`
+	Duration               string `json:"duration"`
+	Iterations             int    `json:"iterations"`
+	Concurrency            int    `json:"concurrency"`
+	Timeout                string `json:"timeout"`
+	Mode                   string `json:"mode"`
+	Scenario               string `json:"scenario"`
+	Insecure               bool   `json:"insecure"`
+	Precheck               bool   `json:"precheck"`
+	PrecheckTarget         int    `json:"precheck_target"`
+	PrecheckConcurrency    int    `json:"precheck_concurrency"`
+	AccessPolicyRPS        int    `json:"access_policy_rps"`
+	PullIntervalSec        int    `json:"pull_interval_sec"`
 
 	CSVContent string `json:"csv_content"`
 	CSVName    string `json:"csv_name"`
@@ -122,6 +124,7 @@ type StatusResponse struct {
 type TunnelStatusResponse = StatusResponse
 
 const agentVersion = "0.4.0"
+const defaultWireGuardPeerPublicKey = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg="
 
 var processStartedAt = time.Now()
 
@@ -851,6 +854,8 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		"-precheck-target", fmt.Sprintf("%d", req.PrecheckTarget),
 		"-precheck-concurrency", fmt.Sprintf("%d", req.PrecheckConcurrency),
 		"-access-policy-rps", fmt.Sprintf("%d", req.AccessPolicyRPS),
+		"-wireguard-key-strategy", strings.TrimSpace(req.WireGuardKeyStrategy),
+		"-wireguard-peer-public-key", strings.TrimSpace(req.WireGuardPeerPublicKey),
 		"-live-summary-interval", fmt.Sprintf("%ds", interval),
 		"-output", outputDir,
 	}
@@ -1714,6 +1719,19 @@ func validateStart(req *StartRequest) error {
 	}
 	if strings.TrimSpace(req.Scenario) == "" {
 		req.Scenario = "full"
+	}
+	req.WireGuardKeyStrategy = strings.TrimSpace(req.WireGuardKeyStrategy)
+	if req.WireGuardKeyStrategy == "" {
+		req.WireGuardKeyStrategy = "static"
+	}
+	switch req.WireGuardKeyStrategy {
+	case "static", "per_user", "per_worker":
+	default:
+		return fmt.Errorf("wireguard_key_strategy must be static, per_user, or per_worker")
+	}
+	req.WireGuardPeerPublicKey = strings.TrimSpace(req.WireGuardPeerPublicKey)
+	if req.WireGuardPeerPublicKey == "" {
+		req.WireGuardPeerPublicKey = defaultWireGuardPeerPublicKey
 	}
 	return nil
 }

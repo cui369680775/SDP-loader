@@ -16,6 +16,8 @@ struct RunConfig {
     port: i64,
     csv_path: String,
     public_key: String,
+    wireguard_key_strategy: Option<String>,
+    wireguard_peer_public_key: Option<String>,
     duration_sec: i64,
     concurrency: i64,
     timeout_sec: i64,
@@ -26,6 +28,9 @@ struct RunConfig {
     precheck_concurrency: i64,
     access_policy_rps: i64,
 }
+
+const DEFAULT_WIREGUARD_KEY_STRATEGY: &str = "static";
+const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY: &str = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
 
 #[derive(Debug, Serialize)]
 struct EnsureServicesResp {
@@ -58,12 +63,26 @@ struct DeliveryReadinessResp {
 
 #[tauri::command]
 fn build_loader_command(run: RunConfig, scenario_file: String) -> String {
+    let wireguard_key_strategy = run
+        .wireguard_key_strategy
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_WIREGUARD_KEY_STRATEGY);
+    let wireguard_peer_public_key = run
+        .wireguard_peer_public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_WIREGUARD_PEER_PUBLIC_KEY);
     format!(
-        "./quic-loader -host={} -port={} -csv={} -public-key={} -duration={}s -concurrency={} -timeout={}s -mode={} -scenario=full -insecure={} -precheck={} -precheck-target={} -precheck-concurrency={} -access-policy-rps={} -scenario-file={}",
+        "./quic-loader -host={} -port={} -csv={} -public-key={} -wireguard-key-strategy={} -wireguard-peer-public-key={} -duration={}s -concurrency={} -timeout={}s -mode={} -scenario=full -insecure={} -precheck={} -precheck-target={} -precheck-concurrency={} -access-policy-rps={} -scenario-file={}",
         run.host,
         run.port,
         run.csv_path,
         run.public_key,
+        wireguard_key_strategy,
+        wireguard_peer_public_key,
         run.duration_sec,
         run.concurrency,
         run.timeout_sec,
@@ -334,7 +353,8 @@ fn call_manager_ensure() -> bool {
 }
 
 fn http_status(host: &str, port: u16, method: &str, path: &str) -> Result<u16, String> {
-    let mut stream = TcpStream::connect((host, port)).map_err(|e| format!("connect failed: {e}"))?;
+    let mut stream =
+        TcpStream::connect((host, port)).map_err(|e| format!("connect failed: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .map_err(|e| format!("set timeout failed: {e}"))?;
@@ -390,10 +410,7 @@ fn local_version_mismatch_hint(root: &Path) -> Result<(bool, String), String> {
     let _ = root;
     if let Ok(body) = http_get_body("127.0.0.1", 18081, "/api/local-agent/version") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-            let mismatch = v
-                .get("mismatch")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
+            let mismatch = v.get("mismatch").and_then(|x| x.as_bool()).unwrap_or(false);
             if mismatch {
                 let reason = v
                     .get("reason")
@@ -407,7 +424,8 @@ fn local_version_mismatch_hint(root: &Path) -> Result<(bool, String), String> {
 }
 
 fn http_get_body(host: &str, port: u16, path: &str) -> Result<String, String> {
-    let mut stream = TcpStream::connect((host, port)).map_err(|e| format!("connect failed: {e}"))?;
+    let mut stream =
+        TcpStream::connect((host, port)).map_err(|e| format!("connect failed: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .map_err(|e| format!("set timeout failed: {e}"))?;

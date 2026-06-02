@@ -223,6 +223,8 @@ export const DEFAULT_MODEL: AppModel = {
     host: "192.168.91.249",
     port: 60001,
     publicKey: "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=",
+    wireGuardKeyStrategy: "static",
+    wireGuardPeerPublicKey: "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=",
     csvPath: ".\\users-platform-password.csv",
     durationSec: 60,
     concurrency: 20,

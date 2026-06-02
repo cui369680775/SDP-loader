@@ -23,10 +23,14 @@ export interface ScenarioModel {
   steps: ScenarioStep[];
 }
 
+export type WireGuardKeyStrategy = "static" | "per_user" | "per_worker";
+
 export interface RunConfig {
   host: string;
   port: number;
   publicKey: string;
+  wireGuardKeyStrategy: WireGuardKeyStrategy;
+  wireGuardPeerPublicKey: string;
   csvPath: string;
   durationSec: number;
   concurrency: number;

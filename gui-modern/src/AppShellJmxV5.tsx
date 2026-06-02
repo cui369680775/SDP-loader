@@ -1,7 +1,7 @@
 ﻿import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Card, Checkbox, Input, InputNumber, Layout, Menu, Modal, Select, Space, Steps, Switch, Table, Tabs, Tag, Typography, message } from "antd";
 import ReactECharts from "echarts-for-react";
-import type { AppModel, BusinessInterface, InterfaceTemplate, ResultRow, ScenarioModel, ScenarioStep } from "./types";
+import type { AppModel, BusinessInterface, InterfaceTemplate, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import { loadModel, saveModel } from "./storage";
 import { JMX_DEFAULT_TEMPLATES } from "./defaults_jmx";
 import type { JmxImportPreview } from "./jmx_import_v2";
@@ -29,6 +29,7 @@ type ResultSubView = "control" | "business" | "tunnel" | "raw";
 type RunDomain = "control" | "business" | "tunnel" | "composite";
 const APP_VERSION_LABEL = "业务层联调版";
 const DEFAULT_PUBLIC_KEY = "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=";
+const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
 const EXPECTED_AGENT_VERSION = "0.4.0";
 
 const CSV_CACHE_KEY = "quic-loader.csv-cache.v1";
@@ -680,10 +681,14 @@ sudo rm -rf /opt/quic-remote`}
       });
       const scenarioName = `debug_${Date.now()}`;
       const effectivePublicKey = model.run.publicKey?.trim() || DEFAULT_PUBLIC_KEY;
+      const effectiveWireGuardKeyStrategy = model.run.wireGuardKeyStrategy || "static";
+      const effectiveWireGuardPeerPublicKey = model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY;
       const payload = {
         host: model.run.host || activeEnvironment.controllerHost,
         port: model.run.port || activeEnvironment.controllerPort,
         public_key: effectivePublicKey,
+        wireguard_key_strategy: effectiveWireGuardKeyStrategy,
+        wireguard_peer_public_key: effectiveWireGuardPeerPublicKey,
         username: "",
         duration: "1s",
         iterations: 1,
@@ -1117,6 +1122,8 @@ sudo rm -rf /opt/quic-remote`}
 
   const cmdLine = useMemo(() => {
     const selected = runOrder.filter((id) => runEnabled[id]).join(",");
+    const wireGuardKeyStrategy = model.run.wireGuardKeyStrategy || "static";
+    const wireGuardPeerPublicKey = model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY;
     return [
       "./quic-loader",
       `-host=${model.run.host}`,
@@ -1131,6 +1138,8 @@ sudo rm -rf /opt/quic-remote`}
       `-precheck-target=${model.run.precheckTarget}`,
       `-precheck-concurrency=${model.run.precheckConcurrency}`,
       `-access-policy-rps=${model.run.accessPolicyRps}`,
+      `-wireguard-key-strategy=${wireGuardKeyStrategy}`,
+      `-wireguard-peer-public-key=${wireGuardPeerPublicKey}`,
       `-scenarios=${selected || "none"}`
     ].join(" ");
   }, [model, runOrder, runEnabled]);
@@ -1399,6 +1408,8 @@ sudo rm -rf /opt/quic-remote`}
     host: model.run.host || activeEnvironment.controllerHost,
     port: model.run.port || activeEnvironment.controllerPort,
     public_key: model.run.publicKey?.trim() || DEFAULT_PUBLIC_KEY,
+    wireguard_key_strategy: model.run.wireGuardKeyStrategy || "static",
+    wireguard_peer_public_key: model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY,
     username: "",
     duration: `${overrides.durationSec ?? model.run.durationSec}s`,
     concurrency,
@@ -3672,6 +3683,26 @@ sudo rm -rf /opt/quic-remote`}
                 <Space wrap style={{ width: "100%" }}>
                   <Select style={{ width: 200 }} value={model.run.mode} options={[{ label: "连接复用", value: "reuse_connection" }, { label: "新建连接", value: "new_connection" }]} onChange={(v) => patchModel({ ...model, run: { ...model.run, mode: v } })} />
                   <InputNumber addonBefore="AccessPolicy RPS" value={model.run.accessPolicyRps} style={{ width: 220 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, accessPolicyRps: Number(v) || 0 } })} />
+                  <Space>
+                    <Text>客户端公钥策略</Text>
+                    <Select
+                      style={{ width: 220 }}
+                      value={model.run.wireGuardKeyStrategy || "static"}
+                      options={[
+                        { label: "固定客户端公钥", value: "static" },
+                        { label: "按用户/devId生成", value: "per_user" },
+                        { label: "按并发worker生成", value: "per_worker" }
+                      ]}
+                      onChange={(v) => patchModel({ ...model, run: { ...model.run, wireGuardKeyStrategy: v as WireGuardKeyStrategy } })}
+                    />
+                  </Space>
+                  <Input
+                    addonBefore="服务端Peer公钥"
+                    value={model.run.wireGuardPeerPublicKey ?? DEFAULT_WIREGUARD_PEER_PUBLIC_KEY}
+                    placeholder={DEFAULT_WIREGUARD_PEER_PUBLIC_KEY}
+                    style={{ width: 520 }}
+                    onChange={(e) => patchModel({ ...model, run: { ...model.run, wireGuardPeerPublicKey: e.target.value } })}
+                  />
                 </Space>
                 <Space wrap style={{ width: "100%" }}>
                   <InputNumber addonBefore="Precheck目标" value={model.run.precheckTarget} style={{ width: 220 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, precheckTarget: Number(v) || 0 } })} />
