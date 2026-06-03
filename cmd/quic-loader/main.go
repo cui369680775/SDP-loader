@@ -1723,52 +1723,87 @@ func buildScenarioSteps(cfg Config) []scenarioStep {
 	})
 }
 
-func bodyAuthInfo(u User, _ Config, ctx map[string]string) any {
+func bodyAuthInfo(u User, cfg Config, ctx map[string]string) any {
 	return map[string]any{
-		"username":        u.Username,
-		"ipPrivate":       u.IPPrivate,
-		"ipPublic":        u.IPPublic,
-		"mac":             u.Mac,
-		"devId":           u.DevID,
-		"agentVersion":    u.AgentVersion,
-		"osVersion":       u.OSVersion,
-		"osName":          u.OSName,
-		"os":              u.OS,
-		"cpuArchitecture": u.CPUArchitecture,
-		"sessionId":       ctx["sessionId"],
+		"riskData": buildControlRiskData(u, cfg),
+		"extData": map[string]any{
+			"sessionId": ctx["sessionId"],
+		},
 	}
 }
 
-func bodyMFA(u User, _ Config, ctx map[string]string) any {
+func bodyMFA(u User, cfg Config, ctx map[string]string) any {
 	return map[string]any{
-		"username":  u.Username,
-		"code":      u.Code,
-		"sessionId": ctx["sessionId"],
+		"riskData": buildControlRiskData(u, cfg),
+		"extData": map[string]any{
+			"authType":  u.AuthType,
+			"sessionId": ctx["sessionId"],
+			"token":     "",
+			"principal": u.Username,
+		},
 	}
 }
 
-func bodyLogin(u User, _ Config, ctx map[string]string) any {
+func bodyLogin(u User, cfg Config, ctx map[string]string) any {
 	return map[string]any{
-		"username":  u.Username,
-		"token":     u.Token,
-		"preTicket": ctx["preTicket"],
-		"sessionId": ctx["sessionId"],
-		"os":        u.OS,
-		"devId":     u.DevID,
-		"devName":   u.DevName,
-		"devType":   u.DevType,
-		"brand":     u.Brand,
-		"ipPrivate": u.IPPrivate,
-		"ipPublic":  u.IPPublic,
+		"riskData": buildControlRiskData(u, cfg),
+		"extData": map[string]any{
+			"token":        "",
+			"isSecondAuth": u.IsSecondAuthValue(),
+			"authn": map[string]any{
+				"authType":  u.AuthType,
+				"preTicket": ctx["preTicket"],
+				"credentials": map[string]any{
+					"code": u.Code,
+				},
+			},
+			"devInfoExt": map[string]any{
+				"cpuArchitecture": u.CPUArchitecture,
+				"brandName":       u.BrandName,
+				"brandModel":      u.BrandModel,
+			},
+		},
 	}
 }
 
-func bodyAccessPolicy(u User, _ Config, ctx map[string]string) any {
+func bodyAccessPolicy(u User, cfg Config, ctx map[string]string) any {
 	return map[string]any{
-		"username":  u.Username,
-		"sessionId": ctx["sessionId"],
-		"token":     ctx["token"],
+		"riskData": buildControlRiskData(u, cfg),
+		"extData": map[string]any{
+			"token":  ctx["token"],
+			"pubkey": firstNonEmpty(ctx["PublicKey"], ctx["publicKey"], ctx["wireguard_public_key"]),
+		},
 	}
+}
+
+func buildControlRiskData(u User, cfg Config) map[string]any {
+	return map[string]any{
+		"ipPrivate":    u.IPPrivate,
+		"ipController": fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		"ipPublic":     u.IPPublic,
+		"userId":       u.Username,
+		"agentVersion": u.AgentVersion,
+		"devId":        u.DevID,
+		"devInfo": map[string]any{
+			"osVersion": u.OSVersion,
+			"osName":    u.OSName,
+			"os":        u.OS,
+			"devType":   u.DevType,
+			"devName":   u.DevName,
+			"brand":     u.Brand,
+			"isRoot":    u.IsRoot,
+			"mac":       u.Mac,
+		},
+	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func buildRiskData(u User, cfg Config) any {
