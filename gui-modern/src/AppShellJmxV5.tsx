@@ -121,7 +121,8 @@ function fileNameFromPath(path: string): string {
 function createWireGuardRunFields(model: AppModel) {
   return {
     wireguard_key_strategy: model.run.wireGuardKeyStrategy || "static",
-    wireguard_peer_public_key: model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY
+    wireguard_peer_public_key: model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY,
+    wireguard_endpoint: model.run.wireGuardEndpoint?.trim() || ""
   };
 }
 
@@ -1128,6 +1129,7 @@ sudo rm -rf /opt/quic-remote`}
     const selected = runOrder.filter((id) => runEnabled[id]).join(",");
     const wireGuardKeyStrategy = model.run.wireGuardKeyStrategy || "static";
     const wireGuardPeerPublicKey = model.run.wireGuardPeerPublicKey?.trim() || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY;
+    const wireGuardEndpoint = model.run.wireGuardEndpoint?.trim() || "";
     return [
       "./quic-loader",
       `-host=${model.run.host}`,
@@ -1144,6 +1146,7 @@ sudo rm -rf /opt/quic-remote`}
       `-access-policy-rps=${model.run.accessPolicyRps}`,
       `-wireguard-key-strategy=${wireGuardKeyStrategy}`,
       `-wireguard-peer-public-key=${wireGuardPeerPublicKey}`,
+      ...(wireGuardEndpoint ? [`-wireguard-endpoint=${wireGuardEndpoint}`] : []),
       `-scenarios=${selected || "none"}`
     ].join(" ");
   }, [model, runOrder, runEnabled]);
@@ -3705,6 +3708,14 @@ sudo rm -rf /opt/quic-remote`}
                     placeholder={DEFAULT_WIREGUARD_PEER_PUBLIC_KEY}
                     style={{ width: 520 }}
                     onChange={(e) => patchModel({ ...model, run: { ...model.run, wireGuardPeerPublicKey: e.target.value } })}
+                  />
+                  <Input
+                    addonBefore="WG Endpoint"
+                    value={model.run.wireGuardEndpoint || ""}
+                    placeholder="不填默认使用 控制器IP:60002"
+                    title="不填时使用当前控制器 IP + 60002；如果实际隧道接入地址不同，可手动填写 ip:port。"
+                    style={{ width: 320 }}
+                    onChange={(e) => patchModel({ ...model, run: { ...model.run, wireGuardEndpoint: e.target.value } })}
                   />
                 </Space>
                 <Space wrap style={{ width: "100%" }}>

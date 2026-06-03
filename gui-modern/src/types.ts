@@ -31,6 +31,7 @@ export interface RunConfig {
   publicKey: string;
   wireGuardKeyStrategy: WireGuardKeyStrategy;
   wireGuardPeerPublicKey: string;
+  wireGuardEndpoint: string;
   csvPath: string;
   durationSec: number;
   concurrency: number;

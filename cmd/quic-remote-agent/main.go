@@ -29,6 +29,7 @@ type StartRequest struct {
 	PublicKey              string `json:"public_key"`
 	WireGuardKeyStrategy   string `json:"wireguard_key_strategy"`
 	WireGuardPeerPublicKey string `json:"wireguard_peer_public_key"`
+	WireGuardEndpoint      string `json:"wireguard_endpoint"`
 	Username               string `json:"username"`
 	Duration               string `json:"duration"`
 	Iterations             int    `json:"iterations"`
@@ -856,6 +857,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		"-access-policy-rps", fmt.Sprintf("%d", req.AccessPolicyRPS),
 		"-wireguard-key-strategy", strings.TrimSpace(req.WireGuardKeyStrategy),
 		"-wireguard-peer-public-key", strings.TrimSpace(req.WireGuardPeerPublicKey),
+		"-wireguard-endpoint", strings.TrimSpace(req.WireGuardEndpoint),
 		"-live-summary-interval", fmt.Sprintf("%ds", interval),
 		"-output", outputDir,
 	}
@@ -1733,6 +1735,7 @@ func validateStart(req *StartRequest) error {
 	if req.WireGuardPeerPublicKey == "" {
 		req.WireGuardPeerPublicKey = defaultWireGuardPeerPublicKey
 	}
+	req.WireGuardEndpoint = strings.TrimSpace(req.WireGuardEndpoint)
 	return nil
 }
 

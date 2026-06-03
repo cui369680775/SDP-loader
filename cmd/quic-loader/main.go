@@ -44,6 +44,7 @@ type Config struct {
 	PublicKey              string
 	WireGuardKeyStrategy   WireGuardKeyStrategy
 	WireGuardPeerPublicKey string
+	WireGuardEndpoint      string
 	Username               string
 
 	CSVPath string
@@ -87,6 +88,7 @@ type ScenarioFileConfig struct {
 	PublicKey              string            `json:"publicKey"`
 	WireGuardKeyStrategy   string            `json:"wireguardKeyStrategy"`
 	WireGuardPeerPublicKey string            `json:"wireguardPeerPublicKey"`
+	WireGuardEndpoint      string            `json:"wireguardEndpoint"`
 	CSVPath                string            `json:"csv"`
 	Username               string            `json:"username"`
 	Duration               string            `json:"duration"`
@@ -236,6 +238,7 @@ type ConfigView struct {
 	PublicKey              string   `json:"public_key"`
 	WireGuardKeyStrategy   string   `json:"wireguard_key_strategy"`
 	WireGuardPeerPublicKey string   `json:"wireguard_peer_public_key"`
+	WireGuardEndpoint      string   `json:"wireguard_endpoint"`
 	CSVPath                string   `json:"csv_path"`
 	DurationSec            int      `json:"duration_sec"`
 	Iterations             int      `json:"iterations"`
@@ -327,6 +330,7 @@ func parseFlags() Config {
 	publicKey := flag.String("public-key", "", "pubkey for accessPolicy request")
 	wireGuardKeyStrategy := flag.String("wireguard-key-strategy", string(WireGuardKeyStrategyStatic), "wireguard key strategy: static, per_user, or per_worker")
 	wireGuardPeerPublicKey := flag.String("wireguard-peer-public-key", defaultWireGuardPeerPublicKey, "fixed SDP server WireGuard public key")
+	wireGuardEndpoint := flag.String("wireguard-endpoint", "", "WireGuard endpoint ip:port; defaults to controller host:60002")
 	username := flag.String("username", "", "only run for specific username (optional)")
 
 	csvPath := flag.String("csv", "sample-users-password.csv", "user csv path")
@@ -354,6 +358,7 @@ func parseFlags() Config {
 		PublicKey:              *publicKey,
 		WireGuardKeyStrategy:   normalizeWireGuardKeyStrategy(*wireGuardKeyStrategy),
 		WireGuardPeerPublicKey: strings.TrimSpace(*wireGuardPeerPublicKey),
+		WireGuardEndpoint:      strings.TrimSpace(*wireGuardEndpoint),
 		Username:               *username,
 		CSVPath:                *csvPath,
 		Duration:               *duration,
@@ -414,6 +419,9 @@ func mergeScenarioFile(base Config, path string) (Config, error) {
 	}
 	if strings.TrimSpace(sf.WireGuardPeerPublicKey) != "" {
 		cfg.WireGuardPeerPublicKey = strings.TrimSpace(sf.WireGuardPeerPublicKey)
+	}
+	if strings.TrimSpace(sf.WireGuardEndpoint) != "" {
+		cfg.WireGuardEndpoint = strings.TrimSpace(sf.WireGuardEndpoint)
 	}
 	if strings.TrimSpace(sf.CSVPath) != "" {
 		cfg.CSVPath = strings.TrimSpace(sf.CSVPath)
@@ -1232,6 +1240,7 @@ func extractWireGuardContext(ctx map[string]string) map[string]string {
 		"preshared_key":        {"wireguard_preshared_key", "wg_preshared_key", "preshared_key"},
 		"address":              {"wireguard_address", "wg_address", "tunnel_address", "address"},
 		"endpoint":             {"wireguard_endpoint", "wg_endpoint", "endpoint"},
+		"gateway_tunnel_ip":    {"wireguard_gateway_tunnel_ip", "wg_gateway_tunnel_ip", "gateway_tunnel_ip"},
 		"allowed_ips":          {"wireguard_allowed_ips", "wg_allowed_ips", "allowed_ips"},
 		"dns":                  {"wireguard_dns", "wg_dns", "dns"},
 		"persistent_keepalive": {"wireguard_persistent_keepalive", "wg_persistent_keepalive", "persistent_keepalive"},
@@ -1626,6 +1635,9 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 		if step.after != nil {
 			step.after(resp, ctx)
 		}
+		if isAccessPolicyStep(step) {
+			applyAccessPolicyWireGuardContext(resp, cfg, ctx)
+		}
 		if debugOnce {
 			msg := strings.TrimSpace(resp.Message)
 			if msg == "" {
@@ -1773,6 +1785,144 @@ func bodyAccessPolicy(u User, cfg Config, ctx map[string]string) any {
 			"token":  ctx["token"],
 			"pubkey": firstNonEmpty(ctx["PublicKey"], ctx["publicKey"], ctx["wireguard_public_key"]),
 		},
+	}
+}
+
+func isAccessPolicyStep(step scenarioStep) bool {
+	return strings.Contains(strings.ToLower(step.path), "/strategy/accesspolicy")
+}
+
+func applyAccessPolicyWireGuardContext(resp APIResponse, cfg Config, ctx map[string]string) {
+	if ctx == nil {
+		return
+	}
+	dc, ok := firstAccessPolicyDataCenter(resp)
+	if !ok {
+		return
+	}
+	if value := extractStringFromMap(dc, "l4gwPubkey"); value != "" {
+		setWireGuardContextAliases(ctx, "peer_public_key", value)
+	}
+	if value := extractStringFromMap(dc, "vip4"); value != "" {
+		setWireGuardContextAliases(ctx, "address", value)
+	}
+	if value := extractStringFromMap(dc, "l4gwVip"); value != "" {
+		setWireGuardContextAliases(ctx, "gateway_tunnel_ip", value)
+	}
+	if value := extractStringFromMap(dc, "MTU"); value != "" {
+		setWireGuardContextAliases(ctx, "mtu", value)
+	}
+	if value := joinStringList(dc["allowIps"]); value != "" {
+		setWireGuardContextAliases(ctx, "allowed_ips", value)
+	}
+	if endpoint := resolveWireGuardEndpoint(cfg); endpoint != "" {
+		setWireGuardContextAliases(ctx, "endpoint", endpoint)
+	}
+}
+
+func firstAccessPolicyDataCenter(resp APIResponse) (map[string]any, bool) {
+	raw, ok := resp.Data["dataCenterList"]
+	if !ok {
+		return nil, false
+	}
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return nil, false
+	}
+	dc, ok := items[0].(map[string]any)
+	return dc, ok
+}
+
+func extractStringFromMap(m map[string]any, key string) string {
+	value, ok := m[key]
+	if !ok || value == nil {
+		return ""
+	}
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%d", int64(v))
+		}
+		return fmt.Sprintf("%g", v)
+	case int:
+		return fmt.Sprintf("%d", v)
+	case int64:
+		return fmt.Sprintf("%d", v)
+	default:
+		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	}
+}
+
+func joinStringList(raw any) string {
+	switch items := raw.(type) {
+	case []any:
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			value := strings.TrimSpace(fmt.Sprintf("%v", item))
+			if value != "" {
+				out = append(out, value)
+			}
+		}
+		return strings.Join(out, ",")
+	case []string:
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			if value := strings.TrimSpace(item); value != "" {
+				out = append(out, value)
+			}
+		}
+		return strings.Join(out, ",")
+	case string:
+		return strings.TrimSpace(items)
+	default:
+		return ""
+	}
+}
+
+func resolveWireGuardEndpoint(cfg Config) string {
+	if endpoint := strings.TrimSpace(cfg.WireGuardEndpoint); endpoint != "" {
+		return endpoint
+	}
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s:60002", host)
+}
+
+func setWireGuardContextAliases(ctx map[string]string, name, value string) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return
+	}
+	switch name {
+	case "peer_public_key":
+		ctx["wireguard_peer_public_key"] = value
+		ctx["wg_peer_public_key"] = value
+		ctx["peer_public_key"] = value
+	case "address":
+		ctx["wireguard_address"] = value
+		ctx["wg_address"] = value
+		ctx["tunnel_address"] = value
+		ctx["address"] = value
+	case "gateway_tunnel_ip":
+		ctx["wireguard_gateway_tunnel_ip"] = value
+		ctx["wg_gateway_tunnel_ip"] = value
+		ctx["gateway_tunnel_ip"] = value
+	case "mtu":
+		ctx["wireguard_mtu"] = value
+		ctx["wg_mtu"] = value
+		ctx["mtu"] = value
+	case "allowed_ips":
+		ctx["wireguard_allowed_ips"] = value
+		ctx["wg_allowed_ips"] = value
+		ctx["allowed_ips"] = value
+	case "endpoint":
+		ctx["wireguard_endpoint"] = value
+		ctx["wg_endpoint"] = value
+		ctx["endpoint"] = value
 	}
 }
 
@@ -2167,6 +2317,7 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 			PublicKey:              cfg.PublicKey,
 			WireGuardKeyStrategy:   string(cfg.WireGuardKeyStrategy),
 			WireGuardPeerPublicKey: cfg.WireGuardPeerPublicKey,
+			WireGuardEndpoint:      resolveWireGuardEndpoint(cfg),
 			CSVPath:                cfg.CSVPath,
 			DurationSec:            effectiveDurationSec(cfg),
 			Iterations:             cfg.Iterations,

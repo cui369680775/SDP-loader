@@ -18,6 +18,7 @@ struct RunConfig {
     public_key: String,
     wireguard_key_strategy: Option<String>,
     wireguard_peer_public_key: Option<String>,
+    wireguard_endpoint: Option<String>,
     duration_sec: i64,
     concurrency: i64,
     timeout_sec: i64,
@@ -75,14 +76,20 @@ fn build_loader_command(run: RunConfig, scenario_file: String) -> String {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(DEFAULT_WIREGUARD_PEER_PUBLIC_KEY);
+    let wireguard_endpoint = run
+        .wireguard_endpoint
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
     format!(
-        "./quic-loader -host={} -port={} -csv={} -public-key={} -wireguard-key-strategy={} -wireguard-peer-public-key={} -duration={}s -concurrency={} -timeout={}s -mode={} -scenario=full -insecure={} -precheck={} -precheck-target={} -precheck-concurrency={} -access-policy-rps={} -scenario-file={}",
+        "./quic-loader -host={} -port={} -csv={} -public-key={} -wireguard-key-strategy={} -wireguard-peer-public-key={} -wireguard-endpoint={} -duration={}s -concurrency={} -timeout={}s -mode={} -scenario=full -insecure={} -precheck={} -precheck-target={} -precheck-concurrency={} -access-policy-rps={} -scenario-file={}",
         run.host,
         run.port,
         run.csv_path,
         run.public_key,
         wireguard_key_strategy,
         wireguard_peer_public_key,
+        wireguard_endpoint,
         run.duration_sec,
         run.concurrency,
         run.timeout_sec,

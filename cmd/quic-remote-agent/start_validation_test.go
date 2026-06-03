@@ -8,6 +8,7 @@ import (
 
 func TestValidateStartDefaultsWireGuardKeyStrategy(t *testing.T) {
 	req := validStartRequest()
+	req.WireGuardEndpoint = " 192.0.2.10:60002 "
 	if err := validateStart(&req); err != nil {
 		t.Fatal(err)
 	}
@@ -17,6 +18,9 @@ func TestValidateStartDefaultsWireGuardKeyStrategy(t *testing.T) {
 	}
 	if req.WireGuardPeerPublicKey != defaultWireGuardPeerPublicKey {
 		t.Fatalf("WireGuardPeerPublicKey = %q", req.WireGuardPeerPublicKey)
+	}
+	if req.WireGuardEndpoint != "192.0.2.10:60002" {
+		t.Fatalf("WireGuardEndpoint = %q", req.WireGuardEndpoint)
 	}
 }
 

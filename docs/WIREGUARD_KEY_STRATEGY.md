@@ -72,6 +72,16 @@ Set the fixed SDP server WireGuard public key with:
 -wireguard-peer-public-key <server public key>
 ```
 
+Set an explicit WireGuard endpoint with:
+
+```bash
+-wireguard-endpoint <ip:port>
+```
+
+If `-wireguard-endpoint` is empty, `quic-loader` uses the controller host with
+port `60002`, for example `192.168.91.249:60002`. The accessPolicy response
+field `l4gwIp` is not used as the endpoint default.
+
 `-public-key` is still supported for compatibility, but it is only the static
 client public key used by `-wireguard-key-strategy static`.
 
@@ -98,7 +108,8 @@ Per-worker generated key example:
   -scenario full \
   -concurrency 50 \
   -wireguard-key-strategy per_worker \
-  -wireguard-peer-public-key gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=
+  -wireguard-peer-public-key gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg= \
+  -wireguard-endpoint 192.168.91.249:60002
 ```
 
 ## Scenario File Fields
@@ -110,7 +121,8 @@ Scenario JSON files can set the same options with camelCase fields:
   "scenario": "full",
   "publicKey": "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=",
   "wireguardKeyStrategy": "per_user",
-  "wireguardPeerPublicKey": "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg="
+  "wireguardPeerPublicKey": "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=",
+  "wireguardEndpoint": ""
 }
 ```
 
@@ -124,7 +136,8 @@ Remote Agent requests use snake_case fields:
 ```json
 {
   "wireguard_key_strategy": "per_worker",
-  "wireguard_peer_public_key": "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg="
+  "wireguard_peer_public_key": "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=",
+  "wireguard_endpoint": ""
 }
 ```
 
@@ -155,6 +168,18 @@ WireGuard-specific aliases are also available:
 - `${wireguard_public_key}`: selected client public key.
 - `${wireguard_private_key}`: generated client private key, empty for `static`.
 - `${wireguard_peer_public_key}`: fixed SDP server peer public key.
+- `${wireguard_endpoint}`: explicit endpoint, or controller host with port
+  `60002` when no endpoint is configured.
+
+After accessPolicy succeeds, `quic-loader` also extracts tunnel fields from the
+first `data.dataCenterList` item:
+
+- `allowIps` -> `wireguard.allowed_ips` as a comma-separated WireGuard
+  `AllowedIPs` string.
+- `vip4` -> `wireguard.address`.
+- `l4gwVip` -> `wireguard.gateway_tunnel_ip`.
+- `l4gwPubkey` -> `wireguard.peer_public_key`.
+- `MTU` -> `wireguard.mtu`.
 
 When `user_contexts.jsonl` output is enabled, successful runs include a
 `wireguard` object with the generated key material and peer key, for example:
@@ -166,7 +191,12 @@ When `user_contexts.jsonl` output is enabled, successful runs include a
   "wireguard": {
     "private_key": "generated-client-private-key",
     "public_key": "generated-client-public-key",
-    "peer_public_key": "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg="
+    "peer_public_key": "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=",
+    "endpoint": "192.168.91.249:60002",
+    "address": "10.11.112.136",
+    "gateway_tunnel_ip": "10.255.255.1",
+    "allowed_ips": "10.255.255.1/32,192.0.2.10/32",
+    "mtu": "1420"
   }
 }
 ```

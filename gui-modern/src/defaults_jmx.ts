@@ -225,6 +225,7 @@ export const DEFAULT_MODEL: AppModel = {
     publicKey: "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=",
     wireGuardKeyStrategy: "static",
     wireGuardPeerPublicKey: "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=",
+    wireGuardEndpoint: "",
     csvPath: ".\\users-platform-password.csv",
     durationSec: 60,
     concurrency: 20,
