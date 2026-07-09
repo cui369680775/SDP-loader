@@ -1,0 +1,186 @@
+# SDP Loader
+
+SDP Loader 是面向 SDP / 零信任产品的性能测试工具，覆盖控制层接口压测、业务访问压测、WireGuard 客户端池、网络链路专项、真实业务场景仿真和结果展示。
+
+当前发布候选分支：`release/v2.0.0-rc`
+
+当前发布候选标签：`v2.0.0-rc2`
+
+## 核心能力
+
+- 控制层专项：按接口库和场景库执行登录、认证、策略、登出等控制面请求。
+- 业务访问专项：按业务接口/场景执行 HTTP 业务访问压测。
+- 客户端专项：在 Agent 上创建 WireGuard namespace 客户端池，观测握手、路由、RX/TX 和池内业务执行。
+- 网络链路专项：基于 iperf3 做 TCP/UDP 链路吞吐、丢包和 Jitter 验证。
+- 真实业务场景：按用户配置的动作链执行控制层、客户端层、业务层组合场景，用压测模型统一调度真实场景并发。
+- 分布式 Agent：支持普通 Agent、SSH 托管 Agent、Agent 名称管理、版本/能力检测和多 Agent 分片执行。
+- 结果展示：按专项和真实业务场景展示总览、阶段、场景、错误归因、原始数据和报告导出。
+
+## 仓库结构
+
+```text
+cmd/
+  quic-loader/          控制层压测执行器
+  business-loader/      业务访问压测执行器
+  wg-loader/            WireGuard namespace 内业务验证执行器
+  seed-loader/          铺底数据执行器
+  quic-remote-agent/    远端 Agent，负责接收 GUI/manager 调度
+  quic-agent-manager/   本地 Manager，负责 Agent 管理、SSH 托管、安装包分发
+gui-modern/             Tauri + React 桌面 GUI
+samples/                默认 CSV 样例数据
+scripts/                构建、验证、发布脚本
+tools/                  可选离线依赖和辅助工具
+docs/                   设计、计划、验收和版本管理文档
+```
+
+## 环境要求
+
+- Go `1.22+`
+- Node.js / npm
+- Rust + Tauri 构建环境，桌面包构建需要 Windows 环境
+- Linux Agent 如需客户端专项，需要 `ip`、`wg`、`ip netns` 能力；普通用户 SSH 托管 Agent 可以启动进程，但 WireGuard namespace 能力仍需要 root 或 CAP_NET_ADMIN
+- 网络链路专项需要目标 Agent 可使用 iperf3；Windows portable 包可携带 `tools/iperf3.exe`，Linux Agent 可使用系统 iperf3 或打包内置二进制
+
+## 快速开始
+
+```powershell
+git clone https://github.com/cui369680775/SDP-loader.git
+cd SDP-loader
+git checkout release/v2.0.0-rc
+```
+
+安装前端依赖：
+
+```powershell
+cd gui-modern
+npm install
+cd ..
+```
+
+运行前端开发服务：
+
+```powershell
+cd gui-modern
+npm run dev
+```
+
+运行 Tauri 桌面开发模式：
+
+```powershell
+cd gui-modern
+npm run tauri dev
+```
+
+## 本地 Manager / Agent
+
+开发环境可直接运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run-agent-manager.ps1
+```
+
+脚本会按需构建并启动：
+
+- `quic-agent-manager.exe`
+- `quic-remote-agent.exe`
+- `quic-loader.exe`
+- `business-loader.exe`
+- `seed-loader.exe`
+- `wg-loader.exe`
+
+默认 Manager 端口为 `18081`，本地 Agent 端口为 `18080`。
+
+## 构建 portable 桌面包
+
+```powershell
+.\build_desktop.bat
+```
+
+或：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_desktop.ps1
+```
+
+输出目录：
+
+```text
+dist/desktop-windows-amd64/
+```
+
+交付时复制整个 `dist/desktop-windows-amd64` 目录，不要只复制 `sdp_perfload.exe`。
+
+## 验证
+
+后端核心测试：
+
+```powershell
+go test ./cmd/quic-loader ./cmd/quic-remote-agent ./cmd/quic-agent-manager ./cmd/business-loader ./cmd/seed-loader -count=1
+```
+
+前端构建：
+
+```powershell
+cd gui-modern
+npm run build
+```
+
+portable 包验证：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\verify-desktop-portable.ps1
+```
+
+发布检查：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1
+```
+
+## 默认 CSV
+
+默认样例用户数据位于：
+
+```text
+samples/users_base_info.csv
+```
+
+GUI 默认读取 `.\samples\users_base_info.csv`。打包脚本会把该文件复制到 portable 包的 `samples/` 目录。
+
+## SSH 托管 Agent
+
+当客户压测机只开放 SSH 端口时，可以在 GUI 的压测环境中开启 SSH 托管 Agent：
+
+- GUI 通过 SSH 建立本地端口转发，把远端 `127.0.0.1:18080` 映射为本机端口。
+- 非 root 用户默认远端目录为 `$HOME/quic-remote`。
+- Agent 进程可由普通用户启动。
+- 客户端专项涉及 WireGuard namespace、路由、`wg` 操作，仍需要 root 或 CAP_NET_ADMIN。
+
+## 重要文档
+
+- [真实业务场景成熟度计划](docs/REAL_BUSINESS_SIMULATION_MATURITY_PLAN.md)
+- [真实业务场景引擎路线图](docs/REAL_BUSINESS_SIMULATION_ENGINE_ROADMAP.md)
+- [真实业务场景压测前检查](docs/REAL_BUSINESS_SIMULATION_SCALE_PREFLIGHT.md)
+- [仓库清理与版本管理](docs/REPOSITORY_HYGIENE_AND_VERSIONING.md)
+- [WireGuard Key 策略](docs/WIREGUARD_KEY_STRATEGY.md)
+- [多 WireGuard 客户端验证](docs/MULTI_WIREGUARD_CLIENT_VALIDATION.md)
+
+## 版本管理
+
+当前 `v2.0.0-rc1` 是发布候选版本。验收通过后建议：
+
+1. 从 `release/v2.0.0-rc` 创建 PR 合并到 `master`。
+2. 在合并后的 `master` 上打正式标签 `v2.0.0`。
+3. 后续修复使用 `v2.0.1`、`v2.0.2`；新增压测模型或执行引擎能力使用 `v2.1.0`。
+
+不要提交以下内容：
+
+- `dist/`
+- `result/`
+- `results/`
+- `remote-jobs/`
+- `manager-data/`
+- `gui-modern/dist/`
+- `gui-modern/src-tauri/target/`
+- `gui-modern/public/build-info.json`
+- 根目录临时 `*.exe`、日志、缓存和 `.tmp-*`
