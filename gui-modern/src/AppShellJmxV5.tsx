@@ -146,11 +146,11 @@ type TunnelWorkStep = "topology" | "execution";
 type CompositeWorkStep = "scenario" | "load" | "acceptance" | "status";
 type AssetMode = "none" | "controlInterfaces" | "controlScenarios" | "businessInterfaces" | "businessScenarios";
 const APP_VERSION_LABEL = "V2.0.0";
-const DEFAULT_USERS_CSV_PATH = ".\\samples\\users_base_info.csv";
+const DEFAULT_USERS_CSV_PATH = "samples/users_base_info.csv";
 const DEFAULT_PUBLIC_KEY = "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=";
 const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
 const DEFAULT_SEED_ADMIN_BASE_URL = "https://192.168.91.249:65443";
-const EXPECTED_AGENT_VERSION = "0.4.40";
+const EXPECTED_AGENT_VERSION = "0.4.41";
 
 type BuildInfo = {
   generated_at?: string;

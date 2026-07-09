@@ -118,7 +118,7 @@ type Server struct {
 	sshTunnels             map[string]*SSHTunnel
 }
 
-const expectedLocalAgentVersion = "0.4.40"
+const expectedLocalAgentVersion = "0.4.41"
 
 func main() {
 	port := flag.Int("port", 18081, "manager listen port")

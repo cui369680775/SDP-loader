@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -269,7 +270,7 @@ type JobFileResponse struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
-const agentVersion = "0.4.40"
+const agentVersion = "0.4.41"
 const defaultWireGuardPeerPublicKey = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg="
 
 var processStartedAt = time.Now()
@@ -1249,7 +1250,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func readCSVPathForJob(csvPath string, workDir string) ([]byte, string, error) {
-	csvPath = strings.TrimSpace(csvPath)
+	csvPath = normalizeIncomingCSVPath(csvPath)
 	if csvPath == "" {
 		return nil, "", errors.New("csv_path is empty")
 	}
@@ -1312,6 +1313,19 @@ func readCSVPathForJob(csvPath string, workDir string) ([]byte, string, error) {
 		return nil, csvPath, firstErr
 	}
 	return nil, csvPath, os.ErrNotExist
+}
+
+func normalizeIncomingCSVPath(csvPath string) string {
+	csvPath = strings.TrimSpace(csvPath)
+	if csvPath == "" {
+		return ""
+	}
+	csvPath = strings.ReplaceAll(csvPath, "\\", "/")
+	csvPath = path.Clean(csvPath)
+	if csvPath == "." {
+		return ""
+	}
+	return filepath.FromSlash(csvPath)
 }
 
 func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {

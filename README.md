@@ -145,7 +145,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1
 samples/users_base_info.csv
 ```
 
-GUI 默认读取 `.\samples\users_base_info.csv`。打包脚本会把该文件复制到 portable 包的 `samples/` 目录。
+GUI 默认读取 `samples/users_base_info.csv`。打包脚本会把该文件复制到 portable 包的 `samples/` 目录。
 
 ## SSH 托管 Agent
 
