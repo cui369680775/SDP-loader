@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -37,6 +39,33 @@ func TestValidateStartRejectsUnknownWireGuardKeyStrategy(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "wireguard_key_strategy") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestReadCSVPathForJobFindsSampleRelativeToWorkDirParent(t *testing.T) {
+	root := t.TempDir()
+	samplesDir := filepath.Join(root, "samples")
+	workDir := filepath.Join(root, "result", "remote-jobs")
+	if err := os.MkdirAll(samplesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	csvPath := filepath.Join(samplesDir, "users_base_info.csv")
+	if err := os.WriteFile(csvPath, []byte("username\nalice\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	content, resolved, err := readCSVPathForJob(filepath.Join("samples", "users_base_info.csv"), workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "username\nalice\n" {
+		t.Fatalf("content = %q", content)
+	}
+	if filepath.Clean(resolved) != filepath.Clean(csvPath) {
+		t.Fatalf("resolved = %q, want %q", resolved, csvPath)
 	}
 }
 

@@ -1,0 +1,509 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCheckBusinessResponseRejectsNonZeroCode(t *testing.T) {
+	err := checkBusinessResponse(map[string]any{"code": "500", "msg": "failed"})
+	if err == nil || !strings.Contains(err.Error(), "code=500") {
+		t.Fatalf("expected non-zero business code error, got %v", err)
+	}
+	if err := checkBusinessResponse(map[string]any{"code": "0", "msg": "OK"}); err != nil {
+		t.Fatalf("expected code 0 to pass, got %v", err)
+	}
+}
+
+func TestEncryptAdminPasswordMatchesFrontendAES(t *testing.T) {
+	got, err := encryptAdminPasswordWithSuffix("AdminSecret", "01020304")
+	if err != nil {
+		t.Fatalf("encryptAdminPasswordWithSuffix failed: %v", err)
+	}
+	const want = "8zu4FNWoCTCXxQzMnsH3ajshrwkZ5EHYw5vGNKVuCc4="
+	if got != want {
+		t.Fatalf("unexpected encrypted password\nwant %s\n got %s", want, got)
+	}
+}
+
+func TestAuthSendsEncryptedPasswordAndCaptchaToken(t *testing.T) {
+	var form url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/identity/oauth2/token" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if r.URL.Query().Get("grant_type") != "password" || r.URL.Query().Get("scope") != "server" {
+			t.Fatalf("unexpected query: %s", r.URL.RawQuery)
+		}
+		if r.URL.Query().Get("randomStr") != "random-1" || r.URL.Query().Get("code") != "1234" {
+			t.Fatalf("unexpected captcha query: %s", r.URL.RawQuery)
+		}
+		if got := r.Header.Get("Authorization"); got != "Basic cGlnOnBpZw==" {
+			t.Fatalf("unexpected authorization header: %q", got)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("parse form failed: %v", err)
+		}
+		form = r.PostForm
+		_, _ = w.Write([]byte(`{"access_token":"token-1"}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{
+		AdminBaseURL:   server.URL,
+		AuthMode:       "password",
+		AdminUsername:  "SuperAdmin",
+		AdminPassword:  "AdminSecret",
+		CaptchaToken:   "captcha-1",
+		LoginRandomStr: "random-1",
+		LoginCode:      "1234",
+	})
+	if err := client.Auth(); err != nil {
+		t.Fatalf("Auth failed: %v", err)
+	}
+	if client.token != "token-1" {
+		t.Fatalf("unexpected token %q", client.token)
+	}
+	if form.Get("username") != "SuperAdmin" {
+		t.Fatalf("unexpected username %q", form.Get("username"))
+	}
+	if form.Get("captchaToken") != "captcha-1" {
+		t.Fatalf("missing captchaToken: %#v", form)
+	}
+	if got := form.Get("password"); got == "" || got == "AdminSecret" || strings.Contains(got, "AdminSecret") {
+		t.Fatalf("password was not encrypted: %q", got)
+	}
+}
+
+func TestCreateUserUsesSequentialUsername(t *testing.T) {
+	var captured map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/identity/businessuser/save" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+			t.Fatalf("decode payload failed: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"code":"0","msg":"OK","data":{"id":"u3"}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	user, err := client.CreateUser(Config{UsernamePrefix: "test", UserPassword: "Pass@123"}, 2)
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+	if user.Username != "test3" || captured["username"] != "test3" {
+		t.Fatalf("expected sequential username test3, user=%+v payload=%#v", user, captured)
+	}
+}
+
+func TestCreateUserGroupAndAddUsersPayload(t *testing.T) {
+	var groupPayload map[string]any
+	var relPayload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/identity/businessusergroup/save":
+			if err := json.NewDecoder(r.Body).Decode(&groupPayload); err != nil {
+				t.Fatalf("decode group payload failed: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"code":"0","msg":"OK","data":{"groupId":"g1"}}`))
+		case "/identity/businessusergroup/addUserGroupRel":
+			if err := json.NewDecoder(r.Body).Decode(&relPayload); err != nil {
+				t.Fatalf("decode rel payload failed: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"code":"0","msg":"OK"}`))
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	group, err := client.CreateUserGroup("性能压测用户组")
+	if err != nil {
+		t.Fatalf("CreateUserGroup failed: %v", err)
+	}
+	if group.ID != "g1" || groupPayload["groupName"] != "性能压测用户组" || groupPayload["groupDesc"] != "性能压测用户组" {
+		t.Fatalf("unexpected group result/payload: %+v %#v", group, groupPayload)
+	}
+	err = client.AddUsersToGroup(group, []SeedUser{{ID: "u1", Username: "test1"}, {ID: "u2", Username: "test2"}})
+	if err != nil {
+		t.Fatalf("AddUsersToGroup failed: %v", err)
+	}
+	groupObj := relPayload["businessUserGroup"].(map[string]any)
+	users := relPayload["businessUserList"].([]any)
+	if groupObj["groupId"] != "g1" || len(users) != 2 || users[0].(map[string]any)["username"] != "test1" {
+		t.Fatalf("unexpected relation payload: %#v", relPayload)
+	}
+}
+
+func TestCleanupSeededAssetsUsesDocumentedDeleteAPIs(t *testing.T) {
+	var deletedGroups, deletedApps []string
+	var deletedUsersForm url.Values
+	deletedDevices := []string{}
+	releasedVirtualIPs := []map[string]any{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/identity/device/deviceList":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"records":[{"id":"d1","username":"test1","devFp":"fp1"},{"id":"d2","username":"other","devFp":"fp2"}]}}`))
+		case "/identity/device/del":
+			deletedDevices = append(deletedDevices, r.URL.Query().Get("ids"))
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		case "/identity/businessusergroup/list":
+			_, _ = w.Write([]byte(`{"code":"0","data":[{"groupId":"g1","groupName":"性能压测用户组"},{"groupId":"g2","groupName":"其他"}]}`))
+		case "/identity/businessusergroup/delete/g1":
+			if err := json.NewDecoder(r.Body).Decode(&deletedGroups); err != nil {
+				t.Fatalf("decode deleted group failed: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		case "/identity/appManage/page":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"records":[{"id":"a1","names":"性能压测应用4层001"},{"id":"a2","names":"别的应用"},{"id":"a3","names":"显示名被改","customId":"性能压测应用7层001","principal":"seed-loader"}]}}`))
+		case "/identity/appManage/deleteBatch":
+			if err := json.NewDecoder(r.Body).Decode(&deletedApps); err != nil {
+				t.Fatalf("decode deleted apps failed: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		case "/identity/businessuser/page":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"records":[{"userId":"u1","username":"test1"},{"userId":"u2","username":"other"}]}}`))
+		case "/identity/businessuser/batchDelete":
+			if err := r.ParseForm(); err != nil {
+				t.Fatalf("parse delete user form failed: %v", err)
+			}
+			deletedUsersForm = r.PostForm
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		case "/admin/virtualip/list":
+			if got := r.URL.Query().Get("userName"); got != "test1" {
+				t.Fatalf("unexpected virtual ip username query %q", got)
+			}
+			_, _ = w.Write([]byte(`{"code":"0","data":{"records":[{"vip":"10.11.121.3","vip6":null}]}}`))
+		case "/admin/virtualip/release":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode virtual ip release failed: %v", err)
+			}
+			releasedVirtualIPs = append(releasedVirtualIPs, payload)
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		default:
+			t.Fatalf("unexpected path %s", r.URL.String())
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	if err := client.CleanupSeededAssets(Config{
+		UserGroupNamePrefix: "性能压测用户组",
+		AppNamePrefix:       "性能压测应用",
+		UsernamePrefix:      "test",
+		CleanupDevices:      true,
+	}); err != nil {
+		t.Fatalf("CleanupSeededAssets failed: %v", err)
+	}
+	if len(releasedVirtualIPs) != 1 || releasedVirtualIPs[0]["vip"] != "10.11.121.3" || releasedVirtualIPs[0]["vip6"] != nil {
+		t.Fatalf("unexpected released virtual ips: %#v", releasedVirtualIPs)
+	}
+	if strings.Join(deletedDevices, ",") != "d1" {
+		t.Fatalf("unexpected deleted devices: %#v", deletedDevices)
+	}
+	if strings.Join(deletedGroups, ",") != "g1" {
+		t.Fatalf("unexpected deleted groups: %#v", deletedGroups)
+	}
+	if strings.Join(deletedApps, ",") != "a1,a3" {
+		t.Fatalf("unexpected deleted apps: %#v", deletedApps)
+	}
+	if deletedUsersForm.Get("userIds") != "u1" {
+		t.Fatalf("unexpected deleted users form: %#v", deletedUsersForm)
+	}
+}
+
+func TestCleanupDevicesPrefersExactFingerprints(t *testing.T) {
+	deletedDevices := []string{}
+	queries := []url.Values{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/identity/device/deviceList":
+			queries = append(queries, r.URL.Query())
+			_, _ = w.Write([]byte(`{"code":"0","data":{"records":[{"id":"d1","username":"test1","devFp":"fp-exact"},{"id":"d2","username":"test1","devFp":"fp-other"}]}}`))
+		case "/identity/device/del":
+			deletedDevices = append(deletedDevices, r.URL.Query().Get("ids"))
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		default:
+			t.Fatalf("unexpected path %s", r.URL.String())
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	if err := client.DeleteDevicesByFingerprintsOrUser("test", []string{"fp-exact"}); err != nil {
+		t.Fatalf("DeleteDevicesByFingerprintsOrUser failed: %v", err)
+	}
+	if len(queries) != 1 || queries[0].Get("devFp") != "fp-exact" || queries[0].Get("username") != "" {
+		t.Fatalf("expected exact devFp query, got %#v", queries)
+	}
+	if strings.Join(deletedDevices, ",") != "d1" {
+		t.Fatalf("unexpected deleted devices: %#v", deletedDevices)
+	}
+}
+
+func TestClientTokenAuthModeUsesBearerToken(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer token-1" {
+			t.Fatalf("unexpected authorization header %q", got)
+		}
+		_, _ = w.Write([]byte(`{"code":"0"}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL, AuthMode: "token", AccessToken: "Bearer token-1"})
+	if err := client.Auth(); err != nil {
+		t.Fatalf("Auth failed: %v", err)
+	}
+	if err := client.getJSON("/identity/user/info", &map[string]any{}); err != nil {
+		t.Fatalf("getJSON failed: %v", err)
+	}
+}
+
+func TestAuthorizeUsersToAppsPayload(t *testing.T) {
+	var captured map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/decision/v1/authorizedUser/addAuth" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); !strings.HasPrefix(got, "Bearer ") {
+			t.Fatalf("missing bearer token: %q", got)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+			t.Fatalf("decode payload failed: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"code":"0","msg":"OK"}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	client.token = "token-1"
+	auth, err := client.AuthorizeUsersToApps(
+		Config{AuthValidStart: "2026-06-08 00:00:00"},
+		[]SeedUser{{ID: "u1", Username: "alice", Nickname: "Alice"}},
+		[]SeedApp{{ID: "app1", Name: "应用1"}},
+	)
+	if err != nil {
+		t.Fatalf("AuthorizeUsersToApps failed: %v", err)
+	}
+	if auth.UserCount != 1 || auth.AppCount != 1 {
+		t.Fatalf("unexpected auth summary: %+v", auth)
+	}
+	if captured["authorizedType"] != float64(0) {
+		t.Fatalf("unexpected authorizedType: %#v", captured["authorizedType"])
+	}
+	if captured["validStart"] != "2026-06-08 00:00:00" {
+		t.Fatalf("unexpected validStart: %#v", captured["validStart"])
+	}
+	subjects := captured["subjects"].([]any)
+	objects := captured["objects"].([]any)
+	if subjects[0].(map[string]any)["userId"] != "u1" {
+		t.Fatalf("unexpected subjects: %#v", subjects)
+	}
+	if objects[0].(map[string]any)["resourceId"] != "app1" {
+		t.Fatalf("unexpected objects: %#v", objects)
+	}
+}
+
+func TestAuthorizeUserGroupToAppsPayload(t *testing.T) {
+	var captured map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/decision/v1/authorizedUserGroup/addAuth" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+			t.Fatalf("decode payload failed: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"code":"0","msg":"OK"}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	client.token = "token-1"
+	auth, err := client.AuthorizeUserGroupToApps(
+		Config{AuthValidStart: "2026-06-12 00:00:00"},
+		SeedUserGroup{ID: "g1", Name: "性能压测用户组"},
+		[]SeedApp{{ID: "app1", Name: "应用1"}},
+	)
+	if err != nil {
+		t.Fatalf("AuthorizeUserGroupToApps failed: %v", err)
+	}
+	if auth.AppCount != 1 {
+		t.Fatalf("unexpected auth summary: %+v", auth)
+	}
+	subjects := captured["subjects"].([]any)
+	if subjects[0].(map[string]any)["groupId"] != "g1" {
+		t.Fatalf("unexpected subjects: %#v", subjects)
+	}
+	objects := captured["objects"].([]any)
+	if objects[0].(map[string]any)["resourceId"] != "app1" {
+		t.Fatalf("unexpected objects: %#v", objects)
+	}
+}
+
+func TestCreateLayer7AppsUseIPAccessConfig(t *testing.T) {
+	var payloads []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/identity/appManage/save" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode app payload failed: %v", err)
+		}
+		payloads = append(payloads, body)
+		_, _ = w.Write([]byte(`{"code":"0","data":{"id":"app1"}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	cfg := Config{
+		TargetIP:        "192.153.0.33",
+		TargetDomain:    "example.test",
+		TargetPortStart: 18080,
+		TargetPortEnd:   18080,
+		AppCenterID:     "center",
+		AppLabelID:      "label",
+		GatewayVIP:      "10.255.255.1",
+	}
+	if _, err := client.CreateApp(cfg, "l7", 0); err != nil {
+		t.Fatalf("CreateApp l7 failed: %v", err)
+	}
+	if _, err := client.CreateApp(cfg, "l4_l7", 0); err != nil {
+		t.Fatalf("CreateApp l4_l7 failed: %v", err)
+	}
+	wantIPs := []string{"192.153.0.34", "192.153.0.35"}
+	for i, payload := range payloads {
+		var access map[string]any
+		if err := json.Unmarshal([]byte(payload["accessConfigJson"].(string)), &access); err != nil {
+			t.Fatalf("decode accessConfigJson failed: %v", err)
+		}
+		if access["addressType"] != "1" {
+			t.Fatalf("expected IP addressType, got %#v payload=%#v", access["addressType"], access)
+		}
+		config := access["config"].([]any)
+		first := config[0].(map[string]any)
+		if first["ip"] != wantIPs[i] || first["domain"] != nil {
+			t.Fatalf("expected IP access config, got %#v", first)
+		}
+	}
+}
+
+func TestSeedAppPortOffsetsByAppType(t *testing.T) {
+	cfg := Config{TargetPortStart: 18080, AppCount: 3}
+	tests := map[string][]int{
+		"l4":    {18080, 18081, 18082},
+		"l7":    {18083, 18084, 18085},
+		"l4_l7": {18086, 18087, 18088},
+	}
+	seen := map[int]bool{}
+	for typ, wants := range tests {
+		for i, want := range wants {
+			got := seedAppPort(cfg, typ, i)
+			if got != want {
+				t.Fatalf("seedAppPort(%s,%d)=%d want %d", typ, i, got, want)
+			}
+			if seen[got] {
+				t.Fatalf("port reused: %d", got)
+			}
+			seen[got] = true
+		}
+	}
+}
+
+func TestSeedAppTargetIPOffsetsByAppType(t *testing.T) {
+	cfg := Config{TargetIP: "192.153.0.33", AppCount: 3}
+	tests := map[string][]string{
+		"l4":    {"192.153.0.33", "192.153.0.34", "192.153.0.35"},
+		"l7":    {"192.153.0.36", "192.153.0.37", "192.153.0.38"},
+		"l4_l7": {"192.153.0.39", "192.153.0.40", "192.153.0.41"},
+	}
+	seen := map[string]bool{}
+	for typ, wants := range tests {
+		for i, want := range wants {
+			got := seedAppTargetIP(cfg, typ, i)
+			if got != want {
+				t.Fatalf("seedAppTargetIP(%s,%d)=%s want %s", typ, i, got, want)
+			}
+			if seen[got] {
+				t.Fatalf("ip reused: %s", got)
+			}
+			seen[got] = true
+		}
+	}
+}
+
+func TestWriteControlUsersCSV(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seed_users.csv")
+	summary := Summary{
+		Config: Config{UserPassword: "Pass@123"},
+		Users: []SeedUser{{
+			Username: "alice",
+			DevID:    "dev-1",
+			Mac:      "02:00:00:00:00:01",
+		}},
+	}
+	if err := writeControlUsersCSV(path, summary); err != nil {
+		t.Fatalf("writeControlUsersCSV failed: %v", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read csv failed: %v", err)
+	}
+	text := string(b)
+	for _, want := range []string{"username,ipPrivate", "agentVersion", "devId", "authType", "code", "alice", "Pass@123"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("csv missing %q: %s", want, text)
+		}
+	}
+}
+
+func TestWriteOutputsRedactsManagementSecrets(t *testing.T) {
+	dir := t.TempDir()
+	summary := Summary{
+		Config: Config{
+			AdminPassword:      "AdminSecret",
+			AccessToken:        "Bearer token-secret",
+			Cookie:             "SESSION=secret",
+			UserPassword:       "UserPass@123",
+			AppAccountPassword: "AppSecret",
+		},
+		Users: []SeedUser{{
+			Username: "alice",
+			DevID:    "dev-1",
+		}},
+	}
+	if err := writeOutputs(dir, summary); err != nil {
+		t.Fatalf("writeOutputs failed: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "summary.json"))
+	if err != nil {
+		t.Fatalf("read summary failed: %v", err)
+	}
+	text := string(b)
+	for _, secret := range []string{"AdminSecret", "Bearer token-secret", "SESSION=secret", "AppSecret"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("summary leaked secret %q: %s", secret, text)
+		}
+	}
+	if !strings.Contains(text, "[REDACTED]") {
+		t.Fatalf("summary missing redaction marker: %s", text)
+	}
+	csvBytes, err := os.ReadFile(filepath.Join(dir, "seed_users.csv"))
+	if err != nil {
+		t.Fatalf("read seed csv failed: %v", err)
+	}
+	if !strings.Contains(string(csvBytes), "UserPass@123") {
+		t.Fatalf("control csv should keep generated user password for later control-layer load: %s", string(csvBytes))
+	}
+}

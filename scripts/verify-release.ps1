@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $gui = Join-Path $root "gui-modern"
-$expectedAgentVersion = "0.4.0"
+$expectedAgentVersion = "0.4.8"
 $goCache = Join-Path $root ".gocache"
 [void](New-Item -ItemType Directory -Path $goCache -Force)
 $env:GOCACHE = $goCache
@@ -39,13 +39,51 @@ function Assert-FrontendEntry {
     "autoServerEnabled",
     "tunnelServerJobsRef",
     "EXPECTED_AGENT_VERSION",
-    "buildDebugScenarioContent"
+    "buildDebugScenarioContent",
+    'type ViewKey = "seed" | "environment"',
+    'const [view, setView] = useState<ViewKey>("environment")',
+    "创建客户端池",
+    "WireGuard 客户端池业务场景",
+    "agent-summary-grid",
+    "agent-table",
+    "环境自检",
+    "jumpToReadinessTarget",
+    "HISTORY_BASELINE_KEY",
+    "history-summary-grid",
+    "设基线",
+    "导出对比Markdown",
+    "导出Markdown",
+    "复制Markdown",
+    "report-summary-grid",
+    "打印/PDF"
   )) {
     if (-not (Select-String -LiteralPath $app -SimpleMatch $marker -Quiet)) {
       throw "AppShellJmxV5.tsx missing required marker: $marker"
     }
   }
-  Write-Host "[OK] Frontend entry is AppShellJmxV5 and required feature markers exist."
+  $reportExport = Join-Path $gui "src\reportExport.ts"
+  foreach ($marker in @(
+    "buildMarkdownReport",
+    "WireGuard 客户端池健康验收",
+    "control_trend_time",
+    "业务层趋势"
+  )) {
+    if (-not (Select-String -LiteralPath $reportExport -SimpleMatch $marker -Quiet)) {
+      throw "reportExport.ts missing required marker: $marker"
+    }
+  }
+  $viteConfig = Join-Path $gui "vite.config.ts"
+  foreach ($marker in @(
+    "manualChunks",
+    "chunkSizeWarningLimit",
+    "charts: [",
+    "antd: ["
+  )) {
+    if (-not (Select-String -LiteralPath $viteConfig -SimpleMatch $marker -Quiet)) {
+      throw "vite.config.ts missing build chunk marker: $marker"
+    }
+  }
+  Write-Host "[OK] Frontend entry, page flow, report export, and history baseline markers exist."
 }
 
 function Assert-AgentSelfRegistration {
@@ -85,6 +123,25 @@ function Assert-AgentVersionSource {
   Write-Host "[OK] Agent version source and frontend expected version are aligned: $expectedAgentVersion."
 }
 
+function Assert-SeedLoaderSafety {
+  $seedMain = Join-Path $root "cmd\seed-loader\main.go"
+  $seedTest = Join-Path $root "cmd\seed-loader\main_test.go"
+  foreach ($marker in @(
+    "redactSummaryForOutput",
+    "AdminPassword = redactSecret",
+    "Cookie = redactSecret",
+    "AppAccountPassword = redactSecret"
+  )) {
+    if (-not (Select-String -LiteralPath $seedMain -SimpleMatch $marker -Quiet)) {
+      throw "seed-loader missing summary secret redaction marker: $marker"
+    }
+  }
+  if (-not (Select-String -LiteralPath $seedTest -SimpleMatch "TestWriteOutputsRedactsManagementSecrets" -Quiet)) {
+    throw "seed-loader missing summary redaction test."
+  }
+  Write-Host "[OK] seed-loader summary redacts management secrets."
+}
+
 function Assert-BundleManifest {
   param([string]$ManifestPath)
 
@@ -92,7 +149,7 @@ function Assert-BundleManifest {
     throw "bundle manifest not found: $ManifestPath"
   }
   $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
-  $names = @("quic-loader", "business-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager")
+  $names = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager")
   if ($manifest.iperf3_bundled -eq $true) {
     $names += "iperf3"
   }
@@ -149,11 +206,13 @@ function Assert-PortableDesktopPackage {
     "tools\quic-remote-agent.exe",
     "tools\quic-loader.exe",
     "tools\business-loader.exe",
+    "tools\seed-loader.exe",
     "tools\wg-loader.exe",
     "result",
     "scripts",
     "config",
-    "logs"
+    "logs",
+    "release-manifest.json"
   )
   foreach ($item in $required) {
     $path = Join-Path $portableDir $item
@@ -166,11 +225,30 @@ function Assert-PortableDesktopPackage {
 
 function Assert-AcceptanceSmokeScript {
   $script = Join-Path $root "scripts\acceptance-smoke.ps1"
+  $loginScript = Join-Path $root "scripts\verify-login-debug.ps1"
   if (-not (Test-Path $script)) {
     throw "acceptance smoke script missing: $script"
   }
+  if (-not (Test-Path $loginScript)) {
+    throw "login smoke script missing: $loginScript"
+  }
   if (-not (Select-String -LiteralPath $script -SimpleMatch "verify-desktop-portable.ps1" -Quiet)) {
     throw "acceptance smoke script does not verify portable package"
+  }
+  if (-not (Select-String -LiteralPath $script -SimpleMatch "Ensure-ManagerRunning" -Quiet)) {
+    throw "acceptance smoke script does not auto-start local manager"
+  }
+  if (-not (Select-String -LiteralPath $script -SimpleMatch "tools\quic-agent-manager.exe" -Quiet)) {
+    throw "acceptance smoke script does not use portable manager binary"
+  }
+  if (-not (Select-String -LiteralPath $script -SimpleMatch "verify-login-debug.ps1" -Quiet)) {
+    throw "acceptance smoke script does not call login smoke"
+  }
+  if (-not (Select-String -LiteralPath $loginScript -SimpleMatch "tools\quic-loader.exe" -Quiet)) {
+    throw "login smoke script does not use portable tools\quic-loader.exe"
+  }
+  if (-not (Select-String -LiteralPath $loginScript -SimpleMatch "samples" -Quiet)) {
+    throw "login smoke script does not resolve portable samples directory"
   }
   if (-not (Select-String -LiteralPath $script -SimpleMatch "/api/local-agent/ensure" -Quiet)) {
     throw "acceptance smoke script does not verify local agent startup"
@@ -182,6 +260,7 @@ Step "Release source guards"
 Assert-FrontendEntry
 Assert-AgentVersionSource
 Assert-AgentSelfRegistration
+Assert-SeedLoaderSafety
 
 Step "Frontend typecheck"
 Push-Location $gui
@@ -203,6 +282,8 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "go build quic-loader failed with exit code $LASTEXITCODE" }
   & $GoExe build -buildvcs=false -o (Join-Path $winOut "business-loader.exe") ./cmd/business-loader
   if ($LASTEXITCODE -ne 0) { throw "go build business-loader failed with exit code $LASTEXITCODE" }
+  & $GoExe build -buildvcs=false -o (Join-Path $winOut "seed-loader.exe") ./cmd/seed-loader
+  if ($LASTEXITCODE -ne 0) { throw "go build seed-loader failed with exit code $LASTEXITCODE" }
   & $GoExe build -buildvcs=false -o (Join-Path $winOut "wg-loader.exe") ./cmd/wg-loader
   if ($LASTEXITCODE -ne 0) { throw "go build wg-loader failed with exit code $LASTEXITCODE" }
   & $GoExe build -buildvcs=false -o (Join-Path $winOut "quic-remote-agent.exe") ./cmd/quic-remote-agent

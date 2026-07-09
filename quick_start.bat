@@ -21,6 +21,20 @@ if errorlevel 1 (
   exit /b 1
 )
 
+"%GO_EXE%" build -o business-loader.exe ./cmd/business-loader
+if errorlevel 1 (
+  echo [ERROR] Failed to build business-loader.exe
+  pause
+  exit /b 1
+)
+
+"%GO_EXE%" build -o seed-loader.exe ./cmd/seed-loader
+if errorlevel 1 (
+  echo [ERROR] Failed to build seed-loader.exe
+  pause
+  exit /b 1
+)
+
 "%GO_EXE%" build -o quic-remote-agent.exe ./cmd/quic-remote-agent
 if errorlevel 1 (
   echo [ERROR] Failed to build quic-remote-agent.exe
@@ -41,7 +55,7 @@ set "ROOT=%ROOT:~0,-1%"
 
 echo [2/3] Checking manager and local agent...
 call :ensure_service "QUIC-Agent-Manager" 18081 "quic-agent-manager.exe" "quic-agent-manager.exe -port 18081"
-call :ensure_service "QUIC-Remote-Agent" 18080 "quic-remote-agent.exe" "quic-remote-agent.exe -listen :18080 -loader-bin ./quic-loader.exe"
+call :ensure_service "QUIC-Remote-Agent" 18080 "quic-remote-agent.exe" "quic-remote-agent.exe -listen :18080 -loader-bin ./quic-loader.exe -business-loader-bin ./business-loader.exe -seed-loader-bin ./seed-loader.exe"
 
 echo [3/3] Starting frontend dev server...
 start "QUIC-Frontend" cmd /k "cd /d %~dp0gui-modern && npm run dev"

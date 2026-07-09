@@ -106,11 +106,13 @@ function Start-QuicManager {
   $agentExe = Join-Path $winBinDir "quic-remote-agent.exe"
   $loaderExe = Join-Path $winBinDir "quic-loader.exe"
   $businessLoaderExe = Join-Path $winBinDir "business-loader.exe"
+  $seedLoaderExe = Join-Path $winBinDir "seed-loader.exe"
   if (-not (Test-Path $managerExe)) { $managerExe = Join-Path $RootDir "quic-agent-manager.exe" }
   if (-not (Test-Path $agentExe)) { $agentExe = Join-Path $RootDir "quic-remote-agent.exe" }
   if (-not (Test-Path $loaderExe)) { $loaderExe = Join-Path $RootDir "quic-loader.exe" }
   if (-not (Test-Path $businessLoaderExe)) { $businessLoaderExe = Join-Path $RootDir "business-loader.exe" }
-  foreach ($required in @($managerExe, $agentExe, $loaderExe, $businessLoaderExe)) {
+  if (-not (Test-Path $seedLoaderExe)) { $seedLoaderExe = Join-Path $RootDir "seed-loader.exe" }
+  foreach ($required in @($managerExe, $agentExe, $loaderExe, $businessLoaderExe, $seedLoaderExe)) {
     if (-not (Test-Path $required)) {
       throw "Required binary not found: $required. Run build_desktop.bat or build the Go binaries first."
     }
@@ -124,6 +126,7 @@ function Start-QuicManager {
     "-local-agent-bin", $agentExe,
     "-local-loader-bin", $loaderExe,
     "-local-business-loader-bin", $businessLoaderExe,
+    "-local-seed-loader-bin", $seedLoaderExe,
     "-local-work-dir", (Join-Path $RootDir "remote-jobs")
   )
   Write-Host "[INFO] Starting quic-agent-manager on port $managerPort..."

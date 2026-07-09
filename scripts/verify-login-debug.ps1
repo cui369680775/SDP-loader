@@ -13,16 +13,31 @@ $root = Split-Path -Parent $PSScriptRoot
 [void](New-Item -ItemType Directory -Path (Join-Path $root ".gocache") -Force)
 $env:GOCACHE = Join-Path $root ".gocache"
 if ([string]::IsNullOrWhiteSpace($LoaderExe)) {
-  $LoaderExe = Join-Path $root "quic-loader.exe"
+  $portableLoader = Join-Path $root "tools\quic-loader.exe"
+  if (Test-Path $portableLoader) {
+    $LoaderExe = $portableLoader
+  } else {
+    $LoaderExe = Join-Path $root "quic-loader.exe"
+  }
 }
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
-  $OutputRoot = Join-Path $root "results\smoke-login-debug"
+  $portableResult = Join-Path $root "result"
+  if (Test-Path $portableResult) {
+    $OutputRoot = Join-Path $portableResult "smoke-login-debug"
+  } else {
+    $OutputRoot = Join-Path $root "results\smoke-login-debug"
+  }
 }
 
 if (-not (Test-Path $CsvPath)) {
-  $candidate = Join-Path $root $CsvPath
-  if (Test-Path $candidate) {
-    $CsvPath = $candidate
+  foreach ($candidate in @(
+    (Join-Path $root $CsvPath),
+    (Join-Path (Join-Path $root "samples") $CsvPath)
+  )) {
+    if (Test-Path $candidate) {
+      $CsvPath = $candidate
+      break
+    }
   }
 }
 if (-not (Test-Path $CsvPath)) {

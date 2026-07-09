@@ -42,6 +42,7 @@ foreach ($item in @(
   "tools\quic-remote-agent.exe",
   "tools\quic-loader.exe",
   "tools\business-loader.exe",
+  "tools\seed-loader.exe",
   "tools\wg-loader.exe",
   "result",
   "scripts",
@@ -49,14 +50,52 @@ foreach ($item in @(
   "scripts\stop-local-runtime.bat",
   "scripts\verify-desktop-portable.ps1",
   "scripts\acceptance-smoke.ps1",
+  "scripts\verify-login-debug.ps1",
   "config",
   "logs",
   "samples",
   "docs",
-  "README.txt"
+  "README.txt",
+  "release-manifest.json"
 )) {
   Assert-Path $item
 }
+
+$readme = Join-Path $PackageDir "README.txt"
+foreach ($marker in @(
+  "acceptance-smoke.ps1",
+  "verify-desktop-portable.ps1 -StartRuntime",
+  "set a baseline",
+  "HTML/Markdown/JSON/CSV"
+)) {
+  if (-not (Select-String -LiteralPath $readme -SimpleMatch $marker -Quiet)) {
+    throw "README.txt missing handoff marker: $marker"
+  }
+}
+Write-Host "[OK] README.txt handoff markers"
+
+$manifestPath = Join-Path $PackageDir "release-manifest.json"
+$manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+if ($manifest.package -ne "sdp_perfload") {
+  throw "release-manifest.json package is not sdp_perfload"
+}
+foreach ($prop in $manifest.files.PSObject.Properties) {
+  $relative = [string]$prop.Name
+  $entry = $prop.Value
+  $path = Join-Path $PackageDir $relative
+  if (-not (Test-Path $path)) {
+    throw "release manifest file missing: $relative"
+  }
+  $actualHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+  if ($actualHash -ne [string]$entry.sha256) {
+    throw "release manifest hash mismatch: $relative"
+  }
+  $actualSize = (Get-Item -LiteralPath $path).Length
+  if ($actualSize -ne [int64]$entry.size_bytes) {
+    throw "release manifest size mismatch: $relative"
+  }
+}
+Write-Host "[OK] release-manifest.json hashes"
 
 $iperf3 = Join-Path $PackageDir "tools\iperf3.exe"
 if (Test-Path $iperf3) {
@@ -78,6 +117,7 @@ if ($StartRuntime) {
   $agent = Join-Path $PackageDir "tools\quic-remote-agent.exe"
   $loader = Join-Path $PackageDir "tools\quic-loader.exe"
   $businessLoader = Join-Path $PackageDir "tools\business-loader.exe"
+  $seedLoader = Join-Path $PackageDir "tools\seed-loader.exe"
   $workDir = Join-Path $PackageDir "result\remote-jobs"
   New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 
@@ -90,6 +130,7 @@ if ($StartRuntime) {
       "-local-agent-bin", $agent,
       "-local-loader-bin", $loader,
       "-local-business-loader-bin", $businessLoader,
+      "-local-seed-loader-bin", $seedLoader,
       "-local-work-dir", $workDir
     )
     $startedManager = Start-Process -FilePath $manager -ArgumentList $args -WorkingDirectory $PackageDir -WindowStyle Hidden -PassThru
