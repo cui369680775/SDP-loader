@@ -822,6 +822,10 @@ func (s *Server) handleAgentUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent not found", http.StatusNotFound)
 		return
 	}
+	if err := s.validateRequiredRemoteBundle(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	managerURL := "http://" + managerPublicHost(r.Host)
 	payload := map[string]any{"manager_url": managerURL}
 	data, status, err := s.postAgentJSON(agent, "/api/self/update", payload)
@@ -1126,9 +1130,10 @@ func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 		"wg_loader_url":       base + "/api/bundle/wg-loader",
 		"agent_url":           base + "/api/bundle/quic-remote-agent",
 		"iperf3_url":          base + "/api/bundle/iperf3",
-		"wg_loader_bundled":   bundleFileExists(s.bundleDir, "wg-loader"),
-		"seed_loader_bundled": bundleFileExists(s.bundleDir, "seed-loader"),
-		"iperf3_bundled":      bundleFileExists(s.bundleDir, "iperf3"),
+		"bundle_ready":        s.validateRequiredRemoteBundle() == nil,
+		"wg_loader_bundled":   s.bundleFileExists("wg-loader"),
+		"seed_loader_bundled": s.bundleFileExists("seed-loader"),
+		"iperf3_bundled":      s.bundleFileExists("iperf3"),
 		"curl_command":        fmt.Sprintf("curl -fsSL %s/api/bundle/install.sh | sudo bash", base),
 		"secure_curl_command": fmt.Sprintf(
 			"curl -fsSL %s/api/bundle/install.sh | sudo env SDP_AGENT_TOKEN='<token>' bash",
@@ -1141,7 +1146,11 @@ func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) bundleManifest() map[string]any {
 	out := map[string]any{}
-	b, err := os.ReadFile(filepath.Join(s.bundleDir, "manifest.json"))
+	manifestPath, ok := s.findBundleFile("manifest.json")
+	if !ok {
+		return out
+	}
+	b, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return out
 	}
@@ -1236,7 +1245,7 @@ func (s *Server) handleBundleLinuxRPM(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rpm not found", http.StatusNotFound)
 		return
 	}
-	if bundleFileExists(s.bundleDir, filepath.Join("linux-rpms", name)) {
+	if s.bundleFileExists(filepath.Join("linux-rpms", name)) {
 		s.serveBundleBinary(w, r, filepath.Join("linux-rpms", name))
 		return
 	}
@@ -1244,33 +1253,35 @@ func (s *Server) handleBundleLinuxRPM(w http.ResponseWriter, r *http.Request) {
 }
 
 func bundleFileExists(bundleDir, name string) bool {
-	candidates := []string{
-		filepath.Join(bundleDir, name),
-		filepath.Join(".", "dist", "quic-remote-bundle-linux-amd64", name),
-		filepath.Join("..", "..", "dist", "quic-remote-bundle-linux-amd64", name),
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return true
+	s := &Server{bundleDir: bundleDir}
+	return s.bundleFileExists(name)
+}
+
+func (s *Server) bundleFileExists(name string) bool {
+	_, ok := s.findBundleFile(name)
+	return ok
+}
+
+func (s *Server) requiredRemoteBundleFiles() []string {
+	return []string{"quic-remote-agent", "quic-loader", "business-loader", "seed-loader"}
+}
+
+func (s *Server) validateRequiredRemoteBundle() error {
+	missing := []string{}
+	for _, name := range s.requiredRemoteBundleFiles() {
+		if !s.bundleFileExists(name) {
+			missing = append(missing, name)
 		}
 	}
-	return false
+	if len(missing) > 0 {
+		return fmt.Errorf("Linux Agent bundle is incomplete under %s; missing: %s. Rebuild desktop package to generate dist/quic-remote-bundle-linux-amd64 before updating remote agents", s.bundleDir, strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 func (s *Server) serveBundleBinary(w http.ResponseWriter, r *http.Request, name string) {
-	candidates := []string{
-		filepath.Join(s.bundleDir, name),
-		filepath.Join(".", "dist", "quic-remote-bundle-linux-amd64", name),
-		filepath.Join("..", "..", "dist", "quic-remote-bundle-linux-amd64", name),
-	}
-	var target string
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			target = c
-			break
-		}
-	}
-	if target == "" {
+	target, ok := s.findBundleFile(name)
+	if !ok {
 		http.Error(w, "bundle binary not found", http.StatusNotFound)
 		return
 	}
@@ -1930,16 +1941,43 @@ func (s *Server) remoteBundleFiles() ([]remoteBundleFile, error) {
 }
 
 func (s *Server) findBundleFile(name string) (string, bool) {
+	bases := []string{}
+	if cwd, err := os.Getwd(); err == nil {
+		bases = append(bases, cwd)
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		bases = append(bases, exeDir, filepath.Dir(exeDir))
+	}
+	if filepath.IsAbs(s.bundleDir) {
+		bases = append(bases, filepath.Dir(filepath.Dir(s.bundleDir)))
+	}
+	for _, base := range bases {
+		if path, ok := s.findBundleFileFromBase(base, name); ok {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+func (s *Server) findBundleFileFromBase(base string, name string) (string, bool) {
 	candidates := []string{
 		filepath.Join(s.bundleDir, name),
-		filepath.Join(".", "dist", "quic-remote-bundle-linux-amd64", name),
-		filepath.Join("..", "..", "dist", "quic-remote-bundle-linux-amd64", name),
-		filepath.Join(".", "tools", name),
-		filepath.Join(".", "tools", "linux-rpms", filepath.Base(name)),
+		filepath.Join(base, "dist", "quic-remote-bundle-linux-amd64", name),
+		filepath.Join(base, "..", "dist", "quic-remote-bundle-linux-amd64", name),
+		filepath.Join(base, "..", "..", "dist", "quic-remote-bundle-linux-amd64", name),
+		filepath.Join(base, "tools", name),
+		filepath.Join(base, "tools", "linux-rpms", filepath.Base(name)),
 	}
+	seen := map[string]struct{}{}
 	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c, true
+		cleaned := filepath.Clean(c)
+		if _, ok := seen[cleaned]; ok {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		if st, err := os.Stat(cleaned); err == nil && !st.IsDir() {
+			return cleaned, true
 		}
 	}
 	return "", false

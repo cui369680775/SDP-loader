@@ -127,7 +127,8 @@ function Start-QuicManager {
     "-local-loader-bin", $loaderExe,
     "-local-business-loader-bin", $businessLoaderExe,
     "-local-seed-loader-bin", $seedLoaderExe,
-    "-local-work-dir", (Join-Path $RootDir "remote-jobs")
+    "-local-work-dir", (Join-Path $RootDir "remote-jobs"),
+    "-bundle-dir", (Join-Path $RootDir "dist\quic-remote-bundle-linux-amd64")
   )
   Write-Host "[INFO] Starting quic-agent-manager on port $managerPort..."
   $proc = Start-Process -FilePath $managerExe -ArgumentList $args -WorkingDirectory $RootDir -WindowStyle Hidden -PassThru

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -55,6 +57,55 @@ func TestSelfUpdateConnectionDropIsAccepted(t *testing.T) {
 	}
 	if isSelfUpdateConnectionDrop(errors.New("dial tcp 127.0.0.1:25131: connect: connection refused")) {
 		t.Fatalf("connection refused before update should not be treated as accepted")
+	}
+}
+
+func TestAgentUpdateRejectsMissingRequiredBundleFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	server := &Server{
+		agents: map[string]Agent{
+			"agent-1": {
+				ID:        "agent-1",
+				BaseURL:   "http://127.0.0.1:1",
+				AgentPort: 1,
+			},
+		},
+		bundleDir: t.TempDir(),
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://manager.local:18081/api/agent/update", strings.NewReader(`{"id":"agent-1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Host = "manager.local:18081"
+	rec := httptest.NewRecorder()
+
+	server.handleAgentUpdate(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Linux Agent bundle is incomplete") || !strings.Contains(body, "quic-remote-agent") {
+		t.Fatalf("expected missing bundle details, got: %s", body)
+	}
+}
+
+func TestBundleFilePathFindsPortableDistBundle(t *testing.T) {
+	root := t.TempDir()
+	bundleDir := filepath.Join(root, "dist", "quic-remote-bundle-linux-amd64")
+	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(bundleDir, "quic-remote-agent")
+	if err := os.WriteFile(want, []byte("agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{bundleDir: filepath.Join(root, "missing")}
+
+	got, ok := server.findBundleFileFromBase(root, "quic-remote-agent")
+	if !ok {
+		t.Fatal("expected portable dist bundle file to be found")
+	}
+	if got != want {
+		t.Fatalf("bundle path = %q, want %q", got, want)
 	}
 }
 

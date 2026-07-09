@@ -282,6 +282,26 @@ function Build-GoRuntime {
   }
 }
 
+function Build-LinuxRemoteBundle {
+  param([string]$RootDir)
+
+  $goExe = Resolve-GoExe
+  $script = Join-Path $RootDir "build-linux-bundle.ps1"
+  if (-not (Test-Path $script)) {
+    throw "Linux remote bundle script not found: $script"
+  }
+  & $script -GoExe $goExe
+  if ($LASTEXITCODE -ne 0) {
+    throw "Linux remote bundle build failed with exit code $LASTEXITCODE"
+  }
+  $bundle = Join-Path $RootDir "dist\quic-remote-bundle-linux-amd64"
+  foreach ($required in @("quic-remote-agent", "quic-loader", "business-loader", "seed-loader", "manifest.json")) {
+    if (-not (Test-Path (Join-Path $bundle $required))) {
+      throw "Linux remote bundle missing required file after build: $required"
+    }
+  }
+}
+
 Write-Host "[INFO] Building release desktop package from current source..."
 Invoke-BuildStep "Validate desktop entry" { Assert-DesktopEntry -GuiDir $guiDir }
 Invoke-BuildStep "Write frontend build info" { Write-FrontendBuildInfo -RootDir $rootDir -GuiDir $guiDir }
@@ -294,6 +314,7 @@ if ($CleanFrontend) {
 $runtimeDir = Join-Path $rootDir "dist\windows-amd64"
 Invoke-BuildStep "Stop old local runtime" { Stop-PortableRuntimeProcesses -PackageDir "" }
 Invoke-BuildStep "Build Go runtime binaries" { Build-GoRuntime -RootDir $rootDir -RuntimeDir $runtimeDir }
+Invoke-BuildStep "Build Linux remote bundle" { Build-LinuxRemoteBundle -RootDir $rootDir }
 Invoke-BuildStep "Frontend build" { Ensure-FrontendBuild -GuiDir $guiDir -Force:$CleanFrontend }
 
 Invoke-BuildStep "Tauri release build" { Ensure-TauriBuild -GuiDir $guiDir -Force:$CleanFrontend }
@@ -307,6 +328,7 @@ $configDir = Join-Path $portableDir "config"
 $logsDir = Join-Path $portableDir "logs"
 $samplesDir = Join-Path $portableDir "samples"
 $docsDir = Join-Path $portableDir "docs"
+$portableBundleDir = Join-Path $portableDir "dist\quic-remote-bundle-linux-amd64"
 if (-not (Test-Path $releaseExe)) {
   throw "Desktop EXE not found: $releaseExe"
 }
@@ -329,6 +351,19 @@ foreach ($name in @("quic-agent-manager.exe", "quic-remote-agent.exe", "quic-loa
 foreach ($required in @("quic-agent-manager.exe", "quic-remote-agent.exe", "quic-loader.exe", "business-loader.exe", "seed-loader.exe", "wg-loader.exe")) {
   if (-not (Test-Path (Join-Path $toolsDir $required))) {
     throw "Portable directory missing required runtime: $required"
+  }
+}
+
+$sourceBundleDir = Join-Path $rootDir "dist\quic-remote-bundle-linux-amd64"
+if (-not (Test-Path $sourceBundleDir)) {
+  throw "Linux remote bundle not found: $sourceBundleDir"
+}
+[void](New-Item -ItemType Directory -Path (Split-Path -Parent $portableBundleDir) -Force)
+[void](New-Item -ItemType Directory -Path $portableBundleDir -Force)
+Copy-Item -Path (Join-Path $sourceBundleDir "*") -Destination $portableBundleDir -Recurse -Force
+foreach ($required in @("quic-remote-agent", "quic-loader", "business-loader", "seed-loader", "manifest.json")) {
+  if (-not (Test-Path (Join-Path $portableBundleDir $required))) {
+    throw "Portable Linux remote bundle missing required file: $required"
   }
 }
 
@@ -443,6 +478,13 @@ $manifestFiles = @(
   "tools\seed-loader.exe",
   "tools\wg-loader.exe",
   "tools\iperf3.exe",
+  "dist\quic-remote-bundle-linux-amd64\quic-remote-agent",
+  "dist\quic-remote-bundle-linux-amd64\quic-loader",
+  "dist\quic-remote-bundle-linux-amd64\business-loader",
+  "dist\quic-remote-bundle-linux-amd64\seed-loader",
+  "dist\quic-remote-bundle-linux-amd64\wg-loader",
+  "dist\quic-remote-bundle-linux-amd64\iperf3",
+  "dist\quic-remote-bundle-linux-amd64\manifest.json",
   "scripts\verify-desktop-portable.ps1",
   "scripts\acceptance-smoke.ps1",
   "scripts\verify-login-debug.ps1",

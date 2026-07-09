@@ -1771,15 +1771,16 @@ export default function AppShellJmxV5() {
   };
   const getEffectiveCsvInput = (preferredPath = "") => {
     const cached = getCachedCsv();
-    const content = csvContent || cached.content;
-    const name = csvName || cached.name;
     const path = preferredPath || activeEnvironment.csvPath || model.run.csvPath;
+    const previewContent = csvPathPreview?.content && !csvPathPreview.error ? csvPathPreview.content : "";
+    const content = csvContent || cached.content || previewContent;
+    const name = csvName || cached.name || (previewContent ? fileNameFromPath(csvPathPreview?.path || path) : "");
     return {
       content,
       name,
       path: content ? "" : path,
       displayName: name || fileNameFromPath(path),
-      source: content ? (cached.source || "uploaded") : "path"
+      source: content ? (cached.source || (previewContent ? "desktop-path" : "uploaded")) : "path"
     };
   };
   const isLocalAgentTarget = (baseUrl = "") => {
@@ -1787,7 +1788,7 @@ export default function AppShellJmxV5() {
     return !host || host === "127.0.0.1" || host === "localhost" || host === "::1";
   };
   const csvPathForAgentTarget = (csvPath: string, targetBaseUrl = "http://127.0.0.1:18080") => {
-    if (csvContent.trim()) return csvPath;
+    if ((csvContent || csvPathPreview?.content || "").trim()) return csvPath;
     if (isLocalAgentTarget(targetBaseUrl) && csvPathPreview?.path && !csvPathPreview.error) {
       return csvPathPreview.path;
     }
@@ -3614,14 +3615,30 @@ sudo rm -rf /opt/quic-remote`}
     try {
       message.loading({ content: `正在更新 ${agentDisplayName(agent)} ...`, key: `agent-update-${agent.id}` });
       const resp = await updateAgent(managerBase, { id: agent.id, base_url: agent.base_url });
-      if (resp.job_id) {
-        message.success({ content: `更新任务已启动: ${resp.job_id}`, key: `agent-update-${agent.id}`, duration: 2 });
-      } else {
-        message.success({ content: `更新请求已发送: ${agentDisplayName(agent)}`, key: `agent-update-${agent.id}`, duration: 2 });
+      const jobText = resp.job_id ? `任务 ${resp.job_id}` : "更新请求";
+      message.loading({ content: `${jobText} 已下发，等待 ${agentDisplayName(agent)} 重启并上报版本 ...`, key: `agent-update-${agent.id}` });
+      let latestVersion = agent.version || "";
+      let latestAgents: Agent[] = [];
+      for (let i = 0; i < 36; i += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 2500));
+        try {
+          await refreshAgents(managerBase);
+          latestAgents = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
+          setAgents(latestAgents);
+          const updated = latestAgents.find((item) => item.id === agent.id || item.base_url === agent.base_url);
+          latestVersion = updated?.version || latestVersion;
+          if (updated?.version === EXPECTED_AGENT_VERSION) {
+            message.success({ content: `${agentDisplayName(updated)} 已更新到 ${EXPECTED_AGENT_VERSION}`, key: `agent-update-${agent.id}`, duration: 3 });
+            return;
+          }
+        } catch {
+          // The agent may be restarting. Keep polling until timeout.
+        }
       }
-      await fetchAgents();
+      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 90 秒内上报 ${EXPECTED_AGENT_VERSION}，当前版本 ${latestVersion || "未知"}。请查看 Agent 诊断或重新执行安装命令。`);
     } catch (e) {
       message.error({ content: `更新 Agent 失败: ${(e as Error).message}`, key: `agent-update-${agent.id}` });
+      await fetchAgents();
     }
   };
 

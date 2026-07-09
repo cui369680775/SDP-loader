@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -120,6 +120,7 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
     let business_loader_exe = runtime_bin(&root, "business-loader.exe");
     let seed_loader_exe = runtime_bin(&root, "seed-loader.exe");
     let work_dir = root.join("result").join("remote-jobs");
+    let bundle_dir = root.join("dist").join("quic-remote-bundle-linux-amd64");
 
     let mut manager_running = is_port_open("127.0.0.1:18081");
     let mut agent_running = is_port_open("127.0.0.1:18080");
@@ -143,7 +144,9 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
             .arg("-local-seed-loader-bin")
             .arg(seed_loader_exe.to_string_lossy().to_string())
             .arg("-local-work-dir")
-            .arg(work_dir.to_string_lossy().to_string());
+            .arg(work_dir.to_string_lossy().to_string())
+            .arg("-bundle-dir")
+            .arg(bundle_dir.to_string_lossy().to_string());
         let pid = spawn_detached(cmd)?;
         write_runtime_pid(&root, "manager.pid", pid);
         manager_started = true;
@@ -268,32 +271,24 @@ fn write_download_file(filename: String, content: String) -> Result<String, Stri
 #[tauri::command]
 fn read_csv_preview(csv_path: String) -> Result<CsvPreviewResp, String> {
     let path = resolve_csv_path(&csv_path)?;
-    let file = fs::File::open(&path)
+    let content = fs::read_to_string(&path)
         .map_err(|e| format!("读取 CSV 失败: {} ({})", path.to_string_lossy(), e))?;
-    let reader = std::io::BufReader::new(file);
-    let mut preview_lines: Vec<String> = Vec::new();
     let mut row_count = 0usize;
     let mut non_empty = 0usize;
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("读取 CSV 行失败: {e}"))?;
+    for line in content.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
         if line.trim().is_empty() {
             continue;
         }
-        if non_empty == 0 {
-            preview_lines.push(line.clone());
-        } else {
+        if non_empty > 0 {
             row_count += 1;
-            if preview_lines.len() < 2 {
-                preview_lines.push(line.clone());
-            }
         }
         non_empty += 1;
     }
     Ok(CsvPreviewResp {
         path: path.to_string_lossy().to_string(),
-        content: preview_lines.join("\n"),
+        content,
         row_count,
-        truncated: non_empty > preview_lines.len(),
+        truncated: false,
     })
 }
 

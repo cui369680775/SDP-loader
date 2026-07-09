@@ -61,7 +61,8 @@ function Ensure-ManagerRunning($packageRoot, $base) {
     "-local-loader-bin", $loader,
     "-local-business-loader-bin", $businessLoader,
     "-local-seed-loader-bin", $seedLoader,
-    "-local-work-dir", $workDir
+    "-local-work-dir", $workDir,
+    "-bundle-dir", (Join-Path $packageRoot "dist\quic-remote-bundle-linux-amd64")
   )
   $proc = Start-Process -FilePath $manager -ArgumentList $args -WorkingDirectory $packageRoot -WindowStyle Hidden -PassThru
   for ($i = 0; $i -lt 10; $i += 1) {

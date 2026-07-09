@@ -55,6 +55,12 @@ foreach ($item in @(
   "logs",
   "samples",
   "docs",
+  "dist\quic-remote-bundle-linux-amd64",
+  "dist\quic-remote-bundle-linux-amd64\quic-remote-agent",
+  "dist\quic-remote-bundle-linux-amd64\quic-loader",
+  "dist\quic-remote-bundle-linux-amd64\business-loader",
+  "dist\quic-remote-bundle-linux-amd64\seed-loader",
+  "dist\quic-remote-bundle-linux-amd64\manifest.json",
   "README.txt",
   "release-manifest.json"
 )) {
@@ -131,7 +137,8 @@ if ($StartRuntime) {
       "-local-loader-bin", $loader,
       "-local-business-loader-bin", $businessLoader,
       "-local-seed-loader-bin", $seedLoader,
-      "-local-work-dir", $workDir
+      "-local-work-dir", $workDir,
+      "-bundle-dir", (Join-Path $PackageDir "dist\quic-remote-bundle-linux-amd64")
     )
     $startedManager = Start-Process -FilePath $manager -ArgumentList $args -WorkingDirectory $PackageDir -WindowStyle Hidden -PassThru
     Start-Sleep -Seconds 2
