@@ -1,0 +1,73 @@
+import type { ResultRow, ScenarioModel } from "./types";
+import { aggregateResultRows } from "./resultParser";
+
+export type LayeredResultRow = ResultRow & {
+  level: "overall" | "scenario" | "interface";
+  scenarioId?: string;
+  scenarioName?: string;
+  parentLabel?: string;
+};
+
+function matchStepRow(stepAlias: string, templateId: string, rows: ResultRow[]): ResultRow | null {
+  return rows.find((row) => row.label === stepAlias) || rows.find((row) => row.label === templateId) || null;
+}
+
+export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioModel[], scenarioOrder: string[], enabled: Record<string, boolean>): LayeredResultRow[] {
+  if (!rows.length) return [];
+  const selectedIds = scenarioOrder.filter((id) => enabled[id]);
+  const selectedScenarios = (selectedIds.length ? selectedIds : scenarios.map((s) => s.id))
+    .map((id) => scenarios.find((scenario) => scenario.id === id))
+    .filter((item): item is ScenarioModel => Boolean(item));
+
+  const out: LayeredResultRow[] = [];
+  const usedStepKeys = new Set<string>();
+
+  for (const scenario of selectedScenarios) {
+    const interfaceRows: LayeredResultRow[] = [];
+    for (const step of scenario.steps) {
+      const row = matchStepRow(step.alias, step.templateId, rows);
+      if (!row) continue;
+      usedStepKeys.add(row.key);
+      interfaceRows.push({
+        ...row,
+        key: `${scenario.id}:${step.alias}`,
+        label: step.alias || step.templateId,
+        level: "interface",
+        scenarioId: scenario.id,
+        scenarioName: scenario.name,
+        parentLabel: scenario.name
+      });
+    }
+    if (!interfaceRows.length) continue;
+    out.push({
+      ...aggregateResultRows(`scenario:${scenario.id}`, scenario.name, interfaceRows),
+      level: "scenario",
+      scenarioId: scenario.id,
+      scenarioName: scenario.name
+    });
+    out.push(...interfaceRows);
+  }
+
+  const unmatched = rows.filter((row) => row.label !== "overall" && !usedStepKeys.has(row.key));
+  if (unmatched.length) {
+    out.push({
+      ...aggregateResultRows("scenario:unmatched", "未匹配场景", unmatched),
+      level: "scenario",
+      scenarioId: "unmatched",
+      scenarioName: "未匹配场景"
+    });
+    out.push(...unmatched.map((row) => ({
+      ...row,
+      key: `unmatched:${row.key}`,
+      level: "interface" as const,
+      scenarioId: "unmatched",
+      scenarioName: "未匹配场景",
+      parentLabel: "未匹配场景"
+    })));
+  }
+
+  const childRows = out.filter((row) => row.level === "scenario");
+  const fallbackOverall = rows.find((row) => row.label === "overall") || rows[0];
+  const overall = childRows.length ? aggregateResultRows("overall", "总体汇总", childRows) : fallbackOverall;
+  return overall ? [{ ...overall, level: "overall", label: "总体汇总" }, ...out] : out;
+}

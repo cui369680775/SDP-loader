@@ -1,0 +1,52 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+  <title id="title">SDP Performance Testing Logo</title>
+  <desc id="desc">A restrained S-shaped data path with a subtle dragon-like motion and performance pulse.</desc>
+  <defs>
+    <linearGradient id="sPath" x1="143" y1="108" x2="372" y2="399" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1677FF"/>
+      <stop offset="0.55" stop-color="#1E8FEA"/>
+      <stop offset="1" stop-color="#16B39B"/>
+    </linearGradient>
+    <linearGradient id="warmPulse" x1="137" y1="276" x2="375" y2="276" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FAAD14" stop-opacity="0"/>
+      <stop offset="0.22" stop-color="#FAAD14"/>
+      <stop offset="0.72" stop-color="#FF7A45"/>
+      <stop offset="1" stop-color="#FF7A45" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tile" x1="72" y1="62" x2="438" y2="450" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#126BFF"/>
+      <stop offset="0.62" stop-color="#0F8FDD"/>
+      <stop offset="1" stop-color="#15A88F"/>
+    </linearGradient>
+    <linearGradient id="tileGlow" x1="109" y1="95" x2="410" y2="399" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="0.44" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#FAAD14" stop-opacity="0.18"/>
+    </linearGradient>
+    <filter id="quietShadow" x="70" y="70" width="372" height="372" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#0F4EA8" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+
+  <rect x="48" y="48" width="416" height="416" rx="96" fill="url(#tile)"/>
+  <rect x="48" y="48" width="416" height="416" rx="96" fill="url(#tileGlow)"/>
+  <rect x="48.5" y="48.5" width="415" height="415" rx="95.5" stroke="#0B5FCC" stroke-opacity="0.22"/>
+
+  <g filter="url(#quietShadow)">
+    <path d="M144 329C181 307 221 308 257 326C295 344 343 347 369 311C395 275 372 235 319 223L231 203C185 192 162 161 178 129C195 94 247 86 291 105C321 118 344 141 360 170" stroke="#CDEBFF" stroke-width="70" stroke-linecap="round" stroke-linejoin="round" opacity="0.42"/>
+    <path d="M144 329C181 307 221 308 257 326C295 344 343 347 369 311C395 275 372 235 319 223L231 203C185 192 162 161 178 129C195 94 247 86 291 105C321 118 344 141 360 170" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M151 328C184 312 220 313 254 330C293 349 346 350 375 312" stroke="#DFF7FF" stroke-width="10" stroke-linecap="round" opacity="0.72"/>
+    <path d="M181 130C199 101 246 96 287 114C313 125 335 144 351 169" stroke="#DFF7FF" stroke-width="10" stroke-linecap="round" opacity="0.68"/>
+  </g>
+
+  <path d="M342 151C360 143 380 145 398 156C381 164 365 175 352 192C351 176 348 163 342 151Z" fill="#FFFFFF"/>
+  <path d="M362 159C373 157 383 160 392 166" stroke="#1677FF" stroke-width="5" stroke-linecap="round" opacity="0.86"/>
+
+  <path d="M137 279H194L212 259L232 298L255 235L281 318L305 279H375" stroke="url(#warmPulse)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M137 279H194L212 259L232 298L255 235L281 318L305 279H375" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+
+  <path d="M121 382H391" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.36"/>
+  <path d="M121 382H250" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round"/>
+  <path d="M271 382H313" stroke="#7EF7DD" stroke-width="10" stroke-linecap="round"/>
+  <path d="M334 382H391" stroke="#FAAD14" stroke-width="10" stroke-linecap="round"/>
+</svg>

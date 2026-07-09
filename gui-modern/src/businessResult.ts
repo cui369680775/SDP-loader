@@ -1,0 +1,321 @@
+export type BusinessGroupRow = {
+  key: string;
+  name: string;
+  count: number;
+  success: number;
+  fail: number;
+  rps: number;
+  p50Ms: number;
+  avgMs: number;
+  p95Ms: number;
+  p99Ms: number;
+  uploadMbps: number;
+  downloadMbps: number;
+};
+
+export type BusinessFailureRow = {
+  key: string;
+  at: string;
+  user: string;
+  scenario: string;
+  interface: string;
+  statusCode: number;
+  errorType: string;
+  errorMsg: string;
+  request: string;
+  response: string;
+  missingVars: string[];
+};
+
+export type BusinessTrendPoint = {
+  at: string;
+  total: number;
+  success: number;
+  fail: number;
+  rps: number;
+  avgMs: number;
+  p95Ms: number;
+  p99Ms: number;
+  uploadMbps: number;
+  downloadMbps: number;
+  maxConnections: number;
+  newConnectionsPerSec: number;
+};
+
+export type BusinessAgentRow = {
+  key: string;
+  agentId: string;
+  agent: string;
+  status: string;
+  concurrency: number;
+  total: number;
+  success: number;
+  fail: number;
+  successRate: number;
+  rps: number;
+  avgMs: number;
+  p95Ms: number;
+  p99Ms: number;
+  uploadMbps: number;
+  downloadMbps: number;
+  maxConnections: number;
+  error: string;
+};
+
+function numberValue(value: unknown): number {
+  const n = Number(value || 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function displayLatencyValue(value: unknown): number {
+  const n = numberValue(value);
+  return n >= 30000 ? 0 : n;
+}
+
+function elapsedSec(summary: any): number {
+  return numberValue(summary?.elapsed_sec ?? summary?.elapsedSec);
+}
+
+function bytesToMbps(bytes: number, seconds: number): number {
+  return seconds > 0 && bytes > 0 ? bytes * 8 / seconds / 1_000_000 : 0;
+}
+
+function groupBytes(summary: any, field: "sent_bytes" | "received_bytes"): number {
+  return (Object.values(summary?.business_interfaces || {}) as any[]).reduce((acc: number, item: any) => acc + numberValue(item?.[field]), 0);
+}
+
+function effectiveRps(summary: any): number {
+  const direct = numberValue(summary?.business_rps);
+  if (direct > 0) return direct;
+  const elapsed = elapsedSec(summary);
+  return elapsed > 0 ? numberValue(summary?.total_requests) / elapsed : 0;
+}
+
+function effectiveMbps(summary: any, field: "business_upload_mbps" | "business_download_mbps", byteField: "sent_bytes" | "received_bytes"): number {
+  const direct = numberValue(summary?.[field]);
+  if (direct > 0) return direct;
+  return bytesToMbps(groupBytes(summary, byteField), elapsedSec(summary));
+}
+
+function weightedAverageLatency(rows: Array<{ count: number; avgMs: number }>): number {
+  const total = rows.reduce((acc, item) => acc + numberValue(item.count), 0);
+  if (total <= 0) return 0;
+  const sum = rows.reduce((acc, item) => acc + numberValue(item.avgMs) * numberValue(item.count), 0);
+  return Number((sum / total).toFixed(2));
+}
+
+export function businessGroupRows(groups: Record<string, any> | undefined, prefix: string, parentElapsedSec = 0): BusinessGroupRow[] {
+  return Object.entries(groups || {}).map(([name, item]) => ({
+    key: `${prefix}-${name}`,
+    name,
+    count: numberValue(item?.count),
+    success: numberValue(item?.success),
+    fail: numberValue(item?.fail),
+    rps: numberValue(item?.rps) || (parentElapsedSec > 0 ? numberValue(item?.count) / parentElapsedSec : 0),
+    p50Ms: displayLatencyValue(item?.p50_ms),
+    avgMs: displayLatencyValue(item?.avg_ms ?? item?.p50_ms),
+    p95Ms: displayLatencyValue(item?.p95_ms),
+    p99Ms: displayLatencyValue(item?.p99_ms),
+    uploadMbps: numberValue(item?.upload_mbps) || bytesToMbps(numberValue(item?.sent_bytes), parentElapsedSec),
+    downloadMbps: numberValue(item?.download_mbps) || bytesToMbps(numberValue(item?.received_bytes), parentElapsedSec)
+  })).sort((a, b) => b.count - a.count);
+}
+
+export function buildBusinessTrendPoint(summary: any, at = new Date().toISOString()): BusinessTrendPoint | null {
+  if (!summary || typeof summary !== "object") return null;
+  const interfaceRows = businessGroupRows(summary.business_interfaces, "interface", elapsedSec(summary));
+  const avgMs = weightedAverageLatency(interfaceRows);
+  const maxP95 = interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0);
+  const maxP99 = interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0);
+  const capacity = summary.capacity || {};
+  return {
+    at,
+    total: numberValue(summary.total_requests),
+    success: numberValue(summary.successful_count),
+    fail: numberValue(summary.failed_count),
+    rps: effectiveRps(summary),
+    avgMs,
+    p95Ms: maxP95,
+    p99Ms: maxP99,
+    uploadMbps: effectiveMbps(summary, "business_upload_mbps", "sent_bytes"),
+    downloadMbps: effectiveMbps(summary, "business_download_mbps", "received_bytes"),
+    maxConnections: numberValue(capacity.max_business_tcp_tls_connections),
+    newConnectionsPerSec: numberValue(capacity.new_business_connections_per_sec)
+  };
+}
+
+export function appendBusinessTrendPoint(existing: BusinessTrendPoint[], point: BusinessTrendPoint | null): BusinessTrendPoint[] {
+  if (!point) return existing;
+  const prev = existing[existing.length - 1];
+  if (prev && prev.total === point.total && prev.success === point.success && prev.fail === point.fail && prev.rps === point.rps) {
+    return existing;
+  }
+  return [...existing, point].slice(-2000);
+}
+
+export function businessAgentRows(jobs: Array<{ agentId: string; label: string; status: string; concurrency: number; summary?: any; error?: string }>): BusinessAgentRow[] {
+  return jobs.map((job) => {
+    const summary = job.summary || {};
+    const interfaceRows = businessGroupRows(summary.business_interfaces, "interface", elapsedSec(summary));
+    const total = numberValue(summary.total_requests);
+    const success = numberValue(summary.successful_count);
+    const fail = numberValue(summary.failed_count);
+    const capacity = summary.capacity || {};
+    return {
+      key: job.agentId || job.label,
+      agentId: job.agentId,
+      agent: job.label,
+      status: job.status,
+      concurrency: numberValue(job.concurrency),
+      total,
+      success,
+      fail,
+      successRate: total > 0 ? success / total : 0,
+      rps: effectiveRps(summary),
+      avgMs: weightedAverageLatency(interfaceRows),
+      p95Ms: interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0),
+      p99Ms: interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0),
+      uploadMbps: effectiveMbps(summary, "business_upload_mbps", "sent_bytes"),
+      downloadMbps: effectiveMbps(summary, "business_download_mbps", "received_bytes"),
+      maxConnections: numberValue(capacity.max_business_tcp_tls_connections),
+      error: job.error || ""
+    };
+  });
+}
+
+export function businessFailureRows(summary: any): BusinessFailureRow[] {
+  return (summary?.failure_samples || []).map((item: any, index: number) => ({
+    key: `business-failure-${index}`,
+    at: item?.at || "",
+    user: item?.user || "",
+    scenario: item?.scenario || "",
+    interface: item?.interface || "",
+    statusCode: Number(item?.status_code || 0),
+    errorType: item?.error_type || "",
+    errorMsg: item?.error_msg || "",
+    request: item?.request || "",
+    response: item?.response || "",
+    missingVars: Array.isArray(item?.missing_vars) ? item.missing_vars : []
+  }));
+}
+
+export function businessOverview(summary: any) {
+  const total = numberValue(summary?.total_requests);
+  const success = numberValue(summary?.successful_count);
+  return {
+    total,
+    success,
+    fail: numberValue(summary?.failed_count),
+    successRate: numberValue(summary?.success_rate) || (total > 0 ? success / total : 0),
+    rps: effectiveRps(summary),
+    uploadMbps: effectiveMbps(summary, "business_upload_mbps", "sent_bytes"),
+    downloadMbps: effectiveMbps(summary, "business_download_mbps", "received_bytes"),
+    wgTxMbps: numberValue(summary?.wireguard_tx_mbps),
+    wgRxMbps: numberValue(summary?.wireguard_rx_mbps),
+    capacity: summary?.capacity || {},
+    wgError: summary?.wireguard_stats_error || ""
+  };
+}
+
+export function mergeBusinessSummaries(summaries: any[]): any {
+  const valid = summaries.filter((item) => item && typeof item === "object");
+  if (!valid.length) return null;
+  if (valid.length === 1) return valid[0];
+  const merged: any = {
+    kind: "business",
+    elapsed_sec: Math.max(...valid.map((item) => Number(item.elapsed_sec || 0))),
+    total_requests: 0,
+    successful_count: 0,
+    failed_count: 0,
+    business_rps: 0,
+    business_upload_mbps: 0,
+    business_download_mbps: 0,
+    wireguard_tx_mbps: 0,
+    wireguard_rx_mbps: 0,
+    capacity: {
+      max_virtual_users: 0,
+      max_business_users: 0,
+      max_business_tcp_tls_connections: 0,
+      new_business_connections: 0,
+      new_business_connections_per_sec: 0
+    },
+    business_scenarios: {},
+    business_interfaces: {},
+    error_counter: {},
+    failure_samples: []
+  };
+  for (const summary of valid) {
+    merged.total_requests += numberValue(summary.total_requests);
+    merged.successful_count += numberValue(summary.successful_count);
+    merged.failed_count += numberValue(summary.failed_count);
+    merged.business_rps += effectiveRps(summary);
+    merged.business_upload_mbps += effectiveMbps(summary, "business_upload_mbps", "sent_bytes");
+    merged.business_download_mbps += effectiveMbps(summary, "business_download_mbps", "received_bytes");
+    merged.wireguard_tx_mbps += numberValue(summary.wireguard_tx_mbps);
+    merged.wireguard_rx_mbps += numberValue(summary.wireguard_rx_mbps);
+    const cap = summary.capacity || {};
+    merged.capacity.max_virtual_users += numberValue(cap.max_virtual_users);
+    merged.capacity.max_business_users += numberValue(cap.max_business_users);
+    merged.capacity.max_business_tcp_tls_connections += numberValue(cap.max_business_tcp_tls_connections);
+    merged.capacity.new_business_connections += numberValue(cap.new_business_connections);
+    mergeBusinessGroups(merged.business_scenarios, summary.business_scenarios || {});
+    mergeBusinessGroups(merged.business_interfaces, summary.business_interfaces || {});
+    for (const [key, count] of Object.entries(summary.error_counter || {})) {
+      merged.error_counter[key] = (merged.error_counter[key] || 0) + numberValue(count);
+    }
+    merged.failure_samples.push(...(summary.failure_samples || []));
+  }
+  if (merged.total_requests > 0) {
+    merged.success_rate = merged.successful_count / merged.total_requests;
+  }
+  if (merged.elapsed_sec > 0) {
+    merged.capacity.new_business_connections_per_sec = merged.capacity.new_business_connections / merged.elapsed_sec;
+    if (merged.business_rps <= 0) {
+      merged.business_rps = merged.total_requests / merged.elapsed_sec;
+    }
+  }
+  stripBusinessMergeInternals(merged.business_scenarios);
+  stripBusinessMergeInternals(merged.business_interfaces);
+  merged.failure_samples = merged.failure_samples.slice(0, 100);
+  return merged;
+}
+
+function stripBusinessMergeInternals(groups: Record<string, any>) {
+  for (const row of Object.values(groups || {})) {
+    delete row._avg_weighted_sum;
+  }
+}
+
+function mergeBusinessGroups(target: Record<string, any>, source: Record<string, any>) {
+  for (const [name, item] of Object.entries(source || {})) {
+    const row = target[name] || {
+      count: 0,
+      success: 0,
+      fail: 0,
+      rps: 0,
+      p50_ms: 0,
+      avg_ms: 0,
+      p95_ms: 0,
+      p99_ms: 0,
+      sent_bytes: 0,
+      received_bytes: 0,
+      upload_mbps: 0,
+      download_mbps: 0
+    };
+    row.count += Number(item?.count || 0);
+    row.success += Number(item?.success || 0);
+    row.fail += Number(item?.fail || 0);
+    row.rps += Number(item?.rps || 0);
+    const count = Number(item?.count || 0);
+    row._avg_weighted_sum = Number(row._avg_weighted_sum || 0) + displayLatencyValue(item?.avg_ms ?? item?.p50_ms) * count;
+    row.p50_ms = Math.max(row.p50_ms, Number(item?.p50_ms || 0));
+    row.avg_ms = row.count > 0 ? Number((row._avg_weighted_sum / row.count).toFixed(2)) : 0;
+    row.p95_ms = Math.max(row.p95_ms, displayLatencyValue(item?.p95_ms));
+    row.p99_ms = Math.max(row.p99_ms, displayLatencyValue(item?.p99_ms));
+    row.sent_bytes += Number(item?.sent_bytes || 0);
+    row.received_bytes += Number(item?.received_bytes || 0);
+    row.upload_mbps += Number(item?.upload_mbps || 0);
+    row.download_mbps += Number(item?.download_mbps || 0);
+    target[name] = row;
+  }
+}

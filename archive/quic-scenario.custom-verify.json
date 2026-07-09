@@ -1,0 +1,36 @@
+{
+  "host": "192.168.91.249",
+  "port": 60001,
+  "csv": ".\\sample-users-password.csv",
+  "username": "cuinan",
+  "duration": "5s",
+  "concurrency": 1,
+  "timeout": "10s",
+  "mode": "reuse_connection",
+  "insecure": true,
+  "precheck": true,
+  "precheckTarget": 1,
+  "precheckConcurrency": 1,
+  "steps": [
+    {
+      "name": "customAuthInfo",
+      "method": "POST",
+      "path": "/controller/authn/authInfo",
+      "successCodes": ["0"],
+      "body": {
+        "riskData": "${riskData}",
+        "extData": {
+          "sessionId": "${sessionId}"
+        }
+      }
+    },
+    {
+      "name": "mfa",
+      "builtin": "mfa"
+    },
+    {
+      "name": "login",
+      "builtin": "login"
+    }
+  ]
+}
