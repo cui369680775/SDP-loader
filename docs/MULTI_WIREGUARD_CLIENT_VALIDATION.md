@@ -61,7 +61,7 @@ GUI 的 Agent 管理列表会显示“多WG验证”：
 
 ### managed_namespace
 
-后续增强模式。Linux Agent 为每个虚拟客户端创建独立 network namespace，每个 namespace 内创建独立 WireGuard interface、地址和路由，然后在对应 namespace 内执行业务请求。
+Linux Agent 为每个虚拟客户端创建独立 network namespace，每个 namespace 内创建独立 WireGuard interface、地址和 AllowedIPs 路由。
 
 这个模式需要网关侧配合：
 
@@ -70,7 +70,21 @@ GUI 的 Agent 管理列表会显示“多WG验证”：
 - 网关路由、AllowedIPs、策略和授权应用需要与客户端身份对应。
 - 压测结束后必须可靠清理 namespace、WireGuard interface 和临时路由。
 
-当前版本已经在 GUI 中固化配置入口和能力探测，但不自动创建真实 WireGuard peer。
+当前版本已经接入 Agent 后端执行器：
+
+- API: `POST /api/wireguard/clients/start`
+- 状态: `GET /api/wireguard/clients/{jobId}/status`
+- 停止: `POST /api/wireguard/clients/{jobId}/stop`
+- 清理: `POST /api/wireguard/clients/{jobId}/cleanup`
+
+执行器读取 `user_contexts.jsonl` 中每个用户的 `wireguard.private_key`、`peer_public_key`、`endpoint`、`address`、`allowed_ips`、`mtu`，按顺序创建前 N 个客户端。
+
+每个客户端的命名规则：
+
+- namespace: `<namespace_prefix>-001`
+- interface: `<wireguard_interface_prefix>1`
+
+为了符合 Linux interface 名称限制，`wireguard_interface_prefix` 会被限制在较短长度内。
 
 ## Linux Agent 基础要求
 
@@ -80,6 +94,13 @@ GUI 的 Agent 管理列表会显示“多WG验证”：
 - 安装 WireGuard 工具，提供 `wg`。
 - 内核支持 WireGuard。
 - 允许创建大量 namespace、UDP socket、路由和虚拟网卡。
+
+Manager 生成的 Agent 安装/更新脚本会自动检测这些基础工具：
+
+- Ubuntu/Debian：缺失时尝试安装 `iproute2` 和 `wireguard-tools`。
+- CentOS/RHEL/Fedora：缺失时尝试安装 `iproute` 和 `wireguard-tools`。
+
+如果企业内网软件源不可用，安装脚本会继续安装 Agent 本体，并在日志中提示手工安装命令。此时 GUI 的 Agent 管理和 WireGuard 客户端页会继续显示“多WG验证：未就绪”，直到 `ip` 和 `wg` 都可用。
 
 手工验证命令：
 
@@ -145,7 +166,7 @@ ip netns delete sdp-perf-probe
 1. 先用 `existing_tunnel` 完成业务访问压测闭环。
 2. 再用 `bind_ip_pool` 验证多源地址业务访问。
 3. 然后用 `namespace_validation` 评估 Linux Agent 是否具备多客户端实验基础。
-4. 最后进入 `managed_namespace`，由控制层成功登录结果提取每个用户的 WireGuard 配置，自动创建 namespace 和 peer。
+4. 进入 `managed_namespace`，由控制层成功登录结果提取每个用户的 WireGuard 配置，自动创建 namespace、interface、地址和路由。
 
 正式接入 `managed_namespace` 前，建议先做独立实验开关：
 

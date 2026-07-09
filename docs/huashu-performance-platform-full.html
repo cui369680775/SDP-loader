@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Huashu Design - Quic Loader 全页面设计稿</title>
+  <style>
+    :root {
+      --bg: #eef1f4;
+      --surface: #fff;
+      --soft: #f7f9fb;
+      --soft2: #edf5f7;
+      --line: #d9e1e7;
+      --line2: #b8c7d4;
+      --text: #18222d;
+      --muted: #667481;
+      --weak: #8b98a4;
+      --cyan: #087982;
+      --blue: #155e9f;
+      --green: #147a3f;
+      --amber: #a85c06;
+      --red: #ad2b22;
+      --ink: #101923;
+      --shadow: 0 10px 28px rgba(20, 35, 48, .08);
+      font-family: "Microsoft YaHei UI", "Segoe UI", Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--text); background: var(--bg); }
+    button, input, select { font: inherit; }
+    .app { min-height: 100vh; display: grid; grid-template-columns: 248px 1fr; grid-template-rows: 58px 1fr; }
+    .topbar { grid-column: 1 / -1; display: grid; grid-template-columns: 248px 1fr auto; align-items: center; border-bottom: 1px solid var(--line); background: #fbfcfd; position: sticky; top: 0; z-index: 5; }
+    .brand { height: 58px; display: flex; align-items: center; gap: 10px; padding: 0 18px; border-right: 1px solid var(--line); }
+    .mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 6px; color: #fff; background: var(--ink); font-weight: 800; }
+    .brand-name { font-weight: 780; line-height: 1.2; }
+    .brand-sub { margin-top: 2px; color: var(--weak); font-size: 11px; }
+    .context { display: flex; align-items: center; gap: 8px; padding: 0 16px; overflow: hidden; }
+    .chip { height: 28px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); background: #fff; font-size: 12px; white-space: nowrap; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--weak); }
+    .dot.ok { background: var(--green); } .dot.run { background: var(--blue); } .dot.warn { background: var(--amber); } .dot.err { background: var(--red); }
+    .actions { display: flex; gap: 8px; padding-right: 16px; }
+    .btn { height: 32px; padding: 0 12px; border: 1px solid var(--line2); border-radius: 6px; background: #fff; color: var(--text); font-weight: 680; }
+    .btn.primary { border-color: var(--cyan); color: #fff; background: var(--cyan); }
+    .btn.danger { border-color: #e2b8b3; color: var(--red); background: #fff7f6; }
+    .sider { border-right: 1px solid var(--line); background: #f8fafb; padding: 12px; position: sticky; top: 58px; height: calc(100vh - 58px); }
+    .nav-section { margin-bottom: 16px; }
+    .nav-title { margin: 10px 8px 7px; color: var(--weak); font-size: 11px; font-weight: 760; }
+    .nav-item { height: 34px; display: flex; align-items: center; justify-content: space-between; padding: 0 10px; border-radius: 6px; color: #334251; font-size: 13px; font-weight: 650; }
+    .nav-item.active { color: #073d47; background: #e4f4f6; }
+    .badge { min-width: 22px; height: 20px; display: inline-flex; align-items: center; justify-content: center; padding: 0 6px; border-radius: 999px; color: var(--muted); background: #edf1f4; font-size: 11px; font-weight: 760; }
+    .content { min-width: 0; padding: 14px; display: grid; gap: 14px; }
+    .page { display: grid; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid #cfd8df; }
+    .page:last-child { border-bottom: 0; }
+    .page-head { display: grid; grid-template-columns: minmax(420px, 1fr) auto; gap: 12px; align-items: end; }
+    h1 { margin: 0; font-size: 22px; line-height: 1.2; letter-spacing: 0; }
+    h2 { margin: 0; font-size: 18px; letter-spacing: 0; }
+    .desc { margin-top: 7px; color: var(--muted); font-size: 13px; }
+    .grid-2 { display: grid; grid-template-columns: minmax(420px, 1fr) minmax(360px, .75fr); gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: 360px minmax(520px, 1fr) 330px; gap: 12px; }
+    .metric-grid { display: grid; grid-template-columns: repeat(6, minmax(126px, 1fr)); gap: 10px; }
+    .panel, .metric, .note-card { overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); }
+    .panel-head { min-height: 42px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--line); background: #fbfcfd; }
+    .panel-title { font-size: 13px; font-weight: 780; }
+    .panel-extra { color: var(--weak); font-size: 12px; white-space: nowrap; }
+    .panel-body { padding: 12px; }
+    .metric { min-height: 84px; padding: 12px; }
+    .metric .label { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; font-weight: 720; }
+    .metric .value { margin-top: 10px; color: var(--ink); font-size: 25px; font-weight: 800; line-height: 1; }
+    .metric .sub { margin-top: 8px; color: var(--weak); font-size: 12px; }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(150px, 1fr)); gap: 9px; }
+    .form-grid.three { grid-template-columns: repeat(3, minmax(150px, 1fr)); }
+    .field { display: grid; gap: 5px; }
+    .field.full { grid-column: 1 / -1; }
+    label { color: #3d4c59; font-size: 12px; font-weight: 700; }
+    .control { width: 100%; height: 33px; padding: 0 9px; border: 1px solid var(--line2); border-radius: 6px; background: #fff; color: var(--text); }
+    textarea.control { height: auto; min-height: 82px; padding-top: 8px; resize: vertical; }
+    .tip { color: var(--weak); font-size: 12px; line-height: 1.45; }
+    .tabs { display: flex; gap: 6px; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+    .tab { height: 32px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-weight: 720; }
+    .tab.active { color: #073d47; background: #e5f4f6; }
+    .status { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 760; }
+    .status.ok { color: #116033; background: #e9f6ef; } .status.run { color: #174f83; background: #e8f2fb; } .status.warn { color: #874c05; background: #fff3df; } .status.err { color: #9a241b; background: #fff0ef; }
+    .table-wrap { overflow: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 780px; font-size: 12px; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+    th { color: #40505f; background: #f6f8fa; font-weight: 780; }
+    .mono { font-family: Consolas, "Courier New", monospace; color: #263747; }
+    .flow { display: grid; gap: 8px; }
+    .step { display: grid; grid-template-columns: 28px 1fr auto; align-items: center; gap: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+    .step-num { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 50%; color: #fff; background: var(--cyan); font-size: 12px; font-weight: 780; }
+    .step-name { font-size: 12px; font-weight: 750; }
+    .step-var { margin-top: 2px; color: var(--weak); font-size: 11px; }
+    .cap-grid { display: grid; gap: 8px; }
+    .cap { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+    .cap b { display: block; font-size: 12px; }
+    .cap span { color: var(--weak); font-size: 11px; }
+    .chart { height: 230px; padding: 14px 14px 12px; display: grid; grid-template-rows: 1fr auto; gap: 8px; }
+    .plot { position: relative; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); background: linear-gradient(to top, rgba(217,225,231,.55) 1px, transparent 1px) 0 0/100% 25%, linear-gradient(to right, rgba(217,225,231,.42) 1px, transparent 1px) 0 0/12.5% 100%; }
+    .line { position: absolute; left: 3%; right: 3%; height: 3px; border-radius: 999px; transform-origin: left center; }
+    .line.a { top: 38%; background: var(--cyan); transform: rotate(-4deg); box-shadow: 80px -22px 0 -1px var(--cyan), 180px 12px 0 -1px var(--cyan), 290px -18px 0 -1px var(--cyan); }
+    .line.b { top: 62%; background: var(--amber); transform: rotate(3deg); box-shadow: 90px 12px 0 -1px var(--amber), 190px -8px 0 -1px var(--amber), 300px 8px 0 -1px var(--amber); }
+    .legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .keyline { width: 18px; height: 3px; border-radius: 999px; background: var(--cyan); }
+    .keyline.amber { background: var(--amber); }
+    .log { max-height: 178px; overflow: auto; padding: 10px; border-radius: 8px; border: 1px solid #172430; background: #101923; color: #d7e5ee; font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.55; }
+    .log .ok { color: #9be7ba; } .log .info { color: #9dd4ff; } .log .warn { color: #ffd28a; }
+    .cards-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .note-card { padding: 11px; }
+    .note-card b { display: block; font-size: 12px; margin-bottom: 7px; }
+    .note-card div { color: var(--muted); font-size: 12px; line-height: 1.45; }
+    .split-title { margin: 12px 0 0; padding-top: 4px; color: var(--muted); font-size: 12px; font-weight: 760; }
+    @media (max-width: 1360px) { .metric-grid { grid-template-columns: repeat(3, 1fr); } .grid-2, .grid-3 { grid-template-columns: 1fr; } .cards-4 { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 900px) { .app { grid-template-columns: 1fr; } .topbar { grid-template-columns: 1fr; } .sider { display: none; } .context, .actions { padding: 8px 16px; flex-wrap: wrap; } .page-head, .metric-grid, .cards-4 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand"><div class="mark">Q</div><div><div class="brand-name">Quic Loader</div><div class="brand-sub">SDP 性能测试平台</div></div></div>
+      <div class="context">
+        <span class="chip"><span class="dot ok"></span>默认测试环境 192.168.91.249:60001</span>
+        <span class="chip"><span class="dot run"></span>Agent 3 在线</span>
+        <span class="chip">CSV users-platform-password.csv</span>
+        <span class="chip">业务层联调版</span>
+      </div>
+      <div class="actions"><button class="btn">导入项目</button><button class="btn">运行预检</button><button class="btn primary">开始压测</button><button class="btn danger">停止</button></div>
+    </header>
+
+    <aside class="sider">
+      <div class="nav-section"><div class="nav-title">测试准备</div><div class="nav-item active">环境配置 <span class="badge">1</span></div><div class="nav-item">Agent 资源 <span class="badge">3</span></div></div>
+      <div class="nav-section"><div class="nav-title">场景建模</div><div class="nav-item">控制层接口 <span class="badge">15</span></div><div class="nav-item">控制层场景 <span class="badge">3</span></div><div class="nav-item">业务接口与场景 <span class="badge">1</span></div></div>
+      <div class="nav-section"><div class="nav-title">执行中心</div><div class="nav-item">压测计划</div><div class="nav-item">运行监控</div></div>
+      <div class="nav-section"><div class="nav-title">结果分析</div><div class="nav-item">控制层结果</div><div class="nav-item">业务层结果</div><div class="nav-item">隧道链路结果</div><div class="nav-item">原始数据</div></div>
+      <div class="nav-section"><div class="nav-title">资产管理</div><div class="nav-item">历史任务</div><div class="nav-item">报告导出</div></div>
+    </aside>
+
+    <main class="content">
+      <section class="page" id="environment">
+        <div class="page-head"><div><h1>测试准备</h1><div class="desc">把控制器、业务地址、用户数据、远程执行和公共变量集中成环境档案，作为所有压测任务的基线。</div></div><div class="tabs"><button class="tab active">环境配置</button><button class="tab">Agent资源</button></div></div>
+        <div class="grid-2">
+          <div class="panel"><div class="panel-head"><div class="panel-title">默认测试环境</div><div class="panel-extra">controller / business / csv</div></div><div class="panel-body">
+            <div class="form-grid three">
+              <div class="field"><label>环境名称</label><input class="control" value="默认测试环境"></div>
+              <div class="field"><label>控制器协议</label><select class="control"><option>https</option><option>http</option></select></div>
+              <div class="field"><label>TLS 校验</label><select class="control"><option>跳过校验</option><option>严格校验</option></select></div>
+              <div class="field"><label>控制器 IP</label><input class="control" value="192.168.91.249"></div>
+              <div class="field"><label>控制器端口</label><input class="control" value="60001"></div>
+              <div class="field"><label>业务 Base URL</label><input class="control" value="https://10.0.0.10"></div>
+              <div class="field full"><label>CSV 用户数据</label><input class="control" value=".\users-platform-password.csv"></div>
+              <div class="field"><label>默认账号</label><input class="control" value="cuinan"></div>
+              <div class="field"><label>默认密码/验证码</label><input class="control" value="Trusfort@2025"></div>
+              <div class="field"><label>Agent 版本变量</label><input class="control" value="V6.2.6_1"></div>
+            </div>
+          </div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">环境变量与门禁</div><div class="panel-extra">riskData / extData</div></div><div class="panel-body">
+            <div class="cap-grid">
+              <div class="cap"><div><b>riskData 基础变量</b><span>ipPrivate、ipPublic、devId、agentVersion、osTypeDetails</span></div><span class="status ok">完整</span></div>
+              <div class="cap"><div><b>控制器连通性</b><span>登录、策略接口执行前预检</span></div><span class="status ok">通过</span></div>
+              <div class="cap"><div><b>远程执行</b><span>Manager http://127.0.0.1:18081，拉取 5s</span></div><span class="status run">启用</span></div>
+              <div class="cap"><div><b>项目模板</b><span>环境、接口、场景、运行参数可整体导入导出</span></div><span class="status ok">可用</span></div>
+            </div>
+          </div></div>
+        </div>
+      </section>
+
+      <section class="page" id="agents">
+        <div class="page-head"><div><h1>Agent 资源</h1><div class="desc">把执行节点当成压测容量资源管理，展示版本、组件、任务占用和 WireGuard/iperf3 能力。</div></div><div class="actions"><button class="btn">复制安装命令</button><button class="btn primary">刷新 Agent</button></div></div>
+        <div class="metric-grid">
+          <div class="metric"><div class="label">在线 Agent</div><div class="value">3</div><div class="sub">1 个本地调试端</div></div>
+          <div class="metric"><div class="label">总 CPU</div><div class="value">24</div><div class="sub">远程节点合计</div></div>
+          <div class="metric"><div class="label">运行任务</div><div class="value">4/27</div><div class="sub">跨控制/业务/隧道</div></div>
+          <div class="metric"><div class="label">business-loader</div><div class="value">3</div><div class="sub">全部可用</div></div>
+          <div class="metric"><div class="label">wg-loader</div><div class="value">2</div><div class="sub">1 个待升级</div></div>
+          <div class="metric"><div class="label">namespace</div><div class="value">1</div><div class="sub">可做多 WG 验证</div></div>
+        </div>
+        <div class="panel"><div class="panel-head"><div class="panel-title">Agent 列表</div><div class="panel-extra">版本 / 资源 / 能力</div></div><div class="table-wrap"><table><thead><tr><th>节点</th><th>地址</th><th>状态</th><th>版本</th><th>资源</th><th>任务</th><th>业务引擎</th><th>WG流量器</th><th>多WG验证</th><th>iperf3</th></tr></thead><tbody>
+          <tr><td>load-201</td><td class="mono">http://192.168.91.201:18080</td><td><span class="status ok">online</span></td><td>0.4.0</td><td>8核 / 812MB</td><td>2/9</td><td><span class="status ok">可用</span></td><td><span class="status ok">可用</span></td><td><span class="status warn">未就绪</span></td><td><span class="status ok">3.16</span></td></tr>
+          <tr><td>load-202</td><td class="mono">http://192.168.91.202:18080</td><td><span class="status ok">online</span></td><td>0.4.0</td><td>8核 / 790MB</td><td>1/9</td><td><span class="status ok">可用</span></td><td><span class="status ok">可用</span></td><td><span class="status ok">可验证</span></td><td><span class="status ok">3.16</span></td></tr>
+          <tr><td>load-203</td><td class="mono">http://192.168.91.203:18080</td><td><span class="status ok">online</span></td><td>0.4.0</td><td>8核 / 804MB</td><td>1/9</td><td><span class="status ok">可用</span></td><td><span class="status warn">缺失</span></td><td><span class="status warn">未就绪</span></td><td><span class="status ok">3.16</span></td></tr>
+        </tbody></table></div></div>
+      </section>
+
+      <section class="page" id="control-modeling">
+        <div class="page-head"><div><h1>控制层建模</h1><div class="desc">控制层不是普通接口列表，而是认证链路、变量提取和策略接口压测的模型。</div></div><div class="tabs"><button class="tab active">接口模板</button><button class="tab">场景编排</button><button class="tab">调试结果</button></div></div>
+        <div class="grid-3">
+          <div class="panel"><div class="panel-head"><div class="panel-title">接口模板</div><div class="panel-extra">JMX 导入 / 默认模板</div></div><div class="table-wrap"><table><thead><tr><th>ID</th><th>方法</th><th>路径</th><th>提取变量</th></tr></thead><tbody>
+            <tr><td>authInfo</td><td>POST</td><td>/controller/authn/authInfo</td><td>-</td></tr>
+            <tr><td>mfa</td><td>POST</td><td>/controller/authn/mfa</td><td><span class="status ok">preTicket</span></td></tr>
+            <tr><td>login</td><td>POST</td><td>/controller/authn/login</td><td><span class="status ok">token</span></td></tr>
+            <tr><td>accessPolicy</td><td>POST</td><td>/controller/strategy/accessPolicy</td><td>allowIps/vip4/MTU</td></tr>
+          </tbody></table></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">场景链路</div><div class="panel-extra">变量流可视化</div></div><div class="panel-body"><div class="flow">
+            <div class="step"><div class="step-num">1</div><div><div class="step-name">authInfo</div><div class="step-var">riskData + sessionId</div></div><span class="status ok">ready</span></div>
+            <div class="step"><div class="step-num">2</div><div><div class="step-name">mfa</div><div class="step-var">extract preTicket</div></div><span class="status ok">ready</span></div>
+            <div class="step"><div class="step-num">3</div><div><div class="step-name">login</div><div class="step-var">preTicket -> login, extract token</div></div><span class="status ok">ready</span></div>
+            <div class="step"><div class="step-num">4</div><div><div class="step-name">accessPolicy</div><div class="step-var">token + PublicKey -> policy</div></div><span class="status ok">ready</span></div>
+          </div></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">模板编辑</div><div class="panel-extra">选中 accessPolicy</div></div><div class="panel-body"><div class="form-grid">
+            <div class="field"><label>名称</label><input class="control" value="accessPolicy"></div><div class="field"><label>方法</label><select class="control"><option>POST</option></select></div>
+            <div class="field full"><label>请求路径</label><input class="control" value="/controller/strategy/accessPolicy"></div>
+            <div class="field full"><label>Body 模板</label><textarea class="control">{ "extData": { "token": "${token}", "pubkey": "${PublicKey}" } }</textarea></div>
+          </div></div></div>
+        </div>
+      </section>
+
+      <section class="page" id="business-modeling">
+        <div class="page-head"><div><h1>业务层建模</h1><div class="desc">业务层基于控制层输出的 user_contexts.jsonl，访问真实业务地址，支持 HTTP、上传、下载和变量链路。</div></div><div class="actions"><button class="btn">生成一次上下文</button><button class="btn primary">调试业务接口</button></div></div>
+        <div class="grid-2">
+          <div class="panel"><div class="panel-head"><div class="panel-title">业务接口</div><div class="panel-extra">HTTP / download / upload</div></div><div class="table-wrap"><table><thead><tr><th>接口</th><th>类型</th><th>方法</th><th>URL</th><th>校验</th><th>变量</th></tr></thead><tbody>
+            <tr><td>业务系统健康检查</td><td>http</td><td>GET</td><td class="mono">https://10.0.0.10/</td><td>200</td><td>-</td></tr>
+            <tr><td>授权应用下载</td><td>download</td><td>GET</td><td class="mono">${appUrl}/file</td><td>contains</td><td>token/appUrl</td></tr>
+            <tr><td>业务表单提交</td><td>http</td><td>POST</td><td class="mono">${appUrl}/api/submit</td><td>json_equals</td><td>sessionId</td></tr>
+          </tbody></table></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">业务场景编排</div><div class="panel-extra">顺序 / 权重随机</div></div><div class="panel-body"><div class="flow">
+            <div class="step"><div class="step-num">1</div><div><div class="step-name">默认业务访问场景</div><div class="step-var">sequence: 健康检查 -> 下载 -> 表单提交</div></div><span class="status ok">启用</span></div>
+            <div class="step"><div class="step-num">2</div><div><div class="step-name">大文件下载场景</div><div class="step-var">weighted_random, weight=30, think=100ms</div></div><span class="status warn">候选</span></div>
+            <div class="step"><div class="step-num">3</div><div><div class="step-name">变量流检查</div><div class="step-var">控制层 token -> 业务 Cookie / Header</div></div><span class="status ok">通过</span></div>
+          </div></div></div>
+        </div>
+      </section>
+
+      <section class="page" id="execution">
+        <div class="page-head"><div><h1>执行中心</h1><div class="desc">执行中心第一屏回答：压什么、怎么压、谁执行、现在怎么样。</div></div><div class="tabs"><button class="tab">控制层</button><button class="tab">业务层</button><button class="tab">隧道</button><button class="tab active">综合</button></div></div>
+        <div class="metric-grid">
+          <div class="metric"><div class="label">虚拟用户</div><div class="value">100</div><div class="sub">Ramp-up 300s</div></div>
+          <div class="metric"><div class="label">控制层 TPS</div><div class="value">186.4</div><div class="sub">accessPolicy 不限速</div></div>
+          <div class="metric"><div class="label">P95</div><div class="value">248</div><div class="sub">ms，P99 431ms</div></div>
+          <div class="metric"><div class="label">业务吞吐</div><div class="value">72.8</div><div class="sub">Mbps 下载</div></div>
+          <div class="metric"><div class="label">WG 隧道</div><div class="value">96/100</div><div class="sub">per_worker</div></div>
+          <div class="metric"><div class="label">错误率</div><div class="value">0.8%</div><div class="sub">2 个失败接口</div></div>
+        </div>
+        <div class="grid-3">
+          <div class="panel"><div class="panel-head"><div class="panel-title">压测计划</div><div class="panel-extra">综合场景</div></div><div class="panel-body"><div class="form-grid">
+            <div class="field"><label>虚拟用户</label><input class="control" value="100"></div><div class="field"><label>持续时间</label><input class="control" value="1800s"></div>
+            <div class="field"><label>新用户速率</label><input class="control" value="2/s"></div><div class="field"><label>业务RPS/用户</label><input class="control" value="0.2"></div>
+            <div class="field full"><label>网络接入</label><select class="control"><option>WireGuard: 按并发 worker 生成客户端密钥</option></select></div>
+            <div class="field full"><label>WG Endpoint</label><input class="control" placeholder="默认 控制器IP:60002"></div>
+          </div></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">运行趋势</div><div class="panel-extra">5s 采样</div></div><div class="chart"><div class="plot"><div class="line a"></div><div class="line b"></div></div><div class="legend"><span><i class="keyline"></i>TPS/RPS</span><span><i class="keyline amber"></i>P95</span></div></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">执行资源</div><div class="panel-extra">分布式</div></div><div class="panel-body"><div class="cap-grid">
+            <div class="cap"><div><b>load-201</b><span>并发 40 / 控制层+业务层</span></div><span class="status run">running</span></div>
+            <div class="cap"><div><b>load-202</b><span>并发 40 / WG namespace 可验证</span></div><span class="status run">running</span></div>
+            <div class="cap"><div><b>load-203</b><span>并发 20 / 隧道采样</span></div><span class="status ok">done</span></div>
+          </div></div></div>
+        </div>
+      </section>
+
+      <section class="page" id="tunnel">
+        <div class="page-head"><div><h1>隧道链路测试</h1><div class="desc">隧道页面专注 iperf3 和 WireGuard 承载能力，不混入控制层接口配置。</div></div><div class="actions"><button class="btn">启动 iperf3 Server</button><button class="btn primary">开始隧道测试</button></div></div>
+        <div class="grid-2">
+          <div class="panel"><div class="panel-head"><div class="panel-title">测试参数</div><div class="panel-extra">TCP / UDP</div></div><div class="panel-body"><div class="form-grid three">
+            <div class="field"><label>协议</label><select class="control"><option>UDP</option><option>TCP</option></select></div><div class="field"><label>Server</label><input class="control" value="192.168.91.202"></div><div class="field"><label>端口</label><input class="control" value="5201"></div>
+            <div class="field"><label>时长</label><input class="control" value="60s"></div><div class="field"><label>并行流</label><input class="control" value="4"></div><div class="field"><label>带宽</label><input class="control" value="100M"></div>
+            <div class="field full"><label>Server Agent</label><select class="control"><option>load-202 (192.168.91.202)</option></select></div>
+          </div></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">隧道结果预览</div><div class="panel-extra">吞吐 / 丢包 / Jitter</div></div><div class="metric-grid" style="grid-template-columns:repeat(4,1fr);padding:12px">
+            <div class="metric"><div class="label">发送</div><div class="value">96.2</div><div class="sub">Mbps</div></div><div class="metric"><div class="label">接收</div><div class="value">94.8</div><div class="sub">Mbps</div></div><div class="metric"><div class="label">丢包</div><div class="value">0.02%</div><div class="sub">UDP</div></div><div class="metric"><div class="label">Jitter</div><div class="value">1.8</div><div class="sub">ms</div></div>
+          </div></div>
+        </div>
+      </section>
+
+      <section class="page" id="results">
+        <div class="page-head"><div><h1>结果分析</h1><div class="desc">结果页面按性能口径组织：控制层、业务层、隧道链路、原始数据；每个页签都能回溯到场景或接口。</div></div><div class="tabs"><button class="tab active">控制层</button><button class="tab">业务层</button><button class="tab">隧道链路</button><button class="tab">原始数据</button></div></div>
+        <div class="cards-4">
+          <div class="metric"><div class="label">样本数</div><div class="value">18,240</div><div class="sub">控制层 overall</div></div>
+          <div class="metric"><div class="label">成功率</div><div class="value">99.2%</div><div class="sub">失败 146</div></div>
+          <div class="metric"><div class="label">TPS</div><div class="value">186.4</div><div class="sub">峰值 214.8</div></div>
+          <div class="metric"><div class="label">P95/P99</div><div class="value">248/431</div><div class="sub">ms</div></div>
+        </div>
+        <div class="grid-2">
+          <div class="panel"><div class="panel-head"><div class="panel-title">趋势分析</div><div class="panel-extra">响应时间 / 吞吐</div></div><div class="chart"><div class="plot"><div class="line a"></div><div class="line b"></div></div><div class="legend"><span><i class="keyline"></i>TPS</span><span><i class="keyline amber"></i>P95/P99</span></div></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">失败回溯</div><div class="panel-extra">可定位模板和场景步骤</div></div><div class="table-wrap"><table><thead><tr><th>接口</th><th>失败</th><th>错误类型</th><th>定位</th></tr></thead><tbody>
+            <tr><td>accessPolicy</td><td>96</td><td>pubkey rejected</td><td><button class="btn">接口模板</button> <button class="btn">场景步骤</button></td></tr>
+            <tr><td>login</td><td>50</td><td>preTicket empty</td><td><button class="btn">上下文</button> <button class="btn">调试链路</button></td></tr>
+          </tbody></table></div></div>
+        </div>
+      </section>
+
+      <section class="page" id="history-report">
+        <div class="page-head"><div><h1>历史任务与报告</h1><div class="desc">历史任务用于恢复现场，报告导出用于交付结果，二者应该在同一资产管理区。</div></div><div class="actions"><button class="btn">导出 CSV</button><button class="btn">导出 JSON</button><button class="btn primary">导出 HTML 报告</button></div></div>
+        <div class="grid-2">
+          <div class="panel"><div class="panel-head"><div class="panel-title">历史任务</div><div class="panel-extra">Manager / 本地缓存</div></div><div class="table-wrap"><table><thead><tr><th>任务ID</th><th>名称</th><th>状态</th><th>模式</th><th>场景</th><th>更新时间</th><th>操作</th></tr></thead><tbody>
+            <tr><td>mix-1300</td><td>综合生命周期压测</td><td><span class="status run">running</span></td><td>remote</td><td>mixed_lifecycle</td><td>2026-06-03 13:50</td><td><button class="btn">恢复</button></td></tr>
+            <tr><td>ctl-1120</td><td>登录完整链路</td><td><span class="status ok">done</span></td><td>local</td><td>login_full_chain</td><td>2026-06-03 11:28</td><td><button class="btn">恢复</button></td></tr>
+          </tbody></table></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title">报告结构</div><div class="panel-extra">总体 -> 场景 -> 接口</div></div><div class="panel-body"><div class="cap-grid">
+            <div class="cap"><div><b>总体结论</b><span>样本、成功率、TPS、P95/P99、业务吞吐、隧道吞吐</span></div><span class="status ok">包含</span></div>
+            <div class="cap"><div><b>场景分析</b><span>控制层场景、业务场景、隧道采样分层展示</span></div><span class="status ok">包含</span></div>
+            <div class="cap"><div><b>失败样本</b><span>错误类型、请求响应、缺失变量、定位入口</span></div><span class="status ok">包含</span></div>
+            <div class="cap"><div><b>原始数据</b><span>summary.json、业务汇总、隧道汇总、执行日志</span></div><span class="status ok">包含</span></div>
+          </div></div></div>
+        </div>
+      </section>
+
+      <section class="page" id="review-notes">
+        <div class="page-head"><div><h1>评审关注点</h1><div class="desc">这份稿子用于讨论信息架构和页面职责，确认后再落到 React/Ant Design 现有项目。</div></div></div>
+        <div class="cards-4">
+          <div class="note-card"><b>控制层页面</b><div>重点是接口模板、变量提取、场景步骤和调试链路，避免像普通接口管理页。</div></div>
+          <div class="note-card"><b>业务层页面</b><div>重点是 user_contexts.jsonl、真实业务访问、业务场景编排、连接数和吞吐指标。</div></div>
+          <div class="note-card"><b>隧道页面</b><div>重点是 iperf3 和 WireGuard 承载能力，指标是吞吐、丢包、Jitter、Retransmits。</div></div>
+          <div class="note-card"><b>WireGuard 位置</b><div>作为网络接入能力，出现在控制层公钥策略、业务 WG 接口、Agent 能力和隧道专项里。</div></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

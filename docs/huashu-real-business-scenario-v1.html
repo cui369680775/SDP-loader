@@ -1,0 +1,755 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>真实业务场景压测 · V1 原型</title>
+  <style>
+    :root {
+      --bg: #f4f6f8;
+      --surface: #ffffff;
+      --line: #dfe5ec;
+      --line-strong: #c5ced9;
+      --text: #17202a;
+      --muted: #667385;
+      --brand: #2563eb;
+      --brand-soft: #e8f0ff;
+      --ok: #0f8a5f;
+      --warn: #b45309;
+      --danger: #c24137;
+      --ink: #223142;
+      --teal: #0f766e;
+      --amber: #d97706;
+      --violet: #6d5bd0;
+      font-family: "Inter", "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+    }
+    .app {
+      height: 100vh;
+      display: grid;
+      grid-template-columns: 240px 1fr;
+      grid-template-rows: 58px 1fr;
+    }
+    .topbar {
+      grid-column: 1 / 3;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .logo {
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+      background: linear-gradient(145deg, #1f4fd8, #f59e0b);
+      position: relative;
+      overflow: hidden;
+    }
+    .logo::after {
+      content: "S";
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-size: 20px;
+      font-weight: 800;
+      font-style: italic;
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .btn {
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn.primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #fff;
+    }
+    .btn.ghost {
+      background: #f8fafc;
+    }
+    .sidebar {
+      background: #f8fafc;
+      border-right: 1px solid var(--line);
+      padding: 12px;
+      overflow: auto;
+    }
+    .nav-title {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      margin: 10px 8px 8px;
+    }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 10px;
+      border-radius: 7px;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+    .nav-item.active {
+      background: var(--brand-soft);
+      color: #1745b8;
+      font-weight: 700;
+    }
+    .badge {
+      font-size: 12px;
+      border-radius: 999px;
+      padding: 2px 8px;
+      background: #eef2f7;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .content {
+      padding: 14px;
+      overflow: auto;
+    }
+    .workspace {
+      min-height: calc(100vh - 86px);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      display: grid;
+      grid-template-rows: auto auto 1fr;
+    }
+    .page-head {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+    }
+    h1 {
+      margin: 0 0 4px;
+      font-size: 20px;
+      letter-spacing: 0;
+    }
+    .sub {
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .step-tabs {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(150px, 1fr));
+      border-bottom: 1px solid var(--line);
+      background: #fbfcfe;
+    }
+    .step {
+      padding: 12px 14px;
+      border-right: 1px solid var(--line);
+      cursor: pointer;
+      min-height: 62px;
+    }
+    .step:last-child { border-right: 0; }
+    .step.active {
+      background: #fff;
+      box-shadow: inset 0 -3px 0 var(--brand);
+    }
+    .step strong {
+      display: block;
+      font-size: 14px;
+      margin-bottom: 4px;
+    }
+    .step span {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .panel {
+      padding: 14px;
+      display: none;
+    }
+    .panel.active { display: block; }
+    .two-col {
+      display: grid;
+      grid-template-columns: 330px 1fr;
+      gap: 14px;
+      min-height: 560px;
+    }
+    .band {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+    }
+    .band-head {
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--line);
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .band-body {
+      padding: 12px;
+    }
+    .scenario-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .scenario-item {
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 10px;
+      cursor: pointer;
+      background: #fff;
+    }
+    .scenario-item.active {
+      border-color: var(--brand);
+      background: #f7fbff;
+    }
+    .scenario-item strong { display: block; margin-bottom: 4px; }
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .pill {
+      border: 1px solid var(--line);
+      background: #f8fafc;
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pill.blue { background: #e8f0ff; color: #1745b8; border-color: #bfd1ff; }
+    .pill.green { background: #e9f8f1; color: #08734f; border-color: #bfe8d4; }
+    .pill.amber { background: #fff4de; color: #a15c00; border-color: #ffd99a; }
+    .canvas {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 12px;
+    }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .select, .input {
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      padding: 7px 9px;
+      background: #fff;
+      min-height: 34px;
+    }
+    .input.short { width: 90px; }
+    .input.med { width: 150px; }
+    .flow {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    .node {
+      display: grid;
+      grid-template-columns: 40px 1fr auto;
+      gap: 10px;
+      align-items: center;
+      border: 1px solid var(--line);
+      border-left: 4px solid var(--brand);
+      border-radius: 8px;
+      padding: 10px;
+      background: #fff;
+    }
+    .node.client { border-left-color: var(--teal); }
+    .node.business { border-left-color: var(--amber); }
+    .node.system { border-left-color: var(--violet); }
+    .node-index {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: #eef2f7;
+      color: #334155;
+      font-weight: 700;
+    }
+    .node-title {
+      font-weight: 700;
+      margin-bottom: 3px;
+    }
+    .node-desc {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .node-config {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      min-width: 260px;
+    }
+    .var-strip {
+      margin-top: 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .var-head {
+      padding: 9px 10px;
+      background: #f8fafc;
+      border-bottom: 1px solid var(--line);
+      font-weight: 700;
+    }
+    .var-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+    }
+    .var-cell {
+      padding: 10px;
+      border-right: 1px solid var(--line);
+      min-height: 74px;
+    }
+    .var-cell:last-child { border-right: 0; }
+    .var-cell strong { display: block; margin-bottom: 6px; font-size: 13px; }
+    .model-grid {
+      display: grid;
+      grid-template-columns: 1.1fr 1fr;
+      gap: 14px;
+    }
+    .mode-row {
+      display: grid;
+      grid-template-columns: 150px 1fr;
+      gap: 12px;
+      align-items: center;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .mode-row:last-child { border-bottom: 0; }
+    .scenario-weight {
+      display: grid;
+      grid-template-columns: 1fr 110px 120px;
+      gap: 8px;
+      align-items: center;
+      padding: 9px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .scenario-weight:last-child { border-bottom: 0; }
+    .timeline {
+      display: grid;
+      grid-template-columns: 1fr 1.5fr 1fr;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .segment {
+      border-radius: 7px;
+      border: 1px solid var(--line);
+      background: #f8fafc;
+      padding: 10px;
+      min-height: 80px;
+    }
+    .segment strong { display: block; margin-bottom: 6px; }
+    .exec-grid {
+      display: grid;
+      grid-template-columns: 1fr 360px;
+      gap: 14px;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+    .kpi {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px;
+      background: #fff;
+    }
+    .kpi label {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 6px;
+    }
+    .kpi strong {
+      font-size: 22px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      border-bottom: 1px solid var(--line);
+      padding: 9px 8px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: #f8fafc;
+      color: #475569;
+      font-weight: 700;
+    }
+    .status-ok { color: var(--ok); font-weight: 700; }
+    .status-warn { color: var(--warn); font-weight: 700; }
+    .status-bad { color: var(--danger); font-weight: 700; }
+    .log {
+      background: #111827;
+      color: #d1d5db;
+      border-radius: 8px;
+      padding: 12px;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.7;
+      min-height: 270px;
+      white-space: pre-wrap;
+    }
+    .result-layout {
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      gap: 14px;
+    }
+    .callout {
+      border: 1px solid #c7d2fe;
+      background: #eef2ff;
+      border-radius: 8px;
+      padding: 12px;
+      line-height: 1.6;
+    }
+    @media (max-width: 1180px) {
+      .app { grid-template-columns: 1fr; }
+      .sidebar { display: none; }
+      .topbar { grid-column: 1; }
+      .two-col, .model-grid, .exec-grid, .result-layout { grid-template-columns: 1fr; }
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .var-grid { grid-template-columns: 1fr; }
+      .var-cell { border-right: 0; border-bottom: 1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand"><span class="logo"></span><span>SDP 性能测试平台</span></div>
+      <div class="top-actions">
+        <span>测试环境：性能测试环境 · 192.168.91.249</span>
+        <button class="btn ghost">保存草稿</button>
+        <button class="btn primary">发布场景</button>
+      </div>
+    </header>
+    <aside class="sidebar">
+      <div class="nav-title">准备</div>
+      <div class="nav-item">测试环境 <span class="badge">已配置</span></div>
+      <div class="nav-item">铺底数据 <span class="badge">可选</span></div>
+      <div class="nav-item">压测环境 <span class="badge">2 Agent</span></div>
+      <div class="nav-title">压测</div>
+      <div class="nav-item">控制层专项</div>
+      <div class="nav-item">客户端专项</div>
+      <div class="nav-item">业务访问专项</div>
+      <div class="nav-item">网络链路专项</div>
+      <div class="nav-item active">真实业务场景 <span class="badge">V1</span></div>
+      <div class="nav-title">分析</div>
+      <div class="nav-item">结果展示</div>
+      <div class="nav-item">测试报告</div>
+      <div class="nav-item">历史任务</div>
+    </aside>
+    <main class="content">
+      <section class="workspace">
+        <div class="page-head">
+          <div>
+            <h1>真实业务场景压测</h1>
+            <div class="sub">先定义用户业务场景，再选择压测模型。登录、策略、客户端隧道、应用访问、保活和登出由执行引擎自动串联。</div>
+          </div>
+          <div class="toolbar">
+            <button class="btn">导入场景</button>
+            <button class="btn">复制场景</button>
+            <button class="btn primary">开始压测</button>
+          </div>
+        </div>
+        <nav class="step-tabs">
+          <div class="step active" data-tab="scene"><strong>1. 场景定义</strong><span>编排真实用户动作</span></div>
+          <div class="step" data-tab="load"><strong>2. 压测模型</strong><span>并发、权重、阶梯</span></div>
+          <div class="step" data-tab="run"><strong>3. 执行观测</strong><span>运行状态和阶段进度</span></div>
+          <div class="step" data-tab="result"><strong>4. 业务结果</strong><span>容量结论和失败定位</span></div>
+        </nav>
+
+        <div class="panel active" id="scene">
+          <div class="two-col">
+            <div class="band">
+              <div class="band-head">
+                <span>业务场景列表</span>
+                <button class="btn">新增</button>
+              </div>
+              <div class="band-body">
+                <div class="scenario-list">
+                  <div class="scenario-item active">
+                    <strong>A · 上线访问 OA 后保持在线</strong>
+                    <div class="meta-row">
+                      <span class="pill blue">登录</span><span class="pill green">建隧道</span><span class="pill amber">访问 OA</span><span class="pill">保活</span>
+                    </div>
+                  </div>
+                  <div class="scenario-item">
+                    <strong>B · 只上线不访问应用</strong>
+                    <div class="meta-row">
+                      <span class="pill blue">登录</span><span class="pill green">建隧道</span><span class="pill">应用列表</span><span class="pill">保活</span>
+                    </div>
+                  </div>
+                  <div class="scenario-item">
+                    <strong>C · 访问多个应用后退出</strong>
+                    <div class="meta-row">
+                      <span class="pill blue">登录</span><span class="pill amber">OA/CRM</span><span class="pill">登出</span><span class="pill">清理</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="var-strip">
+                  <div class="var-head">场景属性</div>
+                  <div class="band-body">
+                    <div class="mode-row"><strong>场景名称</strong><input class="input" value="上线访问 OA 后保持在线" /></div>
+                    <div class="mode-row"><strong>失败策略</strong><select class="select"><option>关键动作失败则终止该用户</option><option>记录失败并继续</option></select></div>
+                    <div class="mode-row"><strong>用户数据</strong><span class="sub">每个虚拟用户绑定 CSV 一行，默认不复用 username/devId</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="canvas">
+              <div class="toolbar">
+                <button class="btn">+ 控制动作</button>
+                <button class="btn">+ 客户端动作</button>
+                <button class="btn">+ 业务动作</button>
+                <button class="btn">变量流检查</button>
+              </div>
+              <div class="flow">
+                <div class="node">
+                  <div class="node-index">1</div>
+                  <div>
+                    <div class="node-title">用户认证登录</div>
+                    <div class="node-desc">从 CSV 读取 username/password/devId，执行认证接口，输出 token、userId、设备上下文。</div>
+                  </div>
+                  <div class="node-config">
+                    <span class="pill blue">控制动作</span>
+                    <select class="select"><option>账号密码登录</option><option>Cookie 登录</option><option>MFA 登录</option></select>
+                  </div>
+                </div>
+                <div class="node">
+                  <div class="node-index">2</div>
+                  <div>
+                    <div class="node-title">获取访问策略与应用列表</div>
+                    <div class="node-desc">上传客户端 public key，获取 vip4、allowIps、MTU、网关公钥、授权应用列表。</div>
+                  </div>
+                  <div class="node-config">
+                    <span class="pill blue">控制动作</span>
+                    <label><input type="checkbox" checked /> 同步拉应用列表</label>
+                  </div>
+                </div>
+                <div class="node client">
+                  <div class="node-index">3</div>
+                  <div>
+                    <div class="node-title">创建客户端隧道</div>
+                    <div class="node-desc">按用户上下文创建 namespace WireGuard 客户端，配置地址、路由、MTU 和 peer。</div>
+                  </div>
+                  <div class="node-config">
+                    <span class="pill green">客户端动作</span>
+                    <select class="select"><option>等待业务探测成功</option><option>等待握手</option><option>只校验配置</option></select>
+                  </div>
+                </div>
+                <div class="node business">
+                  <div class="node-index">4</div>
+                  <div>
+                    <div class="node-title">访问授权应用</div>
+                    <div class="node-desc">在该用户 namespace 内访问业务应用，支持顺序访问、权重随机、多应用轮询。</div>
+                  </div>
+                  <div class="node-config">
+                    <span class="pill amber">业务动作</span>
+                    <select class="select"><option>OA 首页 128KB</option><option>CRM 查询</option><option>多应用轮询</option></select>
+                    <input class="input short" value="180s" />
+                  </div>
+                </div>
+                <div class="node system">
+                  <div class="node-index">5</div>
+                  <div>
+                    <div class="node-title">在线保持与退出</div>
+                    <div class="node-desc">按周期 refreshToken、拉应用列表；场景结束后可登出并清理客户端。</div>
+                  </div>
+                  <div class="node-config">
+                    <span class="pill">系统动作</span>
+                    <label><input type="checkbox" checked /> 保活</label>
+                    <label><input type="checkbox" checked /> 退出</label>
+                  </div>
+                </div>
+              </div>
+              <div class="var-strip">
+                <div class="var-head">变量流预览</div>
+                <div class="var-grid">
+                  <div class="var-cell"><strong>CSV</strong><span class="pill">username</span> <span class="pill">password</span> <span class="pill">devId</span></div>
+                  <div class="var-cell"><strong>登录输出</strong><span class="pill blue">token</span> <span class="pill blue">userId</span></div>
+                  <div class="var-cell"><strong>策略输出</strong><span class="pill green">vip4</span> <span class="pill green">allowIps</span> <span class="pill green">MTU</span></div>
+                  <div class="var-cell"><strong>客户端输出</strong><span class="pill green">namespace</span> <span class="pill green">ready</span></div>
+                  <div class="var-cell"><strong>业务动作</strong><span class="pill amber">appUrl</span> <span class="pill amber">response</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" id="load">
+          <div class="model-grid">
+            <div class="band">
+              <div class="band-head">压测模型</div>
+              <div class="band-body">
+                <div class="mode-row"><strong>运行方式</strong><select class="select"><option>权重混合</option><option>固定并发分配</option><option>阶梯升压</option></select></div>
+                <div class="mode-row"><strong>总并发用户</strong><input class="input med" value="300" /></div>
+                <div class="mode-row"><strong>爬坡时间</strong><input class="input med" value="120 秒" /></div>
+                <div class="mode-row"><strong>稳态时间</strong><input class="input med" value="900 秒" /></div>
+                <div class="mode-row"><strong>CSV 用户池</strong><span class="sub">users-prod-10000.csv · 10000 行 · username/devId 唯一</span></div>
+                <div class="mode-row"><strong>执行端</strong><span class="sub">沿用压测环境 Agent 分压：202(60%) / 203(40%)</span></div>
+              </div>
+            </div>
+            <div class="band">
+              <div class="band-head">场景分配</div>
+              <div class="band-body">
+                <div class="scenario-weight"><strong>A · 上线访问 OA</strong><input class="input short" value="50%" /><span class="pill blue">150 并发</span></div>
+                <div class="scenario-weight"><strong>B · 只上线保持在线</strong><input class="input short" value="30%" /><span class="pill blue">90 并发</span></div>
+                <div class="scenario-weight"><strong>C · 多应用后退出</strong><input class="input short" value="20%" /><span class="pill blue">60 并发</span></div>
+                <div class="callout">权重合计 100%。执行时每个虚拟用户先绑定 CSV 行，再按权重选择业务场景，底层动作按场景定义自动执行。</div>
+              </div>
+            </div>
+          </div>
+          <div class="band" style="margin-top:14px;">
+            <div class="band-head">阶梯预览</div>
+            <div class="band-body">
+              <div class="timeline">
+                <div class="segment"><strong>阶段 1 · 预热</strong><div class="sub">100 用户 · A/B/C = 50/30/20 · 5 分钟</div></div>
+                <div class="segment"><strong>阶段 2 · 稳态</strong><div class="sub">300 用户 · A/B/C = 50/30/20 · 15 分钟</div></div>
+                <div class="segment"><strong>阶段 3 · 冷却</strong><div class="sub">50 用户 · 只保留在线保持 · 3 分钟</div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" id="run">
+          <div class="exec-grid">
+            <div class="band">
+              <div class="band-head">
+                <span>执行观测</span>
+                <div class="toolbar"><button class="btn primary">启动</button><button class="btn">停止</button><button class="btn">导出日志</button></div>
+              </div>
+              <div class="band-body">
+                <div class="kpi-grid">
+                  <div class="kpi"><label>计划用户</label><strong>300</strong></div>
+                  <div class="kpi"><label>已上线</label><strong>286</strong></div>
+                  <div class="kpi"><label>业务 RPS</label><strong>842.6</strong></div>
+                  <div class="kpi"><label>业务 P95</label><strong>412ms</strong></div>
+                </div>
+                <table style="margin-top:12px;">
+                  <thead><tr><th>场景</th><th>运行中</th><th>成功</th><th>失败</th><th>当前阶段</th><th>状态</th></tr></thead>
+                  <tbody>
+                    <tr><td>A · 上线访问 OA</td><td>148</td><td>1420</td><td>3</td><td>访问应用</td><td class="status-ok">稳定</td></tr>
+                    <tr><td>B · 只上线保持在线</td><td>82</td><td>840</td><td>0</td><td>refreshToken</td><td class="status-ok">稳定</td></tr>
+                    <tr><td>C · 多应用后退出</td><td>56</td><td>510</td><td>11</td><td>登出/清理</td><td class="status-warn">观察</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div class="band">
+              <div class="band-head">实时日志</div>
+              <div class="band-body">
+                <div class="log">[10:21:03] scenario A user=test142 login ok
+[10:21:04] scenario A user=test142 accessPolicy ok allowIps=192.168.91.203/32
+[10:21:05] scenario A namespace=sdp-client-142 ready
+[10:21:07] scenario A business OA-首页 p95=388ms
+[10:21:11] scenario C user=test253 logout failed: token expired
+[10:21:15] threshold check: business_success_rate=99.2%</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" id="result">
+          <div class="result-layout">
+            <div>
+              <div class="band">
+                <div class="band-head">业务容量结论</div>
+                <div class="band-body">
+                  <div class="kpi-grid">
+                    <div class="kpi"><label>真实并发用户</label><strong>300</strong></div>
+                    <div class="kpi"><label>成功上线率</label><strong>95.3%</strong></div>
+                    <div class="kpi"><label>业务成功率</label><strong>99.2%</strong></div>
+                    <div class="kpi"><label>容量结论</label><strong class="status-ok">通过</strong></div>
+                  </div>
+                  <table style="margin-top:12px;">
+                    <thead><tr><th>业务场景</th><th>用户数</th><th>成功率</th><th>业务 RPS</th><th>P95</th><th>失败集中位置</th></tr></thead>
+                    <tbody>
+                      <tr><td>A · 上线访问 OA</td><td>150</td><td>99.8%</td><td>612.4</td><td>388ms</td><td>业务接口 timeout</td></tr>
+                      <tr><td>B · 只上线保持在线</td><td>90</td><td>100%</td><td>-</td><td>-</td><td>-</td></tr>
+                      <tr><td>C · 多应用后退出</td><td>60</td><td>97.9%</td><td>230.2</td><td>521ms</td><td>登出 token 过期</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <div class="band" style="margin-top:14px;">
+                <div class="band-head">动作阶段诊断</div>
+                <div class="band-body">
+                  <table>
+                    <thead><tr><th>阶段</th><th>成功</th><th>失败</th><th>失败率</th><th>P95</th><th>诊断入口</th></tr></thead>
+                    <tbody>
+                      <tr><td>登录认证</td><td>300</td><td>0</td><td>0%</td><td>168ms</td><td>查看控制动作日志</td></tr>
+                      <tr><td>策略与应用列表</td><td>299</td><td>1</td><td>0.3%</td><td>240ms</td><td>查看策略响应</td></tr>
+                      <tr><td>客户端上线</td><td>286</td><td>14</td><td>4.7%</td><td>2.1s</td><td>查看 namespace 健康</td></tr>
+                      <tr><td>业务访问</td><td>124292</td><td>942</td><td>0.8%</td><td>412ms</td><td>查看失败样本</td></tr>
+                      <tr><td>在线保持</td><td>5732</td><td>7</td><td>0.1%</td><td>122ms</td><td>查看 refreshToken</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+            <div class="band">
+              <div class="band-head">结论建议</div>
+              <div class="band-body">
+                <div class="callout"><strong>本轮可作为候选基线。</strong><br />300 并发真实用户下，业务成功率 99.2%，业务 P95 412ms，符合当前验收标准。</div>
+                <div style="height:10px;"></div>
+                <div class="callout" style="background:#fff7ed;border-color:#fed7aa;"><strong>下一轮建议</strong><br />客户端上线成功率 95.3%，低于业务成功率。建议先排查 namespace 创建、allowIps 下发和网关 peer 保留策略，再扩大并发。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script>
+    const steps = document.querySelectorAll(".step");
+    const panels = document.querySelectorAll(".panel");
+    steps.forEach(step => {
+      step.addEventListener("click", () => {
+        steps.forEach(item => item.classList.remove("active"));
+        panels.forEach(item => item.classList.remove("active"));
+        step.classList.add("active");
+        document.getElementById(step.dataset.tab).classList.add("active");
+      });
+    });
+  </script>
+</body>
+</html>

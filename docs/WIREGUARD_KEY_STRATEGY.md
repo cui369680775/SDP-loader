@@ -201,8 +201,17 @@ When `user_contexts.jsonl` output is enabled, successful runs include a
 }
 ```
 
-## Limitation
+## Creation Boundary
 
-This change does not create WireGuard interfaces, peers, namespaces, routes, or
-server configuration. It only generates client key material locally and sends
-the selected client public key through the control-layer accessPolicy request.
+`quic-loader` itself does not create WireGuard interfaces, peers, namespaces,
+routes, or server configuration. It only generates client key material locally,
+sends the selected client public key through the control-layer accessPolicy
+request, and writes tunnel configuration into `user_contexts.jsonl`.
+
+The remote Linux Agent can then consume that `user_contexts.jsonl` through the
+WireGuard 客户端 page and create managed namespace clients with:
+
+- `POST /api/wireguard/clients/start`
+- `GET /api/wireguard/clients/{jobId}/status`
+- `POST /api/wireguard/clients/{jobId}/stop`
+- `POST /api/wireguard/clients/{jobId}/cleanup`
