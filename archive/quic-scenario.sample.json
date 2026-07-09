@@ -1,0 +1,67 @@
+{
+  "host": "192.168.91.249",
+  "port": 60001,
+  "publicKey": "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=",
+  "csv": ".\\users-platform-password.csv",
+  "duration": "60s",
+  "concurrency": 20,
+  "timeout": "10s",
+  "mode": "reuse_connection",
+  "insecure": true,
+  "precheck": true,
+  "precheckTarget": 500,
+  "precheckConcurrency": 20,
+  "accessPolicyRps": 10,
+  "phases": [
+    {
+      "name": "warmup",
+      "duration": "20s",
+      "concurrency": 5,
+      "accessPolicyRps": 5
+    },
+    {
+      "name": "steady",
+      "duration": "40s",
+      "concurrency": 20,
+      "accessPolicyRps": 10
+    }
+  ],
+  "steps": [
+    {
+      "name": "authInfo",
+      "builtin": "authInfo"
+    },
+    {
+      "name": "mfa",
+      "builtin": "mfa",
+      "extract": {
+        "preTicket": "data.preTicket"
+      }
+    },
+    {
+      "name": "login",
+      "builtin": "login",
+      "extract": {
+        "token": "data.token"
+      }
+    },
+    {
+      "name": "customAccessPolicy",
+      "method": "POST",
+      "path": "/controller/strategy/accessPolicy",
+      "rateLimited": true,
+      "successCodes": ["0"],
+      "continueOnFailure": false,
+      "headers": {
+        "X-Test-Group": "perf"
+      },
+      "body": {
+        "riskData": "${riskData}",
+        "extData": {
+          "pubkey": "${publicKey}",
+          "token": "${token}"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+# Build outputs
+dist/
+results/
+result/
+remote-jobs/
+manager-data/
+manager-data-*/
+exports/
+.superpowers/
+docs/superpowers/
+users-*.csv
+
+# Frontend artifacts
+gui-modern/dist/
+gui-modern/node_modules/
+gui-modern/.vite/
+gui-modern/dev-*.log
+gui-modern/*.log
+gui-modern/.playwright-cli/
+gui-modern/.tmp-*/
+gui-modern/output/
+gui-modern/public/build-info.json
+*.tsbuildinfo
+
+# Go/Rust binaries
+*.exe
+*.dll
+*.pdb
+*.so
+target/
+
+# Caches
+.gocache/
+_gocache/
+
+# Vendored source snapshots
+tools/iperf3/src/
+
+# Temporary backup files
+*.tmp
+*.tmp-*
+*.go.[0-9]*
+*.previous.ico

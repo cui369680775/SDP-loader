@@ -1,0 +1,2 @@
+username,ipPrivate,ipPublic,agentVersion,devId,osVersion,osName,os,devType,devName,brand,isRoot,mac,authType,isSecondAuth,code,cpuArchitecture,brandName,brandModel,osTypeDetails
+cuinan,192.168.1.10,1.2.3.4,1.0.0,dev-001,10,Windows,windows,pc,demo-pc,demo,FALSE,00:11:22:33:44:55,sms,FALSE,Trusfort@20151010,x86_64,demo-brand,demo-model,windows

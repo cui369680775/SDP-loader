@@ -1,0 +1,8575 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type StartRequest struct {
+	Host                   string `json:"host"`
+	Port                   int    `json:"port"`
+	PublicKey              string `json:"public_key"`
+	WireGuardKeyStrategy   string `json:"wireguard_key_strategy"`
+	WireGuardPeerPublicKey string `json:"wireguard_peer_public_key"`
+	WireGuardEndpoint      string `json:"wireguard_endpoint"`
+	Username               string `json:"username"`
+	Duration               string `json:"duration"`
+	Iterations             int    `json:"iterations"`
+	Concurrency            int    `json:"concurrency"`
+	Timeout                string `json:"timeout"`
+	Mode                   string `json:"mode"`
+	Scenario               string `json:"scenario"`
+	Insecure               bool   `json:"insecure"`
+	Precheck               bool   `json:"precheck"`
+	PrecheckTarget         int    `json:"precheck_target"`
+	PrecheckConcurrency    int    `json:"precheck_concurrency"`
+	AccessPolicyRPS        int    `json:"access_policy_rps"`
+	PullIntervalSec        int    `json:"pull_interval_sec"`
+
+	CSVContent string `json:"csv_content"`
+	CSVName    string `json:"csv_name"`
+	CSVPath    string `json:"csv_path"`
+
+	ScenarioContent   string `json:"scenario_content"`
+	ScenarioName      string `json:"scenario_name"`
+	UserContextOutput string `json:"user_context_output"`
+}
+
+type TunnelStartRequest struct {
+	Server      string `json:"server"`
+	Port        int    `json:"port"`
+	Protocol    string `json:"protocol"`
+	DurationSec int    `json:"duration_sec"`
+	Parallel    int    `json:"parallel"`
+	Bandwidth   string `json:"bandwidth"`
+	Reverse     bool   `json:"reverse"`
+}
+
+type TunnelServerStartRequest struct {
+	Port int `json:"port"`
+}
+
+type BusinessStartRequest struct {
+	Duration           string  `json:"duration"`
+	Iterations         int     `json:"iterations"`
+	Concurrency        int     `json:"concurrency"`
+	RPS                float64 `json:"rps"`
+	Timeout            string  `json:"timeout"`
+	InsecureTLS        bool    `json:"insecure_tls"`
+	KeepAlive          bool    `json:"keep_alive"`
+	FailureSampleLimit int     `json:"failure_sample_limit"`
+	WireGuardInterface string  `json:"wireguard_interface"`
+	PullIntervalSec    int     `json:"pull_interval_sec"`
+	ScenarioContent    string  `json:"scenario_content"`
+	ScenarioName       string  `json:"scenario_name"`
+	ContextContent     string  `json:"context_content"`
+	ContextName        string  `json:"context_name"`
+	ScenarioPath       string  `json:"scenario_path"`
+	ContextPath        string  `json:"context_path"`
+	DebugInterfaceID   string  `json:"debug_interface_id"`
+	DebugScenarioID    string  `json:"debug_scenario_id"`
+}
+
+type WireGuardClientsBusinessStartRequest struct {
+	BusinessStartRequest
+	ClientCount     int `json:"client_count"`
+	TokenRefreshSec int `json:"token_refresh_sec"`
+}
+
+type MixedStartRequest struct {
+	Duration     string         `json:"duration"`
+	Concurrency  int            `json:"concurrency"`
+	RampUp       string         `json:"ramp_up"`
+	LogMode      string         `json:"log_mode,omitempty"`
+	CSVContent   string         `json:"csv_content"`
+	CSVName      string         `json:"csv_name"`
+	Timeout      string         `json:"timeout"`
+	Journey      map[string]any `json:"journey"`
+	Control      map[string]any `json:"control"`
+	WireGuard    map[string]any `json:"wireguard"`
+	Business     map[string]any `json:"business"`
+	Thresholds   map[string]any `json:"thresholds"`
+	RealBusiness map[string]any `json:"real_business"`
+}
+
+func mixedObservationMode(req MixedStartRequest) string {
+	mode := strings.TrimSpace(strings.ToLower(stringFromAny(mapFromAny(req.RealBusiness)["observation_mode"])))
+	switch mode {
+	case "formal", "sampled", "debug":
+		return mode
+	default:
+		return "formal"
+	}
+}
+
+func mixedReadySampleLimit(req MixedStartRequest) int {
+	switch mixedObservationMode(req) {
+	case "debug":
+		return 200
+	case "sampled":
+		return 50
+	default:
+		return 20
+	}
+}
+
+func mixedReadyPreflightUsers(req MixedStartRequest) int {
+	n := intFromAny(mapFromAny(req.RealBusiness)["ready_preflight_users"])
+	if n <= 0 {
+		return 10
+	}
+	if req.Concurrency > 0 && n > req.Concurrency {
+		return req.Concurrency
+	}
+	return n
+}
+
+type SeedStartRequest struct {
+	ConfigContent   string `json:"config_content"`
+	ConfigName      string `json:"config_name"`
+	ConfigPath      string `json:"config_path"`
+	PullIntervalSec int    `json:"pull_interval_sec"`
+}
+
+type WGLoadStartRequest struct {
+	URL         string            `json:"url"`
+	Method      string            `json:"method"`
+	Body        string            `json:"body"`
+	Headers     map[string]string `json:"headers"`
+	Duration    string            `json:"duration"`
+	Concurrency int               `json:"concurrency"`
+	Timeout     string            `json:"timeout"`
+	Insecure    bool              `json:"insecure"`
+	BindIP      string            `json:"bind_ip"`
+}
+
+type WireGuardClientsStartRequest struct {
+	ClientCount              int    `json:"client_count"`
+	NamespacePrefix          string `json:"namespace_prefix"`
+	WireGuardInterfacePrefix string `json:"wireguard_interface_prefix"`
+	ContextContent           string `json:"context_content"`
+	ContextName              string `json:"context_name"`
+	ContextPath              string `json:"context_path"`
+	CleanupPolicy            string `json:"cleanup_policy"`
+	CleanupExisting          bool   `json:"cleanup_existing"`
+}
+
+type WireGuardClientContext struct {
+	Username  string            `json:"username"`
+	DevID     string            `json:"devId"`
+	WireGuard map[string]string `json:"wireguard"`
+}
+
+type WireGuardClientInstance struct {
+	Index           int    `json:"index"`
+	Namespace       string `json:"namespace"`
+	Interface       string `json:"interface"`
+	Address         string `json:"address"`
+	Endpoint        string `json:"endpoint"`
+	AllowedIPs      string `json:"allowed_ips"`
+	GatewayTunnelIP string `json:"gateway_tunnel_ip,omitempty"`
+	PeerPublicKey   string `json:"peer_public_key"`
+	MTU             string `json:"mtu,omitempty"`
+	PrivateKeyFile  string `json:"private_key_file"`
+	Username        string `json:"username,omitempty"`
+	DevID           string `json:"devId,omitempty"`
+}
+
+type WireGuardClientHealth struct {
+	Index                  int      `json:"index"`
+	Namespace              string   `json:"namespace"`
+	Interface              string   `json:"interface"`
+	Username               string   `json:"username,omitempty"`
+	Address                string   `json:"address"`
+	Endpoint               string   `json:"endpoint"`
+	AllowedIPs             string   `json:"allowed_ips,omitempty"`
+	ObservedRoutes         []string `json:"observed_routes,omitempty"`
+	NamespaceExists        bool     `json:"namespace_exists"`
+	InterfaceExists        bool     `json:"interface_exists"`
+	AddressConfigured      bool     `json:"address_configured"`
+	RoutesConfigured       int      `json:"routes_configured"`
+	PeerConfigured         bool     `json:"peer_configured"`
+	ExpectedPeerPublicKey  string   `json:"expected_peer_public_key,omitempty"`
+	ObservedPeerPublicKeys []string `json:"observed_peer_public_keys,omitempty"`
+	LatestHandshakeUnix    int64    `json:"latest_handshake_unix,omitempty"`
+	LatestHandshakeAgeSec  int64    `json:"latest_handshake_age_sec,omitempty"`
+	TransferRxBytes        int64    `json:"transfer_rx_bytes,omitempty"`
+	TransferTxBytes        int64    `json:"transfer_tx_bytes,omitempty"`
+	PersistentKeepaliveSec int      `json:"persistent_keepalive_sec,omitempty"`
+	Ready                  bool     `json:"ready"`
+	Warnings               []string `json:"warnings,omitempty"`
+	Error                  string   `json:"error,omitempty"`
+}
+
+type WireGuardClientsBusinessSummary struct {
+	Kind       string           `json:"kind"`
+	StartedAt  time.Time        `json:"started_at"`
+	FinishedAt time.Time        `json:"finished_at,omitempty"`
+	Clients    int              `json:"clients"`
+	Done       int              `json:"done"`
+	Failed     int              `json:"failed"`
+	Results    []map[string]any `json:"results"`
+	Error      string           `json:"error,omitempty"`
+}
+
+type StartResponse struct {
+	JobID   string `json:"job_id"`
+	Status  string `json:"status"`
+	Command string `json:"command"`
+}
+
+type StatusResponse struct {
+	JobID                    string         `json:"job_id"`
+	Status                   string         `json:"status"`
+	ExitCode                 int            `json:"exit_code"`
+	Error                    string         `json:"error,omitempty"`
+	OutputDir                string         `json:"output_dir"`
+	StartedAt                time.Time      `json:"started_at"`
+	FinishedAt               time.Time      `json:"finished_at,omitempty"`
+	Command                  string         `json:"command"`
+	Logs                     string         `json:"logs"`
+	LogLines                 int            `json:"log_lines"`
+	LogTail                  int            `json:"log_tail"`
+	LogTrimmed               bool           `json:"log_trimmed"`
+	SummarySource            string         `json:"summary_source,omitempty"`
+	Summary                  map[string]any `json:"summary,omitempty"`
+	Iperf3ClientLog          string         `json:"iperf3_client_log,omitempty"`
+	Iperf3ClientLogPath      string         `json:"iperf3_client_log_path,omitempty"`
+	Iperf3ClientLogTruncated bool           `json:"iperf3_client_log_truncated,omitempty"`
+}
+
+type TunnelStatusResponse = StatusResponse
+
+type JobFileResponse struct {
+	JobID     string `json:"job_id"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+const agentVersion = "0.4.41"
+const defaultWireGuardPeerPublicKey = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg="
+
+var processStartedAt = time.Now()
+
+type JobInfo struct {
+	JobID      string    `json:"job_id"`
+	Status     string    `json:"status"`
+	ExitCode   int       `json:"exit_code"`
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at,omitempty"`
+	OutputDir  string    `json:"output_dir"`
+}
+
+type Job struct {
+	ID         string
+	Status     string
+	ExitCode   int
+	Error      string
+	OutputDir  string
+	StartedAt  time.Time
+	FinishedAt time.Time
+	Command    string
+	LogLines   []string
+	Process    *os.Process
+	StopReason string
+	Kind       string
+	LogMode    string
+	TunnelReq  TunnelStartRequest
+	Children   []*exec.Cmd
+	mu         sync.Mutex
+}
+
+type Server struct {
+	loaderBin         string
+	businessLoaderBin string
+	seedLoaderBin     string
+	wgLoaderBin       string
+	workDir           string
+	iperf3Bin         string
+	managerURL        string
+
+	mu    sync.Mutex
+	jobs  map[string]*Job
+	order []string
+}
+
+func main() {
+	listen := flag.String("listen", ":18080", "listen address")
+	loaderBin := flag.String("loader-bin", "./quic-loader", "path to quic-loader binary")
+	businessLoaderBin := flag.String("business-loader-bin", "./business-loader", "path to business-loader binary")
+	seedLoaderBin := flag.String("seed-loader-bin", "./seed-loader", "path to seed-loader binary")
+	workDir := flag.String("work-dir", "./remote-jobs", "working directory for remote jobs")
+	iperf3Bin := flag.String("iperf3-bin", "", "optional iperf3 binary path; defaults to bundled iperf3 next to agent, then PATH")
+	managerURL := flag.String("manager-url", "", "optional manager base url for agent self registration")
+	publicURL := flag.String("public-url", "", "optional public base url used when registering to manager")
+	agentName := flag.String("agent-name", "", "optional display name used when registering to manager")
+	authToken := flag.String("auth-token", "", "optional token required for /api requests")
+	flag.Parse()
+
+	if err := os.MkdirAll(*workDir, 0o755); err != nil {
+		log.Fatalf("mkdir work-dir failed: %v", err)
+	}
+	resolvedLoaderBin, err := resolveLoaderBin(*loaderBin)
+	if err != nil {
+		log.Fatalf("loader-bin not found: %v", err)
+	}
+	resolvedBusinessLoaderBin, err := resolveOptionalBin(*businessLoaderBin)
+	if err != nil {
+		log.Printf("business-loader-bin not found: %v", err)
+	}
+	resolvedSeedLoaderBin, err := resolveOptionalBin(*seedLoaderBin)
+	if err != nil {
+		log.Printf("seed-loader-bin not found: %v", err)
+	}
+	resolvedWGLoaderBin, _ := resolveOptionalBin("wg-loader")
+
+	s := &Server{
+		loaderBin:         resolvedLoaderBin,
+		businessLoaderBin: resolvedBusinessLoaderBin,
+		seedLoaderBin:     resolvedSeedLoaderBin,
+		wgLoaderBin:       resolvedWGLoaderBin,
+		workDir:           *workDir,
+		iperf3Bin:         *iperf3Bin,
+		managerURL:        strings.TrimSpace(*managerURL),
+		jobs:              map[string]*Job{},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/api/run/start", requireAgentToken(*authToken, s.handleStart))
+	mux.HandleFunc("/api/run/list", requireAgentToken(*authToken, s.handleList))
+	mux.HandleFunc("/api/run/", requireAgentToken(*authToken, s.handleRun))
+	mux.HandleFunc("/api/seed/start", requireAgentToken(*authToken, s.handleSeedStart))
+	mux.HandleFunc("/api/seed/", requireAgentToken(*authToken, s.handleSeedRun))
+	mux.HandleFunc("/api/business/start", requireAgentToken(*authToken, s.handleBusinessStart))
+	mux.HandleFunc("/api/business/", requireAgentToken(*authToken, s.handleBusinessRun))
+	mux.HandleFunc("/api/mixed/start", requireAgentToken(*authToken, s.handleMixedStart))
+	mux.HandleFunc("/api/mixed/", requireAgentToken(*authToken, s.handleMixedRun))
+	mux.HandleFunc("/api/wg/start", requireAgentToken(*authToken, s.handleWGLoadStart))
+	mux.HandleFunc("/api/wg/", requireAgentToken(*authToken, s.handleWGLoadRun))
+	mux.HandleFunc("/api/wireguard/clients/start", requireAgentToken(*authToken, s.handleWireGuardClientsStart))
+	mux.HandleFunc("/api/wireguard/clients/", requireAgentToken(*authToken, s.handleWireGuardClientsRun))
+	mux.HandleFunc("/api/tunnel/iperf3/start", requireAgentToken(*authToken, s.handleTunnelIperfStart))
+	mux.HandleFunc("/api/tunnel/iperf3/server/start", requireAgentToken(*authToken, s.handleTunnelIperfServerStart))
+	mux.HandleFunc("/api/tunnel/iperf3/", requireAgentToken(*authToken, s.handleTunnelIperfRun))
+	mux.HandleFunc("/api/self/update", requireAgentToken(*authToken, s.handleSelfUpdate))
+
+	log.Printf("quic-remote-agent listening on %s", *listen)
+	go startManagerRegistrationLoop(*managerURL, *publicURL, *listen, *agentName, *authToken)
+	log.Fatal(http.ListenAndServe(*listen, mux))
+}
+
+func requireAgentToken(token string, next http.HandlerFunc) http.HandlerFunc {
+	token = strings.TrimSpace(token)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token == "" || r.Method == http.MethodOptions {
+			next(w, r)
+			return
+		}
+		if r.Header.Get("X-Agent-Token") != token {
+			applyCORS(w)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "agent token required or invalid"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ManagerURL string `json:"manager_url"`
+	}
+	_ = decodeJSON(r.Body, &req)
+	managerURL := strings.TrimRight(strings.TrimSpace(firstNonEmptyString(req.ManagerURL, s.managerURL)), "/")
+	if managerURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "manager_url is required; agent was not started with -manager-url"})
+		return
+	}
+	if !strings.HasPrefix(managerURL, "http://") && !strings.HasPrefix(managerURL, "https://") {
+		managerURL = "http://" + managerURL
+	}
+	jobID := "self-update-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	job := &Job{
+		ID:        jobID,
+		Status:    "running",
+		ExitCode:  -1,
+		StartedAt: time.Now(),
+		Command:   "self-update via " + managerURL,
+		Kind:      "self_update",
+		LogLines:  []string{fmt.Sprintf("self update job started: %s", jobID)},
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+	go s.runSelfUpdateJob(job, managerURL)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: job.ID, Status: job.Status, Command: job.Command})
+}
+
+func (s *Server) runSelfUpdateJob(job *Job, managerURL string) {
+	jobDir := filepath.Join(s.workDir, job.ID)
+	outputDir := filepath.Join(jobDir, "output")
+	_ = os.MkdirAll(outputDir, 0o755)
+	job.mu.Lock()
+	job.OutputDir = outputDir
+	job.mu.Unlock()
+	installURL := managerURL + "/api/bundle/install.sh"
+	appendJobLog(job, "starting self update from "+installURL)
+	if runtime.GOOS == "linux" {
+		if err := scheduleLinuxSelfUpdate(job, installURL, outputDir); err != nil {
+			job.mu.Lock()
+			job.FinishedAt = time.Now()
+			job.Status = "failed"
+			job.ExitCode = 1
+			job.Error = err.Error()
+			job.mu.Unlock()
+			return
+		}
+		job.mu.Lock()
+		job.FinishedAt = time.Now()
+		job.Status = "done"
+		job.ExitCode = 0
+		job.mu.Unlock()
+		return
+	}
+	shell := "sh"
+	args := []string{"-c", fmt.Sprintf("curl -fsSL %s | bash", shellQuote(installURL))}
+	if runtime.GOOS == "windows" {
+		shell = "powershell"
+		args = []string{"-NoProfile", "-Command", fmt.Sprintf("iwr -UseBasicParsing '%s' | iex", strings.ReplaceAll(installURL, "'", "''"))}
+	}
+	cmd := exec.Command(shell, args...)
+	applyHiddenProcess(cmd)
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		_ = os.WriteFile(filepath.Join(outputDir, "self-update.log"), out, 0o644)
+		for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
+			if strings.TrimSpace(line) != "" {
+				appendJobLog(job, line)
+			}
+		}
+	}
+	job.mu.Lock()
+	job.FinishedAt = time.Now()
+	if err != nil {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = err.Error()
+	} else {
+		job.Status = "done"
+		job.ExitCode = 0
+	}
+	job.mu.Unlock()
+}
+
+func scheduleLinuxSelfUpdate(job *Job, installURL, outputDir string) error {
+	if _, err := exec.LookPath("systemd-run"); err != nil {
+		return fmt.Errorf("systemd-run not found; self update must run outside quic-remote-agent service, please run manually: curl -fsSL %s | sudo bash", installURL)
+	}
+	logPath := filepath.Join(outputDir, "self-update.log")
+	scriptPath := filepath.Join(outputDir, "self-update.sh")
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+{
+  echo "self update started at $(date -Is)"
+  echo "install url: %s"
+  curl -fsSL %s | bash
+  echo "self update finished at $(date -Is)"
+} >> %s 2>&1
+`, installURL, shellQuote(installURL), shellQuote(logPath))
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		return err
+	}
+	unit := strings.NewReplacer(":", "-", ".", "-", "_", "-").Replace(job.ID)
+	appendJobLog(job, "scheduling detached systemd update unit: "+unit)
+	cmd := exec.Command("systemd-run", "--unit", unit, "--collect", "/bin/bash", scriptPath)
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
+			if strings.TrimSpace(line) != "" {
+				appendJobLog(job, line)
+			}
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("schedule systemd self update failed: %w", err)
+	}
+	appendJobLog(job, "self update has been scheduled; quic-remote-agent may restart shortly")
+	appendJobLog(job, "detached update log: "+logPath)
+	return nil
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName, authToken string) {
+	managerURL = strings.TrimRight(strings.TrimSpace(managerURL), "/")
+	if managerURL == "" {
+		return
+	}
+	if !strings.HasPrefix(managerURL, "http://") && !strings.HasPrefix(managerURL, "https://") {
+		managerURL = "http://" + managerURL
+	}
+	baseURL, host, port := agentPublicEndpoint(publicURL, listen)
+	if baseURL == "" || host == "" || port == 0 {
+		log.Printf("agent self registration disabled: cannot infer public endpoint from listen=%q public-url=%q", listen, publicURL)
+		return
+	}
+	if strings.TrimSpace(agentName) == "" {
+		if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
+			agentName = strings.TrimSpace(hn)
+		} else {
+			agentName = host
+		}
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	registerURL := managerURL + "/api/agent/register"
+	refreshURL := managerURL + "/api/agent/refresh"
+	payload := map[string]any{
+		"id":         fmt.Sprintf("%s:%d", host, port),
+		"name":       agentName,
+		"host":       host,
+		"agent_port": port,
+		"base_url":   baseURL,
+		"version":    agentVersion,
+	}
+	if strings.TrimSpace(authToken) != "" {
+		payload["auth_token"] = strings.TrimSpace(authToken)
+	}
+
+	for attempt := 1; ; attempt++ {
+		if err := postRegistration(client, registerURL, payload); err != nil {
+			log.Printf("agent self registration failed attempt=%d manager=%s error=%v", attempt, managerURL, err)
+		} else {
+			log.Printf("agent self registered to manager=%s base_url=%s", managerURL, baseURL)
+			_, _ = client.Get(refreshURL)
+			if attempt >= 12 {
+				time.Sleep(5 * time.Minute)
+			} else {
+				time.Sleep(30 * time.Second)
+			}
+			continue
+		}
+		if attempt < 12 {
+			time.Sleep(5 * time.Second)
+		} else {
+			time.Sleep(1 * time.Minute)
+		}
+	}
+}
+
+func postRegistration(client *http.Client, registerURL string, payload map[string]any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Post(registerURL, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func agentPublicEndpoint(publicURL, listen string) (baseURL string, host string, port int) {
+	publicURL = strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	if publicURL != "" {
+		u, err := urlParse(publicURL)
+		if err == nil && u.Hostname() != "" {
+			p, _ := strconv.Atoi(u.Port())
+			if p == 0 {
+				if u.Scheme == "https" {
+					p = 443
+				} else {
+					p = 80
+				}
+			}
+			return publicURL, u.Hostname(), p
+		}
+	}
+	port = listenPort(listen)
+	if port == 0 {
+		port = 18080
+	}
+	host = firstNonLoopbackIPv4()
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return fmt.Sprintf("http://%s:%d", host, port), host, port
+}
+
+func urlParse(raw string) (*url.URL, error) {
+	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
+		raw = "http://" + raw
+	}
+	return url.Parse(raw)
+}
+
+func listenPort(listen string) int {
+	_, portText, err := net.SplitHostPort(listen)
+	if err != nil {
+		if strings.HasPrefix(listen, ":") {
+			portText = strings.TrimPrefix(listen, ":")
+		} else {
+			return 0
+		}
+	}
+	port, _ := strconv.Atoi(portText)
+	return port
+}
+
+func firstNonLoopbackIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip4 := ip.To4(); ip4 != nil && !ip4.IsLoopback() {
+				return ip4.String()
+			}
+		}
+	}
+	return ""
+}
+
+func resolveLoaderBin(configured string) (string, error) {
+	candidates := []string{configured}
+	if runtime.GOOS == "windows" && filepath.Ext(configured) == "" {
+		candidates = append(candidates, configured+".exe")
+	}
+	if filepath.Base(configured) == configured || strings.HasPrefix(configured, "."+string(os.PathSeparator)) {
+		if exe, err := os.Executable(); err == nil {
+			dir := filepath.Dir(exe)
+			base := filepath.Base(configured)
+			candidates = append(candidates, filepath.Join(dir, base))
+			if runtime.GOOS == "windows" && filepath.Ext(base) == "" {
+				candidates = append(candidates, filepath.Join(dir, base+".exe"))
+			}
+		}
+	}
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("%s", configured)
+}
+
+func resolveOptionalBin(configured string) (string, error) {
+	resolved, err := resolveLoaderBin(configured)
+	if err == nil {
+		return resolved, nil
+	}
+	if exe, exeErr := os.Executable(); exeErr == nil {
+		dir := filepath.Dir(exe)
+		for _, name := range []string{"business-loader", "business-loader.exe"} {
+			candidate := filepath.Join(dir, name)
+			if runtime.GOOS != "windows" && strings.HasSuffix(candidate, ".exe") {
+				continue
+			}
+			if _, statErr := os.Stat(candidate); statErr == nil {
+				return candidate, nil
+			}
+			toolCandidate := filepath.Join(dir, "tools", name)
+			if runtime.GOOS != "windows" && strings.HasSuffix(toolCandidate, ".exe") {
+				continue
+			}
+			if _, statErr := os.Stat(toolCandidate); statErr == nil {
+				return toolCandidate, nil
+			}
+		}
+	}
+	return "", err
+}
+
+func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	var req TunnelStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := validateTunnelStart(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	jobID := "tunnel-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	outputDir := filepath.Join(jobDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	args := []string{
+		"--json-stream",
+		"--forceflush",
+		"-i", "1",
+		"-c", req.Server,
+		"-p", fmt.Sprintf("%d", req.Port),
+		"-t", fmt.Sprintf("%d", req.DurationSec),
+	}
+	if req.Protocol == "udp" {
+		args = append(args, "-u", "-b", req.Bandwidth)
+	}
+	if req.Parallel > 1 {
+		args = append(args, "-P", fmt.Sprintf("%d", req.Parallel))
+	}
+	if req.Reverse {
+		args = append(args, "-R")
+	}
+
+	iperf3 := s.resolveIperf3()
+	if !iperf3.Available {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 unavailable: " + iperf3.Error})
+		return
+	}
+
+	cmd := exec.Command(iperf3.Path, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+
+	stdoutPath := filepath.Join(outputDir, "iperf3.json")
+	stdoutFile, err := os.Create(stdoutPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	cmd.Stdout = stdoutFile
+
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(iperf3.Path, args),
+		LogLines:  make([]string, 0, 128),
+		Kind:      "tunnel_iperf3",
+		TunnelReq: req,
+	}
+
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		_ = stdoutFile.Close()
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 start failed: " + err.Error()})
+		return
+	}
+
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go func() {
+		s.waitCommand(job, cmd)
+		_ = stdoutFile.Close()
+		if job.Kind == "tunnel_iperf3" {
+			s.enrichTunnelFailure(job)
+		}
+	}()
+
+	writeJSON(w, http.StatusOK, StartResponse{
+		JobID:   jobID,
+		Status:  "running",
+		Command: job.Command,
+	})
+}
+
+func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	var req TunnelServerStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if req.Port <= 0 {
+		req.Port = 5201
+	}
+	iperf3 := s.resolveIperf3()
+	if !iperf3.Available {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 unavailable: " + iperf3.Error})
+		return
+	}
+
+	jobID := "tunnel-server-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	outputDir := filepath.Join(jobDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	args := []string{"-s", "-p", fmt.Sprintf("%d", req.Port), "--forceflush"}
+	cmd := exec.Command(iperf3.Path, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(iperf3.Path, args),
+		LogLines:  make([]string, 0, 128),
+		Kind:      "tunnel_iperf3_server",
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+	if err := cmd.Start(); err != nil {
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 server start failed: " + err.Error()})
+		return
+	}
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+	go s.streamLogs(job, stdout, "[OUT] ")
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go s.waitCommand(job, cmd)
+	writeJSON(w, http.StatusOK, StartResponse{
+		JobID:   jobID,
+		Status:  "running",
+		Command: job.Command,
+	})
+}
+
+func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/tunnel/iperf3/")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) < 2 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	id := parts[0]
+	action := strings.Join(parts[1:], "/")
+
+	s.mu.Lock()
+	job := s.jobs[id]
+	s.mu.Unlock()
+	if job == nil || (job.Kind != "tunnel_iperf3" && job.Kind != "tunnel_iperf3_server") {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tunnel job not found"})
+		return
+	}
+
+	if action == "stop" {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		job.mu.Lock()
+		p := job.Process
+		status := job.Status
+		job.mu.Unlock()
+		if status != "running" || p == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
+			return
+		}
+		if err := p.Kill(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		job.mu.Lock()
+		job.Status = "stopping"
+		job.StopReason = "stopped by user"
+		job.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "stopping"})
+		return
+	}
+
+	if action == "file" {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		writeJobOutputFile(w, r, job)
+		return
+	}
+	if action != "status" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	resp := TunnelStatusResponse{}
+	job.mu.Lock()
+	resp.JobID = job.ID
+	resp.Status = job.Status
+	resp.ExitCode = job.ExitCode
+	resp.Error = job.Error
+	resp.OutputDir = job.OutputDir
+	resp.StartedAt = job.StartedAt
+	resp.FinishedAt = job.FinishedAt
+	resp.Command = job.Command
+	logs, totalLogLines, logTail, logTrimmed := jobLogTail(job.LogLines, r)
+	resp.Logs = logs
+	resp.LogLines = totalLogLines
+	resp.LogTail = logTail
+	resp.LogTrimmed = logTrimmed
+	req := job.TunnelReq
+	job.mu.Unlock()
+
+	if job.Kind == "tunnel_iperf3" {
+		resp.Summary = readIperf3Summary(job.OutputDir, req)
+		if resp.Summary != nil {
+			resp.SummarySource = "iperf3.json"
+		}
+		if isTerminalStatus(resp.Status) {
+			clientLog, clientLogPath, truncated := readIperf3ClientLog(job.OutputDir, 32*1024*1024)
+			resp.Iperf3ClientLog = clientLog
+			resp.Iperf3ClientLogPath = clientLogPath
+			resp.Iperf3ClientLogTruncated = truncated
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	applyCORS(w)
+	iperf3 := s.resolveIperf3()
+	ipPath, ipErr := exec.LookPath("ip")
+	wgPath, wgErr := exec.LookPath("wg")
+	curlPath, curlErr := exec.LookPath("curl")
+	namespaceSupported := runtime.GOOS == "linux" && ipErr == nil && wgErr == nil
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	s.mu.Lock()
+	totalJobs := len(s.jobs)
+	runningJobs := 0
+	for _, job := range s.jobs {
+		job.mu.Lock()
+		if job.Status == "running" || job.Status == "starting" || job.Status == "stopping" {
+			runningJobs++
+		}
+		job.mu.Unlock()
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"service":              "quic-remote-agent",
+		"version":              agentVersion,
+		"pid":                  os.Getpid(),
+		"os":                   runtime.GOOS,
+		"arch":                 runtime.GOARCH,
+		"cpu_num":              runtime.NumCPU(),
+		"goroutines":           runtime.NumGoroutine(),
+		"uptime_sec":           int64(time.Since(processStartedAt).Seconds()),
+		"started_at":           processStartedAt.Format(time.RFC3339),
+		"mem_alloc_mb":         float64(mem.Alloc) / 1024 / 1024,
+		"mem_sys_mb":           float64(mem.Sys) / 1024 / 1024,
+		"jobs_total":           totalJobs,
+		"jobs_running":         runningJobs,
+		"business_loader":      strings.TrimSpace(s.businessLoaderBin) != "",
+		"business_loader_path": s.businessLoaderBin,
+		"seed_loader":          strings.TrimSpace(s.seedLoaderBin) != "",
+		"seed_loader_path":     s.seedLoaderBin,
+		"wg_loader":            strings.TrimSpace(s.wgLoaderBin) != "",
+		"wg_loader_path":       s.wgLoaderBin,
+		"mixed_journey":        true,
+		"real_business":        true,
+		"namespace_mode":       namespaceSupported,
+		"ip_cmd_path":          ipPath,
+		"ip_cmd_error":         errorText(ipErr),
+		"wg_cmd_path":          wgPath,
+		"wg_cmd_error":         errorText(wgErr),
+		"curl_cmd_path":        curlPath,
+		"curl_cmd_error":       errorText(curlErr),
+		"iperf3_available":     iperf3.Available,
+		"iperf3_path":          iperf3.Path,
+		"iperf3_source":        iperf3.Source,
+		"iperf3_version":       iperf3.Version,
+		"iperf3_error":         iperf3.Error,
+		"time":                 time.Now().Format(time.RFC3339),
+	})
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	var req StartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := validateStart(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	jobID := time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	csvPath := filepath.Join(jobDir, cleanName(req.CSVName, "users.csv"))
+	csvBytes := []byte(req.CSVContent)
+	if strings.TrimSpace(req.CSVContent) == "" && strings.TrimSpace(req.CSVPath) != "" {
+		b, _, err := readCSVPathForJob(req.CSVPath, s.workDir)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "csv_path read failed: " + err.Error()})
+			return
+		}
+		csvBytes = b
+	}
+	if len(bytes.TrimSpace(csvBytes)) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "csv content is empty"})
+		return
+	}
+	if err := os.WriteFile(csvPath, csvBytes, 0o644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	scenarioPath := ""
+	if strings.TrimSpace(req.ScenarioContent) != "" {
+		scenarioPath = filepath.Join(jobDir, cleanName(req.ScenarioName, "scenario.json"))
+		if err := os.WriteFile(scenarioPath, []byte(req.ScenarioContent), 0o644); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+
+	outputDir := filepath.Join(jobDir, "output")
+	interval := req.PullIntervalSec
+	if interval <= 0 {
+		interval = 5
+	}
+	args := []string{
+		"-host", req.Host,
+		"-port", fmt.Sprintf("%d", req.Port),
+		"-csv", csvPath,
+		"-public-key", req.PublicKey,
+		"-duration", req.Duration,
+		"-iterations", fmt.Sprintf("%d", req.Iterations),
+		"-concurrency", fmt.Sprintf("%d", req.Concurrency),
+		"-timeout", req.Timeout,
+		"-mode", req.Mode,
+		"-scenario", req.Scenario,
+		fmt.Sprintf("-insecure=%t", req.Insecure),
+		fmt.Sprintf("-precheck=%t", req.Precheck),
+		"-precheck-target", fmt.Sprintf("%d", req.PrecheckTarget),
+		"-precheck-concurrency", fmt.Sprintf("%d", req.PrecheckConcurrency),
+		"-access-policy-rps", fmt.Sprintf("%d", req.AccessPolicyRPS),
+		"-wireguard-key-strategy", strings.TrimSpace(req.WireGuardKeyStrategy),
+		"-wireguard-peer-public-key", strings.TrimSpace(req.WireGuardPeerPublicKey),
+		"-wireguard-endpoint", strings.TrimSpace(req.WireGuardEndpoint),
+		"-live-summary-interval", fmt.Sprintf("%ds", interval),
+		"-output", outputDir,
+	}
+	if strings.TrimSpace(req.Username) != "" {
+		args = append(args, "-username", req.Username)
+	}
+	if scenarioPath != "" {
+		args = append(args, "-scenario-file", scenarioPath)
+	}
+	if strings.TrimSpace(req.UserContextOutput) != "" {
+		args = append(args, "-user-context-output", strings.TrimSpace(req.UserContextOutput))
+	}
+
+	cmd := exec.Command(s.loaderBin, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(s.loaderBin, args),
+		LogLines:  make([]string, 0, 256),
+	}
+
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+
+	go s.streamLogs(job, stdout, "")
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go s.waitCommand(job, cmd)
+
+	writeJSON(w, http.StatusOK, StartResponse{
+		JobID:   jobID,
+		Status:  "running",
+		Command: job.Command,
+	})
+}
+
+func readCSVPathForJob(csvPath string, workDir string) ([]byte, string, error) {
+	csvPath = normalizeIncomingCSVPath(csvPath)
+	if csvPath == "" {
+		return nil, "", errors.New("csv_path is empty")
+	}
+	if b, err := os.ReadFile(csvPath); err == nil {
+		return b, csvPath, nil
+	} else if filepath.IsAbs(csvPath) {
+		return nil, csvPath, err
+	}
+
+	var firstErr error
+	seen := map[string]struct{}{}
+	tryPath := func(path string) ([]byte, string, bool) {
+		if strings.TrimSpace(path) == "" {
+			return nil, "", false
+		}
+		cleaned := filepath.Clean(path)
+		if _, ok := seen[cleaned]; ok {
+			return nil, "", false
+		}
+		seen[cleaned] = struct{}{}
+		b, err := os.ReadFile(cleaned)
+		if err == nil {
+			return b, cleaned, true
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		return nil, "", false
+	}
+	addAncestors := func(base string, out *[]string) {
+		base = strings.TrimSpace(base)
+		if base == "" {
+			return
+		}
+		cur := filepath.Clean(base)
+		for i := 0; i < 5; i++ {
+			*out = append(*out, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur || parent == "." {
+				break
+			}
+			cur = parent
+		}
+	}
+
+	bases := []string{}
+	addAncestors(workDir, &bases)
+	if cwd, err := os.Getwd(); err == nil {
+		addAncestors(cwd, &bases)
+	}
+	if exe, err := os.Executable(); err == nil {
+		addAncestors(filepath.Dir(exe), &bases)
+	}
+	for _, base := range bases {
+		if b, resolved, ok := tryPath(filepath.Join(base, csvPath)); ok {
+			return b, resolved, nil
+		}
+	}
+	if firstErr != nil {
+		return nil, csvPath, firstErr
+	}
+	return nil, csvPath, os.ErrNotExist
+}
+
+func normalizeIncomingCSVPath(csvPath string) string {
+	csvPath = strings.TrimSpace(csvPath)
+	if csvPath == "" {
+		return ""
+	}
+	csvPath = strings.ReplaceAll(csvPath, "\\", "/")
+	csvPath = path.Clean(csvPath)
+	if csvPath == "." {
+		return ""
+	}
+	return filepath.FromSlash(csvPath)
+}
+
+func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/run/")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 2 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	id := parts[0]
+	action := parts[1]
+
+	s.mu.Lock()
+	job := s.jobs[id]
+	s.mu.Unlock()
+	if job == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
+		return
+	}
+
+	if action == "stop" {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		stopJob(w, job)
+		return
+	}
+	if action == "file" {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		writeJobOutputFile(w, r, job)
+		return
+	}
+	if action != "status" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	writeJobStatus(w, r, job)
+}
+
+func writeJobOutputFile(w http.ResponseWriter, r *http.Request, job *Job) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	job.mu.Lock()
+	outputDir := job.OutputDir
+	jobID := job.ID
+	job.mu.Unlock()
+	if strings.TrimSpace(outputDir) == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "job output dir not available"})
+		return
+	}
+	target := filepath.Clean(filepath.Join(outputDir, name))
+	cleanOutput := filepath.Clean(outputDir)
+	rel, err := filepath.Rel(cleanOutput, target)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid file path"})
+		return
+	}
+	const maxBytes = 16 * 1024 * 1024
+	b, truncated, err := readFileLimited(target, maxBytes)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, JobFileResponse{
+		JobID:     jobID,
+		Name:      name,
+		Path:      target,
+		Content:   string(b),
+		Truncated: truncated,
+	})
+}
+
+func readFileLimited(path string, maxBytes int64) ([]byte, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if st.Size() <= maxBytes {
+		b, err := io.ReadAll(f)
+		return b, false, err
+	}
+	limited := io.LimitReader(f, maxBytes)
+	b, err := io.ReadAll(limited)
+	return b, true, err
+}
+
+func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if strings.TrimSpace(s.seedLoaderBin) == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "seed-loader unavailable"})
+		return
+	}
+	var req SeedStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	jobID := "seed-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	configPath, err := materializeJobInput(jobDir, req.ConfigName, "seed-config.json", req.ConfigContent, req.ConfigPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "config input failed: " + err.Error()})
+		return
+	}
+	outputDir := filepath.Join(jobDir, "output")
+	args := []string{"-config", configPath, "-output", outputDir}
+	cmd := exec.Command(s.seedLoaderBin, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(s.seedLoaderBin, args),
+		LogLines:  make([]string, 0, 256),
+		Kind:      "seed",
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+	if err := cmd.Start(); err != nil {
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+	go s.streamLogs(job, stdout, "")
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go s.waitCommand(job, cmd)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
+}
+
+func (s *Server) handleSeedRun(w http.ResponseWriter, r *http.Request) {
+	s.handleRunWithPrefix(w, r, "/api/seed/")
+}
+
+func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if strings.TrimSpace(s.businessLoaderBin) == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "business-loader unavailable"})
+		return
+	}
+
+	var req BusinessStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := validateBusinessStart(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	jobID := "business-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	scenarioPath, err := materializeJobInput(jobDir, req.ScenarioName, "business-scenario.json", req.ScenarioContent, req.ScenarioPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scenario input failed: " + err.Error()})
+		return
+	}
+	contextPath, err := materializeJobInput(jobDir, req.ContextName, "user_contexts.jsonl", req.ContextContent, req.ContextPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "context input failed: " + err.Error()})
+		return
+	}
+
+	outputDir := filepath.Join(jobDir, "output")
+	interval := req.PullIntervalSec
+	if interval <= 0 {
+		interval = 5
+	}
+	args := []string{
+		"-scenario-file", scenarioPath,
+		"-context-file", contextPath,
+		"-duration", req.Duration,
+		"-iterations", fmt.Sprintf("%d", req.Iterations),
+		"-concurrency", fmt.Sprintf("%d", req.Concurrency),
+		"-rps", fmt.Sprintf("%.4f", req.RPS),
+		"-timeout", req.Timeout,
+		fmt.Sprintf("-insecure-tls=%t", req.InsecureTLS),
+		fmt.Sprintf("-keep-alive=%t", req.KeepAlive),
+		"-failure-sample-limit", fmt.Sprintf("%d", req.FailureSampleLimit),
+		"-collect-interval-sec", fmt.Sprintf("%d", interval),
+		"-output", outputDir,
+	}
+	if strings.TrimSpace(req.WireGuardInterface) != "" {
+		args = append(args, "-wireguard-interface", strings.TrimSpace(req.WireGuardInterface))
+	}
+	if strings.TrimSpace(req.DebugInterfaceID) != "" {
+		args = append(args, "-debug-interface-id", strings.TrimSpace(req.DebugInterfaceID))
+	}
+	if strings.TrimSpace(req.DebugScenarioID) != "" {
+		args = append(args, "-debug-scenario-id", strings.TrimSpace(req.DebugScenarioID))
+	}
+
+	cmd := exec.Command(s.businessLoaderBin, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(s.businessLoaderBin, args),
+		LogLines:  make([]string, 0, 256),
+		Kind:      "business",
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+
+	go s.streamLogs(job, stdout, "")
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go s.waitCommand(job, cmd)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
+}
+
+func (s *Server) handleBusinessRun(w http.ResponseWriter, r *http.Request) {
+	s.handleRunWithPrefix(w, r, "/api/business/")
+}
+
+func (s *Server) handleMixedStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req MixedStartRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Concurrency <= 0 {
+		req.Concurrency = 1
+	}
+	jobID := "mixed-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	outputDir := filepath.Join(jobDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.CSVContent) != "" {
+		name := safeFileName(firstNonEmptyString(req.CSVName, "users.csv"), "users.csv")
+		_ = os.WriteFile(filepath.Join(jobDir, name), []byte(req.CSVContent), 0o644)
+	}
+	writeJSONFile(filepath.Join(outputDir, "mixed_request.json"), req)
+	command := fmt.Sprintf("mixed scenario %s concurrency=%d duration=%s ramp_up=%s", stringFromAny(req.Journey["type"]), req.Concurrency, req.Duration, req.RampUp)
+	job := &Job{
+		ID:        jobID,
+		Status:    "running",
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   command,
+		LogLines:  []string{fmt.Sprintf("mixed scenario job started: %s", jobID), command},
+		Kind:      "mixed_journey",
+		LogMode:   normalizeJobLogMode(req.LogMode),
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+	go s.runMixedJourneySkeleton(job, req)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: command})
+}
+
+func (s *Server) handleMixedRun(w http.ResponseWriter, r *http.Request) {
+	s.handleRunWithPrefix(w, r, "/api/mixed/")
+}
+
+func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
+	if stages := buildMixedScenarioStages(req); len(stages) > 0 {
+		s.runMixedScenarioStages(job, req, stages)
+		return
+	}
+	if parts := buildMixedScenarioParts(req); len(parts) > 0 {
+		s.runMixedScenarioParts(job, req, parts)
+		return
+	}
+	if boolFromAny(mapFromAny(req.RealBusiness)["enabled"]) && !boolFromAny(mapFromAny(req.RealBusiness)["__single_execution"]) {
+		scenario := map[string]any{
+			"id":   "default",
+			"name": "真实业务场景",
+		}
+		if scenarios := sliceFromAny(mapFromAny(req.RealBusiness)["scenarios"]); len(scenarios) > 0 {
+			scenario = mapFromAny(scenarios[0])
+		}
+		partReq := req
+		partReq.RealBusiness = singleScenarioRealBusiness(req.RealBusiness, scenario, req.Concurrency)
+		applyRealBusinessScenarioToMixedRequest(&partReq, scenario)
+		s.runMixedScenarioParts(job, req, []mixedScenarioPart{{
+			ID:          firstNonEmptyString(stringFromAny(scenario["id"]), "default"),
+			Name:        firstNonEmptyString(stringFromAny(scenario["name"]), "真实业务场景"),
+			Mode:        firstNonEmptyString(stringFromAny(scenario["mode"]), "transactional"),
+			Concurrency: maxInt(1, req.Concurrency),
+			Request:     partReq,
+		}})
+		return
+	}
+	if boolFromAny(mapFromAny(req.RealBusiness)["enabled"]) && boolFromAny(mapFromAny(req.RealBusiness)["__single_execution"]) && len(enabledRealBusinessSteps(req)) > 0 {
+		s.runMixedJourneyStepChain(job, req)
+		return
+	}
+	started := time.Now()
+	controlOK := 0
+	policyOK := 0
+	tunnelOK := 0
+	businessOK := 0
+	businessFailed := 0
+	appListOK := 0
+	appListFailed := 0
+	refreshOK := 0
+	refreshFailed := 0
+	logoutOK := 0
+	logoutFailed := 0
+	cleanupOK := 0
+	cleanupFailed := 0
+	var businessSummary map[string]any
+	var readyDiag *readyDiagnostics
+	contextPath := ""
+	writeLiveSummary := func() map[string]any {
+		summary := buildMixedJourneySummary(req, started, controlOK, policyOK, tunnelOK, businessOK, businessFailed, appListOK, appListFailed, refreshOK, refreshFailed, logoutOK, logoutFailed, cleanupOK, cleanupFailed, businessSummary)
+		attachReadyDiagnosticsSummary(summary, readyDiag)
+		writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+		return summary
+	}
+	if err := s.runMixedControlStage(job, req); err != nil {
+		appendJobLog(job, "[ERR] control stage failed: "+err.Error())
+		job.mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = err.Error()
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		summary := buildMixedSkeletonSummary(req)
+		summary["completed_users"] = 0
+		summary["failed_users"] = maxInt(1, req.Concurrency)
+		summary["failure_top"] = []any{map[string]any{"stage": "login", "reason": err.Error(), "count": maxInt(1, req.Concurrency)}}
+		writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+		return
+	}
+	contextPath = filepath.Join(job.OutputDir, "user_contexts.jsonl")
+	if contexts, err := loadWireGuardClientContexts(contextPath, req.Concurrency); err == nil {
+		controlOK = len(contexts)
+		policyOK = len(contexts)
+	} else {
+		appendJobLog(job, "[WARN] read control user contexts failed: "+err.Error())
+		if reason := extractMixedControlFailure(filepath.Join(job.OutputDir, "control-loader.log")); reason != "" {
+			appendJobLog(job, "[ERR] control failure detail: "+reason)
+		}
+	}
+	writeLiveSummary()
+	if runtime.GOOS == "linux" && controlOK > 0 {
+		readyDiag = newReadyDiagnostics(mixedObservationMode(req), mixedReadySampleLimit(req))
+		if created, err := runMixedWireGuardStage(job, req, contextPath, controlOK, readyDiag); err != nil {
+			stage, reason := classifyReadyError(err)
+			readyDiag.RecordFailure(stage, reason, ReadyFailureSample{Error: err.Error()})
+			appendJobLog(job, "[ERR] wireguard stage failed: "+err.Error())
+		} else {
+			tunnelOK = created
+		}
+	} else if runtime.GOOS != "linux" {
+		readyDiag = newReadyDiagnostics(mixedObservationMode(req), mixedReadySampleLimit(req))
+		readyDiag.RecordFailure(ReadyStageAgent, ReadyReasonIPCommandMissing, ReadyFailureSample{Error: "non-linux agent"})
+		appendJobLog(job, "[WARN] skip wireguard namespace stage on non-linux agent")
+	}
+	writeLiveSummary()
+	if boolFromAny(req.Business["enabled"]) && tunnelOK > 0 {
+		if summary, done, failed, err := s.runMixedBusinessStage(job, req, contextPath, tunnelOK); err != nil {
+			businessSummary = summary
+			businessOK = done
+			businessFailed = maxInt(1, failed)
+			if detail := mixedBusinessFailureSampleDetail(summary); detail != "" {
+				appendJobLog(job, "[ERR] business failure sample: "+detail)
+			}
+			appendJobLog(job, "[ERR] business stage failed: "+err.Error())
+		} else {
+			businessSummary = summary
+			businessOK = done
+			businessFailed = failed
+		}
+	} else if boolFromAny(req.Business["enabled"]) {
+		appendJobLog(job, "[WARN] skip business stage because no ready wireguard clients")
+	}
+	writeLiveSummary()
+	if mixedJobStopping(job) {
+		appendJobLog(job, "[stop] stopping after business stage")
+		goto finishStages
+	}
+	if boolFromAny(req.Journey["app_list_poll"]) && tunnelOK > 0 {
+		appListOK, appListFailed = runMixedAppListStage(job, req, contextPath, tunnelOK, nil)
+	}
+	writeLiveSummary()
+	if mixedJobStopping(job) {
+		appendJobLog(job, "[stop] stopping after app_list stage")
+		goto finishStages
+	}
+	if boolFromAny(req.Journey["refresh_token"]) && tunnelOK > 0 {
+		refreshOK, refreshFailed = runMixedTokenRefreshOnce(job, req, contextPath, tunnelOK)
+	}
+	writeLiveSummary()
+	if mixedJobStopping(job) {
+		appendJobLog(job, "[stop] stopping after refresh stage")
+		goto finishStages
+	}
+	if boolFromAny(req.Journey["logout"]) && tunnelOK > 0 {
+		logoutOK, logoutFailed = runMixedLogoutStage(job, req, contextPath, tunnelOK)
+	}
+	writeLiveSummary()
+	if mixedJobStopping(job) {
+		appendJobLog(job, "[stop] stopping after logout stage")
+		goto finishStages
+	}
+	cleanupOK, cleanupFailed = runMixedCleanupStage(job, req, tunnelOK, businessFailed+refreshFailed+logoutFailed)
+	writeLiveSummary()
+finishStages:
+	stages := []string{"login", "policy", "tunnel_ready"}
+	if boolFromAny(req.Business["enabled"]) {
+		stages = append(stages, "business")
+	}
+	if boolFromAny(req.Journey["refresh_token"]) {
+		stages = append(stages, "refresh")
+	}
+	if boolFromAny(req.Journey["app_list_poll"]) {
+		stages = append(stages, "app_list")
+	}
+	if boolFromAny(req.Journey["logout"]) {
+		stages = append(stages, "logout")
+	}
+	stages = append(stages, "cleanup")
+	for _, stage := range stages {
+		appendJobLog(job, fmt.Sprintf("stage %s completed", stage))
+	}
+	plannedDuration := secondsFromAny(req.Duration) + secondsFromAny(req.RampUp)
+	if plannedDuration > 0 && !boolFromAny(mapFromAny(req.RealBusiness)["__single_execution"]) {
+		remaining := time.Duration(plannedDuration)*time.Second - time.Since(started)
+		if remaining > 0 {
+			appendJobLog(job, fmt.Sprintf("hold mixed scenario until planned duration: remaining=%s", remaining.Round(time.Second)))
+			sleepMixedStage(job, remaining)
+		}
+	}
+	if mixedJobStopping(job) {
+		job.mu.Lock()
+		job.Status = "stopped"
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		return
+	}
+	summary := writeLiveSummary()
+	stageFailures := intFromAny(summary["failed_users"])
+	writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+	job.mu.Lock()
+	thresholdFailed := mapFromAny(summary["thresholds"])["pass"] == false
+	if stageFailures > 0 {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = fmt.Sprintf("mixed scenario has %d stage failures", stageFailures)
+	} else if thresholdFailed {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = "mixed scenario thresholds failed"
+	} else {
+		job.Status = "done"
+		job.ExitCode = 0
+	}
+	job.FinishedAt = time.Now()
+	job.LogLines = append(job.LogLines, "mixed scenario completed")
+	job.mu.Unlock()
+}
+
+type mixedScenarioPart struct {
+	ID          string
+	Name        string
+	Mode        string
+	Concurrency int
+	CSVOffset   int
+	Request     MixedStartRequest
+}
+
+func buildMixedScenarioParts(req MixedStartRequest) []mixedScenarioPart {
+	real := mapFromAny(req.RealBusiness)
+	if !boolFromAny(real["enabled"]) {
+		return nil
+	}
+	if boolFromAny(real["__single_execution"]) {
+		return nil
+	}
+	if stringFromAny(real["load_mode"]) == "staged" && !boolFromAny(real["__stage_execution"]) {
+		return nil
+	}
+	scenarios := sliceFromAny(real["scenarios"])
+	assignments := sliceFromAny(real["assignments"])
+	if len(scenarios) == 0 || len(assignments) == 0 {
+		return nil
+	}
+	enabledAssignments := make([]any, 0, len(assignments))
+	for _, raw := range assignments {
+		item := mapFromAny(raw)
+		if item["enabled"] == false {
+			continue
+		}
+		enabledAssignments = append(enabledAssignments, raw)
+	}
+	if len(enabledAssignments) == 0 {
+		return nil
+	}
+	scenarioByID := map[string]map[string]any{}
+	for _, raw := range scenarios {
+		scenario := mapFromAny(raw)
+		id := stringFromAny(scenario["id"])
+		if id != "" {
+			scenarioByID[id] = scenario
+		}
+	}
+	parts := []mixedScenarioPart{}
+	remaining := maxInt(1, req.Concurrency)
+	totalWeight := 0
+	for _, raw := range enabledAssignments {
+		item := mapFromAny(raw)
+		if intFromAny(item["concurrency"]) <= 0 {
+			totalWeight += intFromAny(item["weight"])
+		}
+	}
+	for index, raw := range enabledAssignments {
+		item := mapFromAny(raw)
+		id := stringFromAny(item["scenario_id"])
+		scenario := scenarioByID[id]
+		if len(scenario) == 0 {
+			continue
+		}
+		partConcurrency := intFromAny(item["concurrency"])
+		if partConcurrency <= 0 && totalWeight > 0 {
+			if index == len(enabledAssignments)-1 {
+				partConcurrency = remaining
+			} else {
+				partConcurrency = maxInt(1, int(math.Round(float64(req.Concurrency)*float64(intFromAny(item["weight"]))/float64(totalWeight))))
+			}
+		}
+		if partConcurrency <= 0 {
+			continue
+		}
+		if partConcurrency > remaining && remaining > 0 {
+			partConcurrency = remaining
+		}
+		partReq := req
+		csvOffset := req.Concurrency - remaining
+		partReq.Concurrency = partConcurrency
+		partReq.Journey = cloneAnyMap(req.Journey)
+		partReq.Business = cloneAnyMap(req.Business)
+		partReq.WireGuard = cloneAnyMap(req.WireGuard)
+		partReq.Control = cloneAnyMap(req.Control)
+		partReq.Thresholds = cloneAnyMap(req.Thresholds)
+		applyRealBusinessScenarioToMixedRequest(&partReq, scenario)
+		partReq.RealBusiness = singleScenarioRealBusiness(req.RealBusiness, scenario, partConcurrency)
+		if prefix := stringFromAny(partReq.WireGuard["namespace_prefix"]); prefix != "" {
+			partReq.WireGuard["namespace_prefix"] = fmt.Sprintf("%s-%s", prefix, safeNameFragment(id))
+		}
+		parts = append(parts, mixedScenarioPart{
+			ID:          id,
+			Name:        firstNonEmptyString(stringFromAny(scenario["name"]), id),
+			Mode:        firstNonEmptyString(stringFromAny(scenario["mode"]), "transactional"),
+			Concurrency: partConcurrency,
+			CSVOffset:   csvOffset,
+			Request:     partReq,
+		})
+		remaining -= partConcurrency
+		if remaining <= 0 {
+			break
+		}
+	}
+	return parts
+}
+
+func singleScenarioRealBusiness(raw map[string]any, scenario map[string]any, concurrency int) map[string]any {
+	real := cloneAnyMap(raw)
+	id := stringFromAny(scenario["id"])
+	real["scenarios"] = []any{scenario}
+	real["assignments"] = []any{map[string]any{
+		"scenario_id": id,
+		"concurrency": maxInt(1, concurrency),
+		"weight":      100,
+	}}
+	return real
+}
+
+func applyRealBusinessScenarioToMixedRequest(req *MixedStartRequest, scenario map[string]any) {
+	steps := sliceFromAny(scenario["steps"])
+	hasBusiness := false
+	hasLogout := false
+	hasRefresh := false
+	hasAppList := false
+	businessDuration := ""
+	businessScenarioIDs := []string{}
+	for _, raw := range steps {
+		step := mapFromAny(raw)
+		action := stringFromAny(step["action"])
+		config := mapFromAny(step["config"])
+		switch action {
+		case "business_access":
+			hasBusiness = true
+			if intFromAny(config["durationSec"]) > 0 {
+				businessDuration = fmt.Sprintf("%ds", intFromAny(config["durationSec"]))
+			}
+			for _, id := range sliceFromAny(config["businessScenarioIds"]) {
+				if s := stringFromAny(id); s != "" {
+					businessScenarioIDs = append(businessScenarioIDs, s)
+				}
+			}
+		case "logout":
+			hasLogout = true
+		case "refresh_token":
+			hasRefresh = true
+			if intFromAny(config["intervalSec"]) > 0 {
+				req.Journey["refresh_token_interval"] = fmt.Sprintf("%ds", intFromAny(config["intervalSec"]))
+			}
+		case "app_list":
+			hasAppList = true
+			if intFromAny(config["intervalSec"]) > 0 {
+				req.Journey["app_list_poll_interval"] = fmt.Sprintf("%ds", intFromAny(config["intervalSec"]))
+			}
+		}
+	}
+	if hasBusiness {
+		req.Journey["type"] = "login_business"
+		if hasLogout {
+			req.Journey["type"] = "login_business_logout"
+		}
+	} else {
+		req.Journey["type"] = "login_tunnel"
+	}
+	req.Business["enabled"] = hasBusiness
+	if businessDuration != "" {
+		req.Business["duration"] = businessDuration
+	}
+	if len(businessScenarioIDs) > 0 {
+		req.Business["selected_scenario_ids"] = businessScenarioIDs
+	}
+	req.Journey["logout"] = hasLogout
+	req.Journey["refresh_token"] = hasRefresh
+	req.Journey["app_list_poll"] = hasAppList
+}
+
+type mixedScenarioStage struct {
+	ID          string
+	Name        string
+	DurationSec int
+	Concurrency int
+	Request     MixedStartRequest
+	Parts       []mixedScenarioPart
+}
+
+func buildMixedScenarioStages(req MixedStartRequest) []mixedScenarioStage {
+	real := mapFromAny(req.RealBusiness)
+	if !boolFromAny(real["enabled"]) || boolFromAny(real["__single_execution"]) || boolFromAny(real["__stage_execution"]) {
+		return nil
+	}
+	if stringFromAny(real["load_mode"]) != "staged" {
+		return nil
+	}
+	stages := sliceFromAny(real["stages"])
+	if len(stages) == 0 {
+		return nil
+	}
+	out := []mixedScenarioStage{}
+	for index, raw := range stages {
+		stage := mapFromAny(raw)
+		duration := intFromAny(stage["duration_sec"])
+		if duration <= 0 {
+			duration = intFromAny(stage["durationSec"])
+		}
+		if duration <= 0 {
+			duration = 1
+		}
+		concurrency := intFromAny(stage["concurrency"])
+		if concurrency <= 0 {
+			concurrency = req.Concurrency
+		}
+		if concurrency <= 0 {
+			concurrency = 1
+		}
+		stageReq := cloneMixedStartRequest(req)
+		stageReq.Duration = fmt.Sprintf("%ds", duration)
+		stageReq.RampUp = "0s"
+		stageReq.Concurrency = concurrency
+		stageReq.CSVContent = sliceCSVRows(req.CSVContent, 0, concurrency)
+		stageReal := cloneAnyMap(stageReq.RealBusiness)
+		stageReal["__stage_execution"] = true
+		stageReal["current_stage"] = map[string]any{
+			"id":           firstNonEmptyString(stringFromAny(stage["id"]), fmt.Sprintf("stage-%d", index+1)),
+			"name":         firstNonEmptyString(stringFromAny(stage["name"]), fmt.Sprintf("阶段%d", index+1)),
+			"duration_sec": duration,
+			"concurrency":  concurrency,
+		}
+		if assignments := sliceFromAny(stage["assignments"]); len(assignments) > 0 {
+			stageReal["assignments"] = assignments
+		}
+		stageReq.RealBusiness = stageReal
+		parts := buildMixedScenarioParts(stageReq)
+		if len(parts) == 0 {
+			continue
+		}
+		out = append(out, mixedScenarioStage{
+			ID:          firstNonEmptyString(stringFromAny(stage["id"]), fmt.Sprintf("stage-%d", index+1)),
+			Name:        firstNonEmptyString(stringFromAny(stage["name"]), fmt.Sprintf("阶段%d", index+1)),
+			DurationSec: duration,
+			Concurrency: concurrency,
+			Request:     stageReq,
+			Parts:       parts,
+		})
+	}
+	return out
+}
+
+func (s *Server) runMixedScenarioStages(job *Job, req MixedStartRequest, stages []mixedScenarioStage) {
+	started := time.Now()
+	appendJobLog(job, fmt.Sprintf("real business staged scheduler started: stages=%d", len(stages)))
+	stageSummaries := []map[string]any{}
+	writeMergedSummary := func(final bool) map[string]any {
+		summary := mergeMixedScenarioStageSummaries(req, started, stageSummaries)
+		if final {
+			writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+			writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), summary)
+			writeMixedJourneySnapshot(job.OutputDir, summary)
+		} else {
+			writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), summary)
+			writeMixedJourneySnapshot(job.OutputDir, summary)
+		}
+		return summary
+	}
+	writeMergedSummary(false)
+	for index, stage := range stages {
+		if mixedJobStopping(job) {
+			break
+		}
+		appendJobLog(job, fmt.Sprintf("stage %d/%d started: %s concurrency=%d duration=%ds", index+1, len(stages), stage.Name, stage.Concurrency, stage.DurationSec))
+		stageJob := &Job{
+			ID:        fmt.Sprintf("%s-stage-%02d-%s", job.ID, index+1, safeNameFragment(stage.ID)),
+			Status:    "running",
+			OutputDir: filepath.Join(job.OutputDir, fmt.Sprintf("stage-%02d-%s", index+1, safeNameFragment(stage.ID))),
+			StartedAt: time.Now(),
+			Command:   fmt.Sprintf("mixed stage %s concurrency=%d duration=%ds", stage.Name, stage.Concurrency, stage.DurationSec),
+			LogLines:  []string{},
+			Kind:      "mixed_journey_stage",
+			LogMode:   job.LogMode,
+		}
+		_ = os.MkdirAll(stageJob.OutputDir, 0o755)
+		s.runMixedScenarioParts(stageJob, stage.Request, stage.Parts)
+		summary := readSummaryMap(filepath.Join(stageJob.OutputDir, "summary.json"))
+		if len(summary) == 0 {
+			summary = buildMixedSkeletonSummary(stage.Request)
+			summary["failed_users"] = maxInt(1, stage.Concurrency)
+		}
+		summary["load_stage_id"] = stage.ID
+		summary["load_stage_name"] = stage.Name
+		summary["load_stage_index"] = index + 1
+		summary["load_stage_duration_sec"] = stage.DurationSec
+		summary["load_stage_concurrency"] = stage.Concurrency
+		stageSummaries = append(stageSummaries, summary)
+		appendJobLog(job, fmt.Sprintf("stage %d/%d completed: %s status=%s", index+1, len(stages), stage.Name, stageJob.Status))
+		for _, line := range importantMixedChildLogTail(stageJob, 8) {
+			appendJobLog(job, fmt.Sprintf("[stage %s] %s", stage.Name, line))
+		}
+		writeMergedSummary(false)
+	}
+	summary := writeMergedSummary(true)
+	failed := intFromAny(summary["failed_users"])
+	stopping := mixedJobStopping(job)
+	job.mu.Lock()
+	if stopping {
+		job.Status = "stopped"
+		job.FinishedAt = time.Now()
+	} else if failed > 0 {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = fmt.Sprintf("real business staged scenario has %d failed users", failed)
+		job.FinishedAt = time.Now()
+	} else if mapFromAny(summary["thresholds"])["pass"] == false {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = "real business staged thresholds failed"
+		job.FinishedAt = time.Now()
+	} else {
+		job.Status = "done"
+		job.ExitCode = 0
+		job.FinishedAt = time.Now()
+	}
+	job.mu.Unlock()
+}
+
+func mergeMixedScenarioStageSummaries(req MixedStartRequest, started time.Time, summaries []map[string]any) map[string]any {
+	merged := mergeMixedScenarioPartSummaries(req, started, summaries)
+	loadStages := []any{}
+	peak := 0
+	planned := 0
+	for _, summary := range summaries {
+		concurrency := intFromAny(summary["load_stage_concurrency"])
+		if concurrency > peak {
+			peak = concurrency
+		}
+		planned += intFromAny(summary["load_stage_duration_sec"])
+		loadStages = append(loadStages, map[string]any{
+			"id":              summary["load_stage_id"],
+			"name":            summary["load_stage_name"],
+			"index":           summary["load_stage_index"],
+			"duration_sec":    summary["load_stage_duration_sec"],
+			"concurrency":     summary["load_stage_concurrency"],
+			"total_users":     summary["total_users"],
+			"completed_users": summary["completed_users"],
+			"failed_users":    summary["failed_users"],
+			"peak_online":     summary["peak_online_users"],
+			"peak_ready":      summary["peak_ready_clients"],
+			"stages":          summary["stages"],
+			"business":        summary["business"],
+			"failure_top":     summary["failure_top"],
+		})
+	}
+	if peak <= 0 {
+		peak = maxInt(1, req.Concurrency)
+	}
+	if planned <= 0 {
+		planned = secondsFromAny(req.Duration) + secondsFromAny(req.RampUp)
+	}
+	merged["kind"] = "mixed_journey_staged"
+	merged["load_mode"] = "staged"
+	merged["load_stages"] = loadStages
+	merged["configured_concurrency"] = peak
+	merged["planned_duration_sec"] = planned
+	merged["elapsed_sec"] = time.Since(started).Seconds()
+	merged["implementation"] = "real_business_staged_v1"
+	merged["real_business"] = req.RealBusiness
+	merged["thresholds"] = evaluateMixedThresholds(merged, req)
+	return merged
+}
+
+func (s *Server) runMixedScenarioParts(job *Job, req MixedStartRequest, parts []mixedScenarioPart) {
+	started := time.Now()
+	plannedDuration := secondsFromAny(req.Duration) + secondsFromAny(req.RampUp)
+	if plannedDuration <= 0 {
+		plannedDuration = 60
+	}
+	deadline := time.Time{}
+	if plannedDuration > 0 {
+		deadline = started.Add(time.Duration(plannedDuration) * time.Second)
+	}
+	workers := buildMixedScenarioWorkers(req, parts)
+	appendJobLog(job, fmt.Sprintf("real business scenario scheduler started: scenarios=%d workers=%d planned_duration=%ds", len(parts), len(workers), plannedDuration))
+	summaries := []map[string]any{}
+	var summariesMu sync.Mutex
+	journeyAttempts := 0
+	maxWorkerIterations := 0
+	var activeWorkers int64
+	writeMergedSummary := func(final bool) map[string]any {
+		summariesMu.Lock()
+		copied := append([]map[string]any(nil), summaries...)
+		attempts := journeyAttempts
+		maxIterations := maxWorkerIterations
+		summariesMu.Unlock()
+		summary := mergeMixedScenarioPartSummaries(req, started, copied)
+		summary["configured_concurrency"] = maxInt(1, req.Concurrency)
+		summary["worker_count"] = len(workers)
+		summary["active_workers"] = int(atomic.LoadInt64(&activeWorkers))
+		summary["journey_attempts"] = attempts
+		summary["journey_rounds"] = maxIterations
+		summary["planned_duration_sec"] = plannedDuration
+		if !deadline.IsZero() {
+			remaining := int64(time.Until(deadline).Seconds())
+			if remaining < 0 {
+				remaining = 0
+			}
+			summary["remaining_sec"] = remaining
+		}
+		if final {
+			writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+			writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), summary)
+			writeMixedJourneySnapshot(job.OutputDir, summary)
+		} else {
+			writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), summary)
+			writeMixedJourneySnapshot(job.OutputDir, summary)
+		}
+		return summary
+	}
+	writeMergedSummary(false)
+	var wg sync.WaitGroup
+	for _, worker := range workers {
+		worker := worker
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if worker.StartDelay > 0 {
+				sleepMixedStage(job, worker.StartDelay)
+			}
+			iteration := 0
+			lastIterationDuration := time.Duration(0)
+			for {
+				if mixedJobStopping(job) {
+					return
+				}
+				if !deadline.IsZero() && !time.Now().Before(deadline) {
+					return
+				}
+				if !shouldStartMixedWorkerIteration(job, worker, iteration, deadline, lastIterationDuration) {
+					return
+				}
+				iteration++
+				atomic.AddInt64(&activeWorkers, 1)
+				writeMergedSummary(false)
+				partJob, summary := s.runMixedScenarioWorkerIteration(job, worker, iteration, deadline)
+				atomic.AddInt64(&activeWorkers, -1)
+				if !partJob.StartedAt.IsZero() {
+					finished := partJob.FinishedAt
+					if finished.IsZero() {
+						finished = time.Now()
+					}
+					lastIterationDuration = finished.Sub(partJob.StartedAt)
+				}
+				summariesMu.Lock()
+				summaries = append(summaries, summary)
+				journeyAttempts++
+				if iteration > maxWorkerIterations {
+					maxWorkerIterations = iteration
+				}
+				summariesMu.Unlock()
+				writeMergedSummary(false)
+				appendJobLog(job, fmt.Sprintf("worker %03d scenario completed: %s iteration=%d status=%s", worker.WorkerIndex, worker.Part.Name, iteration, partJob.Status))
+				for _, line := range importantMixedChildLogTail(partJob, 6) {
+					appendJobLog(job, fmt.Sprintf("[worker %03d][%s] %s", worker.WorkerIndex, worker.Part.Name, line))
+				}
+				if mixedScenarioPartLongLived(worker.Part) {
+					return
+				}
+				if !sleepMixedWorkerPacing(job, worker.Part.Request, partJob.StartedAt, deadline) {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	summary := writeMergedSummary(true)
+	failed := intFromAny(summary["failed_users"])
+	stopping := mixedJobStopping(job)
+	job.mu.Lock()
+	if stopping {
+		job.Status = "stopped"
+		job.FinishedAt = time.Now()
+	} else if failed > 0 {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = fmt.Sprintf("real business scenario has %d failed users", failed)
+		job.FinishedAt = time.Now()
+	} else {
+		job.Status = "done"
+		job.ExitCode = 0
+		job.FinishedAt = time.Now()
+	}
+	job.mu.Unlock()
+}
+
+func mixedScenarioPartLongLived(part mixedScenarioPart) bool {
+	mode := strings.ToLower(strings.TrimSpace(part.Mode))
+	return mode == "long_lived" || mode == "hybrid"
+}
+
+func shouldStartMixedWorkerIteration(job *Job, worker mixedScenarioWorker, completedIterations int, deadline time.Time, lastDuration time.Duration) bool {
+	if deadline.IsZero() {
+		return true
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	if completedIterations <= 0 {
+		return true
+	}
+	budget := lastDuration + 2*time.Second
+	if budget < 5*time.Second {
+		budget = 5 * time.Second
+	}
+	if remaining < budget {
+		appendJobLog(job, fmt.Sprintf("[INFO] worker %03d stop starting new scenario: remaining=%s estimated_next=%s", worker.WorkerIndex, remaining.Round(time.Second), budget.Round(time.Second)))
+		return false
+	}
+	return true
+}
+
+func realBusinessSelectedScenarioMeta(req MixedStartRequest) ([]string, []string) {
+	real := mapFromAny(req.RealBusiness)
+	scenarios := sliceFromAny(real["scenarios"])
+	assignments := sliceFromAny(real["assignments"])
+	scenarioNames := map[string]string{}
+	for _, raw := range scenarios {
+		scenario := mapFromAny(raw)
+		id := stringFromAny(scenario["id"])
+		if id == "" {
+			continue
+		}
+		scenarioNames[id] = firstNonEmptyString(stringFromAny(scenario["name"]), id)
+	}
+	ids := []string{}
+	names := []string{}
+	seen := map[string]bool{}
+	for _, raw := range assignments {
+		item := mapFromAny(raw)
+		if item["enabled"] == false {
+			continue
+		}
+		id := stringFromAny(item["scenario_id"])
+		if id == "" || seen[id] {
+			continue
+		}
+		if intFromAny(item["concurrency"]) <= 0 && intFromAny(item["weight"]) <= 0 {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+		names = append(names, scenarioNames[id])
+	}
+	if len(ids) == 0 {
+		for _, raw := range scenarios {
+			scenario := mapFromAny(raw)
+			if !boolFromAny(scenario["enabled"]) {
+				continue
+			}
+			id := stringFromAny(scenario["id"])
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+			names = append(names, firstNonEmptyString(stringFromAny(scenario["name"]), id))
+		}
+	}
+	return ids, names
+}
+
+type mixedScenarioWorker struct {
+	WorkerIndex int
+	WorkerCount int
+	CSVOffset   int
+	Part        mixedScenarioPart
+	StartDelay  time.Duration
+}
+
+func shortWireGuardNamespacePrefix(prefix string, workerIndex int) string {
+	suffix := fmt.Sprintf("-u%03d", workerIndex)
+	baseMax := 28 - len(suffix)
+	if baseMax < 1 {
+		baseMax = 1
+	}
+	base := sanitizeLinuxNameLimit(prefix, "sdp-client", baseMax)
+	return base + suffix
+}
+
+func shortWireGuardInterfacePrefix(prefix string) string {
+	prefix = strings.TrimSpace(prefix)
+	if len(prefix) <= 12 {
+		return prefix
+	}
+	return prefix[:12]
+}
+
+func mixedIterationWireGuardRequest(req MixedStartRequest, workerIndex int, iteration int) MixedStartRequest {
+	out := cloneMixedStartRequest(req)
+	out.WireGuard = cloneAnyMap(req.WireGuard)
+	if prefix := stringFromAny(out.WireGuard["namespace_prefix"]); prefix != "" {
+		suffix := fmt.Sprintf("-w%03d-i%03d", workerIndex, iteration)
+		baseMax := 32 - len(suffix)
+		if baseMax < 1 {
+			baseMax = 1
+		}
+		out.WireGuard["namespace_prefix"] = sanitizeLinuxNameLimit(prefix, "sdp-client", baseMax) + suffix
+	}
+	if stringFromAny(out.WireGuard["interface_prefix"]) != "" {
+		out.WireGuard["interface_prefix"] = fmt.Sprintf("wg%03di%03d", workerIndex%1000, iteration%1000)
+	}
+	return out
+}
+
+func buildMixedScenarioWorkers(req MixedStartRequest, parts []mixedScenarioPart) []mixedScenarioWorker {
+	total := 0
+	for _, part := range parts {
+		total += maxInt(0, part.Concurrency)
+	}
+	if total <= 0 {
+		total = maxInt(1, req.Concurrency)
+	}
+	ramp := time.Duration(secondsFromAny(req.RampUp)) * time.Second
+	workers := make([]mixedScenarioWorker, 0, total)
+	workerIndex := 0
+	for _, part := range parts {
+		for i := 0; i < part.Concurrency; i++ {
+			workerIndex++
+			workerPart := part
+			workerPart.Concurrency = 1
+			workerPart.Request = cloneMixedStartRequest(part.Request)
+			workerPart.Request.Concurrency = 1
+			workerPart.Request.RealBusiness = singleScenarioRealBusiness(workerPart.Request.RealBusiness, firstScenarioFromRealBusiness(workerPart.Request.RealBusiness), 1)
+			workerPart.Request.RealBusiness["__single_execution"] = true
+			workerPart.Request.Business["concurrency"] = 1
+			if prefix := stringFromAny(workerPart.Request.WireGuard["namespace_prefix"]); prefix != "" {
+				workerPart.Request.WireGuard["namespace_prefix"] = shortWireGuardNamespacePrefix(prefix, workerIndex)
+			}
+			if prefix := stringFromAny(workerPart.Request.WireGuard["interface_prefix"]); prefix != "" {
+				workerPart.Request.WireGuard["interface_prefix"] = shortWireGuardInterfacePrefix(fmt.Sprintf("%s-u%03d", prefix, workerIndex))
+			}
+			delay := time.Duration(0)
+			if ramp > 0 && total > 1 {
+				delay = time.Duration(float64(ramp) * float64(workerIndex-1) / float64(total))
+			}
+			workers = append(workers, mixedScenarioWorker{
+				WorkerIndex: workerIndex,
+				WorkerCount: total,
+				CSVOffset:   part.CSVOffset + i,
+				Part:        workerPart,
+				StartDelay:  delay,
+			})
+		}
+	}
+	return workers
+}
+
+func (s *Server) runMixedScenarioWorkerIteration(parent *Job, worker mixedScenarioWorker, iteration int, deadline time.Time) (*Job, map[string]any) {
+	part := worker.Part
+	part.Request.CSVContent = mixedWorkerIterationCSVContent(part.Request.CSVContent, worker.CSVOffset, worker.WorkerCount, iteration)
+	part.Request = mixedIterationWireGuardRequest(part.Request, worker.WorkerIndex, iteration)
+	part.Request.RealBusiness = cloneAnyMap(part.Request.RealBusiness)
+	part.Request.RealBusiness["__journey_mode"] = firstNonEmptyString(worker.Part.Mode, "transactional")
+	part.Request.RealBusiness["__worker_index"] = worker.WorkerIndex
+	part.Request.RealBusiness["__iteration"] = iteration
+	part.Request.RealBusiness["__virtual_user_id"] = fmt.Sprintf("vu-%03d-i%03d", worker.WorkerIndex, iteration)
+	if !deadline.IsZero() {
+		part.Request.RealBusiness["__deadline_unix"] = deadline.Unix()
+	}
+	outputDir := filepath.Join(parent.OutputDir, fmt.Sprintf("worker-%03d", worker.WorkerIndex), fmt.Sprintf("iteration-%03d", iteration))
+	partJob := &Job{
+		ID:        fmt.Sprintf("%s-w%03d-i%03d-%s", parent.ID, worker.WorkerIndex, iteration, safeNameFragment(part.ID)),
+		Status:    "running",
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   fmt.Sprintf("mixed user scenario worker=%d iteration=%d scenario=%s", worker.WorkerIndex, iteration, part.Name),
+		LogLines:  []string{},
+		Kind:      "mixed_journey_part",
+		LogMode:   parent.LogMode,
+	}
+	_ = os.MkdirAll(partJob.OutputDir, 0o755)
+	appendJobLog(parent, fmt.Sprintf("worker %03d scenario started: scenario=%s iteration=%d", worker.WorkerIndex, part.Name, iteration))
+	stopPropagated := make(chan struct{})
+	go propagateMixedStop(parent, partJob, stopPropagated)
+	done := make(chan struct{})
+	go func() {
+		s.runMixedJourneySingle(partJob, part.Request)
+		close(done)
+	}()
+	if deadline.IsZero() {
+		<-done
+	} else {
+		remaining := time.Until(deadline)
+		grace := time.Duration(maxInt(30, secondsFromAny(part.Request.Timeout)+secondsFromAny(part.Request.Business["action_duration"])+secondsFromAny(part.Request.WireGuard["ready_timeout"]))) * time.Second
+		if remaining <= 0 {
+			select {
+			case <-done:
+			case <-time.After(grace):
+				stopJobProcessTree(partJob, "real business planned duration grace elapsed")
+			}
+		} else {
+			select {
+			case <-done:
+			case <-time.After(remaining):
+				appendJobLog(parent, fmt.Sprintf("[INFO] worker %03d reached planned duration; waiting up to %s for current scenario to finish", worker.WorkerIndex, grace.Round(time.Second)))
+				select {
+				case <-done:
+				case <-time.After(grace):
+					stopJobProcessTree(partJob, "real business planned duration grace elapsed")
+					select {
+					case <-done:
+					case <-time.After(15 * time.Second):
+						appendJobLog(parent, fmt.Sprintf("[WARN] worker %03d did not stop within 15s after grace elapsed", worker.WorkerIndex))
+					}
+				}
+			}
+		}
+	}
+	close(stopPropagated)
+	partJob.mu.Lock()
+	partChildren := append([]*exec.Cmd(nil), partJob.Children...)
+	partStatus := partJob.Status
+	partJob.mu.Unlock()
+	if len(partChildren) > 0 {
+		parent.mu.Lock()
+		parent.Children = append(parent.Children, partChildren...)
+		parent.mu.Unlock()
+	}
+	summary := readSummaryMap(filepath.Join(partJob.OutputDir, "summary.json"))
+	if len(summary) == 0 {
+		summary = buildMixedSkeletonSummary(part.Request)
+		summary["failed_users"] = 1
+	}
+	if reason := extractMixedControlFailure(filepath.Join(partJob.OutputDir, "control-loader.log")); reason != "" {
+		summary["control_failure"] = reason
+		if intFromAny(summary["failed_users"]) > 0 {
+			summary["failure_top"] = []any{map[string]any{"stage": "login", "reason": reason, "count": maxInt(1, intFromAny(summary["failed_users"]))}}
+		}
+	}
+	summary["scenario_id"] = part.ID
+	summary["scenario_name"] = part.Name
+	summary["worker_index"] = worker.WorkerIndex
+	summary["iteration"] = iteration
+	summary["part_status"] = partStatus
+	summary["output_dir"] = partJob.OutputDir
+	return partJob, summary
+}
+
+func sleepMixedWorkerPacing(job *Job, req MixedStartRequest, started time.Time, deadline time.Time) bool {
+	_ = req
+	_ = started
+	return !mixedJobStopping(job) && (deadline.IsZero() || time.Now().Before(deadline))
+}
+
+func importantMixedChildLogTail(job *Job, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	job.mu.Lock()
+	lines := append([]string(nil), job.LogLines...)
+	job.mu.Unlock()
+	out := []string{}
+	for i := len(lines) - 1; i >= 0 && len(out) < limit; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "[ERR]") || strings.Contains(line, "[WARN]") || strings.Contains(line, "failed") {
+			out = append(out, line)
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+func firstScenarioFromRealBusiness(real map[string]any) map[string]any {
+	scenarios := sliceFromAny(real["scenarios"])
+	if len(scenarios) == 0 {
+		return map[string]any{"id": "default", "name": "真实业务场景"}
+	}
+	return mapFromAny(scenarios[0])
+}
+
+func cloneMixedStartRequest(req MixedStartRequest) MixedStartRequest {
+	req.Journey = cloneAnyMap(req.Journey)
+	req.Control = cloneAnyMap(req.Control)
+	req.WireGuard = cloneAnyMap(req.WireGuard)
+	req.Business = cloneAnyMap(req.Business)
+	req.Thresholds = cloneAnyMap(req.Thresholds)
+	req.RealBusiness = cloneAnyMap(req.RealBusiness)
+	return req
+}
+
+type mixedStepChainState struct {
+	started          time.Time
+	deadline         time.Time
+	vars             map[string]bool
+	virtualUser      *realBusinessVirtualUser
+	stepResults      []any
+	controlOK        int
+	policyOK         int
+	tunnelOK         int
+	businessOK       int
+	businessFailed   int
+	appListOK        int
+	appListFailed    int
+	refreshOK        int
+	refreshFailed    int
+	logoutOK         int
+	logoutFailed     int
+	cleanupOK        int
+	cleanupFailed    int
+	businessSummary  map[string]any
+	contextPath      string
+	readyDiagnostics *readyDiagnostics
+	controlReady     bool
+	tunnelReady      bool
+	failedUser       bool
+}
+
+type realBusinessVirtualUser struct {
+	ID          string
+	WorkerIndex int
+	Iteration   int
+	ScenarioID  string
+	Scenario    string
+	State       string
+	Phase       string
+	Action      string
+	ActionName  string
+	Reason      string
+	StartedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type realBusinessActionSchedulePlan struct {
+	RunMode        string
+	IntervalSec    int
+	DurationSec    int
+	WaitTimeoutSec int
+	MaxTimes       int
+	DelaySec       int
+	StopWhen       string
+}
+
+func buildRealBusinessActionSchedulePlan(step map[string]any, req MixedStartRequest, fallbackDurationSec int) realBusinessActionSchedulePlan {
+	schedule := mapFromAny(step["schedule"])
+	config := mapFromAny(step["config"])
+	runMode := firstNonEmptyString(stringFromAny(step["run_mode"]), stringFromAny(step["runMode"]), "once")
+	plan := realBusinessActionSchedulePlan{
+		RunMode:        runMode,
+		IntervalSec:    firstPositiveInt(intFromAny(schedule["intervalSec"]), intFromAny(schedule["interval_sec"]), intFromAny(config["intervalSec"]), intFromAny(config["interval_sec"])),
+		DurationSec:    firstPositiveInt(intFromAny(schedule["durationSec"]), intFromAny(schedule["duration_sec"]), intFromAny(config["durationSec"]), intFromAny(config["duration_sec"]), fallbackDurationSec),
+		WaitTimeoutSec: firstPositiveInt(intFromAny(schedule["waitTimeoutSec"]), intFromAny(schedule["wait_timeout_sec"]), intFromAny(config["waitSec"]), intFromAny(config["wait_sec"]), intFromAny(req.WireGuard["ready_timeout"]), secondsFromAny(req.Timeout)),
+		MaxTimes:       firstPositiveInt(intFromAny(schedule["maxTimes"]), intFromAny(schedule["max_times"]), intFromAny(config["maxTimes"]), intFromAny(config["max_times"])),
+		DelaySec:       firstPositiveInt(intFromAny(schedule["delaySec"]), intFromAny(schedule["delay_sec"]), intFromAny(config["delaySec"]), intFromAny(config["delay_sec"])),
+		StopWhen:       firstNonEmptyString(stringFromAny(schedule["stopWhen"]), stringFromAny(schedule["stop_when"]), "journey_end"),
+	}
+	if plan.IntervalSec <= 0 {
+		switch stringFromAny(step["action"]) {
+		case "refresh_token":
+			plan.IntervalSec = firstPositiveInt(secondsFromAny(req.Journey["refresh_token_interval"]), 300)
+		case "app_list":
+			plan.IntervalSec = firstPositiveInt(secondsFromAny(req.Journey["app_list_poll_interval"]), 60)
+		default:
+			plan.IntervalSec = 1
+		}
+	}
+	if plan.DurationSec <= 0 {
+		plan.DurationSec = 1
+	}
+	if plan.WaitTimeoutSec <= 0 {
+		plan.WaitTimeoutSec = 30
+	}
+	return plan
+}
+
+func firstPositiveInt(values ...int) int {
+	for _, value := range values {
+		if value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+func newRealBusinessVirtualUser(req MixedStartRequest) *realBusinessVirtualUser {
+	real := mapFromAny(req.RealBusiness)
+	scenario := firstScenarioFromRealBusiness(real)
+	workerIndex := intFromAny(real["__worker_index"])
+	iteration := intFromAny(real["__iteration"])
+	id := firstNonEmptyString(stringFromAny(real["__virtual_user_id"]), fmt.Sprintf("vu-%03d-i%03d", maxInt(1, workerIndex), maxInt(1, iteration)))
+	now := time.Now()
+	return &realBusinessVirtualUser{
+		ID:          id,
+		WorkerIndex: workerIndex,
+		Iteration:   iteration,
+		ScenarioID:  firstNonEmptyString(stringFromAny(scenario["id"]), stringFromAny(real["scenario_id"]), "default"),
+		Scenario:    firstNonEmptyString(stringFromAny(scenario["name"]), stringFromAny(real["scenario_name"]), "真实业务场景"),
+		State:       "pending",
+		StartedAt:   now,
+		UpdatedAt:   now,
+	}
+}
+
+func (vu *realBusinessVirtualUser) transition(state, phase, action, actionName, reason string) {
+	if vu == nil {
+		return
+	}
+	vu.State = firstNonEmptyString(state, vu.State)
+	vu.Phase = phase
+	vu.Action = action
+	vu.ActionName = actionName
+	vu.Reason = reason
+	vu.UpdatedAt = time.Now()
+}
+
+func (vu *realBusinessVirtualUser) snapshot() map[string]any {
+	if vu == nil {
+		return nil
+	}
+	return map[string]any{
+		"id":            vu.ID,
+		"worker_index":  vu.WorkerIndex,
+		"iteration":     vu.Iteration,
+		"scenario_id":   vu.ScenarioID,
+		"scenario_name": vu.Scenario,
+		"state":         vu.State,
+		"phase":         vu.Phase,
+		"action":        vu.Action,
+		"action_name":   vu.ActionName,
+		"reason":        vu.Reason,
+		"started_at":    vu.StartedAt.Format(time.RFC3339),
+		"updated_at":    vu.UpdatedAt.Format(time.RFC3339),
+	}
+}
+
+func enabledRealBusinessSteps(req MixedStartRequest) []map[string]any {
+	scenario := firstScenarioFromRealBusiness(mapFromAny(req.RealBusiness))
+	steps := []map[string]any{}
+	for _, raw := range sliceFromAny(scenario["steps"]) {
+		step := mapFromAny(raw)
+		if !boolFromAny(step["enabled"]) {
+			continue
+		}
+		steps = append(steps, step)
+	}
+	return steps
+}
+
+func (s *Server) runMixedJourneyStepChain(job *Job, req MixedStartRequest) {
+	state := &mixedStepChainState{
+		started:     time.Now(),
+		deadline:    realBusinessSingleJourneyDeadline(req),
+		vars:        initialRealBusinessVars(),
+		virtualUser: newRealBusinessVirtualUser(req),
+		contextPath: filepath.Join(job.OutputDir, "user_contexts.jsonl"),
+	}
+	state.virtualUser.transition("initializing", "init", "", "", "")
+	steps := enabledRealBusinessSteps(req)
+	appendJobLog(job, fmt.Sprintf("real business step chain start steps=%d", len(steps)))
+	journeyMode := firstNonEmptyString(stringFromAny(mapFromAny(req.RealBusiness)["__journey_mode"]), stringFromAny(firstScenarioFromRealBusiness(mapFromAny(req.RealBusiness))["mode"]), "transactional")
+	longLived := journeyMode == "long_lived" || journeyMode == "hybrid"
+	executionSteps := steps
+	cleanupSteps := []map[string]any{}
+	if longLived {
+		executionSteps = []map[string]any{}
+		for _, step := range steps {
+			if realBusinessStepIsCleanup(step) {
+				cleanupSteps = append(cleanupSteps, step)
+			} else {
+				executionSteps = append(executionSteps, step)
+			}
+		}
+	}
+	for index, step := range executionSteps {
+		if mixedJobStopping(job) {
+			break
+		}
+		if longLived && realBusinessStepIsWindowAction(step) {
+			continue
+		}
+		if !s.runMixedJourneyStep(job, req, state, step, index) && stringFromAny(step["failure_policy"]) == "stop_user" {
+			break
+		}
+	}
+	if longLived && !state.failedUser {
+		state.virtualUser.transition("online", "online", "", "在线窗口", "")
+		s.runMixedLongLivedOnlineWindow(job, req, state, executionSteps)
+	}
+	if longLived {
+		state.virtualUser.transition("cleanup", "cleanup", "", "退出清理", "")
+		for index, step := range cleanupSteps {
+			if mixedJobStopping(job) {
+				break
+			}
+			_ = s.runMixedJourneyStep(job, req, state, step, len(executionSteps)+index)
+		}
+	}
+	ensureMixedStepChainRelease(job, req, state)
+	summary := buildMixedJourneySummary(req, state.started, state.controlOK, state.policyOK, state.tunnelOK, state.businessOK, state.businessFailed, state.appListOK, state.appListFailed, state.refreshOK, state.refreshFailed, state.logoutOK, state.logoutFailed, state.cleanupOK, state.cleanupFailed, state.businessSummary)
+	if state.failedUser && intFromAny(summary["failed_users"]) == 0 {
+		summary["failed_users"] = 1
+	}
+	if state.failedUser {
+		state.virtualUser.transition("failed", state.virtualUser.Phase, state.virtualUser.Action, state.virtualUser.ActionName, state.virtualUser.Reason)
+	} else if mixedJobStopping(job) {
+		state.virtualUser.transition("cleanup", state.virtualUser.Phase, state.virtualUser.Action, state.virtualUser.ActionName, "任务停止")
+	} else {
+		state.virtualUser.transition("done", "done", "", "场景完成", "")
+	}
+	summary["step_results"] = state.stepResults
+	if vu := state.virtualUser.snapshot(); len(vu) > 0 {
+		summary["virtual_users"] = []any{vu}
+	}
+	attachReadyDiagnosticsSummary(summary, state.readyDiagnostics)
+	enrichRealBusinessMetricModel(summary)
+	summary["implementation"] = "real_business_step_chain_v1"
+	writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+	writeMixedJourneySnapshot(job.OutputDir, summary)
+	writeMixedJourneyDebug(job.OutputDir, req, state)
+	thresholdFailed := mapFromAny(summary["thresholds"])["pass"] == false
+	stopping := mixedJobStopping(job)
+	job.mu.Lock()
+	if stopping {
+		job.Status = "stopped"
+	} else if intFromAny(summary["failed_users"]) > 0 {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = fmt.Sprintf("real business step chain has %d failed users", intFromAny(summary["failed_users"]))
+	} else if thresholdFailed {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = "real business step chain thresholds failed"
+	} else {
+		job.Status = "done"
+		job.ExitCode = 0
+	}
+	job.FinishedAt = time.Now()
+	job.mu.Unlock()
+	appendJobLog(job, "real business step chain completed")
+}
+
+func ensureMixedStepChainRelease(job *Job, req MixedStartRequest, state *mixedStepChainState) {
+	if state == nil {
+		return
+	}
+	if state.logoutOK == 0 && state.logoutFailed == 0 && state.controlReady && state.controlOK > 0 {
+		limit := state.controlOK
+		if state.tunnelOK > 0 {
+			limit = state.tunnelOK
+		}
+		appendJobLog(job, fmt.Sprintf("release guard: best-effort logout clients=%d", limit))
+		ok, failed := runMixedLogoutStage(job, req, state.contextPath, limit)
+		state.logoutOK += ok
+		state.logoutFailed += failed
+	}
+	if state.cleanupOK == 0 && state.cleanupFailed == 0 && state.tunnelOK > 0 && firstNonEmptyString(stringFromAny(req.Journey["cleanup_policy"]), "always") == "always" {
+		state.cleanupOK, state.cleanupFailed = runMixedCleanupStage(job, req, state.tunnelOK, state.businessFailed+state.refreshFailed+state.logoutFailed)
+	}
+}
+
+func realBusinessSingleJourneyDeadline(req MixedStartRequest) time.Time {
+	real := mapFromAny(req.RealBusiness)
+	if unix := int64(numberFromAny(real["__deadline_unix"])); unix > 0 {
+		return time.Unix(unix, 0)
+	}
+	durationSec := secondsFromAny(req.Duration)
+	if durationSec <= 0 {
+		durationSec = intFromAny(real["planned_duration_sec"])
+	}
+	if durationSec <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Duration(durationSec) * time.Second)
+}
+
+func realBusinessStepIsCleanup(step map[string]any) bool {
+	action := stringFromAny(step["action"])
+	phase := firstNonEmptyString(stringFromAny(step["phase"]), realBusinessActionPhase(action))
+	runMode := stringFromAny(step["run_mode"])
+	return phase == "cleanup" || runMode == "on_exit" || action == "logout" || action == "cleanup_client"
+}
+
+func realBusinessStepIsWindowAction(step map[string]any) bool {
+	action := stringFromAny(step["action"])
+	phase := firstNonEmptyString(stringFromAny(step["phase"]), realBusinessActionPhase(action))
+	runMode := firstNonEmptyString(stringFromAny(step["run_mode"]), "once")
+	return runMode == "interval" || runMode == "continuous" || phase == "online" || phase == "business" || action == "refresh_token" || action == "app_list" || action == "business_access"
+}
+
+func realBusinessVirtualUserStateForAction(action, phase string) string {
+	switch {
+	case action == "business_access" || phase == "business":
+		return "business_running"
+	case phase == "cleanup" || action == "logout" || action == "cleanup_client":
+		return "cleanup"
+	case phase == "online" || action == "refresh_token" || action == "app_list":
+		return "online"
+	default:
+		return "initializing"
+	}
+}
+
+func realBusinessVirtualUserStateAfterAction(action, phase string) string {
+	switch action {
+	case "create_client", "wait_ready":
+		return "ready"
+	case "business_access":
+		return "online"
+	case "logout", "cleanup_client":
+		return "cleanup"
+	}
+	if phase == "online" || phase == "business" {
+		return "online"
+	}
+	if phase == "cleanup" {
+		return "cleanup"
+	}
+	return "initializing"
+}
+
+func (s *Server) runMixedLongLivedOnlineWindow(job *Job, req MixedStartRequest, state *mixedStepChainState, steps []map[string]any) {
+	if state == nil || state.deadline.IsZero() || !time.Now().Before(state.deadline) {
+		return
+	}
+	onlineSteps := []map[string]any{}
+	businessSteps := []map[string]any{}
+	for _, step := range steps {
+		runMode := firstNonEmptyString(stringFromAny(step["run_mode"]), "once")
+		phase := firstNonEmptyString(stringFromAny(step["phase"]), realBusinessActionPhase(stringFromAny(step["action"])))
+		if runMode == "interval" || phase == "online" {
+			onlineSteps = append(onlineSteps, step)
+		}
+		if runMode == "continuous" || phase == "business" {
+			businessSteps = append(businessSteps, step)
+		}
+	}
+	remaining := time.Until(state.deadline)
+	if remaining <= 0 || (len(onlineSteps) == 0 && len(businessSteps) == 0) {
+		return
+	}
+	appendJobLog(job, fmt.Sprintf("long-lived online window start remaining=%s online_actions=%d business_actions=%d", remaining.Round(time.Second), len(onlineSteps), len(businessSteps)))
+	if len(businessSteps) > 0 && state.tunnelReady {
+		req.Business = cloneAnyMap(req.Business)
+		req.Duration = fmt.Sprintf("%ds", maxInt(1, int(remaining.Seconds())))
+		req.Business["action_duration"] = fmt.Sprintf("%ds", maxInt(1, int(remaining.Seconds())))
+		req.Business["duration"] = fmt.Sprintf("%ds", maxInt(1, int(remaining.Seconds())))
+		for _, step := range businessSteps {
+			if mixedJobStopping(job) || time.Now().After(state.deadline) {
+				break
+			}
+			_ = s.runMixedJourneyStep(job, req, state, step, intFromAny(step["index"]))
+		}
+	} else {
+		req.Duration = fmt.Sprintf("%ds", maxInt(1, int(remaining.Seconds())))
+		req.Business = cloneAnyMap(req.Business)
+		req.Business["duration"] = fmt.Sprintf("%ds", maxInt(1, int(remaining.Seconds())))
+		for _, step := range onlineSteps {
+			if mixedJobStopping(job) || time.Now().After(state.deadline) {
+				break
+			}
+			if stringFromAny(step["action"]) == "refresh_token" || stringFromAny(step["action"]) == "app_list" {
+				_ = s.runMixedJourneyStep(job, req, state, step, intFromAny(step["index"]))
+			}
+		}
+	}
+	if time.Now().Before(state.deadline) {
+		sleepMixedStage(job, time.Until(state.deadline))
+	}
+	appendJobLog(job, "long-lived online window completed")
+}
+
+func (s *Server) runMixedJourneyStep(job *Job, req MixedStartRequest, state *mixedStepChainState, step map[string]any, index int) bool {
+	action := stringFromAny(step["action"])
+	stageName := realBusinessActionStage(action)
+	if stageName == "" {
+		stageName = action
+	}
+	phaseName := firstNonEmptyString(stringFromAny(step["phase"]), realBusinessActionPhase(action))
+	actionName := firstNonEmptyString(stringFromAny(step["name"]), action)
+	if state != nil && state.virtualUser != nil {
+		stateName := realBusinessVirtualUserStateForAction(action, phaseName)
+		state.virtualUser.transition(stateName, phaseName, action, actionName, "")
+	}
+	missing := missingRealBusinessVars(state.vars, stringSliceFromAny(step["input_vars"]))
+	if len(missing) > 0 {
+		reason := "缺少输入变量: " + strings.Join(missing, ",")
+		status := "failed"
+		if state.failedUser {
+			status = "skipped"
+			reason = "上游动作失败，" + reason
+		} else {
+			state.failedUser = true
+		}
+		if state.virtualUser != nil {
+			state.virtualUser.transition("failed", phaseName, action, actionName, reason)
+		}
+		state.stepResults = append(state.stepResults, buildMixedStepExecutionResult(step, index, stageName, phaseName, status, reason, missing))
+		level := "[ERR]"
+		verb := "blocked"
+		if status == "skipped" {
+			level = "[WARN]"
+			verb = "skipped"
+		}
+		appendJobLog(job, fmt.Sprintf("%s step %s %s: %s", level, firstNonEmptyString(stringFromAny(step["name"]), action), verb, reason))
+		return false
+	}
+	if skip, reason := shouldSkipMixedJourneyStep(state, action); skip {
+		if state.virtualUser != nil && state.failedUser {
+			state.virtualUser.transition("failed", phaseName, action, actionName, reason)
+		}
+		state.stepResults = append(state.stepResults, buildMixedStepExecutionResult(step, index, stageName, phaseName, "skipped", reason, nil))
+		appendJobLog(job, fmt.Sprintf("[WARN] step %s skipped: %s", firstNonEmptyString(stringFromAny(step["name"]), action), reason))
+		return false
+	}
+	appendJobLog(job, fmt.Sprintf("step %d start: %s action=%s", index+1, firstNonEmptyString(stringFromAny(step["name"]), action), action))
+	success := true
+	reason := ""
+	switch action {
+	case "login", "access_policy", "device_report":
+		success, reason = s.ensureMixedControlContext(job, req, state)
+	case "create_client", "wait_ready":
+		success, reason = ensureMixedTunnelReady(job, req, state, step)
+	case "business_access":
+		if !state.tunnelReady {
+			success = false
+			reason = "客户端隧道未 Ready，业务访问未执行"
+			state.failedUser = true
+			if state.controlOK > 0 && state.tunnelOK == 0 {
+				state.tunnelOK = 0
+			}
+			break
+		}
+		plan := buildRealBusinessActionSchedulePlan(step, req, secondsFromAny(req.Duration))
+		req.Business = cloneAnyMap(req.Business)
+		req.Business["action_duration"] = fmt.Sprintf("%ds", maxInt(1, plan.DurationSec))
+		req.Business["duration"] = fmt.Sprintf("%ds", maxInt(1, plan.DurationSec))
+		var summary map[string]any
+		var done, failed int
+		var err error
+		summary, done, failed, err = s.runMixedBusinessStage(job, req, state.contextPath, state.tunnelOK)
+		state.businessSummary = summary
+		state.businessOK += done
+		state.businessFailed += failed
+		if err != nil {
+			success = false
+			reason = err.Error()
+		}
+	case "app_list":
+		if !state.tunnelReady {
+			success = false
+			reason = "客户端隧道未 Ready，应用列表刷新未执行"
+			state.failedUser = true
+			break
+		}
+		ok, failed := runMixedAppListStage(job, req, state.contextPath, state.tunnelOK, step)
+		state.appListOK += ok
+		state.appListFailed += failed
+		success = failed == 0
+		if !success {
+			reason = fmt.Sprintf("应用列表刷新失败 %d 次", failed)
+		}
+	case "refresh_token":
+		if !state.tunnelReady {
+			success = false
+			reason = "客户端隧道未 Ready，refreshToken 未执行"
+			state.failedUser = true
+			break
+		}
+		ok, failed := runMixedTokenRefreshStage(job, req, state.contextPath, state.tunnelOK, step)
+		state.refreshOK += ok
+		state.refreshFailed += failed
+		success = failed == 0
+		if !success {
+			reason = fmt.Sprintf("refreshToken 失败 %d 次", failed)
+		}
+	case "logout":
+		if !state.controlReady {
+			success = false
+			reason = "控制层上下文未 Ready，登出未执行"
+			state.failedUser = true
+			break
+		}
+		limit := state.controlOK
+		if state.tunnelOK > 0 {
+			limit = state.tunnelOK
+		}
+		ok, failed := runMixedLogoutStage(job, req, state.contextPath, limit)
+		state.logoutOK += ok
+		state.logoutFailed += failed
+		success = failed == 0
+		if !success {
+			reason = fmt.Sprintf("登出失败 %d 次", failed)
+		}
+	case "cleanup_client":
+		ok, failed := runMixedCleanupStage(job, req, state.tunnelOK, state.businessFailed+state.refreshFailed+state.logoutFailed)
+		state.cleanupOK += ok
+		state.cleanupFailed += failed
+		success = failed == 0
+		if !success {
+			reason = fmt.Sprintf("客户端清理失败 %d 次", failed)
+		}
+	case "wait":
+		plan := buildRealBusinessActionSchedulePlan(step, req, 0)
+		waitSec := plan.DelaySec
+		if waitSec <= 0 {
+			waitSec = intFromAny(mapFromAny(step["config"])["waitSec"])
+		}
+		if waitSec > 0 {
+			sleepMixedStage(job, time.Duration(waitSec)*time.Second)
+		}
+	default:
+		success = false
+		reason = "不支持的真实业务动作: " + action
+	}
+	status := "success"
+	if !success {
+		status = "failed"
+		state.failedUser = true
+		if state.virtualUser != nil {
+			state.virtualUser.transition("failed", phaseName, action, actionName, reason)
+		}
+	}
+	if success {
+		for _, name := range stringSliceFromAny(step["output_vars"]) {
+			if name != "" {
+				state.vars[name] = true
+			}
+		}
+		for _, name := range realBusinessStageOutputVars(stageName) {
+			state.vars[name] = true
+		}
+		if state.virtualUser != nil {
+			nextState := realBusinessVirtualUserStateAfterAction(action, phaseName)
+			state.virtualUser.transition(nextState, phaseName, action, actionName, "")
+		}
+	}
+	state.stepResults = append(state.stepResults, buildMixedStepExecutionResult(step, index, stageName, phaseName, status, reason, nil))
+	if success {
+		sleepMixedStepAfterAction(job, step, action)
+	}
+	appendJobLog(job, fmt.Sprintf("step %d done: %s status=%s", index+1, firstNonEmptyString(stringFromAny(step["name"]), action), status))
+	return success
+}
+
+func sleepMixedStepAfterAction(job *Job, step map[string]any, action string) {
+	if action == "wait" {
+		return
+	}
+	config := mapFromAny(step["config"])
+	seconds := intFromAny(config["waitSec"])
+	if seconds <= 0 {
+		seconds = intFromAny(config["thinkSec"])
+	}
+	if seconds <= 0 && action != "business_access" {
+		seconds = intFromAny(config["durationSec"])
+	}
+	if seconds > 0 {
+		appendJobLog(job, fmt.Sprintf("step %s wait %ds", firstNonEmptyString(stringFromAny(step["name"]), action), seconds))
+		sleepMixedStage(job, time.Duration(seconds)*time.Second)
+	}
+}
+
+func shouldSkipMixedJourneyStep(state *mixedStepChainState, action string) (bool, string) {
+	switch action {
+	case "create_client", "wait_ready":
+		if state.failedUser && !state.controlReady {
+			return true, "控制层上下文未就绪，上游控制动作已失败"
+		}
+	case "business_access", "app_list", "refresh_token":
+		if state.failedUser && !state.tunnelReady {
+			return true, "客户端隧道未 Ready，上游动作已失败"
+		}
+	case "logout":
+		if state.failedUser && !state.controlReady {
+			return true, "控制层上下文未 Ready，上游控制动作已失败"
+		}
+	case "cleanup_client":
+		if state.tunnelOK <= 0 {
+			return true, "没有已创建客户端，清理动作跳过"
+		}
+	}
+	return false, ""
+}
+
+func (s *Server) ensureMixedControlContext(job *Job, req MixedStartRequest, state *mixedStepChainState) (bool, string) {
+	if state.controlReady {
+		return true, ""
+	}
+	if err := s.runMixedControlStage(job, req); err != nil {
+		state.failedUser = true
+		return false, err.Error()
+	}
+	contexts, err := loadWireGuardClientContexts(state.contextPath, req.Concurrency)
+	if err != nil {
+		state.failedUser = true
+		return false, err.Error()
+	}
+	state.controlOK = len(contexts)
+	state.policyOK = len(contexts)
+	state.controlReady = len(contexts) > 0
+	if !state.controlReady {
+		state.failedUser = true
+		return false, "控制层未生成可用用户上下文"
+	}
+	for _, name := range realBusinessStageOutputVars("login") {
+		state.vars[name] = true
+	}
+	for _, name := range realBusinessStageOutputVars("policy") {
+		state.vars[name] = true
+	}
+	return true, ""
+}
+
+func ensureMixedTunnelReady(job *Job, req MixedStartRequest, state *mixedStepChainState, step map[string]any) (bool, string) {
+	if state.readyDiagnostics == nil {
+		state.readyDiagnostics = newReadyDiagnostics(mixedObservationMode(req), mixedReadySampleLimit(req))
+	}
+	if state.tunnelReady {
+		return true, ""
+	}
+	if !state.controlReady {
+		state.readyDiagnostics.RecordFailure(ReadyStageContext, ReadyReasonContextMissingVIP4, ReadyFailureSample{Error: "control context is not ready"})
+		return false, "控制层上下文未就绪，无法创建客户端隧道"
+	}
+	if runtime.GOOS != "linux" {
+		state.readyDiagnostics.RecordFailure(ReadyStageAgent, ReadyReasonIPCommandMissing, ReadyFailureSample{Error: "non-linux agent"})
+		return false, "非 Linux Agent 不支持 WireGuard namespace 客户端"
+	}
+	if step != nil {
+		plan := buildRealBusinessActionSchedulePlan(step, req, secondsFromAny(req.Timeout))
+		if plan.WaitTimeoutSec > 0 {
+			req.WireGuard = cloneAnyMap(req.WireGuard)
+			req.WireGuard["ready_timeout"] = fmt.Sprintf("%ds", plan.WaitTimeoutSec)
+		}
+	}
+	created, err := runMixedWireGuardStage(job, req, state.contextPath, state.controlOK, state.readyDiagnostics)
+	if err != nil {
+		state.failedUser = true
+		stage, reason := classifyReadyError(err)
+		state.readyDiagnostics.RecordFailure(stage, reason, ReadyFailureSample{Error: err.Error()})
+		return false, err.Error()
+	}
+	state.tunnelOK = created
+	state.tunnelReady = created >= maxInt(1, state.controlOK)
+	if !state.tunnelReady {
+		state.failedUser = true
+		return false, fmt.Sprintf("客户端隧道 handshake Ready 数不足: ready=%d expected=%d", created, maxInt(1, state.controlOK))
+	}
+	for _, name := range realBusinessStageOutputVars("tunnel_ready") {
+		state.vars[name] = true
+	}
+	return true, ""
+}
+
+func attachReadyDiagnosticsSummary(summary map[string]any, d *readyDiagnostics) {
+	if summary == nil || d == nil {
+		return
+	}
+	summary["ready_diagnostics"] = d.Summary()
+	observation := cloneAnyMap(mapFromAny(summary["observation"]))
+	observation["mode"] = d.mode
+	observation["sample_limit"] = d.sampleLimit
+	observation["detail_logs"] = d.mode == "debug"
+	summary["observation"] = observation
+}
+
+func attachMixedObservationSummary(summary map[string]any, req MixedStartRequest) {
+	if summary == nil {
+		return
+	}
+	mode := mixedObservationMode(req)
+	summary["observation"] = map[string]any{
+		"mode":                  mode,
+		"sample_limit":          mixedReadySampleLimit(req),
+		"detail_logs":           mode == "debug",
+		"ready_preflight_users": mixedReadyPreflightUsers(req),
+	}
+}
+
+func classifyReadyError(err error) (ReadyStage, ReadyReason) {
+	text := strings.ToLower(errorText(err))
+	switch {
+	case strings.Contains(text, "ip command"):
+		return ReadyStageAgent, ReadyReasonIPCommandMissing
+	case strings.Contains(text, "wg command"):
+		return ReadyStageAgent, ReadyReasonWGCommandMissing
+	case strings.Contains(text, "namespace"):
+		return ReadyStageLocal, ReadyReasonNamespaceCreateFailed
+	case strings.Contains(text, "route"):
+		return ReadyStageLocal, ReadyReasonRouteConfigFailed
+	case strings.Contains(text, "wg") || strings.Contains(text, "wireguard"):
+		return ReadyStageLocal, ReadyReasonWGInterfaceCreateFailed
+	case strings.Contains(text, "endpoint"):
+		return ReadyStageServer, ReadyReasonEndpointUnreachable
+	case strings.Contains(text, "peer"):
+		return ReadyStageServer, ReadyReasonServerPeerNotFound
+	case strings.Contains(text, "handshake"):
+		return ReadyStageHandshake, ReadyReasonHandshakeTimeout
+	default:
+		return ReadyStageHandshake, ReadyReasonUnknown
+	}
+}
+
+func classifyReadyHealth(item WireGuardClientHealth) (ReadyStage, ReadyReason) {
+	switch {
+	case strings.TrimSpace(item.Error) != "":
+		return classifyReadyError(errors.New(item.Error))
+	case !item.NamespaceExists:
+		return ReadyStageLocal, ReadyReasonNamespaceCreateFailed
+	case !item.InterfaceExists:
+		return ReadyStageLocal, ReadyReasonWGInterfaceCreateFailed
+	case !item.AddressConfigured || item.RoutesConfigured <= 0:
+		return ReadyStageLocal, ReadyReasonRouteConfigFailed
+	case !item.PeerConfigured:
+		return ReadyStageServer, ReadyReasonServerPeerNotFound
+	case item.LatestHandshakeUnix <= 0:
+		return ReadyStageHandshake, ReadyReasonHandshakeTimeout
+	default:
+		return ReadyStageHandshake, ReadyReasonUnknown
+	}
+}
+
+func readyFailureSampleFromHealth(item WireGuardClientHealth) ReadyFailureSample {
+	return ReadyFailureSample{
+		User:       item.Username,
+		Namespace:  item.Namespace,
+		VIP4:       item.Address,
+		AllowedIPs: strings.Join(item.ObservedRoutes, ","),
+		Endpoint:   item.Endpoint,
+		Error:      firstNonEmptyString(item.Error, strings.Join(item.Warnings, "; ")),
+	}
+}
+
+func missingRealBusinessVars(vars map[string]bool, inputs []string) []string {
+	missing := []string{}
+	for _, name := range inputs {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if !vars[name] {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
+func buildMixedStepExecutionResult(step map[string]any, index int, stageName, phaseName, status, reason string, missing []string) map[string]any {
+	action := stringFromAny(step["action"])
+	return map[string]any{
+		"index":          index + 1,
+		"step_id":        step["id"],
+		"step_name":      firstNonEmptyString(stringFromAny(step["name"]), action),
+		"action":         action,
+		"type":           step["type"],
+		"stage":          stageName,
+		"phase":          phaseName,
+		"run_mode":       firstNonEmptyString(stringFromAny(step["run_mode"]), "once"),
+		"schedule":       mapFromAny(step["schedule"]),
+		"status":         status,
+		"success":        status == "success",
+		"asset":          firstNonEmptyString(stringFromAny(mapFromAny(step["asset_ref"])["name"]), stringFromAny(mapFromAny(step["asset_ref"])["id"]), "-"),
+		"asset_ref":      step["asset_ref"],
+		"input_vars":     stringSliceFromAny(step["input_vars"]),
+		"output_vars":    stringSliceFromAny(step["output_vars"]),
+		"missing_vars":   missing,
+		"failure_policy": step["failure_policy"],
+		"retry_policy":   mapFromAny(step["retry_policy"]),
+		"reason":         reason,
+	}
+}
+
+func (s *Server) runMixedJourneySingle(job *Job, req MixedStartRequest) {
+	req.RealBusiness = cloneAnyMap(req.RealBusiness)
+	req.RealBusiness["__single_execution"] = true
+	s.runMixedJourneySkeleton(job, req)
+}
+
+func (s *Server) runMixedControlStage(job *Job, req MixedStartRequest) error {
+	control := req.Control
+	host := stringFromAny(control["host"])
+	port := intFromAny(control["port"])
+	if host == "" || port <= 0 {
+		return errors.New("control.host/control.port is required")
+	}
+	jobDir := filepath.Dir(job.OutputDir)
+	csvPath := filepath.Join(jobDir, cleanName(firstNonEmptyString(req.CSVName, "users.csv"), "users.csv"))
+	if strings.TrimSpace(req.CSVContent) == "" {
+		return errors.New("csv_content is required")
+	}
+	if err := os.WriteFile(csvPath, []byte(req.CSVContent), 0o644); err != nil {
+		return err
+	}
+	scenarioPath := filepath.Join(jobDir, "mixed-control-scenario.json")
+	contextOut := filepath.Join(job.OutputDir, "user_contexts.jsonl")
+	controlDuration := firstNonEmptyString(stringFromAny(control["duration"]), req.RampUp, "60s")
+	controlIterations := "0"
+	singleExecution := boolFromAny(mapFromAny(req.RealBusiness)["__single_execution"])
+	if singleExecution {
+		controlIterations = "1"
+		controlDuration = firstNonEmptyString(stringFromAny(control["action_duration"]), stringFromAny(control["timeout"]), req.Timeout, "10s")
+	}
+	scenarioContent := prepareMixedControlScenarioContent(stringFromAny(control["scenario_content"]), csvPath, req.Concurrency, controlDuration, firstNonEmptyString(stringFromAny(control["timeout"]), req.Timeout, "10s"), singleExecution)
+	if err := os.WriteFile(scenarioPath, []byte(scenarioContent), 0o644); err != nil {
+		return err
+	}
+	args := []string{
+		"-host", host,
+		"-port", fmt.Sprintf("%d", port),
+		"-csv", csvPath,
+		"-public-key", stringFromAny(control["public_key"]),
+		"-duration", controlDuration,
+		"-iterations", controlIterations,
+		"-concurrency", fmt.Sprintf("%d", maxInt(1, req.Concurrency)),
+		"-timeout", firstNonEmptyString(stringFromAny(control["timeout"]), req.Timeout, "10s"),
+		"-mode", firstNonEmptyString(stringFromAny(control["mode"]), "reuse_connection"),
+		"-scenario", "full",
+		fmt.Sprintf("-insecure=%t", boolFromAny(control["insecure"])),
+		"-wireguard-key-strategy", firstNonEmptyString(stringFromAny(control["wireguard_key_strategy"]), "per_user"),
+		"-wireguard-peer-public-key", firstNonEmptyString(stringFromAny(control["wireguard_peer_public_key"]), defaultWireGuardPeerPublicKey),
+		"-wireguard-endpoint", stringFromAny(control["wireguard_endpoint"]),
+		"-scenario-file", scenarioPath,
+		"-user-context-output", contextOut,
+		"-output", filepath.Join(job.OutputDir, "control"),
+	}
+	appendJobLog(job, "stage login/policy start")
+	out, err := runCommandCombinedForJob(job, s.loaderBin, args, jobDir, mixedControlCommandTimeout(req))
+	_ = os.WriteFile(filepath.Join(job.OutputDir, "control-loader.log"), out, 0o644)
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) != "" {
+			appendJobLog(job, "[control] "+strings.TrimSpace(line))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(contextOut); err != nil {
+		return fmt.Errorf("user_contexts.jsonl not generated: %w", err)
+	}
+	appendJobLog(job, "stage login/policy done")
+	return nil
+}
+
+func prepareMixedControlScenarioContent(raw string, csvPath string, concurrency int, duration string, timeoutText string, singleExecution bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &body); err != nil {
+		return raw
+	}
+	body["csv"] = csvPath
+	body["csv_path"] = csvPath
+	body["concurrency"] = maxInt(1, concurrency)
+	if strings.TrimSpace(stringFromAny(body["wireguardEndpoint"])) == "" {
+		if endpoint := defaultWireGuardEndpointForScenario(body); endpoint != "" {
+			body["wireguardEndpoint"] = endpoint
+		}
+	}
+	if strings.TrimSpace(duration) != "" {
+		body["duration"] = duration
+	}
+	if strings.TrimSpace(timeoutText) != "" {
+		body["timeout"] = timeoutText
+	}
+	if singleExecution {
+		body["iterations"] = 1
+		delete(body, "phases")
+		body["precheck"] = false
+		body["accessPolicyRps"] = 0
+	}
+	b, err := json.MarshalIndent(body, "", "  ")
+	if err != nil {
+		return raw
+	}
+	return string(b)
+}
+
+func defaultWireGuardEndpointForScenario(body map[string]any) string {
+	host := strings.TrimSpace(stringFromAny(body["host"]))
+	if host == "" {
+		return ""
+	}
+	if strings.Contains(host, ":") {
+		if parsedHost, _, err := net.SplitHostPort(host); err == nil && strings.TrimSpace(parsedHost) != "" {
+			host = parsedHost
+		}
+	}
+	return net.JoinHostPort(host, "60002")
+}
+
+func runMixedWireGuardStage(job *Job, req MixedStartRequest, contextPath string, limit int, diag *readyDiagnostics) (int, error) {
+	if _, err := exec.LookPath("ip"); err != nil {
+		return 0, fmt.Errorf("ip command unavailable: %w", err)
+	}
+	if _, err := exec.LookPath("wg"); err != nil {
+		return 0, fmt.Errorf("wg command unavailable: %w", err)
+	}
+	wgReq := WireGuardClientsStartRequest{
+		ClientCount:              maxInt(1, limit),
+		NamespacePrefix:          firstNonEmptyString(stringFromAny(req.WireGuard["namespace_prefix"]), "sdp-client"),
+		WireGuardInterfacePrefix: firstNonEmptyString(stringFromAny(req.WireGuard["interface_prefix"]), "wg-sdp"),
+		ContextPath:              contextPath,
+		CleanupPolicy:            "manual",
+		CleanupExisting:          true,
+	}
+	if err := validateWireGuardClientsRequest(&wgReq); err != nil {
+		return 0, err
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, wgReq.ClientCount)
+	if err != nil {
+		return 0, err
+	}
+	instances, err := buildWireGuardClientInstances(contexts, wgReq, job.OutputDir)
+	if err != nil {
+		return 0, err
+	}
+	appendJobLog(job, fmt.Sprintf("stage wireguard start clients=%d", len(instances)))
+	createJob := &Job{
+		ID:        job.ID + "-wireguard",
+		Status:    "running",
+		OutputDir: job.OutputDir,
+		StartedAt: time.Now(),
+		Command:   "mixed embedded wireguard clients",
+		LogLines:  []string{},
+		Kind:      "wireguard_clients",
+	}
+	runWireGuardClientsJobInline(createJob, instances, wgReq)
+	for _, line := range createJob.LogLines {
+		appendJobLog(job, "[wireguard] "+line)
+	}
+	if createJob.Status != "done" {
+		return 0, errors.New(createJob.Error)
+	}
+	probeURL := ""
+	if strings.EqualFold(strings.TrimSpace(stringFromAny(req.WireGuard["ready_mode"])), "business_probe") {
+		probeURL = firstNonEmptyString(
+			firstBusinessProbeURLFromScenarioContent(stringFromAny(req.Business["scenario_content"])),
+			stringFromAny(req.WireGuard["business_probe_url"]),
+		)
+		if probeURL == "" {
+			appendJobLog(job, "[WARN] wireguard business probe skipped: no business_probe_url or business interface URL")
+		}
+	}
+	return waitMixedWireGuardHandshakeReady(job, req, instances, len(instances), probeURL, boolFromAny(req.Business["insecure_tls"]), diag), nil
+}
+
+func waitMixedWireGuardHandshakeReady(job *Job, req MixedStartRequest, instances []WireGuardClientInstance, expected int, probeURL string, insecureTLS bool, diag *readyDiagnostics) int {
+	if expected <= 0 || len(instances) == 0 {
+		return 0
+	}
+	timeoutSec := secondsFromAny(req.WireGuard["ready_timeout"])
+	if timeoutSec <= 0 {
+		timeoutSec = secondsFromAny(req.Timeout)
+	}
+	if timeoutSec < 5 {
+		timeoutSec = 30
+	}
+	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
+	lastReady := 0
+	lastHandshakeReady := 0
+	lastHealth := []WireGuardClientHealth{}
+	for {
+		health := collectWireGuardClientHealth(nil, instances)
+		lastHealth = health
+		lastReady = countConfiguredReadyWireGuardClients(health)
+		lastHandshakeReady = countHandshakeReadyWireGuardClients(health)
+		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, instances, health, "", "manual")
+		appendJobLog(job, fmt.Sprintf("wireguard configured ready=%d/%d handshake=%d/%d", lastReady, expected, lastHandshakeReady, expected))
+		if lastHandshakeReady >= expected || mixedJobStopping(job) || time.Now().After(deadline) {
+			break
+		}
+		if strings.TrimSpace(probeURL) != "" {
+			pending := wireGuardInstancesWithoutHandshake(instances, health)
+			if len(pending) > 0 {
+				triggerWireGuardBusinessProbe(job, pending, probeURL, insecureTLS, 2)
+				health = collectWireGuardClientHealth(nil, instances)
+				lastHealth = health
+				lastReady = countConfiguredReadyWireGuardClients(health)
+				lastHandshakeReady = countHandshakeReadyWireGuardClients(health)
+				writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, instances, health, "", "manual")
+				appendJobLog(job, fmt.Sprintf("wireguard after business probe ready=%d/%d handshake=%d/%d", lastReady, expected, lastHandshakeReady, expected))
+				if lastHandshakeReady >= expected || mixedJobStopping(job) || time.Now().After(deadline) {
+					break
+				}
+			}
+		}
+		sleepMixedStage(job, time.Second)
+	}
+	if lastReady >= expected && lastHandshakeReady < expected {
+		appendJobLog(job, fmt.Sprintf("[WARN] wireguard configured ready but handshake not observed for all clients: handshake=%d expected=%d timeout=%ds", lastHandshakeReady, expected, timeoutSec))
+	}
+	if lastHandshakeReady < expected {
+		appendJobLog(job, fmt.Sprintf("[WARN] wireguard handshake timeout: configured=%d expected=%d handshake=%d timeout=%ds", lastReady, expected, lastHandshakeReady, timeoutSec))
+		writeMixedWireGuardReadyDiagnostics(job, instances, lastHealth, expected, lastReady, lastHandshakeReady, timeoutSec)
+		for _, item := range lastHealth {
+			if item.Ready && item.LatestHandshakeUnix > 0 {
+				continue
+			}
+			warnings := strings.Join(item.Warnings, "; ")
+			if warnings == "" {
+				warnings = "no warnings"
+			}
+			appendJobLog(job, fmt.Sprintf("[WARN] wireguard health detail namespace=%s interface=%s ready=%t namespace_exists=%t interface_exists=%t address=%t routes=%d peer=%t handshake=%d age=%d warnings=%s",
+				item.Namespace, item.Interface, item.Ready, item.NamespaceExists, item.InterfaceExists, item.AddressConfigured, item.RoutesConfigured, item.PeerConfigured, item.LatestHandshakeUnix, item.LatestHandshakeAgeSec, warnings))
+		}
+	}
+	recordMixedReadyDiagnostics(diag, instances, lastHealth, expected)
+	return lastHandshakeReady
+}
+
+func recordMixedReadyDiagnostics(diag *readyDiagnostics, instances []WireGuardClientInstance, health []WireGuardClientHealth, expected int) {
+	if diag == nil {
+		return
+	}
+	total := maxInt(expected, len(instances))
+	for i := 0; i < total; i++ {
+		if i < len(health) {
+			item := health[i]
+			if item.Ready && item.LatestHandshakeUnix > 0 {
+				diag.RecordSuccess(ReadyStageHandshake, item.LatestHandshakeAgeSec)
+				continue
+			}
+			stage, reason := classifyReadyHealth(item)
+			diag.RecordFailure(stage, reason, readyFailureSampleFromHealth(item))
+			continue
+		}
+		if i < len(instances) {
+			diag.RecordFailure(ReadyStageHandshake, ReadyReasonHandshakeTimeout, readyFailureSampleFromInstance(instances[i], "health not collected"))
+			continue
+		}
+		diag.RecordFailure(ReadyStageHandshake, ReadyReasonHandshakeTimeout, ReadyFailureSample{Error: "health not collected"})
+	}
+}
+
+func readyFailureSampleFromInstance(inst WireGuardClientInstance, errText string) ReadyFailureSample {
+	return ReadyFailureSample{
+		User:       inst.Username,
+		Namespace:  inst.Namespace,
+		VIP4:       inst.Address,
+		AllowedIPs: inst.AllowedIPs,
+		Endpoint:   inst.Endpoint,
+		Error:      errText,
+	}
+}
+
+func wireGuardInstancesWithoutHandshake(instances []WireGuardClientInstance, health []WireGuardClientHealth) []WireGuardClientInstance {
+	out := []WireGuardClientInstance{}
+	for i, inst := range instances {
+		if i < len(health) && health[i].Ready && health[i].LatestHandshakeUnix > 0 {
+			continue
+		}
+		out = append(out, inst)
+	}
+	return out
+}
+
+func writeMixedWireGuardReadyDiagnostics(job *Job, instances []WireGuardClientInstance, health []WireGuardClientHealth, expected, configuredReady, handshakeReady, timeoutSec int) {
+	if job == nil || strings.TrimSpace(job.OutputDir) == "" {
+		return
+	}
+	clients := make([]map[string]any, 0, len(instances))
+	for i, inst := range instances {
+		var item WireGuardClientHealth
+		if i < len(health) {
+			item = health[i]
+		} else {
+			item = inspectWireGuardClientHealth(inst)
+		}
+		clients = append(clients, map[string]any{
+			"index":                     inst.Index,
+			"namespace":                 inst.Namespace,
+			"interface":                 inst.Interface,
+			"username":                  inst.Username,
+			"dev_id":                    inst.DevID,
+			"address":                   inst.Address,
+			"endpoint":                  inst.Endpoint,
+			"allowed_ips":               inst.AllowedIPs,
+			"gateway_tunnel_ip":         inst.GatewayTunnelIP,
+			"mtu":                       inst.MTU,
+			"namespace_exists":          item.NamespaceExists,
+			"interface_exists":          item.InterfaceExists,
+			"address_configured":        item.AddressConfigured,
+			"routes_configured":         item.RoutesConfigured,
+			"observed_routes":           item.ObservedRoutes,
+			"peer_configured":           item.PeerConfigured,
+			"expected_peer_public_key":  shortPeerKey(item.ExpectedPeerPublicKey),
+			"observed_peer_public_keys": shortPeerKeys(item.ObservedPeerPublicKeys),
+			"latest_handshake_unix":     item.LatestHandshakeUnix,
+			"latest_handshake_age_sec":  item.LatestHandshakeAgeSec,
+			"transfer_rx_bytes":         item.TransferRxBytes,
+			"transfer_tx_bytes":         item.TransferTxBytes,
+			"persistent_keepalive_sec":  item.PersistentKeepaliveSec,
+			"ready_configured":          item.Ready,
+			"handshake_ready":           item.Ready && item.LatestHandshakeUnix > 0,
+			"warnings":                  item.Warnings,
+			"error":                     item.Error,
+		})
+	}
+	writeJSONFile(filepath.Join(job.OutputDir, "wireguard_ready_diagnostics.json"), map[string]any{
+		"expected":         expected,
+		"configured_ready": configuredReady,
+		"handshake_ready":  handshakeReady,
+		"timeout_sec":      timeoutSec,
+		"clients":          clients,
+	})
+}
+
+func triggerWireGuardBusinessProbe(job *Job, instances []WireGuardClientInstance, probeURL string, insecureTLS bool, maxTimeSec int) {
+	if len(instances) == 0 {
+		return
+	}
+	probeURL = strings.TrimSpace(probeURL)
+	if probeURL == "" {
+		return
+	}
+	appendJobLog(job, fmt.Sprintf("wireguard business probe start url=%s clients=%d", probeURL, len(instances)))
+	if maxTimeSec <= 0 {
+		maxTimeSec = 8
+	}
+	maxTime := strconv.Itoa(maxTimeSec)
+	results := make([]map[string]any, 0, len(instances))
+	for _, inst := range instances {
+		before := inspectWireGuardClientHealth(inst)
+		args := []string{"netns", "exec", inst.Namespace, "curl", "-sS", "-o", "/dev/null", "-w", "http_code=%{http_code} remote_ip=%{remote_ip} time_total=%{time_total}", "--max-time", maxTime, probeURL}
+		if insecureTLS {
+			args = append([]string{"netns", "exec", inst.Namespace, "curl", "-k", "-sS", "-o", "/dev/null", "-w", "http_code=%{http_code} remote_ip=%{remote_ip} time_total=%{time_total}", "--max-time", maxTime}, probeURL)
+		}
+		out, err := commandOutput("ip", args...)
+		after := inspectWireGuardClientHealth(inst)
+		result := map[string]any{
+			"namespace":           inst.Namespace,
+			"interface":           inst.Interface,
+			"username":            inst.Username,
+			"address":             inst.Address,
+			"allowed_ips":         inst.AllowedIPs,
+			"endpoint":            inst.Endpoint,
+			"probe_url":           probeURL,
+			"probe_output":        strings.TrimSpace(out),
+			"probe_error":         errorText(err),
+			"ready_before":        before.Ready,
+			"handshake_before":    before.LatestHandshakeUnix,
+			"ready_after":         after.Ready,
+			"handshake_after":     after.LatestHandshakeUnix,
+			"handshake_age_after": after.LatestHandshakeAgeSec,
+			"routes":              after.ObservedRoutes,
+			"peer_configured":     after.PeerConfigured,
+			"warnings":            after.Warnings,
+		}
+		results = append(results, result)
+		if err != nil {
+			appendJobLog(job, fmt.Sprintf("[WARN] wireguard business probe namespace=%s user=%s url=%s failed: %v output=%s allowed_ips=%s routes=%s",
+				inst.Namespace, inst.Username, probeURL, err, strings.TrimSpace(out), inst.AllowedIPs, strings.Join(after.ObservedRoutes, ",")))
+			continue
+		}
+		appendJobLog(job, fmt.Sprintf("wireguard business probe namespace=%s user=%s url=%s output=%s handshake_before=%d handshake_after=%d allowed_ips=%s",
+			inst.Namespace, inst.Username, probeURL, strings.TrimSpace(out), before.LatestHandshakeUnix, after.LatestHandshakeUnix, inst.AllowedIPs))
+	}
+	writeJSONFile(filepath.Join(job.OutputDir, "wireguard_probe_diagnostics.json"), map[string]any{
+		"probe_url": probeURL,
+		"clients":   results,
+	})
+	appendJobLog(job, "wireguard business probe completed")
+}
+
+func firstBusinessProbeURLFromScenarioContent(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(raw), &body); err != nil {
+		return ""
+	}
+	interfaces := map[string]map[string]any{}
+	for _, item := range sliceFromAny(body["interfaces"]) {
+		iface := mapFromAny(item)
+		id := stringFromAny(iface["id"])
+		if id != "" {
+			interfaces[id] = iface
+		}
+	}
+	for _, rawScenario := range sliceFromAny(body["scenarios"]) {
+		scenario := mapFromAny(rawScenario)
+		for _, rawStep := range sliceFromAny(scenario["steps"]) {
+			step := mapFromAny(rawStep)
+			if step["enabled"] == false {
+				continue
+			}
+			if url := stringFromAny(interfaces[stringFromAny(step["interface_id"])]["url"]); url != "" {
+				return url
+			}
+		}
+	}
+	for _, iface := range interfaces {
+		if url := stringFromAny(iface["url"]); url != "" {
+			return url
+		}
+	}
+	return ""
+}
+
+func countConfiguredReadyWireGuardClients(items []WireGuardClientHealth) int {
+	count := 0
+	for _, item := range items {
+		if item.Ready {
+			count++
+		}
+	}
+	return count
+}
+
+func countHandshakeReadyWireGuardClients(items []WireGuardClientHealth) int {
+	count := 0
+	for _, item := range items {
+		if item.Ready && item.LatestHandshakeUnix > 0 {
+			count++
+		}
+	}
+	return count
+}
+
+func runWireGuardClientsJobInline(job *Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
+	server := &Server{}
+	server.runWireGuardClientsJob(job, instances, req)
+}
+
+func (s *Server) runMixedBusinessStage(job *Job, req MixedStartRequest, contextPath string, limit int) (map[string]any, int, int, error) {
+	if strings.TrimSpace(s.businessLoaderBin) == "" {
+		return nil, 0, limit, errors.New("business-loader unavailable")
+	}
+	if _, err := exec.LookPath("ip"); err != nil {
+		return nil, 0, limit, fmt.Errorf("ip command unavailable: %w", err)
+	}
+	instances, err := readWireGuardClientInstances(job.OutputDir)
+	if err != nil {
+		return nil, 0, limit, err
+	}
+	contexts, err := loadWireGuardClientRawContexts(contextPath)
+	if err != nil {
+		return nil, 0, limit, err
+	}
+	limit = minInt(limit, len(instances))
+	limit = minInt(limit, len(contexts))
+	if limit <= 0 {
+		return nil, 0, 0, errors.New("no wireguard clients available for business stage")
+	}
+	jobDir := filepath.Dir(job.OutputDir)
+	scenarioPath := filepath.Join(jobDir, "mixed-business-scenario.json")
+	scenarioContent := stringFromAny(req.Business["scenario_content"])
+	if strings.TrimSpace(scenarioContent) == "" {
+		return nil, 0, limit, errors.New("business.scenario_content is required")
+	}
+	if err := os.WriteFile(scenarioPath, []byte(scenarioContent), 0o644); err != nil {
+		return nil, 0, limit, err
+	}
+	businessReq := WireGuardClientsBusinessStartRequest{
+		BusinessStartRequest: BusinessStartRequest{
+			Duration:           firstNonEmptyString(stringFromAny(req.Business["action_duration"]), stringFromAny(req.Business["duration"]), req.Timeout, "10s"),
+			Iterations:         maxInt(1, intFromAny(req.Business["iterations"])),
+			Concurrency:        maxInt(1, intFromAny(req.Business["concurrency"])),
+			RPS:                numberFromAny(req.Business["rps"]),
+			Timeout:            firstNonEmptyString(stringFromAny(req.Business["timeout"]), req.Timeout, "10s"),
+			InsecureTLS:        boolFromAny(req.Business["insecure_tls"]),
+			KeepAlive:          boolFromAny(req.Business["keep_alive"]),
+			FailureSampleLimit: intFromAny(req.Business["failure_sample_limit"]),
+			PullIntervalSec:    intFromAny(req.Business["pull_interval_sec"]),
+			ScenarioPath:       scenarioPath,
+		},
+		ClientCount:     limit,
+		TokenRefreshSec: secondsFromAny(req.Journey["refresh_token_interval"]),
+	}
+	if businessReq.FailureSampleLimit <= 0 {
+		businessReq.FailureSampleLimit = 20
+	}
+	if businessReq.PullIntervalSec <= 0 {
+		businessReq.PullIntervalSec = 5
+	}
+	if err := validateWireGuardClientsBusinessStart(&businessReq.BusinessStartRequest); err != nil {
+		return nil, 0, limit, err
+	}
+	appendJobLog(job, fmt.Sprintf("stage business start clients=%d duration=%s rps=%.2f", limit, businessReq.Duration, businessReq.RPS))
+	businessJob := &Job{
+		ID:        job.ID + "-business",
+		Status:    "running",
+		OutputDir: filepath.Join(job.OutputDir, "mixed_business"),
+		StartedAt: time.Now(),
+		Command:   fmt.Sprintf("mixed embedded namespace business clients=%d", limit),
+		LogLines:  []string{},
+		Kind:      "wireguard_business",
+		Children:  make([]*exec.Cmd, 0, limit),
+	}
+	if err := os.MkdirAll(businessJob.OutputDir, 0o755); err != nil {
+		return nil, 0, limit, err
+	}
+	s.runWireGuardClientsBusinessJob(businessJob, scenarioPath, instances[:limit], contexts[:limit], businessReq)
+	for _, line := range businessJob.LogLines {
+		appendJobLog(job, "[business] "+line)
+	}
+	summary, _ := readSummaryPreferLive(businessJob.OutputDir)
+	if len(summary) == 0 {
+		if b, err := os.ReadFile(filepath.Join(businessJob.OutputDir, "business_summary.json")); err == nil {
+			_ = json.Unmarshal(b, &summary)
+		}
+	}
+	if businessScenarioContentHasWork(scenarioContent) {
+		summary["configured_business_work"] = true
+	}
+	done, failed := mixedBusinessStageClientCounts(summary, limit, businessJob.Status)
+	if businessRequestFailures, businessReason := businessSummaryFailure(summary); businessRequestFailures > 0 {
+		if businessJob.Status == "done" {
+			businessJob.Status = "failed"
+			businessJob.ExitCode = 1
+			businessJob.Error = businessReason
+		}
+	}
+	if businessJob.Status != "done" && businessJob.Status != "stopped" {
+		return summary, done, failed, errors.New(firstNonEmptyString(businessJob.Error, "business stage failed"))
+	}
+	if businessJob.Status == "stopped" {
+		appendJobLog(job, fmt.Sprintf("stage business stopped success=%d failed=%d", done, failed))
+	} else {
+		appendJobLog(job, fmt.Sprintf("stage business done success=%d failed=%d", done, failed))
+	}
+	return summary, done, failed, nil
+}
+
+func runMixedAppListStage(job *Job, req MixedStartRequest, contextPath string, limit int, step map[string]any) (int, int) {
+	instances, err := readWireGuardClientInstances(job.OutputDir)
+	if err != nil {
+		appendJobLog(job, "[WARN] app_list stage skipped: "+err.Error())
+		return 0, maxInt(1, limit)
+	}
+	contexts, err := loadWireGuardClientRawContexts(contextPath)
+	if err != nil {
+		appendJobLog(job, "[WARN] app_list stage skipped: "+err.Error())
+		return 0, maxInt(1, limit)
+	}
+	limit = minInt(limit, len(instances))
+	limit = minInt(limit, len(contexts))
+	success, failed := 0, 0
+	if step == nil {
+		step = map[string]any{"action": "app_list", "run_mode": "interval"}
+	}
+	plan := buildRealBusinessActionSchedulePlan(step, req, firstPositiveInt(secondsFromAny(req.Business["duration"]), secondsFromAny(req.Duration)))
+	rounds := realBusinessScheduleRounds(plan)
+	appendJobLog(job, fmt.Sprintf("stage app_list schedule start clients=%d interval=%ds rounds=%d", limit, plan.IntervalSec, rounds))
+	for round := 0; round < rounds; round++ {
+		if round > 0 {
+			sleepMixedStage(job, time.Duration(plan.IntervalSec)*time.Second)
+		}
+		if mixedJobStopping(job) {
+			break
+		}
+		for i := 0; i < limit; i++ {
+			ctx, err := parseWireGuardTokenContext(contexts[i])
+			if err != nil {
+				failed++
+				appendJobLog(job, fmt.Sprintf("[WARN] %s appList context invalid: %v", instances[i].Namespace, err))
+				continue
+			}
+			if err := requestWireGuardAppListInNamespace(instances[i].Namespace, ctx, boolFromAny(req.Business["insecure_tls"])); err != nil {
+				failed++
+				appendJobLog(job, fmt.Sprintf("[WARN] %s appList user=%s round=%d failed: %v", instances[i].Namespace, ctx.Username, round+1, err))
+				continue
+			}
+			success++
+		}
+	}
+	appendJobLog(job, fmt.Sprintf("stage app_list schedule done success=%d failed=%d", success, failed))
+	return success, failed
+}
+
+func mixedJobStopping(job *Job) bool {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	return job.Status == "stopping" || job.StopReason != ""
+}
+
+func sleepMixedStage(job *Job, duration time.Duration) {
+	if duration <= 0 {
+		return
+	}
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.Now().Add(duration)
+	for time.Now().Before(deadline) {
+		if mixedJobStopping(job) {
+			return
+		}
+		<-ticker.C
+	}
+}
+
+func runMixedTokenRefreshOnce(job *Job, req MixedStartRequest, contextPath string, limit int) (int, int) {
+	return runMixedTokenRefreshRound(job, req, contextPath, limit, 1)
+}
+
+func runMixedTokenRefreshStage(job *Job, req MixedStartRequest, contextPath string, limit int, step map[string]any) (int, int) {
+	plan := buildRealBusinessActionSchedulePlan(step, req, firstPositiveInt(secondsFromAny(req.Business["duration"]), secondsFromAny(req.Duration)))
+	rounds := realBusinessScheduleRounds(plan)
+	success, failed := 0, 0
+	appendJobLog(job, fmt.Sprintf("stage refresh schedule start clients=%d interval=%ds rounds=%d", limit, plan.IntervalSec, rounds))
+	for round := 0; round < rounds; round++ {
+		if mixedJobStopping(job) {
+			break
+		}
+		if round > 0 {
+			sleepMixedStage(job, time.Duration(plan.IntervalSec)*time.Second)
+		}
+		ok, fail := runMixedTokenRefreshRound(job, req, contextPath, limit, round+1)
+		success += ok
+		failed += fail
+	}
+	appendJobLog(job, fmt.Sprintf("stage refresh schedule done success=%d failed=%d", success, failed))
+	return success, failed
+}
+
+func realBusinessScheduleRounds(plan realBusinessActionSchedulePlan) int {
+	interval := maxInt(1, plan.IntervalSec)
+	duration := maxInt(interval, plan.DurationSec)
+	rounds := maxInt(1, int(math.Ceil(float64(duration)/float64(interval))))
+	if plan.MaxTimes > 0 && rounds > plan.MaxTimes {
+		rounds = plan.MaxTimes
+	}
+	return rounds
+}
+
+func runMixedTokenRefreshRound(job *Job, req MixedStartRequest, contextPath string, limit int, round int) (int, int) {
+	instances, err := readWireGuardClientInstances(job.OutputDir)
+	if err != nil {
+		appendJobLog(job, "[WARN] refresh stage skipped: "+err.Error())
+		return 0, maxInt(1, limit)
+	}
+	contexts, err := loadWireGuardClientRawContexts(contextPath)
+	if err != nil {
+		appendJobLog(job, "[WARN] refresh stage skipped: "+err.Error())
+		return 0, maxInt(1, limit)
+	}
+	limit = minInt(limit, len(instances))
+	limit = minInt(limit, len(contexts))
+	success, failed := 0, 0
+	appendJobLog(job, fmt.Sprintf("stage refresh round=%d start clients=%d", round, limit))
+	for i := 0; i < limit; i++ {
+		ctx, err := parseWireGuardTokenContext(contexts[i])
+		if err != nil {
+			failed++
+			appendJobLog(job, fmt.Sprintf("[WARN] %s refresh context invalid: %v", instances[i].Namespace, err))
+			continue
+		}
+		nextToken, err := refreshWireGuardTokenInNamespace(instances[i].Namespace, ctx, boolFromAny(req.Business["insecure_tls"]))
+		if err != nil {
+			failed++
+			appendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken user=%s round=%d failed: %v", instances[i].Namespace, ctx.Username, round, err))
+			continue
+		}
+		if nextToken != "" {
+			ctx.Token = nextToken
+		}
+		success++
+	}
+	appendJobLog(job, fmt.Sprintf("stage refresh round=%d done success=%d failed=%d", round, success, failed))
+	return success, failed
+}
+
+func runMixedLogoutStage(job *Job, req MixedStartRequest, contextPath string, limit int) (int, int) {
+	contexts, err := loadWireGuardClientRawContexts(contextPath)
+	if err != nil {
+		appendJobLog(job, "[WARN] logout stage skipped: "+err.Error())
+		return 0, maxInt(1, limit)
+	}
+	instances, instErr := readWireGuardClientInstances(job.OutputDir)
+	if instErr != nil {
+		appendJobLog(job, "[WARN] logout stage has no client namespace list, continue with control contexts: "+instErr.Error())
+	}
+	limit = minInt(limit, len(contexts))
+	if limit <= 0 {
+		return 0, 0
+	}
+	success, failed := 0, 0
+	appendJobLog(job, fmt.Sprintf("stage logout start clients=%d", limit))
+	for i := 0; i < limit; i++ {
+		label := fmt.Sprintf("context-%03d", i+1)
+		if i < len(instances) && strings.TrimSpace(instances[i].Namespace) != "" {
+			label = instances[i].Namespace
+		}
+		ctx, err := parseWireGuardTokenContext(contexts[i])
+		if err != nil {
+			failed++
+			appendJobLog(job, fmt.Sprintf("[WARN] %s logout context invalid: %v", label, err))
+			continue
+		}
+		if err := logoutWireGuardClient(ctx, boolFromAny(req.Business["insecure_tls"])); err != nil {
+			failed++
+			appendJobLog(job, fmt.Sprintf("[WARN] %s logout user=%s failed: %v", label, ctx.Username, err))
+			continue
+		}
+		success++
+	}
+	appendJobLog(job, fmt.Sprintf("stage logout done success=%d failed=%d", success, failed))
+	return success, failed
+}
+
+func runMixedCleanupStage(job *Job, req MixedStartRequest, created int, stageFailures int) (int, int) {
+	policy := firstNonEmptyString(stringFromAny(req.Journey["cleanup_policy"]), "always")
+	instances, err := readWireGuardClientInstances(job.OutputDir)
+	if err != nil {
+		appendJobLog(job, "[WARN] cleanup stage skipped: "+err.Error())
+		return 0, maxInt(0, created)
+	}
+	if policy == "manual" {
+		appendJobLog(job, "stage cleanup skipped by manual policy")
+		return 0, 0
+	}
+	if policy == "on_success" && stageFailures > 0 {
+		appendJobLog(job, "stage cleanup skipped by on_success policy")
+		return 0, 0
+	}
+	cleanupWireGuardClientInstances(job, instances)
+	writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, instances, nil, "", policy)
+	appendJobLog(job, fmt.Sprintf("stage cleanup done clients=%d policy=%s", len(instances), policy))
+	return len(instances), 0
+}
+
+func mixedControlCommandTimeout(req MixedStartRequest) time.Duration {
+	seconds := secondsFromAny(req.Control["duration"]) + secondsFromAny(req.Timeout) + 10
+	if seconds < 20 {
+		seconds = 20
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func runCommandCombinedForJob(job *Job, bin string, args []string, dir string, timeout time.Duration) ([]byte, error) {
+	ctx := context.Background()
+	cancel := func() {}
+	if timeout > 0 {
+		var timeoutCancel context.CancelFunc
+		ctx, timeoutCancel = context.WithTimeout(ctx, timeout)
+		cancel = timeoutCancel
+	}
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	applyHiddenProcess(cmd)
+	job.mu.Lock()
+	job.Children = append(job.Children, cmd)
+	job.mu.Unlock()
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out, fmt.Errorf("command timed out after %s", timeout.Round(time.Second))
+	}
+	return out, err
+}
+
+func stopJobProcessTree(job *Job, reason string) {
+	job.mu.Lock()
+	if job.Status == "running" || job.Status == "starting" {
+		job.Status = "stopping"
+	}
+	if job.StopReason == "" {
+		job.StopReason = reason
+	}
+	p := job.Process
+	children := append([]*exec.Cmd(nil), job.Children...)
+	job.mu.Unlock()
+	if p != nil {
+		_ = p.Kill()
+	}
+	for _, cmd := range children {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+}
+
+func propagateMixedStop(parent, child *Job, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if !mixedJobStopping(parent) {
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		stopJobProcessTree(child, "stopped by parent mixed scenario")
+		return
+	}
+}
+
+func logoutWireGuardClient(ctx wireGuardTokenContext, insecureTLS bool) error {
+	url := fmt.Sprintf("https://%s:%s/controller/authn/logout", ctx.Host, ctx.Port)
+	body := map[string]any{
+		"riskData": buildWireGuardRefreshRiskData(ctx),
+		"extData":  map[string]any{"token": ctx.Token},
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	args := []string{"-sS", "-X", "POST", url, "-H", "Content-Type: application/json", "--data-binary", string(b), "--max-time", "10"}
+	if insecureTLS {
+		args = append([]string{"-k"}, args...)
+	}
+	out, err := commandOutput("curl", args...)
+	if err != nil {
+		return err
+	}
+	var resp map[string]any
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return fmt.Errorf("invalid logout response: %w; body=%s", err, strings.TrimSpace(out))
+	}
+	if code := strings.TrimSpace(stringFromAny(resp["code"])); code != "" && code != "0" {
+		return fmt.Errorf("business code=%s msg=%s", code, stringFromAny(resp["msg"]))
+	}
+	return nil
+}
+
+func requestWireGuardAppListInNamespace(namespace string, ctx wireGuardTokenContext, insecureTLS bool) error {
+	url := fmt.Sprintf("https://%s:%s/controller/strategy/appList", ctx.Host, ctx.Port)
+	body := map[string]any{
+		"riskData": buildWireGuardRefreshRiskData(ctx),
+		"extData": map[string]any{
+			"token": ctx.Token,
+			"app": map[string]any{
+				"pageNum":  1,
+				"pageSize": 20,
+				"tag":      "",
+				"appIds":   []any{},
+			},
+		},
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	args := []string{"netns", "exec", namespace, "curl", "-sS", "-X", "POST", url, "-H", "Content-Type: application/json", "--data-binary", string(b), "--max-time", "10"}
+	if insecureTLS {
+		args = append([]string{"netns", "exec", namespace, "curl", "-k"}, args[4:]...)
+	}
+	out, err := commandOutput("ip", args...)
+	if err != nil {
+		return err
+	}
+	var resp map[string]any
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return fmt.Errorf("invalid appList response: %w; body=%s", err, strings.TrimSpace(out))
+	}
+	if code := strings.TrimSpace(stringFromAny(resp["code"])); code != "" && code != "0" {
+		return fmt.Errorf("business code=%s msg=%s", code, stringFromAny(resp["msg"]))
+	}
+	return nil
+}
+
+func findMixedBusinessP95(summary map[string]any) float64 {
+	if len(summary) == 0 {
+		return 0
+	}
+	for _, key := range []string{"p95_ms", "business_p95_ms", "business_p95", "p95"} {
+		if v := numberFromAny(summary[key]); v > 0 {
+			return v
+		}
+	}
+	normalize := func(group map[string]any) float64 {
+		v := numberFromAny(group["p95_ms"])
+		if v <= 0 {
+			return 0
+		}
+		if intFromAny(group["success"]) <= 0 {
+			return 0
+		}
+		return v
+	}
+	maxP95 := 0.0
+	for _, group := range mapFromAny(summary["business_scenarios"]) {
+		if p95 := normalize(mapFromAny(group)); p95 > maxP95 {
+			maxP95 = p95
+		}
+	}
+	for _, group := range mapFromAny(summary["business_interfaces"]) {
+		if p95 := normalize(mapFromAny(group)); p95 > maxP95 {
+			maxP95 = p95
+		}
+	}
+	return maxP95
+}
+
+func findMixedBusinessAvg(summary map[string]any) float64 {
+	if len(summary) == 0 {
+		return 0
+	}
+	for _, key := range []string{"avg_ms", "business_avg_ms", "business_avg", "average_ms", "average"} {
+		if v := numberFromAny(summary[key]); v > 0 {
+			return v
+		}
+	}
+	var weighted float64
+	var total int
+	add := func(group map[string]any) {
+		success := intFromAny(group["success"])
+		if success <= 0 {
+			return
+		}
+		count := intFromAny(group["count"])
+		if count <= 0 {
+			count = success
+		}
+		avg := numberFromAny(group["avg_ms"])
+		if avg <= 0 {
+			avg = numberFromAny(group["p50_ms"])
+		}
+		if avg <= 0 {
+			return
+		}
+		weighted += avg * float64(count)
+		total += count
+	}
+	for _, group := range mapFromAny(summary["business_scenarios"]) {
+		add(mapFromAny(group))
+	}
+	if total == 0 {
+		for _, group := range mapFromAny(summary["business_interfaces"]) {
+			add(mapFromAny(group))
+		}
+	}
+	if total <= 0 {
+		return 0
+	}
+	return weighted / float64(total)
+}
+
+func evaluateMixedThresholds(summary map[string]any, req MixedStartRequest) map[string]any {
+	stageMap := mapFromAny(summary["stages"])
+	checks := []map[string]any{}
+	pass := true
+	addRateCheck := func(name, label string, threshold any) {
+		stage := mapFromAny(stageMap[name])
+		success := intFromAny(stage["success"])
+		failed := intFromAny(stage["fail"])
+		total := success + failed
+		rate := 0.0
+		if total > 0 {
+			rate = float64(failed) * 100 / float64(total)
+		}
+		limit := numberFromAny(threshold)
+		ok := limit <= 0 || rate <= limit
+		if !ok {
+			pass = false
+		}
+		checks = append(checks, map[string]any{
+			"name":      name,
+			"label":     label,
+			"type":      "error_rate",
+			"value":     rate,
+			"threshold": limit,
+			"pass":      ok,
+			"success":   success,
+			"fail":      failed,
+		})
+	}
+	addP95Check := func(name, label string, value, threshold any) {
+		v := numberFromAny(value)
+		limit := numberFromAny(threshold)
+		ok := limit <= 0 || v <= limit
+		if !ok {
+			pass = false
+		}
+		checks = append(checks, map[string]any{
+			"name":      name,
+			"label":     label,
+			"type":      "p95_ms",
+			"value":     v,
+			"threshold": limit,
+			"pass":      ok,
+		})
+	}
+	thresholds := req.Thresholds
+	addRateCheck("login", "登录失败率", thresholds["max_login_error_rate"])
+	addRateCheck("policy", "策略失败率", thresholds["max_policy_error_rate"])
+	addRateCheck("tunnel_ready", "隧道失败率", thresholds["max_tunnel_error_rate"])
+	if boolFromAny(req.Business["enabled"]) {
+		addRateCheck("business", "业务错误率", thresholds["max_business_error_rate"])
+		addP95Check("business_p95", "业务 P95", mapFromAny(stageMap["business"])["p95_ms"], thresholds["max_business_p95_ms"])
+	}
+	if boolFromAny(req.Journey["refresh_token"]) {
+		addRateCheck("refresh", "刷新失败率", thresholds["max_refresh_error_rate"])
+	}
+	if boolFromAny(req.Journey["logout"]) {
+		addRateCheck("logout", "登出失败率", thresholds["max_logout_error_rate"])
+	}
+	addP95Check("login_p95", "登录 P95", mapFromAny(stageMap["login"])["p95_ms"], thresholds["max_login_p95_ms"])
+	addP95Check("tunnel_ready_p95", "隧道 Ready P95", mapFromAny(stageMap["tunnel_ready"])["p95_ms"], thresholds["max_tunnel_ready_p95_ms"])
+	return map[string]any{
+		"pass":   pass,
+		"checks": checks,
+	}
+}
+
+func buildMixedJourneySummary(req MixedStartRequest, started time.Time, controlOK, policyOK, tunnelOK, businessOK, businessFailed, appListOK, appListFailed, refreshOK, refreshFailed, logoutOK, logoutFailed, cleanupOK, cleanupFailed int, businessSummary map[string]any) map[string]any {
+	summary := buildMixedSkeletonSummary(req)
+	attachMixedObservationSummary(summary, req)
+	total := maxInt(1, req.Concurrency)
+	stageFailures := maxInt(0, total-controlOK) + maxInt(0, controlOK-tunnelOK) + businessFailed + appListFailed + refreshFailed + logoutFailed
+	failedUsers := minInt(total, maxInt(0, stageFailures))
+	completed := maxInt(0, total-failedUsers)
+	onlineEffective := minInt(controlOK, policyOK)
+	onlineEffective = minInt(onlineEffective, tunnelOK)
+	if boolFromAny(req.Journey["refresh_token"]) && refreshOK+refreshFailed > 0 {
+		onlineEffective = minInt(onlineEffective, refreshOK)
+	}
+	summary["completed_users"] = completed
+	summary["failed_users"] = failedUsers
+	summary["peak_online_users"] = onlineEffective
+	summary["online_effective_peak"] = onlineEffective
+	summary["online_effective_current"] = onlineEffective
+	summary["peak_ready_clients"] = tunnelOK
+	summary["configured_concurrency"] = total
+	summary["journey_attempts"] = total
+	summary["cumulative_journeys"] = total
+	if stageMap, ok := summary["stages"].(map[string]any); ok {
+		stageMap["login"] = map[string]any{"success": controlOK, "fail": maxInt(0, total-controlOK), "p95_ms": 0}
+		stageMap["policy"] = map[string]any{"success": policyOK, "fail": maxInt(0, total-policyOK), "p95_ms": 0}
+		stageMap["tunnel_ready"] = map[string]any{"success": tunnelOK, "fail": maxInt(0, controlOK-tunnelOK), "p95_ms": 0}
+		if boolFromAny(req.Business["enabled"]) {
+			stageMap["business"] = map[string]any{
+				"success": businessOK,
+				"fail":    businessFailed,
+				"rps":     numberFromAny(businessSummary["business_rps"]),
+				"avg_ms":  findMixedBusinessAvg(businessSummary),
+				"p95_ms":  findMixedBusinessP95(businessSummary),
+			}
+		}
+		if boolFromAny(req.Journey["refresh_token"]) {
+			stageMap["refresh"] = map[string]any{"success": refreshOK, "fail": refreshFailed}
+		}
+		if boolFromAny(req.Journey["app_list_poll"]) {
+			stageMap["app_list"] = map[string]any{"success": appListOK, "fail": appListFailed}
+		}
+		if boolFromAny(req.Journey["logout"]) {
+			stageMap["logout"] = map[string]any{"success": logoutOK, "fail": logoutFailed}
+		}
+		stageMap["cleanup"] = map[string]any{"success": cleanupOK, "fail": cleanupFailed}
+	}
+	if len(businessSummary) > 0 {
+		summary["business"] = businessSummary
+		if samples := mixedBusinessFailureSamples(businessSummary); len(samples) > 0 {
+			summary["failure_samples"] = samples
+		}
+	}
+	summary["failure_top"] = mixedFailureTop(summary)
+	summary["elapsed_sec"] = time.Since(started).Seconds()
+	summary["thresholds"] = evaluateMixedThresholds(summary, req)
+	if ids, names := realBusinessSelectedScenarioMeta(req); len(ids) > 0 {
+		summary["real_business_selected_scenario_ids"] = ids
+		summary["real_business_selected_scenario_names"] = names
+	}
+	if stepResults := buildRealBusinessStepResults(req, summary); len(stepResults) > 0 {
+		summary["step_results"] = stepResults
+	}
+	enrichRealBusinessMetricModel(summary)
+	summary["implementation"] = "control_wireguard_business_v1"
+	return summary
+}
+
+func buildRealBusinessStepResults(req MixedStartRequest, summary map[string]any) []any {
+	real := mapFromAny(req.RealBusiness)
+	scenarios := sliceFromAny(real["scenarios"])
+	if !boolFromAny(real["enabled"]) || len(scenarios) == 0 {
+		return nil
+	}
+	scenario := mapFromAny(scenarios[0])
+	steps := sliceFromAny(scenario["steps"])
+	if len(steps) == 0 {
+		return nil
+	}
+	stages := mapFromAny(summary["stages"])
+	vars := initialRealBusinessVars()
+	results := []any{}
+	for index, raw := range steps {
+		step := mapFromAny(raw)
+		if !boolFromAny(step["enabled"]) {
+			continue
+		}
+		action := stringFromAny(step["action"])
+		stageName := realBusinessActionStage(action)
+		stage := mapFromAny(stages[stageName])
+		inputs := stringSliceFromAny(step["input_vars"])
+		outputs := stringSliceFromAny(step["output_vars"])
+		missingVars := []string{}
+		for _, name := range inputs {
+			if name != "" && !vars[name] {
+				missingVars = append(missingVars, name)
+			}
+		}
+		assetOK, assetLabel, assetReason := realBusinessStepAssetStatus(real, step)
+		success := true
+		failed := 0
+		if stageName != "" {
+			failed = intFromAny(stage["fail"])
+			success = intFromAny(stage["success"]) > 0 && failed == 0
+		}
+		if len(missingVars) > 0 || !assetOK {
+			success = false
+		}
+		status := "success"
+		if !success {
+			status = "failed"
+		}
+		if stageName == "wait" {
+			status = "success"
+			success = true
+		}
+		if success {
+			for _, name := range outputs {
+				if name != "" {
+					vars[name] = true
+				}
+			}
+			for _, name := range realBusinessStageOutputVars(stageName) {
+				vars[name] = true
+			}
+		}
+		reasonParts := []string{}
+		if assetReason != "" {
+			reasonParts = append(reasonParts, assetReason)
+		}
+		if len(missingVars) > 0 {
+			reasonParts = append(reasonParts, "缺少输入变量: "+strings.Join(missingVars, ","))
+		}
+		if stageName != "" && failed > 0 {
+			reasonParts = append(reasonParts, fmt.Sprintf("执行阶段 %s 失败 %d 次", stageName, failed))
+		}
+		results = append(results, map[string]any{
+			"index":          index + 1,
+			"step_id":        step["id"],
+			"step_name":      firstNonEmptyString(stringFromAny(step["name"]), action),
+			"action":         action,
+			"type":           step["type"],
+			"stage":          stageName,
+			"phase":          firstNonEmptyString(stringFromAny(step["phase"]), realBusinessActionPhase(action)),
+			"run_mode":       firstNonEmptyString(stringFromAny(step["run_mode"]), "once"),
+			"schedule":       mapFromAny(step["schedule"]),
+			"status":         status,
+			"success":        success,
+			"asset":          assetLabel,
+			"asset_ref":      step["asset_ref"],
+			"input_vars":     inputs,
+			"output_vars":    outputs,
+			"missing_vars":   missingVars,
+			"failure_policy": step["failure_policy"],
+			"retry_policy":   mapFromAny(step["retry_policy"]),
+			"reason":         strings.Join(reasonParts, "；"),
+		})
+	}
+	return results
+}
+
+func initialRealBusinessVars() map[string]bool {
+	vars := map[string]bool{}
+	for _, name := range []string{
+		"csv.username", "csv.password", "csv.devId", "csv.devFp", "csv.mac", "csv.ipPrivate",
+		"csv.ipPublic", "csv.ipController", "username", "password", "devId", "devFp",
+		"mac", "ipPrivate", "ipPublic", "ipController", "pubkey", "publicKey",
+		"public_key",
+	} {
+		vars[name] = true
+	}
+	return vars
+}
+
+func realBusinessStageOutputVars(stageName string) []string {
+	switch stageName {
+	case "login":
+		return []string{"token", "accessToken", "refreshToken", "preTicket", "sessionId"}
+	case "policy":
+		return []string{"privateKey", "private_key", "publicKey", "public_key", "pubkey", "peerPublicKey", "peer_public_key", "vip4", "address", "allowIps", "allowedIps", "allowed_ips", "MTU", "mtu", "l4gwVip", "gateway_tunnel_ip", "endpoint", "appList"}
+	case "tunnel_ready":
+		return []string{"namespace", "wgInterface", "clientReady", "tunnelReady"}
+	case "business":
+		return []string{"businessResult", "businessMetrics", "businessRps", "businessP95"}
+	case "refresh":
+		return []string{"token", "accessToken", "refreshToken"}
+	case "app_list":
+		return []string{"appList"}
+	case "logout":
+		return []string{"logoutResult"}
+	case "cleanup":
+		return []string{"cleanupResult"}
+	default:
+		return nil
+	}
+}
+
+func realBusinessActionStage(action string) string {
+	switch action {
+	case "login":
+		return "login"
+	case "access_policy":
+		return "policy"
+	case "create_client", "wait_ready":
+		return "tunnel_ready"
+	case "business_access":
+		return "business"
+	case "app_list":
+		return "app_list"
+	case "refresh_token":
+		return "refresh"
+	case "logout":
+		return "logout"
+	case "cleanup_client":
+		return "cleanup"
+	case "wait":
+		return "wait"
+	default:
+		return ""
+	}
+}
+
+func realBusinessActionPhase(action string) string {
+	switch action {
+	case "login", "access_policy", "device_report", "create_client", "wait_ready":
+		return "init"
+	case "app_list", "refresh_token":
+		return "online"
+	case "business_access":
+		return "business"
+	case "logout", "cleanup_client":
+		return "cleanup"
+	case "wait":
+		return "online"
+	default:
+		return ""
+	}
+}
+
+func realBusinessStepAssetStatus(real map[string]any, step map[string]any) (bool, string, string) {
+	ref := mapFromAny(step["asset_ref"])
+	kind := stringFromAny(ref["kind"])
+	id := stringFromAny(ref["id"])
+	name := firstNonEmptyString(stringFromAny(ref["name"]), id)
+	if kind == "" || id == "" {
+		action := stringFromAny(step["action"])
+		if action == "wait" || action == "cleanup_client" {
+			return true, firstNonEmptyString(stringFromAny(step["name"]), action), ""
+		}
+		return false, "-", "未配置引用资产"
+	}
+	if realBusinessAssetExists(real, kind, id) {
+		return true, name, ""
+	}
+	return false, name, fmt.Sprintf("引用资产不存在: %s/%s", kind, id)
+}
+
+func realBusinessAssetExists(real map[string]any, kind, id string) bool {
+	assets := mapFromAny(real["assets_snapshot"])
+	var list []any
+	switch kind {
+	case "control_scenario":
+		list = sliceFromAny(assets["control_scenarios"])
+	case "control_interface":
+		list = sliceFromAny(assets["control_interfaces"])
+	case "business_scenario":
+		list = sliceFromAny(assets["business_scenarios"])
+	case "business_interface":
+		list = sliceFromAny(assets["business_interfaces"])
+	case "client_action":
+		list = sliceFromAny(assets["client_actions"])
+	case "system_action":
+		return true
+	default:
+		return false
+	}
+	for _, raw := range list {
+		item := mapFromAny(raw)
+		if stringFromAny(item["id"]) == id || stringFromAny(item["value"]) == id {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeMixedScenarioPartSummaries(req MixedStartRequest, started time.Time, summaries []map[string]any) map[string]any {
+	totalUsers := 0
+	completedUsers := 0
+	failedUsers := 0
+	peakOnline := 0
+	peakReady := 0
+	onlineWorkers := map[int]bool{}
+	readyWorkers := map[int]bool{}
+	stageMap := map[string]any{}
+	scenarioResults := []any{}
+	businessSummaries := []map[string]any{}
+	failureSamples := []any{}
+	stepResults := []any{}
+	virtualUsers := []any{}
+	for _, summary := range summaries {
+		totalUsers += intFromAny(summary["total_users"])
+		completedUsers += intFromAny(summary["completed_users"])
+		failedUsers += intFromAny(summary["failed_users"])
+		summaryOnline := intFromAny(summary["peak_online_users"])
+		summaryReady := intFromAny(summary["peak_ready_clients"])
+		peakOnline = maxInt(peakOnline, summaryOnline)
+		peakReady = maxInt(peakReady, summaryReady)
+		if workerIndex := intFromAny(summary["worker_index"]); workerIndex > 0 {
+			if summaryOnline > 0 {
+				onlineWorkers[workerIndex] = true
+			}
+			if summaryReady > 0 {
+				readyWorkers[workerIndex] = true
+			}
+		}
+		for key, raw := range mapFromAny(summary["stages"]) {
+			src := mapFromAny(raw)
+			dst := mapFromAny(stageMap[key])
+			dst["success"] = intFromAny(dst["success"]) + intFromAny(src["success"])
+			dst["fail"] = intFromAny(dst["fail"]) + intFromAny(src["fail"])
+			if numberFromAny(src["p95_ms"]) > numberFromAny(dst["p95_ms"]) {
+				dst["p95_ms"] = src["p95_ms"]
+			}
+			dst["rps"] = numberFromAny(dst["rps"]) + numberFromAny(src["rps"])
+			stageMap[key] = dst
+		}
+		if samples := sliceFromAny(summary["failure_samples"]); len(samples) > 0 {
+			failureSamples = append(failureSamples, samples...)
+		}
+		if steps := sliceFromAny(summary["step_results"]); len(steps) > 0 {
+			stepResults = append(stepResults, steps...)
+		}
+		if users := sliceFromAny(summary["virtual_users"]); len(users) > 0 {
+			virtualUsers = append(virtualUsers, users...)
+		}
+		if business := mapFromAny(summary["business"]); len(business) > 0 {
+			businessSummaries = append(businessSummaries, business)
+			if samples := sliceFromAny(business["failure_samples"]); len(samples) > 0 {
+				failureSamples = append(failureSamples, samples...)
+			}
+		}
+		scenarioResults = append(scenarioResults, map[string]any{
+			"scenario_id":        summary["scenario_id"],
+			"scenario_name":      summary["scenario_name"],
+			"total_users":        summary["total_users"],
+			"completed_users":    summary["completed_users"],
+			"failed_users":       summary["failed_users"],
+			"peak_online_users":  summary["peak_online_users"],
+			"peak_ready_clients": summary["peak_ready_clients"],
+			"stages":             summary["stages"],
+			"step_results":       summary["step_results"],
+			"business":           summary["business"],
+			"failure_top":        summary["failure_top"],
+		})
+	}
+	if len(onlineWorkers) > peakOnline {
+		peakOnline = len(onlineWorkers)
+	}
+	if len(readyWorkers) > peakReady {
+		peakReady = len(readyWorkers)
+	}
+	if totalUsers <= 0 {
+		totalUsers = maxInt(1, req.Concurrency)
+	}
+	configuredConcurrency := maxInt(1, req.Concurrency)
+	if configured := intFromAny(req.RealBusiness["configured_concurrency"]); configured > 0 {
+		configuredConcurrency = configured
+	}
+	merged := map[string]any{
+		"kind":                     "mixed_journey_multi_scenario",
+		"journey_type":             "real_business_scenarios",
+		"total_users":              totalUsers,
+		"started_users":            totalUsers,
+		"completed_users":          completedUsers,
+		"failed_users":             failedUsers,
+		"configured_concurrency":   configuredConcurrency,
+		"worker_count":             configuredConcurrency,
+		"journey_attempts":         totalUsers,
+		"cumulative_journeys":      totalUsers,
+		"peak_online_users":        peakOnline,
+		"online_effective_peak":    peakOnline,
+		"online_effective_current": peakOnline,
+		"peak_ready_clients":       peakReady,
+		"stages":                   stageMap,
+		"scenario_results":         scenarioResults,
+		"real_business":            req.RealBusiness,
+		"samples":                  []any{},
+		"elapsed_sec":              time.Since(started).Seconds(),
+		"implementation":           "real_business_multi_scenario_v1",
+	}
+	if mergedBusiness := mergeWireGuardClientBusinessSummaries(businessSummaries); len(mergedBusiness) > 0 {
+		merged["business"] = mergedBusiness
+		if samples := sliceFromAny(mergedBusiness["failure_samples"]); len(samples) > 0 {
+			failureSamples = append(failureSamples, samples...)
+		}
+	}
+	failureSamples = uniqueMixedFailureSamples(failureSamples, 100)
+	if len(failureSamples) > 0 {
+		merged["failure_samples"] = failureSamples
+	}
+	if rolledSteps := rollupMixedStepResults(stepResults); len(rolledSteps) > 0 {
+		merged["step_results"] = rolledSteps
+	}
+	if len(virtualUsers) > 0 {
+		merged["virtual_users"] = limitAnySlice(virtualUsers, 200)
+	}
+	merged["failure_top"] = mergeMixedFailureTopWithScenarioReasons(merged, scenarioResults)
+	if attribution := buildMixedFailureAttribution(merged, failureSamples); len(attribution) > 0 {
+		merged["failure_attribution"] = attribution
+	}
+	merged["thresholds"] = evaluateMixedThresholds(merged, req)
+	enrichRealBusinessMetricModel(merged)
+	return merged
+}
+
+func enrichRealBusinessMetricModel(summary map[string]any) {
+	if summary == nil {
+		return
+	}
+	userStates := buildMixedUserStatesFromSummary(summary)
+	actionMetrics := buildMixedActionMetricsFromSummary(summary)
+	capacityModel := buildRealBusinessCapacityModel(summary, userStates, actionMetrics)
+	summary["user_states"] = userStates
+	summary["action_metrics"] = actionMetrics
+	summary["capacity_model"] = capacityModel
+	summary["metric_model"] = map[string]any{
+		"user_states":     userStates,
+		"journey_metrics": buildMixedJourneyMetricsFromSummary(summary),
+		"action_metrics":  actionMetrics,
+		"virtual_users":   limitAnySlice(sliceFromAny(summary["virtual_users"]), 200),
+		"capacity_model":  capacityModel,
+	}
+}
+
+func buildRealBusinessCapacityModel(summary map[string]any, userStates map[string]any, actionMetrics []any) map[string]any {
+	configured := firstPositiveInt(intFromAny(summary["configured_concurrency"]), intFromAny(summary["worker_count"]), intFromAny(summary["total_users"]))
+	ready := intFromAny(userStates["ready"])
+	online := intFromAny(userStates["online"])
+	failed := intFromAny(userStates["failed"])
+	done := intFromAny(userStates["done"])
+	total := firstPositiveInt(intFromAny(summary["total_users"]), configured)
+	business := findRealBusinessActionMetric(actionMetrics, "business")
+	businessSuccess := intFromAny(business["success"])
+	businessFail := intFromAny(business["fail"])
+	businessSamples := firstPositiveInt(intFromAny(business["samples"]), businessSuccess+businessFail)
+	businessSuccessRate := 100.0
+	if businessSamples > 0 {
+		businessSuccessRate = float64(businessSuccess) * 100 / float64(businessSamples)
+	}
+	readyRate := 0.0
+	if configured > 0 {
+		readyRate = float64(ready) * 100 / float64(configured)
+	}
+	completionRate := 0.0
+	if total > 0 {
+		completionRate = float64(done) * 100 / float64(total)
+	}
+	reasons := []string{}
+	if failed > 0 {
+		reasons = append(reasons, fmt.Sprintf("失败用户 %d", failed))
+	}
+	if configured > 0 && readyRate < 95 {
+		reasons = append(reasons, fmt.Sprintf("Ready率 %.2f%% < 95%%", readyRate))
+	}
+	if total > 0 && completionRate < 95 {
+		reasons = append(reasons, fmt.Sprintf("完成率 %.2f%% < 95%%", completionRate))
+	}
+	if businessSamples > 0 && businessSuccessRate < 97 {
+		reasons = append(reasons, fmt.Sprintf("业务成功率 %.2f%% < 97%%", businessSuccessRate))
+	}
+	passed := len(reasons) == 0
+	capacityUsers := 0
+	if passed {
+		capacityUsers = configured
+	}
+	return map[string]any{
+		"passed":                    passed,
+		"capacity_users":            capacityUsers,
+		"peak_concurrency":          configured,
+		"max_online_users":          online,
+		"max_ready_users":           ready,
+		"completed_users":           done,
+		"failed_users":              failed,
+		"ready_rate":                readyRate,
+		"completion_rate":           completionRate,
+		"business_success_rate":     businessSuccessRate,
+		"business_rps":              numberFromAny(business["rps"]),
+		"business_avg_ms":           numberFromAny(business["avg_ms"]),
+		"business_p95_ms":           numberFromAny(business["p95_ms"]),
+		"business_p99_ms":           numberFromAny(business["p99_ms"]),
+		"blocking_reasons":          reasons,
+		"source":                    "metric_model",
+		"capacity_formula":          "通过阈值时取压测模型目标并发；未通过时不输出稳定容量",
+		"online_formula":            "登录/策略成功且隧道Ready，启用refresh时要求刷新成功的在线有效用户",
+		"cumulative_journey_policy": "累计场景数只用于吞吐和完成量，不用于推导在线用户数",
+	}
+}
+
+func findRealBusinessActionMetric(metrics []any, actionID string) map[string]any {
+	for _, raw := range metrics {
+		item := mapFromAny(raw)
+		if stringFromAny(item["action_id"]) == actionID {
+			return item
+		}
+	}
+	return map[string]any{}
+}
+
+func writeMixedJourneySnapshot(outputDir string, summary map[string]any) {
+	if strings.TrimSpace(outputDir) == "" || len(summary) == 0 {
+		return
+	}
+	model := mapFromAny(summary["metric_model"])
+	snapshot := map[string]any{
+		"kind":                   "real_business_journey_snapshot",
+		"generated_at":           time.Now().Format(time.RFC3339),
+		"configured_concurrency": intFromAny(summary["configured_concurrency"]),
+		"worker_count":           intFromAny(summary["worker_count"]),
+		"active_workers":         intFromAny(summary["active_workers"]),
+		"planned_duration_sec":   intFromAny(summary["planned_duration_sec"]),
+		"remaining_sec":          intFromAny(summary["remaining_sec"]),
+		"journey_attempts":       intFromAny(summary["journey_attempts"]),
+		"journey_rounds":         intFromAny(summary["journey_rounds"]),
+		"user_states":            firstNonEmptyMap(mapFromAny(model["user_states"]), mapFromAny(summary["user_states"])),
+		"journey_metrics":        limitAnySlice(sliceFromAny(model["journey_metrics"]), 32),
+		"action_metrics":         limitAnySlice(sliceFromAny(model["action_metrics"]), 64),
+		"virtual_users":          limitAnySlice(firstNonEmptySlice(sliceFromAny(model["virtual_users"]), sliceFromAny(summary["virtual_users"])), 200),
+		"capacity_model":         firstNonEmptyMap(mapFromAny(model["capacity_model"]), mapFromAny(summary["capacity_model"])),
+		"failure_top":            limitAnySlice(sliceFromAny(summary["failure_top"]), 20),
+		"failure_attribution":    limitAnySlice(sliceFromAny(summary["failure_attribution"]), 20),
+	}
+	if len(sliceFromAny(snapshot["action_metrics"])) == 0 {
+		snapshot["action_metrics"] = limitAnySlice(sliceFromAny(summary["action_metrics"]), 32)
+	}
+	writeJSONFile(filepath.Join(outputDir, "journey_snapshot.json"), snapshot)
+}
+
+func writeMixedJourneyDebug(outputDir string, req MixedStartRequest, state *mixedStepChainState) {
+	if strings.TrimSpace(outputDir) == "" || state == nil {
+		return
+	}
+	scenario := firstScenarioFromRealBusiness(mapFromAny(req.RealBusiness))
+	debug := map[string]any{
+		"kind":             "real_business_journey_debug",
+		"generated_at":     time.Now().Format(time.RFC3339),
+		"scenario_id":      firstNonEmptyString(stringFromAny(scenario["id"]), "default"),
+		"scenario_name":    firstNonEmptyString(stringFromAny(scenario["name"]), "真实业务场景"),
+		"virtual_user":     state.virtualUser.snapshot(),
+		"steps":            state.stepResults,
+		"available_vars":   sortedBoolMapKeys(state.vars),
+		"control_ready":    state.controlReady,
+		"tunnel_ready":     state.tunnelReady,
+		"failed_user":      state.failedUser,
+		"context_path":     state.contextPath,
+		"business_summary": state.businessSummary,
+		"diagnostic_scope": "single_virtual_user",
+		"capacity_counted": false,
+	}
+	writeJSONFile(filepath.Join(outputDir, "journey_debug.json"), debug)
+}
+
+func sortedBoolMapKeys(values map[string]bool) []string {
+	out := make([]string, 0, len(values))
+	for key, enabled := range values {
+		if enabled {
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func firstNonEmptyMap(values ...map[string]any) map[string]any {
+	for _, value := range values {
+		if len(value) > 0 {
+			return value
+		}
+	}
+	return map[string]any{}
+}
+
+func firstNonEmptySlice(values ...[]any) []any {
+	for _, value := range values {
+		if len(value) > 0 {
+			return value
+		}
+	}
+	return nil
+}
+
+func limitAnySlice(values []any, limit int) []any {
+	if limit <= 0 || len(values) == 0 {
+		return nil
+	}
+	if len(values) <= limit {
+		return values
+	}
+	return values[:limit]
+}
+
+func buildMixedUserStatesFromSummary(summary map[string]any) map[string]any {
+	total := maxInt(0, intFromAny(summary["configured_concurrency"]))
+	if total <= 0 {
+		total = maxInt(0, intFromAny(summary["total_users"]))
+	}
+	failed := maxInt(0, intFromAny(summary["failed_users"]))
+	done := maxInt(0, intFromAny(summary["completed_users"]))
+	ready := maxInt(0, intFromAny(summary["peak_ready_clients"]))
+	online := maxInt(0, intFromAny(summary["online_effective_current"]))
+	if online <= 0 {
+		online = maxInt(0, intFromAny(summary["online_effective_peak"]))
+	}
+	if online > total && total > 0 {
+		online = total
+	}
+	if ready > total && total > 0 {
+		ready = total
+	}
+	active := maxInt(0, total-done-failed)
+	businessRunning := 0
+	if stage := mapFromAny(mapFromAny(summary["stages"])["business"]); intFromAny(stage["success"])+intFromAny(stage["fail"]) > 0 {
+		businessRunning = maxInt(0, minInt(active, ready))
+	}
+	return map[string]any{
+		"pending":          0,
+		"initializing":     maxInt(0, active-ready),
+		"ready":            ready,
+		"online":           online,
+		"business_running": businessRunning,
+		"cleanup":          0,
+		"done":             done,
+		"failed":           failed,
+	}
+}
+
+func buildMixedJourneyMetricsFromSummary(summary map[string]any) []any {
+	name := firstNonEmptyString(stringFromAny(summary["scenario_name"]), stringFromAny(summary["journey_type"]), "真实业务场景")
+	total := maxInt(0, intFromAny(summary["total_users"]))
+	completed := maxInt(0, intFromAny(summary["completed_users"]))
+	failed := maxInt(0, intFromAny(summary["failed_users"]))
+	successRate := 0.0
+	if total > 0 {
+		successRate = float64(completed) / float64(total) * 100
+	}
+	return []any{map[string]any{
+		"journey_id":   firstNonEmptyString(stringFromAny(summary["scenario_id"]), "mixed"),
+		"name":         name,
+		"active":       maxInt(0, total-completed-failed),
+		"completed":    completed,
+		"failed":       failed,
+		"success_rate": successRate,
+		"avg_ms":       0,
+		"p95_ms":       0,
+		"p99_ms":       0,
+	}}
+}
+
+func buildMixedActionMetricsFromSummary(summary map[string]any) []any {
+	steps := sliceFromAny(summary["step_results"])
+	if len(steps) > 0 {
+		out := make([]any, 0, len(steps))
+		for _, raw := range steps {
+			step := mapFromAny(raw)
+			success := intFromAny(step["success"])
+			fail := intFromAny(step["fail"])
+			if success == 0 && fail == 0 && boolFromAny(step["success"]) {
+				success = 1
+			}
+			if success == 0 && fail == 0 && strings.EqualFold(stringFromAny(step["status"]), "failed") {
+				fail = 1
+			}
+			out = append(out, map[string]any{
+				"action_id": firstNonEmptyString(stringFromAny(step["step_id"]), stringFromAny(step["action"])),
+				"name":      firstNonEmptyString(stringFromAny(step["step_name"]), stringFromAny(step["action"])),
+				"type":      step["type"],
+				"samples":   success + fail + intFromAny(step["skipped"]),
+				"success":   success,
+				"fail":      fail,
+				"rps":       numberFromAny(step["rps"]),
+				"avg_ms":    numberFromAny(step["avg_ms"]),
+				"p95_ms":    numberFromAny(step["p95_ms"]),
+				"p99_ms":    numberFromAny(step["p99_ms"]),
+			})
+		}
+		return out
+	}
+	stageMap := mapFromAny(summary["stages"])
+	keys := []string{"login", "policy", "tunnel_ready", "refresh", "app_list", "business", "logout", "cleanup"}
+	out := []any{}
+	for _, key := range keys {
+		stage := mapFromAny(stageMap[key])
+		if len(stage) == 0 {
+			continue
+		}
+		success := intFromAny(stage["success"])
+		fail := intFromAny(stage["fail"])
+		out = append(out, map[string]any{
+			"action_id": key,
+			"name":      realBusinessStageDisplayName(key),
+			"type":      realBusinessStageActionType(key),
+			"samples":   success + fail,
+			"success":   success,
+			"fail":      fail,
+			"rps":       numberFromAny(stage["rps"]),
+			"avg_ms":    numberFromAny(stage["avg_ms"]),
+			"p95_ms":    numberFromAny(stage["p95_ms"]),
+			"p99_ms":    numberFromAny(stage["p99_ms"]),
+		})
+	}
+	return out
+}
+
+func realBusinessStageDisplayName(stage string) string {
+	switch stage {
+	case "login":
+		return "客户端登录"
+	case "policy":
+		return "获取访问策略"
+	case "tunnel_ready":
+		return "隧道 Ready"
+	case "refresh":
+		return "refreshToken"
+	case "app_list":
+		return "应用列表"
+	case "business":
+		return "业务访问"
+	case "logout":
+		return "退出登录"
+	case "cleanup":
+		return "客户端清理"
+	default:
+		return stage
+	}
+}
+
+func realBusinessStageActionType(stage string) string {
+	switch stage {
+	case "business":
+		return "business"
+	case "tunnel_ready":
+		return "client"
+	case "cleanup":
+		return "cleanup"
+	default:
+		return "control"
+	}
+}
+
+func rollupMixedStepResults(results []any) []any {
+	if len(results) == 0 {
+		return nil
+	}
+	type stepAgg struct {
+		Index         int
+		StepID        string
+		StepName      string
+		Action        string
+		Stage         string
+		Type          string
+		Asset         string
+		AssetRef      any
+		InputVars     []string
+		OutputVars    []string
+		FailurePolicy any
+		Success       int
+		Fail          int
+		Skip          int
+		MissingVars   map[string]bool
+		Reasons       map[string]bool
+	}
+	order := []string{}
+	byKey := map[string]*stepAgg{}
+	for idx, raw := range results {
+		step := mapFromAny(raw)
+		key := firstNonEmptyString(stringFromAny(step["step_id"]), fmt.Sprintf("%03d-%s", intFromAny(step["index"]), stringFromAny(step["action"])))
+		if key == "" {
+			key = fmt.Sprintf("step-%d", idx+1)
+		}
+		agg := byKey[key]
+		if agg == nil {
+			agg = &stepAgg{
+				Index:         intFromAny(step["index"]),
+				StepID:        stringFromAny(step["step_id"]),
+				StepName:      firstNonEmptyString(stringFromAny(step["step_name"]), stringFromAny(step["name"]), stringFromAny(step["action"])),
+				Action:        stringFromAny(step["action"]),
+				Stage:         stringFromAny(step["stage"]),
+				Type:          stringFromAny(step["type"]),
+				Asset:         stringFromAny(step["asset"]),
+				AssetRef:      step["asset_ref"],
+				InputVars:     stringSliceFromAny(step["input_vars"]),
+				OutputVars:    stringSliceFromAny(step["output_vars"]),
+				FailurePolicy: step["failure_policy"],
+				MissingVars:   map[string]bool{},
+				Reasons:       map[string]bool{},
+			}
+			if agg.Index <= 0 {
+				agg.Index = len(order) + 1
+			}
+			byKey[key] = agg
+			order = append(order, key)
+		}
+		status := strings.ToLower(strings.TrimSpace(stringFromAny(step["status"])))
+		switch {
+		case status == "skipped":
+			agg.Skip++
+		case boolFromAny(step["success"]) || status == "success":
+			agg.Success++
+		default:
+			agg.Fail++
+		}
+		for _, name := range stringSliceFromAny(step["missing_vars"]) {
+			if name != "" {
+				agg.MissingVars[name] = true
+			}
+		}
+		if reason := strings.TrimSpace(stringFromAny(step["reason"])); reason != "" {
+			agg.Reasons[reason] = true
+		}
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return byKey[order[i]].Index < byKey[order[j]].Index
+	})
+	out := make([]any, 0, len(order))
+	for _, key := range order {
+		agg := byKey[key]
+		missing := sortedStringKeys(agg.MissingVars)
+		reasons := sortedStringKeys(agg.Reasons)
+		status := "success"
+		if agg.Fail > 0 {
+			status = "failed"
+		} else if agg.Skip > 0 && agg.Success == 0 {
+			status = "skipped"
+		}
+		out = append(out, map[string]any{
+			"index":          agg.Index,
+			"step_id":        agg.StepID,
+			"step_name":      agg.StepName,
+			"action":         agg.Action,
+			"type":           agg.Type,
+			"stage":          agg.Stage,
+			"status":         status,
+			"success":        agg.Success,
+			"fail":           agg.Fail,
+			"skipped":        agg.Skip,
+			"asset":          agg.Asset,
+			"asset_ref":      agg.AssetRef,
+			"input_vars":     agg.InputVars,
+			"output_vars":    agg.OutputVars,
+			"missing_vars":   missing,
+			"failure_policy": agg.FailurePolicy,
+			"reason":         strings.Join(firstNStrings(reasons, 5), "；"),
+		})
+	}
+	return out
+}
+
+func buildMixedFailureAttribution(summary map[string]any, samples []any) []any {
+	top := sliceFromAny(summary["failure_top"])
+	if len(top) == 0 && len(samples) == 0 {
+		return nil
+	}
+	sampleByStage := map[string]map[string]any{}
+	for _, raw := range samples {
+		sample := mapFromAny(raw)
+		stage := firstNonEmptyString(stringFromAny(sample["stage"]), "unknown")
+		if len(sampleByStage[stage]) == 0 {
+			sampleByStage[stage] = sample
+		}
+	}
+	rows := []any{}
+	seen := map[string]bool{}
+	for _, raw := range top {
+		item := mapFromAny(raw)
+		stage := firstNonEmptyString(stringFromAny(item["stage"]), "unknown")
+		reason := firstNonEmptyString(stringFromAny(item["reason"]), stage)
+		key := stage + "||" + reason
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		sample := sampleByStage[stage]
+		rows = append(rows, map[string]any{
+			"domain":           mixedFailureDomain(stage),
+			"stage":            stage,
+			"reason":           reason,
+			"count":            intFromAny(item["count"]),
+			"sample_user":      stringFromAny(sample["user"]),
+			"sample_worker":    sample["worker"],
+			"sample_iteration": sample["iteration"],
+			"sample_namespace": stringFromAny(sample["namespace"]),
+			"sample_interface": stringFromAny(sample["interface"]),
+			"sample_url":       stringFromAny(sample["url"]),
+			"sample_error":     firstNonEmptyString(stringFromAny(sample["error_msg"]), stringFromAny(sample["error"]), stringFromAny(sample["error_type"])),
+			"evidence_file":    firstNonEmptyString(stringFromAny(sample["evidence_file"]), stringFromAny(sample["output_dir"])),
+		})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return intFromAny(mapFromAny(rows[i])["count"]) > intFromAny(mapFromAny(rows[j])["count"])
+	})
+	return rows
+}
+
+func mixedFailureDomain(stage string) string {
+	switch stage {
+	case "login", "policy":
+		return "control"
+	case "tunnel_ready":
+		return "client"
+	case "business":
+		return "business"
+	case "refresh", "app_list", "logout":
+		return "session"
+	case "cleanup":
+		return "cleanup"
+	default:
+		return "unknown"
+	}
+}
+
+func sortedStringKeys(values map[string]bool) []string {
+	out := make([]string, 0, len(values))
+	for key := range values {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func firstNStrings(values []string, limit int) []string {
+	if limit <= 0 || len(values) <= limit {
+		return values
+	}
+	return values[:limit]
+}
+
+func uniqueMixedFailureSamples(samples []any, limit int) []any {
+	if limit <= 0 || len(samples) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]any, 0, minInt(limit, len(samples)))
+	for _, raw := range samples {
+		item := mapFromAny(raw)
+		key := strings.Join([]string{
+			stringFromAny(item["stage"]),
+			stringFromAny(item["user"]),
+			stringFromAny(item["namespace"]),
+			stringFromAny(item["interface"]),
+			stringFromAny(item["request"]),
+			stringFromAny(item["error_type"]),
+			stringFromAny(item["error_msg"]),
+		}, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, raw)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func extractMixedControlFailure(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	lines := strings.Split(string(data), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "step=") && strings.Contains(line, " fail ") {
+			return strings.TrimPrefix(line, "[debug] ")
+		}
+		if strings.Contains(line, "accessPolicy returned no usable wireguard data") {
+			return strings.TrimPrefix(line, "[debug] ")
+		}
+		if strings.Contains(line, "[ERR]") || strings.Contains(strings.ToLower(line), "failed") {
+			return line
+		}
+	}
+	return ""
+}
+
+func mergeMixedFailureTopWithScenarioReasons(summary map[string]any, scenarioResults []any) []any {
+	base := mixedFailureTop(summary)
+	seen := map[string]bool{}
+	failures := make([]any, 0, len(base))
+	for _, item := range base {
+		failure := mapFromAny(item)
+		key := stringFromAny(failure["stage"]) + "||" + stringFromAny(failure["reason"])
+		seen[key] = true
+		failures = append(failures, item)
+	}
+	addFailure := func(stage, reason string, count int) {
+		stage = firstNonEmptyString(strings.TrimSpace(stage), "unknown")
+		reason = strings.TrimSpace(reason)
+		if reason == "" || count <= 0 {
+			return
+		}
+		key := stage + "||" + reason
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		failures = append(failures, map[string]any{"stage": stage, "reason": reason, "count": count})
+	}
+	for _, raw := range scenarioResults {
+		result := mapFromAny(raw)
+		failed := maxInt(1, intFromAny(result["failed_users"]))
+		if reason := strings.TrimSpace(stringFromAny(result["control_failure"])); reason != "" {
+			addFailure("login", reason, failed)
+			continue
+		}
+		for _, item := range sliceFromAny(result["failure_top"]) {
+			failure := mapFromAny(item)
+			count := intFromAny(failure["count"])
+			if count <= 0 {
+				count = failed
+			}
+			addFailure(stringFromAny(failure["stage"]), stringFromAny(failure["reason"]), count)
+		}
+	}
+	sort.Slice(failures, func(i, j int) bool {
+		return intFromAny(mapFromAny(failures[i])["count"]) > intFromAny(mapFromAny(failures[j])["count"])
+	})
+	return failures
+}
+
+func mixedFailureTop(summary map[string]any) []any {
+	stageMap := mapFromAny(summary["stages"])
+	labels := map[string]string{
+		"login":        "登录失败",
+		"policy":       "策略获取失败",
+		"tunnel_ready": "客户端/隧道未Ready",
+		"business":     "业务访问失败",
+		"app_list":     "应用列表失败",
+		"refresh":      "refreshToken失败",
+		"logout":       "登出失败",
+		"cleanup":      "清理失败",
+	}
+	failures := []any{}
+	for key, raw := range stageMap {
+		failed := intFromAny(mapFromAny(raw)["fail"])
+		if failed <= 0 {
+			continue
+		}
+		failures = append(failures, map[string]any{
+			"stage":  key,
+			"reason": firstNonEmptyString(labels[key], key),
+			"count":  failed,
+		})
+	}
+	sort.Slice(failures, func(i, j int) bool {
+		return intFromAny(mapFromAny(failures[i])["count"]) > intFromAny(mapFromAny(failures[j])["count"])
+	})
+	return failures
+}
+
+func buildMixedSkeletonSummary(req MixedStartRequest) map[string]any {
+	total := maxInt(1, req.Concurrency)
+	stages := map[string]any{
+		"login":        map[string]any{"success": total, "fail": 0, "p95_ms": 0},
+		"policy":       map[string]any{"success": total, "fail": 0, "p95_ms": 0},
+		"tunnel_ready": map[string]any{"success": total, "fail": 0, "p95_ms": 0},
+		"cleanup":      map[string]any{"success": total, "fail": 0},
+	}
+	if boolFromAny(req.Business["enabled"]) {
+		stages["business"] = map[string]any{"success": 0, "fail": 0, "rps": 0, "avg_ms": 0, "p95_ms": 0}
+	}
+	if boolFromAny(req.Journey["refresh_token"]) {
+		stages["refresh"] = map[string]any{"success": 0, "fail": 0}
+	}
+	if boolFromAny(req.Journey["app_list_poll"]) {
+		stages["app_list"] = map[string]any{"success": 0, "fail": 0}
+	}
+	if boolFromAny(req.Journey["logout"]) {
+		stages["logout"] = map[string]any{"success": total, "fail": 0}
+	}
+	return map[string]any{
+		"kind":                     "mixed_journey",
+		"journey_type":             stringFromAny(req.Journey["type"]),
+		"total_users":              total,
+		"started_users":            total,
+		"completed_users":          0,
+		"failed_users":             0,
+		"configured_concurrency":   total,
+		"worker_count":             total,
+		"journey_attempts":         0,
+		"cumulative_journeys":      0,
+		"peak_online_users":        0,
+		"online_effective_peak":    0,
+		"online_effective_current": 0,
+		"peak_ready_clients":       0,
+		"stages":                   stages,
+		"user_states":              buildMixedUserStatesFromSummary(map[string]any{"total_users": total, "started_users": total, "completed_users": 0, "failed_users": 0, "peak_ready_clients": 0, "online_effective_current": 0}),
+		"action_metrics":           []any{},
+		"metric_model":             map[string]any{"user_states": buildMixedUserStatesFromSummary(map[string]any{"total_users": total, "started_users": total, "completed_users": 0, "failed_users": 0, "peak_ready_clients": 0, "online_effective_current": 0}), "journey_metrics": []any{}, "action_metrics": []any{}},
+		"failure_top":              []any{},
+		"samples":                  []any{},
+		"implementation":           "skeleton",
+	}
+}
+
+func (s *Server) handleWGLoadStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if strings.TrimSpace(s.wgLoaderBin) == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "wg-loader unavailable"})
+		return
+	}
+
+	var req WGLoadStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := validateWGLoadStart(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	jobID := "wg-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	outputDir := filepath.Join(jobDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	headers := make([]string, 0, len(req.Headers))
+	for k, v := range req.Headers {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		headers = append(headers, fmt.Sprintf("%s=%s", k, v))
+	}
+	args := []string{
+		"-url", strings.TrimSpace(req.URL),
+		"-method", strings.ToUpper(strings.TrimSpace(req.Method)),
+		"-duration", req.Duration,
+		"-concurrency", fmt.Sprintf("%d", req.Concurrency),
+		"-timeout", req.Timeout,
+		fmt.Sprintf("-insecure=%t", req.Insecure),
+		"-output", outputDir,
+	}
+	if strings.TrimSpace(req.Body) != "" {
+		args = append(args, "-body", req.Body)
+	}
+	if len(headers) > 0 {
+		args = append(args, "-headers", strings.Join(headers, ";"))
+	}
+	if strings.TrimSpace(req.BindIP) != "" {
+		args = append(args, "-bind-ip", strings.TrimSpace(req.BindIP))
+	}
+
+	cmd := exec.Command(s.wgLoaderBin, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(s.wgLoaderBin, args),
+		LogLines:  make([]string, 0, 128),
+		Kind:      "wg",
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+	if err := cmd.Start(); err != nil {
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+	go s.streamLogs(job, stdout, "")
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go s.waitCommand(job, cmd)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
+}
+
+func (s *Server) handleWGLoadRun(w http.ResponseWriter, r *http.Request) {
+	s.handleRunWithPrefix(w, r, "/api/wg/")
+}
+
+func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if runtime.GOOS != "linux" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "wireguard namespace clients require linux agent"})
+		return
+	}
+	if _, err := exec.LookPath("ip"); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ip command unavailable: " + err.Error()})
+		return
+	}
+	if _, err := exec.LookPath("wg"); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "wg command unavailable: " + err.Error()})
+		return
+	}
+
+	var req WireGuardClientsStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	jobID := "wg-clients-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	outputDir := filepath.Join(jobDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	contextPath, err := materializeJobInput(jobDir, req.ContextName, "user_contexts.jsonl", req.ContextContent, req.ContextPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "context input failed: " + err.Error()})
+		return
+	}
+	if b, err := os.ReadFile(contextPath); err == nil {
+		_ = os.WriteFile(filepath.Join(outputDir, "user_contexts.jsonl"), b, 0o644)
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, req.ClientCount)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	instances, err := buildWireGuardClientInstances(contexts, req, outputDir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	command := fmt.Sprintf("create %d wireguard namespace clients prefix=%s interface=%s cleanup=%s", len(instances), req.NamespacePrefix, req.WireGuardInterfacePrefix, req.CleanupPolicy)
+	job := &Job{
+		ID:        jobID,
+		Status:    "running",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   command,
+		LogLines:  []string{fmt.Sprintf("wireguard namespace client job started: %s", jobID), fmt.Sprintf("context: %s", contextPath)},
+		Kind:      "wireguard_clients",
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+
+	go s.runWireGuardClientsJob(job, instances, req)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: command})
+}
+
+func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/wireguard/clients/")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) < 2 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	id := parts[0]
+	action := strings.Join(parts[1:], "/")
+
+	switch action {
+	case "business/start":
+		job, err := s.resolveWireGuardClientsJob(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		s.handleWireGuardClientsBusinessStart(w, r, job)
+	case "status":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		job, err := s.resolveWireGuardStatusJob(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		refreshWireGuardClientsJobSummary(job)
+		writeJobStatus(w, r, job)
+	case "stop":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		job, err := s.resolveWireGuardStatusJob(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		job.mu.Lock()
+		if job.Status == "running" || job.Status == "starting" {
+			job.Status = "stopping"
+			job.StopReason = "stopped by user"
+			job.LogLines = append(job.LogLines, "stop requested by user")
+		}
+		status := job.Status
+		job.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
+	case "cleanup":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		job, err := s.resolveWireGuardClientsJob(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		instances, err := readWireGuardClientInstances(job.OutputDir)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		cleanupWireGuardClientInstances(job, instances)
+		job.mu.Lock()
+		job.Status = "done"
+		job.ExitCode = 0
+		job.Error = ""
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, instances, nil, "", "manual")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "cleanup_done", "clients": len(instances)})
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	}
+}
+
+func (s *Server) resolveWireGuardStatusJob(id string) (*Job, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "\\") || strings.Contains(id, "..") {
+		return nil, errors.New("invalid wireguard job id")
+	}
+	s.mu.Lock()
+	job := s.jobs[id]
+	s.mu.Unlock()
+	if job != nil {
+		if job.Kind == "wireguard_clients" || job.Kind == "wireguard_business" {
+			return job, nil
+		}
+		return nil, errors.New("wireguard job not found")
+	}
+	return s.resolveWireGuardClientsJob(id)
+}
+
+func refreshWireGuardClientsJobSummary(job *Job) {
+	if job == nil || job.Kind != "wireguard_clients" {
+		return
+	}
+	instances, err := readWireGuardClientInstances(job.OutputDir)
+	if err != nil || len(instances) == 0 {
+		return
+	}
+	health := collectWireGuardClientHealth(nil, instances)
+	cleanupPolicy := "manual"
+	if summary, _ := readSummaryPreferLive(job.OutputDir); summary != nil {
+		if v, ok := summary["cleanup_policy"].(string); ok && strings.TrimSpace(v) != "" {
+			cleanupPolicy = v
+		}
+	}
+	writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, instances, health, "", cleanupPolicy)
+}
+
+func (s *Server) resolveWireGuardClientsJob(id string) (*Job, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "\\") || strings.Contains(id, "..") {
+		return nil, errors.New("invalid wireguard clients job id")
+	}
+	s.mu.Lock()
+	job := s.jobs[id]
+	s.mu.Unlock()
+	if job != nil {
+		if job.Kind != "wireguard_clients" {
+			return nil, errors.New("wireguard clients job not found")
+		}
+		return job, nil
+	}
+	outputDir := filepath.Join(s.workDir, id, "output")
+	if _, err := readWireGuardClientInstances(outputDir); err != nil {
+		return nil, fmt.Errorf("wireguard clients job not found: %v", err)
+	}
+	recovered := &Job{
+		ID:         id,
+		Status:     "done",
+		ExitCode:   0,
+		OutputDir:  outputDir,
+		StartedAt:  time.Now(),
+		FinishedAt: time.Now(),
+		Command:    "recovered wireguard namespace clients job from output",
+		LogLines:   []string{fmt.Sprintf("recovered wireguard clients job from %s", outputDir)},
+		Kind:       "wireguard_clients",
+	}
+	s.mu.Lock()
+	if existing := s.jobs[id]; existing != nil {
+		recovered = existing
+	} else {
+		s.jobs[id] = recovered
+		s.order = append(s.order, id)
+	}
+	s.mu.Unlock()
+	return recovered, nil
+}
+
+func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *http.Request, parent *Job) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if strings.TrimSpace(s.businessLoaderBin) == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "business-loader unavailable"})
+		return
+	}
+	var req WireGuardClientsBusinessStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := validateWireGuardClientsBusinessStart(&req.BusinessStartRequest); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	instances, err := readWireGuardClientInstances(parent.OutputDir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	contexts, err := loadWireGuardClientRawContexts(filepath.Join(parent.OutputDir, "user_contexts.jsonl"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(contexts) < len(instances) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("context count %d is less than client count %d", len(contexts), len(instances))})
+		return
+	}
+	limit := req.ClientCount
+	if limit <= 0 || limit > len(instances) {
+		limit = len(instances)
+	}
+	jobID := "wg-business-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobDir := filepath.Join(s.workDir, jobID)
+	outputDir := filepath.Join(jobDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	scenarioPath, err := materializeJobInput(jobDir, req.ScenarioName, "business-scenario.json", req.ScenarioContent, req.ScenarioPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scenario input failed: " + err.Error()})
+		return
+	}
+	job := &Job{
+		ID:        jobID,
+		Status:    "running",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   fmt.Sprintf("run business-loader in %d wireguard namespaces from %s", limit, parent.ID),
+		LogLines:  []string{fmt.Sprintf("wireguard namespace business job started: %s", jobID), fmt.Sprintf("parent clients job: %s", parent.ID)},
+		Kind:      "wireguard_business",
+		Children:  make([]*exec.Cmd, 0, limit),
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+
+	go s.runWireGuardClientsBusinessJob(job, scenarioPath, instances[:limit], contexts[:limit], req)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
+}
+
+func (s *Server) handleRunWithPrefix(w http.ResponseWriter, r *http.Request, prefix string) {
+	if handleOptions(w, r) {
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, prefix)
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 2 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	id := parts[0]
+	action := parts[1]
+
+	s.mu.Lock()
+	job := s.jobs[id]
+	s.mu.Unlock()
+	if job == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
+		return
+	}
+	if action == "stop" {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		stopJob(w, job)
+		return
+	}
+	if action == "file" {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		writeJobOutputFile(w, r, job)
+		return
+	}
+	if action != "status" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJobStatus(w, r, job)
+}
+
+func stopJob(w http.ResponseWriter, job *Job) {
+	job.mu.Lock()
+	p := job.Process
+	status := job.Status
+	children := append([]*exec.Cmd(nil), job.Children...)
+	job.mu.Unlock()
+	if status != "running" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
+		return
+	}
+	if p == nil && len(children) == 0 {
+		job.mu.Lock()
+		job.Status = "stopping"
+		job.StopReason = "stopped by user"
+		job.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "stopping"})
+		return
+	}
+	if p != nil {
+		if err := p.Kill(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	for _, child := range children {
+		if child != nil && child.Process != nil {
+			_ = child.Process.Kill()
+		}
+	}
+	job.mu.Lock()
+	job.Status = "stopping"
+	job.StopReason = "stopped by user"
+	job.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "stopping"})
+}
+
+func validateWireGuardClientsRequest(req *WireGuardClientsStartRequest) error {
+	if req.ClientCount <= 0 {
+		req.ClientCount = 1
+	}
+	if req.ClientCount > 512 {
+		return fmt.Errorf("client_count too large: %d, max 512", req.ClientCount)
+	}
+	req.NamespacePrefix = sanitizeLinuxName(req.NamespacePrefix, "sdp-client")
+	req.WireGuardInterfacePrefix = sanitizeLinuxName(req.WireGuardInterfacePrefix, "wg-sdp")
+	if len(req.WireGuardInterfacePrefix) > 11 {
+		req.WireGuardInterfacePrefix = req.WireGuardInterfacePrefix[:11]
+	}
+	req.CleanupPolicy = strings.TrimSpace(req.CleanupPolicy)
+	if req.CleanupPolicy == "" {
+		req.CleanupPolicy = "always"
+	}
+	switch req.CleanupPolicy {
+	case "always", "on_success", "manual":
+	default:
+		return fmt.Errorf("cleanup_policy must be always, on_success, or manual")
+	}
+	return nil
+}
+
+func loadWireGuardClientContexts(path string, limit int) ([]WireGuardClientContext, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []WireGuardClientContext
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 1024*1024), 8*1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var ctx WireGuardClientContext
+		if err := json.Unmarshal([]byte(line), &ctx); err != nil {
+			return nil, fmt.Errorf("context line %d invalid json: %w", lineNo, err)
+		}
+		mergeWireGuardContextAliases([]byte(line), &ctx)
+		if len(ctx.WireGuard) == 0 {
+			continue
+		}
+		out = append(out, ctx)
+		if len(out) >= limit {
+			break
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no wireguard contexts found in user_contexts.jsonl")
+	}
+	if len(out) < limit {
+		return nil, fmt.Errorf("only %d wireguard contexts found, requested %d", len(out), limit)
+	}
+	return out, nil
+}
+
+func loadWireGuardClientRawContexts(path string) ([]json.RawMessage, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	out := []json.RawMessage{}
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		copied := append([]byte(nil), line...)
+		out = append(out, json.RawMessage(copied))
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no contexts found in user_contexts.jsonl")
+	}
+	return out, nil
+}
+
+func buildWireGuardClientInstances(contexts []WireGuardClientContext, req WireGuardClientsStartRequest, outputDir string) ([]WireGuardClientInstance, error) {
+	instances := make([]WireGuardClientInstance, 0, len(contexts))
+	seenPrivateKeys := map[string]int{}
+	for i, ctx := range contexts {
+		wg := ctx.WireGuard
+		privateKey := wireGuardContextValue(wg, "private_key", "wireguard_private_key", "wg_private_key")
+		peerPublicKey := firstNonEmptyString(wireGuardContextValue(wg, "peer_public_key", "wireguard_peer_public_key", "wg_peer_public_key", "l4gwPubkey"), defaultWireGuardPeerPublicKey)
+		endpoint := wireGuardContextValue(wg, "endpoint", "wireguard_endpoint", "wg_endpoint")
+		address := normalizeCIDRAddress(wireGuardContextValue(wg, "address", "wireguard_address", "wg_address", "tunnel_address", "vip4"))
+		allowedIPs := wireGuardContextValue(wg, "allowed_ips", "wireguard_allowed_ips", "wg_allowed_ips", "allowIps")
+		gatewayTunnelIP := wireGuardContextValue(wg, "gateway_tunnel_ip", "wireguard_gateway_tunnel_ip", "wg_gateway_tunnel_ip", "l4gwVip")
+		mtu := wireGuardContextValue(wg, "mtu", "wireguard_mtu", "wg_mtu", "MTU")
+		if privateKey == "" {
+			return nil, fmt.Errorf("wireguard context %d missing private_key", i+1)
+		}
+		if endpoint == "" {
+			return nil, fmt.Errorf("wireguard context %d missing endpoint", i+1)
+		}
+		if address == "" {
+			return nil, fmt.Errorf("wireguard context %d missing address/vip4", i+1)
+		}
+		if allowedIPs == "" {
+			return nil, fmt.Errorf("wireguard context %d missing allowed_ips", i+1)
+		}
+		if prev := seenPrivateKeys[privateKey]; prev > 0 {
+			return nil, fmt.Errorf("wireguard context %d duplicates private_key with context %d", i+1, prev)
+		}
+		seenPrivateKeys[privateKey] = i + 1
+		ns := fmt.Sprintf("%s-%03d", req.NamespacePrefix, i+1)
+		iface := fmt.Sprintf("%s%d", req.WireGuardInterfacePrefix, i+1)
+		keyPath := filepath.Join(outputDir, fmt.Sprintf("%s.key", ns))
+		if err := os.WriteFile(keyPath, []byte(privateKey+"\n"), 0o600); err != nil {
+			return nil, err
+		}
+		instances = append(instances, WireGuardClientInstance{
+			Index:           i + 1,
+			Namespace:       ns,
+			Interface:       iface,
+			Address:         address,
+			Endpoint:        endpoint,
+			AllowedIPs:      allowedIPs,
+			GatewayTunnelIP: gatewayTunnelIP,
+			PeerPublicKey:   peerPublicKey,
+			MTU:             mtu,
+			PrivateKeyFile:  keyPath,
+			Username:        ctx.Username,
+			DevID:           ctx.DevID,
+		})
+	}
+	return instances, nil
+}
+
+func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
+	writeWireGuardClientInstances(job.OutputDir, instances)
+	created := make([]WireGuardClientInstance, 0, len(instances))
+	failed := ""
+	for _, inst := range instances {
+		if wireGuardJobStopped(job) {
+			failed = "stopped by user"
+			break
+		}
+		if err := createWireGuardClientInstance(job, inst, req.CleanupExisting); err != nil {
+			failed = err.Error()
+			appendJobLog(job, "[ERR] "+failed)
+			break
+		}
+		created = append(created, inst)
+		writeWireGuardClientSummary(job.OutputDir, instances, created, failed)
+	}
+	health := collectWireGuardClientHealth(job, created)
+	if failed != "" {
+		if req.CleanupPolicy == "always" {
+			cleanupWireGuardClientInstances(job, created)
+		}
+		job.mu.Lock()
+		job.FinishedAt = time.Now()
+		if job.StopReason != "" {
+			job.Status = "stopped"
+			job.ExitCode = 130
+			job.Error = job.StopReason
+		} else {
+			job.Status = "failed"
+			job.ExitCode = 1
+			job.Error = failed
+		}
+		job.mu.Unlock()
+		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, created, health, failed, req.CleanupPolicy)
+		return
+	}
+	ready := countReadyWireGuardClients(health)
+	appendJobLog(job, fmt.Sprintf("created %d wireguard namespace clients, ready=%d", len(created), ready))
+	writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, created, health, "", req.CleanupPolicy)
+	if req.CleanupPolicy == "on_success" || req.CleanupPolicy == "always" {
+		cleanupWireGuardClientInstances(job, created)
+	}
+	job.mu.Lock()
+	job.FinishedAt = time.Now()
+	job.Status = "done"
+	job.ExitCode = 0
+	job.mu.Unlock()
+	if req.CleanupPolicy == "on_success" || req.CleanupPolicy == "always" {
+		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, created, health, "", req.CleanupPolicy)
+	}
+}
+
+func createWireGuardClientInstance(job *Job, inst WireGuardClientInstance, cleanupExisting bool) error {
+	appendJobLog(job, fmt.Sprintf("creating client %03d namespace=%s interface=%s address=%s endpoint=%s", inst.Index, inst.Namespace, inst.Interface, inst.Address, inst.Endpoint))
+	if cleanupExisting {
+		_ = runJobCommand(job, "ip", "netns", "delete", inst.Namespace)
+		_ = runJobCommand(job, "ip", "link", "delete", inst.Interface)
+	}
+	commands := [][]string{
+		{"ip", "netns", "add", inst.Namespace},
+		{"ip", "link", "add", inst.Interface, "type", "wireguard"},
+		{"ip", "link", "set", inst.Interface, "netns", inst.Namespace},
+		{"ip", "netns", "exec", inst.Namespace, "wg", "set", inst.Interface, "private-key", inst.PrivateKeyFile, "peer", inst.PeerPublicKey, "endpoint", inst.Endpoint, "allowed-ips", inst.AllowedIPs, "persistent-keepalive", "25"},
+		{"ip", "netns", "exec", inst.Namespace, "ip", "addr", "add", inst.Address, "dev", inst.Interface},
+		{"ip", "netns", "exec", inst.Namespace, "ip", "link", "set", inst.Interface, "up"},
+	}
+	if mtu := strings.TrimSpace(instMTU(inst)); mtu != "" {
+		commands = append(commands[:len(commands)-1], []string{"ip", "netns", "exec", inst.Namespace, "ip", "link", "set", "mtu", mtu, "dev", inst.Interface}, commands[len(commands)-1])
+	}
+	for _, cmd := range commands {
+		if err := runJobCommand(job, cmd[0], cmd[1:]...); err != nil {
+			if cleanupExisting {
+				_ = runJobCommand(job, "ip", "netns", "delete", inst.Namespace)
+				_ = runJobCommand(job, "ip", "link", "delete", inst.Interface)
+			}
+			return err
+		}
+	}
+	for _, route := range splitAllowedIPs(inst.AllowedIPs) {
+		if err := runJobCommand(job, "ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", route, "dev", inst.Interface); err != nil {
+			return err
+		}
+	}
+	if err := runJobCommand(job, "ip", "netns", "exec", inst.Namespace, "wg", "show", inst.Interface); err != nil {
+		return err
+	}
+	return nil
+}
+
+func instMTU(inst WireGuardClientInstance) string { return strings.TrimSpace(inst.MTU) }
+
+func cleanupWireGuardClientInstances(job *Job, instances []WireGuardClientInstance) {
+	for i := len(instances) - 1; i >= 0; i-- {
+		inst := instances[i]
+		deleteWireGuardNamespace(job, inst.Namespace)
+	}
+}
+
+func deleteWireGuardNamespace(job *Job, namespace string) {
+	namespace = strings.TrimSpace(namespace)
+	if namespace == "" {
+		return
+	}
+	appendJobLog(job, fmt.Sprintf("cleanup namespace=%s", namespace))
+	exists, err := wireGuardNamespaceExists(namespace)
+	if err == nil && !exists {
+		appendJobLog(job, fmt.Sprintf("namespace %s already absent, cleanup skipped", namespace))
+		return
+	}
+	if err := runJobCommand(job, "ip", "netns", "delete", namespace); err != nil {
+		if isMissingWireGuardNamespaceError(err) {
+			appendJobLog(job, fmt.Sprintf("namespace %s already absent, cleanup skipped", namespace))
+			return
+		}
+		appendJobLog(job, fmt.Sprintf("[WARN] cleanup namespace=%s failed: %v", namespace, err))
+	}
+}
+
+func wireGuardNamespaceExists(namespace string) (bool, error) {
+	out, err := commandOutput("ip", "netns", "list")
+	if err != nil {
+		return false, err
+	}
+	return wireGuardNamespaceListed(out, namespace), nil
+}
+
+func wireGuardNamespaceListed(output, namespace string) bool {
+	namespace = strings.TrimSpace(namespace)
+	if namespace == "" {
+		return false
+	}
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) > 0 && fields[0] == namespace {
+			return true
+		}
+	}
+	return false
+}
+
+func isMissingWireGuardNamespaceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "no such file or directory") || strings.Contains(text, "cannot remove namespace file") || strings.Contains(text, "no such process")
+}
+
+func collectWireGuardClientHealth(job *Job, instances []WireGuardClientInstance) []WireGuardClientHealth {
+	out := make([]WireGuardClientHealth, 0, len(instances))
+	for _, inst := range instances {
+		out = append(out, inspectWireGuardClientHealth(inst))
+	}
+	if job != nil && len(out) > 0 {
+		appendJobLog(job, fmt.Sprintf("wireguard client health checked: ready=%d total=%d", countReadyWireGuardClients(out), len(out)))
+	}
+	return out
+}
+
+func inspectWireGuardClientHealth(inst WireGuardClientInstance) WireGuardClientHealth {
+	health := WireGuardClientHealth{
+		Index:                 inst.Index,
+		Namespace:             inst.Namespace,
+		Interface:             inst.Interface,
+		Username:              inst.Username,
+		Address:               inst.Address,
+		Endpoint:              inst.Endpoint,
+		AllowedIPs:            inst.AllowedIPs,
+		ExpectedPeerPublicKey: inst.PeerPublicKey,
+		Warnings:              []string{},
+	}
+	if err := commandOK("ip", "netns", "exec", inst.Namespace, "true"); err == nil {
+		health.NamespaceExists = true
+	} else {
+		health.Error = err.Error()
+		health.Warnings = append(health.Warnings, "namespace 不存在或不可进入")
+		return finalizeWireGuardClientHealth(health)
+	}
+	if err := commandOK("ip", "netns", "exec", inst.Namespace, "ip", "link", "show", "dev", inst.Interface); err == nil {
+		health.InterfaceExists = true
+	} else {
+		health.Error = err.Error()
+		health.Warnings = append(health.Warnings, "wg interface 不存在")
+		return finalizeWireGuardClientHealth(health)
+	}
+	if out, err := commandOutput("ip", "netns", "exec", inst.Namespace, "ip", "-o", "addr", "show", "dev", inst.Interface); err == nil {
+		health.AddressConfigured = strings.Contains(out, inst.Address)
+		if !health.AddressConfigured {
+			health.Warnings = append(health.Warnings, "隧道地址未匹配")
+		}
+	} else {
+		health.Warnings = append(health.Warnings, "读取接口地址失败: "+err.Error())
+	}
+	if out, err := commandOutput("ip", "netns", "exec", inst.Namespace, "ip", "route", "show", "dev", inst.Interface); err == nil {
+		health.RoutesConfigured = countNonEmptyLines(out)
+		health.ObservedRoutes = splitNonEmptyLines(out)
+		if health.RoutesConfigured == 0 {
+			health.Warnings = append(health.Warnings, "未发现指向 wg interface 的路由")
+		}
+	} else {
+		health.Warnings = append(health.Warnings, "读取路由失败: "+err.Error())
+	}
+	if out, err := commandOutput("ip", "netns", "exec", inst.Namespace, "wg", "show", inst.Interface, "dump"); err == nil {
+		applyWireGuardDumpHealth(&health, out, inst.PeerPublicKey)
+	} else {
+		health.Warnings = append(health.Warnings, "读取 wg peer 状态失败: "+err.Error())
+	}
+	return finalizeWireGuardClientHealth(health)
+}
+
+func finalizeWireGuardClientHealth(health WireGuardClientHealth) WireGuardClientHealth {
+	health.Ready = health.NamespaceExists && health.InterfaceExists && health.AddressConfigured && health.RoutesConfigured > 0 && health.PeerConfigured
+	if !health.PeerConfigured {
+		if len(health.ObservedPeerPublicKeys) > 0 {
+			health.Warnings = append(health.Warnings, fmt.Sprintf("peer 未匹配: expected=%s observed=%s", shortPeerKey(health.ExpectedPeerPublicKey), strings.Join(shortPeerKeys(health.ObservedPeerPublicKeys), ",")))
+		} else {
+			health.Warnings = append(health.Warnings, "peer 未配置")
+		}
+	}
+	if health.LatestHandshakeUnix == 0 {
+		health.Warnings = append(health.Warnings, "尚未发生 WireGuard handshake，首次业务流量或 keepalive 后再观察")
+	}
+	if len(health.Warnings) == 0 {
+		health.Warnings = nil
+	}
+	return health
+}
+
+func applyWireGuardDumpHealth(health *WireGuardClientHealth, dump string, peerPublicKey string) {
+	lines := strings.Split(strings.TrimSpace(dump), "\n")
+	now := time.Now().Unix()
+	expectedPeer := strings.TrimSpace(peerPublicKey)
+	for _, line := range lines {
+		fields := strings.Split(strings.TrimSpace(line), "\t")
+		peer, endpoint, handshake, rx, tx, keepalive, ok := parseWireGuardDumpPeer(fields, health.Interface)
+		if !ok {
+			continue
+		}
+		if peer != "" {
+			health.ObservedPeerPublicKeys = appendUniqueString(health.ObservedPeerPublicKeys, peer)
+		}
+		if expectedPeer != "" && peer != expectedPeer {
+			continue
+		}
+		health.PeerConfigured = true
+		if endpoint != "" && endpoint != "(none)" {
+			health.Endpoint = endpoint
+		}
+		health.LatestHandshakeUnix = parseInt64Default(handshake, 0)
+		if health.LatestHandshakeUnix > 0 && now >= health.LatestHandshakeUnix {
+			health.LatestHandshakeAgeSec = now - health.LatestHandshakeUnix
+		}
+		health.TransferRxBytes = parseInt64Default(rx, 0)
+		health.TransferTxBytes = parseInt64Default(tx, 0)
+		health.PersistentKeepaliveSec = int(parseInt64Default(keepalive, 0))
+		return
+	}
+}
+
+func parseWireGuardDumpPeer(fields []string, iface string) (peer, endpoint, handshake, rx, tx, keepalive string, ok bool) {
+	for i := range fields {
+		fields[i] = strings.TrimSpace(fields[i])
+	}
+	if len(fields) >= 9 {
+		if fields[0] != iface || fields[1] == "private-key" {
+			return "", "", "", "", "", "", false
+		}
+		return fields[1], fields[3], fields[5], fields[6], fields[7], fields[8], true
+	}
+	if len(fields) >= 8 {
+		if fields[0] == "private-key" {
+			return "", "", "", "", "", "", false
+		}
+		return fields[0], fields[2], fields[4], fields[5], fields[6], fields[7], true
+	}
+	return "", "", "", "", "", "", false
+}
+
+func appendUniqueString(items []string, value string) []string {
+	for _, item := range items {
+		if item == value {
+			return items
+		}
+	}
+	return append(items, value)
+}
+
+func shortPeerKeys(keys []string) []string {
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, shortPeerKey(key))
+	}
+	return out
+}
+
+func shortPeerKey(key string) string {
+	key = strings.TrimSpace(key)
+	if len(key) <= 12 {
+		return key
+	}
+	return key[:8] + "..." + key[len(key)-4:]
+}
+
+func countReadyWireGuardClients(items []WireGuardClientHealth) int {
+	count := 0
+	for _, item := range items {
+		if item.Ready {
+			count++
+		}
+	}
+	return count
+}
+
+type wireGuardTokenContext struct {
+	Username string
+	Token    string
+	Host     string
+	Port     string
+	Data     map[string]string
+}
+
+func startWireGuardTokenKeepalive(job *Job, instances []WireGuardClientInstance, contexts []json.RawMessage, intervalSec int, insecureTLS bool, stop <-chan struct{}, wg *sync.WaitGroup) {
+	interval := time.Duration(intervalSec) * time.Second
+	if interval <= 0 {
+		return
+	}
+	for i, inst := range instances {
+		if i >= len(contexts) {
+			break
+		}
+		ctx, err := parseWireGuardTokenContext(contexts[i])
+		if err != nil {
+			appendJobLog(job, fmt.Sprintf("[WARN] %s token keepalive disabled: %v", inst.Namespace, err))
+			continue
+		}
+		wg.Add(1)
+		go func(inst WireGuardClientInstance, ctx wireGuardTokenContext) {
+			defer wg.Done()
+			timer := time.NewTimer(interval)
+			defer timer.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-timer.C:
+					nextToken, err := refreshWireGuardTokenInNamespace(inst.Namespace, ctx, insecureTLS)
+					if err != nil {
+						appendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken user=%s failed: %v", inst.Namespace, ctx.Username, err))
+					} else {
+						if nextToken != "" {
+							ctx.Token = nextToken
+							ctx.Data["token"] = nextToken
+						}
+						appendJobLog(job, fmt.Sprintf("%s refreshToken user=%s ok", inst.Namespace, ctx.Username))
+					}
+					timer.Reset(interval)
+				}
+			}
+		}(inst, ctx)
+	}
+}
+
+func parseWireGuardTokenContext(raw json.RawMessage) (wireGuardTokenContext, error) {
+	var record map[string]any
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return wireGuardTokenContext{}, err
+	}
+	data := map[string]string{}
+	mergeContextMap(data, record["csv"])
+	mergeContextMap(data, record["control"])
+	mergeContextMap(data, record["business"])
+	mergeContextMap(data, record["wireguard"])
+	mergeContextMap(data, record)
+	username := firstNonEmptyString(stringFromAny(record["user"]), data["username"], data["userId"], data["user_id"])
+	token := firstNonEmptyString(data["token"], data["access_token"])
+	controller := firstNonEmptyString(data["ipController"], data["controller"], data["controller_addr"])
+	if controller == "" {
+		controller = joinHostPort(firstNonEmptyString(data["NginxIP"], data["nginxIP"], data["IP"], data["host"]), firstNonEmptyString(data["acePort"], data["ControllerPort"], data["port"]))
+	}
+	host, port := splitHostPortDefault(controller, data["IP"], data["host"], data["ControllerPort"], data["port"])
+	if username == "" {
+		return wireGuardTokenContext{}, errors.New("username missing")
+	}
+	if token == "" {
+		return wireGuardTokenContext{}, errors.New("token missing")
+	}
+	if host == "" || port == "" {
+		return wireGuardTokenContext{}, errors.New("controller host/port missing")
+	}
+	return wireGuardTokenContext{Username: username, Token: token, Host: host, Port: port, Data: data}, nil
+}
+
+func joinHostPort(host, port string) string {
+	host = strings.TrimSpace(host)
+	port = strings.TrimSpace(port)
+	if host == "" || port == "" {
+		return ""
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func mergeContextMap(out map[string]string, raw any) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return
+	}
+	for key, value := range m {
+		if text := stringFromAny(value); text != "" {
+			out[key] = text
+		}
+	}
+}
+
+func splitHostPortDefault(controller, host1, host2, port1, port2 string) (string, string) {
+	controller = strings.TrimSpace(controller)
+	if controller != "" {
+		if host, port, err := net.SplitHostPort(controller); err == nil {
+			return strings.Trim(host, "[]"), port
+		}
+		if strings.Contains(controller, ":") {
+			parts := strings.Split(controller, ":")
+			if len(parts) >= 2 {
+				return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[len(parts)-1])
+			}
+		}
+	}
+	return firstNonEmptyString(host1, host2), firstNonEmptyString(port1, port2)
+}
+
+func refreshWireGuardTokenInNamespace(namespace string, ctx wireGuardTokenContext, insecureTLS bool) (string, error) {
+	url := fmt.Sprintf("https://%s:%s/controller/authn/refreshToken", ctx.Host, ctx.Port)
+	body := map[string]any{
+		"riskData": buildWireGuardRefreshRiskData(ctx),
+		"extData":  map[string]any{"token": ctx.Token},
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	args := []string{"netns", "exec", namespace, "curl", "-sS", "-X", "POST", url, "-H", "Content-Type: application/json", "--data-binary", string(b), "--max-time", "10"}
+	if insecureTLS {
+		args = append([]string{"netns", "exec", namespace, "curl", "-k"}, args[4:]...)
+	}
+	out, err := commandOutput("ip", args...)
+	if err != nil {
+		return "", err
+	}
+	var resp map[string]any
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return "", fmt.Errorf("invalid refreshToken response: %w; body=%s", err, strings.TrimSpace(out))
+	}
+	if code := strings.TrimSpace(stringFromAny(resp["code"])); code != "" && code != "0" {
+		return "", fmt.Errorf("business code=%s msg=%s", code, stringFromAny(resp["msg"]))
+	}
+	return findStringDeep(resp["data"], "token", "access_token"), nil
+}
+
+func buildWireGuardRefreshRiskData(ctx wireGuardTokenContext) map[string]any {
+	return map[string]any{
+		"ipPrivate":    ctx.Data["ipPrivate"],
+		"ipController": ctx.Host + ":" + ctx.Port,
+		"ipPublic":     ctx.Data["ipPublic"],
+		"userId":       ctx.Username,
+		"agentVersion": ctx.Data["agentVersion"],
+		"devId":        firstNonEmptyString(ctx.Data["devId"], ctx.Data["devID"]),
+		"devInfo": map[string]any{
+			"osVersion": ctx.Data["osVersion"],
+			"osName":    ctx.Data["osName"],
+			"os":        ctx.Data["os"],
+			"devType":   ctx.Data["devType"],
+			"devName":   ctx.Data["devName"],
+			"brand":     ctx.Data["brand"],
+			"isRoot":    ctx.Data["isRoot"],
+			"mac":       ctx.Data["mac"],
+		},
+	}
+}
+
+func findStringDeep(raw any, keys ...string) string {
+	switch v := raw.(type) {
+	case map[string]any:
+		for _, key := range keys {
+			if text := stringFromAny(v[key]); text != "" {
+				return text
+			}
+		}
+		for _, value := range v {
+			if text := findStringDeep(value, keys...); text != "" {
+				return text
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if text := findStringDeep(item, keys...); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, instances []WireGuardClientInstance, contexts []json.RawMessage, req WireGuardClientsBusinessStartRequest) {
+	started := time.Now()
+	businessReq := req.BusinessStartRequest
+	interval := businessReq.PullIntervalSec
+	if interval <= 0 {
+		interval = 5
+	}
+	keepaliveStop := make(chan struct{})
+	var keepaliveWG sync.WaitGroup
+	if req.TokenRefreshSec > 0 {
+		appendJobLog(job, fmt.Sprintf("wireguard token keepalive enabled interval=%ds clients=%d", req.TokenRefreshSec, len(instances)))
+		startWireGuardTokenKeepalive(job, instances, contexts, req.TokenRefreshSec, businessReq.InsecureTLS, keepaliveStop, &keepaliveWG)
+	}
+	// Stop monitor: watches for external stop signal and kills child business-loader processes.
+	// Without this, wg.Wait() blocks until all business-loader processes finish naturally,
+	// making the job unresponsive to stop requests.
+	go func() {
+		for {
+			select {
+			case <-keepaliveStop:
+				return
+			default:
+			}
+			if mixedJobStopping(job) {
+				job.mu.Lock()
+				children := append([]*exec.Cmd(nil), job.Children...)
+				job.mu.Unlock()
+				for _, cmd := range children {
+					if cmd != nil && cmd.Process != nil {
+						appendJobLog(job, fmt.Sprintf("[stop] killing business-loader pid=%d", cmd.Process.Pid))
+						_ = cmd.Process.Kill()
+					}
+				}
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}()
+	defer func() {
+		close(keepaliveStop)
+		keepaliveWG.Wait()
+	}()
+	type result struct {
+		Index     int
+		Namespace string
+		User      string
+		OutputDir string
+		ExitCode  int
+		Error     string
+		Summary   map[string]any
+	}
+	results := make([]result, len(instances))
+	var wg sync.WaitGroup
+	for i, inst := range instances {
+		i, inst := i, inst
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			clientDir := filepath.Join(job.OutputDir, "business", inst.Namespace)
+			if err := os.MkdirAll(clientDir, 0o755); err != nil {
+				results[i] = result{Index: inst.Index, Namespace: inst.Namespace, User: inst.Username, OutputDir: clientDir, ExitCode: 1, Error: err.Error()}
+				return
+			}
+			contextPath := filepath.Join(clientDir, "user_contexts.jsonl")
+			if err := os.WriteFile(contextPath, append([]byte(contexts[i]), '\n'), 0o644); err != nil {
+				results[i] = result{Index: inst.Index, Namespace: inst.Namespace, User: inst.Username, OutputDir: clientDir, ExitCode: 1, Error: err.Error()}
+				return
+			}
+			args := []string{
+				"netns", "exec", inst.Namespace,
+				s.businessLoaderBin,
+				"-scenario-file", scenarioPath,
+				"-context-file", contextPath,
+				"-duration", businessReq.Duration,
+				"-iterations", fmt.Sprintf("%d", maxInt(0, businessReq.Iterations)),
+				"-concurrency", fmt.Sprintf("%d", maxInt(1, businessReq.Concurrency)),
+				"-rps", fmt.Sprintf("%.4f", businessReq.RPS),
+				"-timeout", businessReq.Timeout,
+				fmt.Sprintf("-insecure-tls=%t", businessReq.InsecureTLS),
+				fmt.Sprintf("-keep-alive=%t", businessReq.KeepAlive),
+				"-failure-sample-limit", fmt.Sprintf("%d", businessReq.FailureSampleLimit),
+				"-collect-interval-sec", fmt.Sprintf("%d", interval),
+				"-output", clientDir,
+				"-wireguard-interface", inst.Interface,
+			}
+			cmd := exec.Command("ip", args...)
+			applyHiddenProcess(cmd)
+			job.mu.Lock()
+			job.Children = append(job.Children, cmd)
+			job.mu.Unlock()
+			output, err := cmd.CombinedOutput()
+			if len(output) > 0 {
+				_ = os.WriteFile(filepath.Join(clientDir, "business-loader.log"), output, 0o644)
+			}
+			childSummary := map[string]any{}
+			if b, readErr := os.ReadFile(filepath.Join(clientDir, "summary.json")); readErr == nil && len(b) > 0 {
+				_ = json.Unmarshal(b, &childSummary)
+			}
+			exitCode := 0
+			errText := ""
+			if err != nil {
+				exitCode = 1
+				errText = err.Error()
+				if ee, ok := err.(*exec.ExitError); ok {
+					exitCode = ee.ExitCode()
+				}
+				appendJobLog(job, fmt.Sprintf("[ERR] %s business failed: %s", inst.Namespace, errText))
+			} else {
+				appendJobLog(job, fmt.Sprintf("%s business done", inst.Namespace))
+			}
+			results[i] = result{Index: inst.Index, Namespace: inst.Namespace, User: inst.Username, OutputDir: clientDir, ExitCode: exitCode, Error: errText, Summary: childSummary}
+		}()
+	}
+	wg.Wait()
+	done, failed := 0, 0
+	summaryRows := make([]map[string]any, 0, len(results))
+	childSummaries := make([]map[string]any, 0, len(results))
+	for _, item := range results {
+		businessFailed, businessReason := businessSummaryFailure(item.Summary)
+		execFailed := item.ExitCode != 0
+		if execFailed || businessFailed > 0 {
+			failed++
+		} else {
+			done++
+		}
+		rowError := item.Error
+		if rowError == "" && businessReason != "" {
+			rowError = businessReason
+		}
+		summaryRows = append(summaryRows, map[string]any{
+			"index":           item.Index,
+			"namespace":       item.Namespace,
+			"user":            item.User,
+			"output_dir":      item.OutputDir,
+			"exit_code":       item.ExitCode,
+			"error":           rowError,
+			"business_failed": businessFailed,
+		})
+		if len(item.Summary) > 0 {
+			childSummaries = append(childSummaries, item.Summary)
+		}
+	}
+	summary := WireGuardClientsBusinessSummary{
+		Kind:       "wireguard_clients_business",
+		StartedAt:  started,
+		FinishedAt: time.Now(),
+		Clients:    len(results),
+		Done:       done,
+		Failed:     failed,
+		Results:    summaryRows,
+	}
+	if failed > 0 {
+		summary.Error = fmt.Sprintf("%d namespace business executions failed", failed)
+	}
+	writeJSONFile(filepath.Join(job.OutputDir, "business_summary.json"), summary)
+	if mergedSummary := mergeWireGuardClientBusinessSummaries(childSummaries); mergedSummary != nil {
+		mergedSummary["wireguard_clients_business"] = summary
+		writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), mergedSummary)
+	} else {
+		writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+	}
+	job.mu.Lock()
+	job.FinishedAt = time.Now()
+	if failed > 0 {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = summary.Error
+	} else if job.Status == "stopping" || job.StopReason != "" {
+		job.Status = "stopped"
+		job.ExitCode = 130
+		job.Error = job.StopReason
+	} else {
+		job.Status = "done"
+		job.ExitCode = 0
+	}
+	job.mu.Unlock()
+}
+
+func mixedBusinessFailureSamples(summary map[string]any) []any {
+	if len(summary) == 0 {
+		return nil
+	}
+	rawSamples := sliceFromAny(summary["failure_samples"])
+	if len(rawSamples) == 0 {
+		return nil
+	}
+	clientByUser := map[string]map[string]any{}
+	clientByNamespace := map[string]map[string]any{}
+	clientRows := []map[string]any{}
+	if nested := mapFromAny(summary["wireguard_clients_business"]); len(nested) > 0 {
+		for _, raw := range sliceFromAny(nested["results"]) {
+			row := mapFromAny(raw)
+			clientRows = append(clientRows, row)
+			if user := stringFromAny(row["user"]); user != "" {
+				clientByUser[user] = row
+			}
+			if namespace := stringFromAny(row["namespace"]); namespace != "" {
+				clientByNamespace[namespace] = row
+			}
+		}
+	}
+	out := make([]any, 0, len(rawSamples))
+	for _, raw := range rawSamples {
+		sample := cloneAnyMap(mapFromAny(raw))
+		if stringFromAny(sample["stage"]) == "" {
+			sample["stage"] = "business"
+		}
+		var client map[string]any
+		if user := stringFromAny(sample["user"]); user != "" {
+			client = clientByUser[user]
+		}
+		if len(client) == 0 {
+			if namespace := stringFromAny(sample["namespace"]); namespace != "" {
+				client = clientByNamespace[namespace]
+			}
+		}
+		if len(client) == 0 && len(clientRows) == 1 {
+			client = clientRows[0]
+		}
+		if len(client) > 0 {
+			if stringFromAny(sample["user"]) == "" {
+				sample["user"] = client["user"]
+			}
+			if stringFromAny(sample["namespace"]) == "" {
+				sample["namespace"] = client["namespace"]
+			}
+			if stringFromAny(sample["output_dir"]) == "" {
+				sample["output_dir"] = client["output_dir"]
+			}
+		}
+		out = append(out, sample)
+	}
+	return out
+}
+
+func mixedBusinessFailureSampleDetail(summary map[string]any) string {
+	samples := mixedBusinessFailureSamples(summary)
+	if len(samples) == 0 {
+		return ""
+	}
+	first := mapFromAny(samples[0])
+	parts := []string{}
+	for _, key := range []string{"user", "namespace", "scenario", "interface", "url", "error_type", "error_msg", "output_dir"} {
+		if value := stringFromAny(first[key]); value != "" {
+			parts = append(parts, fmt.Sprintf("%s=%s", key, value))
+		}
+	}
+	if status := intFromAny(first["status_code"]); status > 0 {
+		parts = append(parts, fmt.Sprintf("status=%d", status))
+	}
+	return strings.Join(parts, " ")
+}
+
+func mixedBusinessStageClientCounts(summary map[string]any, limit int, businessJobStatus string) (int, int) {
+	done := limit
+	failed := 0
+	if nested := mapFromAny(summary["wireguard_clients_business"]); len(nested) > 0 {
+		done = intFromAny(nested["done"])
+		failed = intFromAny(nested["failed"])
+	} else {
+		done = intFromAny(summary["done"])
+		failed = intFromAny(summary["failed"])
+		if done == 0 && failed == 0 && businessJobStatus == "done" {
+			done = limit
+		}
+	}
+	if requestFailures, _ := businessSummaryFailure(summary); requestFailures > 0 {
+		if failed <= 0 {
+			failed = 1
+		}
+		if done > 0 {
+			done = maxInt(0, done-failed)
+		} else {
+			done = maxInt(0, limit-failed)
+		}
+	}
+	return done, failed
+}
+
+func businessSummaryFailure(summary map[string]any) (int, string) {
+	if len(summary) == 0 {
+		return 0, ""
+	}
+	failed := intFromAny(summary["failed_count"])
+	if failed <= 0 && intFromAny(summary["total_requests"]) <= 0 && businessSummaryHasConfiguredWork(summary) {
+		return 1, "business stage produced zero requests"
+	}
+	if failed <= 0 {
+		return 0, ""
+	}
+	reason := "business requests failed"
+	if samples := sliceFromAny(summary["failure_samples"]); len(samples) > 0 {
+		first := mapFromAny(samples[0])
+		msg := firstNonEmptyString(stringFromAny(first["error_msg"]), stringFromAny(first["error_type"]))
+		status := intFromAny(first["status_code"])
+		iface := firstNonEmptyString(stringFromAny(first["interface"]), stringFromAny(first["scenario"]))
+		parts := []string{}
+		if iface != "" {
+			parts = append(parts, iface)
+		}
+		if status > 0 {
+			parts = append(parts, fmt.Sprintf("HTTP %d", status))
+		}
+		if msg != "" {
+			parts = append(parts, msg)
+		}
+		if len(parts) > 0 {
+			reason = strings.Join(parts, ": ")
+		}
+	}
+	return failed, reason
+}
+
+func businessSummaryHasConfiguredWork(summary map[string]any) bool {
+	if boolFromAny(summary["configured_business_work"]) {
+		return true
+	}
+	if len(mapFromAny(summary["business_scenarios"])) > 0 || len(mapFromAny(summary["business_interfaces"])) > 0 {
+		return true
+	}
+	for _, item := range sliceFromAny(summary["scenario_definitions"]) {
+		if len(mapFromAny(item)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func businessScenarioContentHasWork(raw string) bool {
+	var body map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &body); err != nil {
+		return false
+	}
+	if len(sliceFromAny(body["interfaces"])) == 0 || len(sliceFromAny(body["scenarios"])) == 0 {
+		return false
+	}
+	for _, rawScenario := range sliceFromAny(body["scenarios"]) {
+		scenario := mapFromAny(rawScenario)
+		if boolFromAny(scenario["disabled"]) {
+			continue
+		}
+		for _, rawStep := range sliceFromAny(scenario["steps"]) {
+			step := mapFromAny(rawStep)
+			if step["enabled"] == false {
+				continue
+			}
+			if strings.TrimSpace(stringFromAny(step["interface_id"])) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mergeWireGuardClientBusinessSummaries(summaries []map[string]any) map[string]any {
+	valid := make([]map[string]any, 0, len(summaries))
+	for _, summary := range summaries {
+		if len(summary) > 0 {
+			valid = append(valid, summary)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	if len(valid) == 1 {
+		return valid[0]
+	}
+	merged := map[string]any{
+		"kind":                   "business",
+		"elapsed_sec":            0.0,
+		"total_requests":         0,
+		"successful_count":       0,
+		"failed_count":           0,
+		"business_rps":           0.0,
+		"business_upload_mbps":   0.0,
+		"business_download_mbps": 0.0,
+		"wireguard_tx_mbps":      0.0,
+		"wireguard_rx_mbps":      0.0,
+		"capacity": map[string]any{
+			"max_virtual_users":                0,
+			"max_business_users":               0,
+			"max_business_tcp_tls_connections": 0,
+			"new_business_connections":         0,
+			"new_business_connections_per_sec": 0.0,
+		},
+		"business_scenarios":  map[string]any{},
+		"business_interfaces": map[string]any{},
+		"error_counter":       map[string]any{},
+		"failure_samples":     []any{},
+	}
+	maxElapsed := 0.0
+	for _, summary := range valid {
+		elapsed := numberFromAny(summary["elapsed_sec"])
+		if elapsed > maxElapsed {
+			maxElapsed = elapsed
+		}
+		merged["total_requests"] = intFromAny(merged["total_requests"]) + intFromAny(summary["total_requests"])
+		merged["successful_count"] = intFromAny(merged["successful_count"]) + intFromAny(summary["successful_count"])
+		merged["failed_count"] = intFromAny(merged["failed_count"]) + intFromAny(summary["failed_count"])
+		merged["business_rps"] = numberFromAny(merged["business_rps"]) + effectiveBusinessRPS(summary)
+		merged["business_upload_mbps"] = numberFromAny(merged["business_upload_mbps"]) + numberFromAny(summary["business_upload_mbps"])
+		merged["business_download_mbps"] = numberFromAny(merged["business_download_mbps"]) + numberFromAny(summary["business_download_mbps"])
+		merged["wireguard_tx_mbps"] = numberFromAny(merged["wireguard_tx_mbps"]) + numberFromAny(summary["wireguard_tx_mbps"])
+		merged["wireguard_rx_mbps"] = numberFromAny(merged["wireguard_rx_mbps"]) + numberFromAny(summary["wireguard_rx_mbps"])
+		capacity := mapFromAny(summary["capacity"])
+		mergedCapacity := mapFromAny(merged["capacity"])
+		mergedCapacity["max_virtual_users"] = intFromAny(mergedCapacity["max_virtual_users"]) + intFromAny(capacity["max_virtual_users"])
+		mergedCapacity["max_business_users"] = intFromAny(mergedCapacity["max_business_users"]) + intFromAny(capacity["max_business_users"])
+		mergedCapacity["max_business_tcp_tls_connections"] = intFromAny(mergedCapacity["max_business_tcp_tls_connections"]) + intFromAny(capacity["max_business_tcp_tls_connections"])
+		mergedCapacity["new_business_connections"] = intFromAny(mergedCapacity["new_business_connections"]) + intFromAny(capacity["new_business_connections"])
+		mergedCapacity["new_business_connections_per_sec"] = numberFromAny(mergedCapacity["new_business_connections_per_sec"]) + numberFromAny(capacity["new_business_connections_per_sec"])
+		mergeBusinessGroupMaps(mapFromAny(merged["business_scenarios"]), mapFromAny(summary["business_scenarios"]))
+		mergeBusinessGroupMaps(mapFromAny(merged["business_interfaces"]), mapFromAny(summary["business_interfaces"]))
+		mergeCountMap(mapFromAny(merged["error_counter"]), mapFromAny(summary["error_counter"]))
+		merged["failure_samples"] = append(merged["failure_samples"].([]any), sliceFromAny(summary["failure_samples"])...)
+	}
+	merged["elapsed_sec"] = maxElapsed
+	total := intFromAny(merged["total_requests"])
+	success := intFromAny(merged["successful_count"])
+	if total > 0 {
+		merged["success_rate"] = float64(success) / float64(total)
+	}
+	if numberFromAny(merged["business_rps"]) <= 0 && maxElapsed > 0 {
+		merged["business_rps"] = float64(total) / maxElapsed
+	}
+	return merged
+}
+
+func numberFromAny(v any) float64 {
+	switch n := v.(type) {
+	case nil:
+		return 0
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case json.Number:
+		f, _ := n.Float64()
+		return f
+	default:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(v)), 64)
+		return f
+	}
+}
+
+func intFromAny(v any) int {
+	return int(numberFromAny(v))
+}
+
+func secondsFromAny(v any) int {
+	text := stringFromAny(v)
+	if text != "" {
+		if d, err := time.ParseDuration(text); err == nil {
+			return int(d.Seconds())
+		}
+	}
+	return intFromAny(v)
+}
+
+func normalizeDurationText(value string, fallback string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		value = strings.TrimSpace(fallback)
+	}
+	if value == "" {
+		return value
+	}
+	if _, err := time.ParseDuration(value); err == nil {
+		return value
+	}
+	if n, err := strconv.ParseFloat(value, 64); err == nil && n > 0 {
+		return value + "s"
+	}
+	return value
+}
+
+func int64FromAny(v any) int64 {
+	return int64(numberFromAny(v))
+}
+
+func mapFromAny(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return map[string]any{}
+}
+
+func sliceFromAny(v any) []any {
+	if s, ok := v.([]any); ok {
+		return s
+	}
+	return []any{}
+}
+
+func stringSliceFromAny(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if text := strings.TrimSpace(item); text != "" {
+				out = append(out, text)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if text := stringFromAny(item); text != "" {
+				out = append(out, text)
+			}
+		}
+		return out
+	default:
+		if text := stringFromAny(v); text != "" {
+			return []string{text}
+		}
+		return []string{}
+	}
+}
+
+func cloneAnyMap(src map[string]any) map[string]any {
+	dst := map[string]any{}
+	for key, value := range src {
+		dst[key] = value
+	}
+	return dst
+}
+
+func sliceCSVRows(content string, offset, limit int) string {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	if len(lines) <= 1 || limit <= 0 {
+		return content
+	}
+	header := lines[0]
+	rows := []string{}
+	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) != "" {
+			rows = append(rows, line)
+		}
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(rows) {
+		offset = 0
+	}
+	end := offset + limit
+	if end > len(rows) {
+		end = len(rows)
+	}
+	selected := append([]string{header}, rows[offset:end]...)
+	return strings.Join(selected, "\n") + "\n"
+}
+
+func countCSVRows(content string) int {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	if len(lines) <= 1 {
+		return 0
+	}
+	count := 0
+	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) != "" {
+			count++
+		}
+	}
+	return count
+}
+
+func mixedWorkerIterationCSVContent(content string, baseOffset, workerCount, iteration int) string {
+	totalRows := countCSVRows(content)
+	if totalRows <= 0 {
+		return content
+	}
+	if workerCount <= 0 {
+		workerCount = 1
+	}
+	if iteration <= 0 {
+		iteration = 1
+	}
+	offset := baseOffset + (iteration-1)*workerCount
+	offset %= totalRows
+	if offset < 0 {
+		offset += totalRows
+	}
+	return sliceCSVRows(content, offset, 1)
+}
+
+func safeNameFragment(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "scenario"
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(value) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "scenario"
+	}
+	if len(out) > 40 {
+		return out[:40]
+	}
+	return out
+}
+
+func readSummaryMap(path string) map[string]any {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return map[string]any{}
+	}
+	out := map[string]any{}
+	_ = json.Unmarshal(data, &out)
+	return out
+}
+
+func mergeBusinessGroupMaps(dst, src map[string]any) {
+	for key, raw := range src {
+		srcGroup := mapFromAny(raw)
+		dstGroup := mapFromAny(dst[key])
+		dstGroup["count"] = intFromAny(dstGroup["count"]) + intFromAny(srcGroup["count"])
+		dstGroup["success"] = intFromAny(dstGroup["success"]) + intFromAny(srcGroup["success"])
+		dstGroup["fail"] = intFromAny(dstGroup["fail"]) + intFromAny(srcGroup["fail"])
+		dstGroup["rps"] = numberFromAny(dstGroup["rps"]) + numberFromAny(srcGroup["rps"])
+		dstGroup["p50_ms"] = maxSuccessfulLatencyFromAny(dstGroup, srcGroup, "p50_ms")
+		dstGroup["avg_ms"] = weightedLatencyFromAny(dstGroup, srcGroup, "avg_ms")
+		dstGroup["p95_ms"] = maxSuccessfulLatencyFromAny(dstGroup, srcGroup, "p95_ms")
+		dstGroup["p99_ms"] = maxSuccessfulLatencyFromAny(dstGroup, srcGroup, "p99_ms")
+		dstGroup["sent_bytes"] = int64FromAny(dstGroup["sent_bytes"]) + int64FromAny(srcGroup["sent_bytes"])
+		dstGroup["received_bytes"] = int64FromAny(dstGroup["received_bytes"]) + int64FromAny(srcGroup["received_bytes"])
+		dstGroup["upload_mbps"] = numberFromAny(dstGroup["upload_mbps"]) + numberFromAny(srcGroup["upload_mbps"])
+		dstGroup["download_mbps"] = numberFromAny(dstGroup["download_mbps"]) + numberFromAny(srcGroup["download_mbps"])
+		dst[key] = dstGroup
+	}
+}
+
+func mergeCountMap(dst, src map[string]any) {
+	for key, value := range src {
+		dst[key] = intFromAny(dst[key]) + intFromAny(value)
+	}
+}
+
+func maxInt64FromAny(a, b any) int64 {
+	av := int64FromAny(a)
+	bv := int64FromAny(b)
+	if bv > av {
+		return bv
+	}
+	return av
+}
+
+func maxSuccessfulLatencyFromAny(dstGroup, srcGroup map[string]any, key string) int64 {
+	av := int64(0)
+	if intFromAny(dstGroup["success"]) > 0 {
+		av = int64FromAny(dstGroup[key])
+	}
+	bv := int64(0)
+	if intFromAny(srcGroup["success"]) > 0 {
+		bv = int64FromAny(srcGroup[key])
+	}
+	if bv > av {
+		return bv
+	}
+	return av
+}
+
+func weightedLatencyFromAny(dstGroup, srcGroup map[string]any, key string) int64 {
+	dstCount := intFromAny(dstGroup["count"])
+	srcCount := intFromAny(srcGroup["count"])
+	dstAvg := numberFromAny(dstGroup[key])
+	srcAvg := numberFromAny(srcGroup[key])
+	if dstAvg <= 0 {
+		dstAvg = numberFromAny(dstGroup["p50_ms"])
+	}
+	if srcAvg <= 0 {
+		srcAvg = numberFromAny(srcGroup["p50_ms"])
+	}
+	total := dstCount + srcCount
+	if total <= 0 {
+		return 0
+	}
+	weighted := dstAvg*float64(dstCount) + srcAvg*float64(srcCount)
+	return int64(weighted / float64(total))
+}
+
+func effectiveBusinessRPS(summary map[string]any) float64 {
+	rps := numberFromAny(summary["business_rps"])
+	if rps > 0 {
+		return rps
+	}
+	total := intFromAny(summary["total_requests"])
+	elapsed := numberFromAny(summary["elapsed_sec"])
+	if elapsed > 0 {
+		return float64(total) / elapsed
+	}
+	return 0
+}
+
+func runJobCommand(job *Job, name string, args ...string) error {
+	return runJobCommandWithTimeout(job, 15*time.Second, name, args...)
+}
+
+func runJobCommandWithTimeout(job *Job, timeout time.Duration, name string, args ...string) error {
+	appendJobLog(job, "$ "+buildCommandLine(name, args))
+	out, err := commandOutputWithTimeout(timeout, name, args...)
+	if len(out) > 0 {
+		for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+			if strings.TrimSpace(line) != "" {
+				appendJobLog(job, line)
+			}
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%s failed: %w", buildCommandLine(name, args), err)
+	}
+	return nil
+}
+
+func commandOK(name string, args ...string) error {
+	_, err := commandOutputWithTimeout(10*time.Second, name, args...)
+	return err
+}
+
+func commandOutput(name string, args ...string) (string, error) {
+	return commandOutputWithTimeout(10*time.Second, name, args...)
+}
+
+func commandOutputWithTimeout(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return string(out), fmt.Errorf("%s timed out after %s", buildCommandLine(name, args), timeout.Round(time.Second))
+	}
+	if err != nil {
+		text := strings.TrimSpace(string(out))
+		if text == "" {
+			return "", fmt.Errorf("%s failed: %w", buildCommandLine(name, args), err)
+		}
+		return text, fmt.Errorf("%s failed: %w: %s", buildCommandLine(name, args), err, text)
+	}
+	return string(out), nil
+}
+
+func wireGuardJobStopped(job *Job) bool {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	return job.StopReason != "" || job.Status == "stopping" || job.Status == "stopped"
+}
+
+func appendJobLog(job *Job, line string) {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	if !shouldKeepJobLogLine(job.LogMode, line) {
+		return
+	}
+	job.LogLines = append(job.LogLines, line)
+	if len(job.LogLines) > 2000 {
+		job.LogLines = job.LogLines[len(job.LogLines)-2000:]
+	}
+}
+
+func normalizeJobLogMode(mode string) string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "debug", "detail", "detailed", "verbose", "full":
+		return "debug"
+	case "quiet", "compact", "summary", "normal", "":
+		return "compact"
+	default:
+		return mode
+	}
+}
+
+func shouldKeepJobLogLine(mode, line string) bool {
+	if normalizeJobLogMode(mode) == "debug" {
+		return true
+	}
+	text := strings.TrimSpace(line)
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "ready detail user=") {
+		return false
+	}
+	keywords := []string{
+		"[err]", "[warn]", "[stop]", " failed", " failure", " timeout", " killed",
+		"scheduler started", "job started", "stage ", "summary", "threshold",
+		"journey completed", "scenario completed", "configured ready", "handshake timeout",
+		"planned duration", "real business", "mixed journey", "mixed scenario",
+	}
+	for _, keyword := range keywords {
+		if strings.Contains(lower, keyword) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeWireGuardClientInstances(outputDir string, instances []WireGuardClientInstance) {
+	b, _ := json.MarshalIndent(map[string]any{"clients": instances}, "", "  ")
+	_ = os.WriteFile(filepath.Join(outputDir, "clients.json"), b, 0o644)
+}
+
+func readWireGuardClientInstances(outputDir string) ([]WireGuardClientInstance, error) {
+	b, err := os.ReadFile(filepath.Join(outputDir, "clients.json"))
+	if err != nil {
+		return nil, err
+	}
+	var data struct {
+		Clients []WireGuardClientInstance `json:"clients"`
+	}
+	if err := json.Unmarshal(b, &data); err != nil {
+		return nil, err
+	}
+	if len(data.Clients) == 0 {
+		return nil, errors.New("clients.json has no clients")
+	}
+	return data.Clients, nil
+}
+
+func writeWireGuardClientSummary(outputDir string, planned, created []WireGuardClientInstance, errorText string) {
+	writeWireGuardClientSummaryWithHealth(outputDir, planned, created, nil, errorText, "")
+}
+
+func writeWireGuardClientSummaryWithHealth(outputDir string, planned, created []WireGuardClientInstance, health []WireGuardClientHealth, errorText string, cleanupPolicy string) {
+	summary := map[string]any{
+		"kind":            "wireguard_clients",
+		"planned_clients": len(planned),
+		"created_clients": len(created),
+		"ready_clients":   countReadyWireGuardClients(health),
+		"cleanup_policy":  cleanupPolicy,
+		"clients":         created,
+		"health_clients":  health,
+		"error":           errorText,
+	}
+	b, _ := json.MarshalIndent(summary, "", "  ")
+	_ = os.WriteFile(filepath.Join(outputDir, "summary.json"), b, 0o644)
+}
+
+func sanitizeLinuxName(value, fallback string) string {
+	return sanitizeLinuxNameLimit(value, fallback, 32)
+}
+
+func sanitizeLinuxNameLimit(value, fallback string, maxLen int) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		value = fallback
+	}
+	var b strings.Builder
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-_.")
+	if out == "" {
+		out = fallback
+	}
+	if maxLen > 0 && len(out) > maxLen {
+		return out[:maxLen]
+	}
+	return out
+}
+
+func normalizeCIDRAddress(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if strings.Contains(value, "/") {
+		return value
+	}
+	if strings.Contains(value, ":") {
+		return value + "/128"
+	}
+	return value + "/32"
+}
+
+func mergeWireGuardContextAliases(line []byte, ctx *WireGuardClientContext) {
+	var raw map[string]any
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return
+	}
+	if ctx.Username == "" {
+		ctx.Username = stringFromAny(firstRawValue(raw, "username", "userId", "user_id"))
+	}
+	if ctx.DevID == "" {
+		ctx.DevID = stringFromAny(firstRawValue(raw, "devId", "dev_id"))
+	}
+	if ctx.WireGuard == nil {
+		ctx.WireGuard = map[string]string{}
+	}
+	if nested, ok := raw["wireguard"].(map[string]any); ok {
+		for key, value := range nested {
+			if text := stringFromAny(value); text != "" {
+				ctx.WireGuard[key] = text
+			}
+		}
+	}
+	aliases := map[string][]string{
+		"private_key":     {"private_key", "wireguard_private_key", "wg_private_key"},
+		"public_key":      {"public_key", "wireguard_public_key", "wg_public_key"},
+		"peer_public_key": {"peer_public_key", "wireguard_peer_public_key", "wg_peer_public_key", "l4gwPubkey"},
+		"address":         {"address", "wireguard_address", "wg_address", "tunnel_address", "vip4"},
+		"endpoint":        {"endpoint", "wireguard_endpoint", "wg_endpoint", "l4gwIp"},
+		"gateway_tunnel_ip": {
+			"gateway_tunnel_ip", "wireguard_gateway_tunnel_ip", "wg_gateway_tunnel_ip", "l4gwVip",
+		},
+		"allowed_ips": {"allowed_ips", "wireguard_allowed_ips", "wg_allowed_ips", "allowIps"},
+		"dns":         {"dns", "wireguard_dns", "wg_dns", "dnsServers"},
+		"mtu":         {"mtu", "wireguard_mtu", "wg_mtu", "MTU"},
+	}
+	for target, keys := range aliases {
+		if strings.TrimSpace(ctx.WireGuard[target]) != "" {
+			continue
+		}
+		if value := stringFromAny(firstRawValue(raw, keys...)); value != "" {
+			ctx.WireGuard[target] = value
+		}
+	}
+	if len(ctx.WireGuard) == 0 {
+		ctx.WireGuard = nil
+	}
+}
+
+func wireGuardContextValue(wg map[string]string, keys ...string) string {
+	for _, key := range keys {
+		if value := strings.TrimSpace(wg[key]); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func firstRawValue(raw map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if value, ok := raw[key]; ok {
+			return value
+		}
+	}
+	return nil
+}
+
+func stringFromAny(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(v)
+	case []any:
+		items := make([]string, 0, len(v))
+		for _, item := range v {
+			if text := stringFromAny(item); text != "" {
+				items = append(items, text)
+			}
+		}
+		return strings.Join(items, ",")
+	case []string:
+		items := make([]string, 0, len(v))
+		for _, item := range v {
+			if text := strings.TrimSpace(item); text != "" {
+				items = append(items, text)
+			}
+		}
+		return strings.Join(items, ",")
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%d", int64(v))
+		}
+		return fmt.Sprintf("%g", v)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case json.Number:
+		return v.String()
+	default:
+		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	}
+}
+
+func boolFromAny(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		text := strings.TrimSpace(v)
+		return strings.EqualFold(text, "true") || text == "1"
+	case float64:
+		return v != 0
+	case int:
+		return v != 0
+	case json.Number:
+		n, _ := v.Float64()
+		return n != 0
+	default:
+		return false
+	}
+}
+
+func safeFileName(value, fallback string) string {
+	value = strings.TrimSpace(filepath.Base(strings.ReplaceAll(value, "\\", "/")))
+	if value == "" || value == "." {
+		return fallback
+	}
+	return value
+}
+
+func splitAllowedIPs(value string) []string {
+	parts := strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\t' })
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func countNonEmptyLines(value string) int {
+	count := 0
+	for _, line := range strings.Split(value, "\n") {
+		if strings.TrimSpace(line) != "" {
+			count++
+		}
+	}
+	return count
+}
+
+func splitNonEmptyLines(value string) []string {
+	lines := make([]string, 0)
+	for _, line := range strings.Split(value, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func parseInt64Default(value string, fallback int64) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func writeJobStatus(w http.ResponseWriter, r *http.Request, job *Job) {
+	resp := StatusResponse{}
+	job.mu.Lock()
+	resp.JobID = job.ID
+	resp.Status = job.Status
+	resp.ExitCode = job.ExitCode
+	resp.Error = job.Error
+	resp.OutputDir = job.OutputDir
+	resp.StartedAt = job.StartedAt
+	resp.FinishedAt = job.FinishedAt
+	resp.Command = job.Command
+	logs, totalLogLines, logTail, logTrimmed := jobLogTail(job.LogLines, r)
+	resp.Logs = logs
+	resp.LogLines = totalLogLines
+	resp.LogTail = logTail
+	resp.LogTrimmed = logTrimmed
+	job.mu.Unlock()
+
+	resp.Summary, resp.SummarySource = readSummaryPreferLive(job.OutputDir)
+	if resp.Summary == nil {
+		resp.Summary = readSummaryFromLogs(resp.OutputDir, resp.Logs)
+		if resp.Summary != nil {
+			resp.SummarySource = "logs"
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	s.mu.Lock()
+	order := append([]string(nil), s.order...)
+	jobs := make([]*Job, 0, len(order))
+	for i := len(order) - 1; i >= 0; i-- {
+		if j := s.jobs[order[i]]; j != nil {
+			jobs = append(jobs, j)
+		}
+	}
+	s.mu.Unlock()
+
+	out := make([]JobInfo, 0, len(jobs))
+	for _, j := range jobs {
+		j.mu.Lock()
+		out = append(out, JobInfo{
+			JobID:      j.ID,
+			Status:     j.Status,
+			ExitCode:   j.ExitCode,
+			StartedAt:  j.StartedAt,
+			FinishedAt: j.FinishedAt,
+			OutputDir:  j.OutputDir,
+		})
+		j.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
+}
+
+func (s *Server) waitCommand(job *Job, cmd *exec.Cmd) {
+	err := cmd.Wait()
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	job.FinishedAt = time.Now()
+	if job.StopReason != "" {
+		job.Status = "stopped"
+		job.ExitCode = 130
+		job.Error = job.StopReason
+		job.Process = nil
+		return
+	}
+	if err != nil {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = err.Error()
+		job.Process = nil
+		return
+	}
+	job.Status = "done"
+	job.ExitCode = 0
+	job.Process = nil
+}
+
+type Iperf3Info struct {
+	Available bool
+	Path      string
+	Source    string
+	Version   string
+	Error     string
+}
+
+func (s *Server) resolveIperf3() Iperf3Info {
+	candidates := []struct {
+		path   string
+		source string
+	}{}
+	if strings.TrimSpace(s.iperf3Bin) != "" {
+		candidates = append(candidates, struct {
+			path   string
+			source string
+		}{s.iperf3Bin, "flag"})
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates,
+			struct {
+				path   string
+				source string
+			}{filepath.Join(dir, executableName("iperf3")), "bundled"},
+			struct {
+				path   string
+				source string
+			}{filepath.Join(dir, "bin", executableName("iperf3")), "bundled-bin"},
+		)
+	}
+	for _, c := range candidates {
+		if strings.TrimSpace(c.path) == "" {
+			continue
+		}
+		if st, err := os.Stat(c.path); err == nil && !st.IsDir() {
+			version := iperf3Version(c.path)
+			return Iperf3Info{Available: true, Path: c.path, Source: c.source, Version: version}
+		}
+	}
+	if p, err := exec.LookPath(executableName("iperf3")); err == nil {
+		version := iperf3Version(p)
+		return Iperf3Info{Available: true, Path: p, Source: "path", Version: version}
+	}
+	return Iperf3Info{
+		Available: false,
+		Error:     "iperf3 not found. Put iperf3 next to quic-remote-agent, or install iperf3 and add it to PATH.",
+	}
+}
+
+func executableName(base string) string {
+	if runtime.GOOS == "windows" {
+		return base + ".exe"
+	}
+	return base
+}
+
+func iperf3Version(path string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	applyHiddenProcess(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+	return line
+}
+
+func (s *Server) enrichTunnelFailure(job *Job) {
+	summary := readIperf3Summary(job.OutputDir, job.TunnelReq)
+	if summary == nil {
+		return
+	}
+	rawErr := strings.TrimSpace(fmt.Sprintf("%v", summary["error"]))
+	if rawErr == "" || rawErr == "<nil>" {
+		return
+	}
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	if job.Error == "" {
+		job.Error = rawErr
+	} else if !strings.Contains(job.Error, rawErr) {
+		job.Error = job.Error + ": " + rawErr
+	}
+	if job.Status == "done" {
+		job.Status = "failed"
+		job.ExitCode = 1
+	}
+}
+
+func (s *Server) streamLogs(job *Job, r io.Reader, prefix string) {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		job.mu.Lock()
+		job.LogLines = append(job.LogLines, prefix+sc.Text())
+		if len(job.LogLines) > 2000 {
+			job.LogLines = job.LogLines[len(job.LogLines)-2000:]
+		}
+		job.mu.Unlock()
+	}
+}
+
+func jobLogTail(lines []string, r *http.Request) (string, int, int, bool) {
+	total := len(lines)
+	tail := 200
+	if raw := strings.TrimSpace(r.URL.Query().Get("log_tail")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			tail = n
+		}
+	}
+	if tail < 0 {
+		tail = 0
+	}
+	if tail > 2000 {
+		tail = 2000
+	}
+	start := total - tail
+	if start < 0 {
+		start = 0
+	}
+	return strings.Join(lines[start:], "\n"), total, tail, start > 0
+}
+
+func readSummaryPreferLive(outputDir string) (map[string]any, string) {
+	livePath := filepath.Join(outputDir, "live_summary.json")
+	sumPath := filepath.Join(outputDir, "summary.json")
+
+	if m, ok := readJSONMap(livePath); ok {
+		return m, "live_summary.json"
+	}
+	if m, ok := readJSONMap(sumPath); ok {
+		return m, "summary.json"
+	}
+
+	return nil, ""
+}
+
+func readSummaryFromLogs(outputDir, logs string) map[string]any {
+	if strings.TrimSpace(logs) == "" {
+		return nil
+	}
+	lines := strings.Split(logs, "\n")
+	jobDir := filepath.Dir(outputDir)
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		const key = "done. summary:"
+		idx := strings.Index(line, key)
+		if idx < 0 {
+			continue
+		}
+		p := strings.TrimSpace(line[idx+len(key):])
+		if p == "" {
+			continue
+		}
+		// Prefer as-is path first.
+		if m, ok := readJSONMap(p); ok {
+			return m
+		}
+		// Fallback to path relative to job working directory.
+		if !filepath.IsAbs(p) {
+			if m, ok := readJSONMap(filepath.Join(jobDir, p)); ok {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+func readJSONMap(path string) (map[string]any, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func readIperf3Summary(outputDir string, req TunnelStartRequest) map[string]any {
+	path := filepath.Join(outputDir, "iperf3.json")
+	b, err := readTailFile(path, 4*1024*1024)
+	if err != nil || len(bytes.TrimSpace(b)) == 0 {
+		return nil
+	}
+	summary := parseIperf3SummaryBytes(b, req)
+	if summary == nil {
+		return nil
+	}
+	summary["raw_json_path"] = path
+	return summary
+}
+
+func readIperf3ClientLog(outputDir string, maxBytes int64) (string, string, bool) {
+	path := filepath.Join(outputDir, "iperf3.json")
+	f, err := os.Open(path)
+	if err != nil {
+		return "", path, false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", path, false
+	}
+	if st.Size() <= maxBytes {
+		b, err := io.ReadAll(f)
+		if err != nil {
+			return "", path, false
+		}
+		return string(b), path, false
+	}
+	start := st.Size() - maxBytes
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "", path, true
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return "", path, true
+	}
+	if idx := bytes.IndexByte(b, '\n'); idx >= 0 && idx+1 < len(b) {
+		b = b[idx+1:]
+	}
+	return string(b), path, true
+}
+
+func isTerminalStatus(status string) bool {
+	return status == "done" || status == "failed" || status == "stopped"
+}
+
+func readTailFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() <= maxBytes {
+		return io.ReadAll(f)
+	}
+	start := st.Size() - maxBytes
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	if idx := bytes.IndexByte(b, '\n'); idx >= 0 && idx+1 < len(b) {
+		b = b[idx+1:]
+	}
+	return b, nil
+}
+
+func parseIperf3SummaryBytes(b []byte, req TunnelStartRequest) map[string]any {
+	var raw map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(b), &raw); err == nil {
+		return buildIperf3Summary(raw, req)
+	}
+	return buildIperf3StreamSummary(b, req)
+}
+
+func buildIperf3StreamSummary(b []byte, req TunnelStartRequest) map[string]any {
+	var latest map[string]any
+	scanner := bufio.NewScanner(bytes.NewReader(b))
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal(line, &event); err != nil {
+			continue
+		}
+		name := strings.TrimSpace(fmt.Sprintf("%v", event["event"]))
+		data := mapValue(event, "data")
+		switch name {
+		case "end":
+			return buildIperf3Summary(map[string]any{"end": data}, req)
+		case "interval":
+			latest = buildIperf3IntervalSummary(data, req)
+		}
+	}
+	return latest
+}
+
+func buildIperf3IntervalSummary(data map[string]any, req TunnelStartRequest) map[string]any {
+	out := baseIperf3Summary(req)
+	out["partial"] = true
+	sum := mapValue(data, "sum")
+	mbps := bpsToMbps(numberValue(sum["bits_per_second"]))
+	out["sent_mbps"] = mbps
+	out["received_mbps"] = mbps
+	if strings.EqualFold(strings.TrimSpace(req.Protocol), "udp") {
+		setOptionalNumber(out, "jitter_ms", sum["jitter_ms"])
+		setOptionalNumber(out, "lost_packets", sum["lost_packets"])
+		setOptionalNumber(out, "packets", sum["packets"])
+		setOptionalNumber(out, "loss_percent", sum["lost_percent"])
+	}
+	return out
+}
+
+func buildIperf3Summary(raw map[string]any, req TunnelStartRequest) map[string]any {
+	out := baseIperf3Summary(req)
+	if rawErr := strings.TrimSpace(fmt.Sprintf("%v", raw["error"])); rawErr != "" && rawErr != "<nil>" {
+		out["error"] = rawErr
+		out["raw_error"] = rawErr
+		return out
+	}
+	end := mapValue(raw, "end")
+	if len(end) == 0 {
+		return out
+	}
+	if strings.EqualFold(fmt.Sprintf("%v", out["protocol"]), "udp") {
+		sum := mapValue(end, "sum")
+		sumSent := mapValue(end, "sum_sent")
+		sumReceived := mapValue(end, "sum_received")
+		sent := sumSent
+		if len(sent) == 0 {
+			sent = sum
+		}
+		received := sumReceived
+		if len(received) == 0 {
+			received = sum
+		}
+		stats := udpStatsMap(sumReceived, sum)
+		out["sent_mbps"] = bpsToMbps(numberValue(sent["bits_per_second"]))
+		out["received_mbps"] = bpsToMbps(numberValue(received["bits_per_second"]))
+		setOptionalNumber(out, "jitter_ms", stats["jitter_ms"])
+		setOptionalNumber(out, "lost_packets", stats["lost_packets"])
+		setOptionalNumber(out, "packets", stats["packets"])
+		setOptionalNumber(out, "loss_percent", stats["lost_percent"])
+		return out
+	}
+	sumSent := mapValue(end, "sum_sent")
+	sumReceived := mapValue(end, "sum_received")
+	out["sent_mbps"] = bpsToMbps(numberValue(sumSent["bits_per_second"]))
+	out["received_mbps"] = bpsToMbps(numberValue(sumReceived["bits_per_second"]))
+	out["retransmits"] = numberValue(sumSent["retransmits"])
+	return out
+}
+
+func baseIperf3Summary(req TunnelStartRequest) map[string]any {
+	protocol := strings.ToLower(strings.TrimSpace(req.Protocol))
+	if protocol != "udp" {
+		protocol = "tcp"
+	}
+	return map[string]any{
+		"kind":         "tunnel_iperf3",
+		"protocol":     protocol,
+		"server":       req.Server,
+		"port":         req.Port,
+		"duration_sec": req.DurationSec,
+	}
+}
+
+func mapValue(m map[string]any, key string) map[string]any {
+	if v, ok := m[key].(map[string]any); ok {
+		return v
+	}
+	return map[string]any{}
+}
+
+func udpStatsMap(candidates ...map[string]any) map[string]any {
+	for _, candidate := range candidates {
+		if len(candidate) == 0 {
+			continue
+		}
+		if _, ok := optionalNumberValue(candidate["jitter_ms"]); ok {
+			return candidate
+		}
+		if _, ok := optionalNumberValue(candidate["lost_packets"]); ok {
+			return candidate
+		}
+		if _, ok := optionalNumberValue(candidate["lost_percent"]); ok {
+			return candidate
+		}
+	}
+	for _, candidate := range candidates {
+		if len(candidate) > 0 {
+			return candidate
+		}
+	}
+	return map[string]any{}
+}
+
+func setOptionalNumber(out map[string]any, key string, value any) {
+	if n, ok := optionalNumberValue(value); ok {
+		out[key] = n
+	}
+}
+
+func writeJSONFile(path string, value any) {
+	b, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, b, 0o644)
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func numberValue(v any) float64 {
+	n, ok := optionalNumberValue(v)
+	if !ok {
+		return 0
+	}
+	return n
+}
+
+func optionalNumberValue(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func bpsToMbps(v float64) float64 {
+	return v / 1000 / 1000
+}
+
+func validateStart(req *StartRequest) error {
+	if strings.TrimSpace(req.Host) == "" {
+		return errors.New("host is required")
+	}
+	if req.Port <= 0 {
+		return errors.New("port must be > 0")
+	}
+	if strings.TrimSpace(req.CSVContent) == "" && strings.TrimSpace(req.CSVPath) == "" {
+		return errors.New("csv_content or csv_path is required")
+	}
+	if strings.TrimSpace(req.Duration) == "" {
+		req.Duration = "60s"
+	}
+	if req.Iterations < 0 {
+		return errors.New("iterations must be >= 0")
+	}
+	if req.Concurrency <= 0 {
+		return errors.New("concurrency must be > 0")
+	}
+	if strings.TrimSpace(req.Timeout) == "" {
+		req.Timeout = "10s"
+	}
+	if strings.TrimSpace(req.Mode) == "" {
+		req.Mode = "reuse_connection"
+	}
+	if strings.TrimSpace(req.Scenario) == "" {
+		req.Scenario = "full"
+	}
+	req.WireGuardKeyStrategy = strings.TrimSpace(req.WireGuardKeyStrategy)
+	if req.WireGuardKeyStrategy == "" {
+		req.WireGuardKeyStrategy = "static"
+	}
+	switch req.WireGuardKeyStrategy {
+	case "static", "per_user", "per_worker":
+	default:
+		return fmt.Errorf("wireguard_key_strategy must be static, per_user, or per_worker")
+	}
+	req.WireGuardPeerPublicKey = strings.TrimSpace(req.WireGuardPeerPublicKey)
+	if req.WireGuardPeerPublicKey == "" {
+		req.WireGuardPeerPublicKey = defaultWireGuardPeerPublicKey
+	}
+	req.WireGuardEndpoint = strings.TrimSpace(req.WireGuardEndpoint)
+	return nil
+}
+
+func validateTunnelStart(req *TunnelStartRequest) error {
+	req.Server = strings.TrimSpace(req.Server)
+	if req.Server == "" {
+		return errors.New("server is required")
+	}
+	if req.Port <= 0 {
+		return errors.New("port must be > 0")
+	}
+	req.Protocol = strings.ToLower(strings.TrimSpace(req.Protocol))
+	if req.Protocol == "" {
+		req.Protocol = "tcp"
+	}
+	if req.Protocol != "tcp" && req.Protocol != "udp" {
+		return errors.New("protocol must be tcp or udp")
+	}
+	if req.DurationSec <= 0 {
+		req.DurationSec = 60
+	}
+	if req.Parallel <= 0 {
+		req.Parallel = 1
+	}
+	req.Bandwidth = strings.TrimSpace(req.Bandwidth)
+	if req.Protocol == "udp" && req.Bandwidth == "" {
+		req.Bandwidth = "100M"
+	}
+	return nil
+}
+
+func validateBusinessStart(req *BusinessStartRequest) error {
+	if err := validateBusinessRuntimeFields(req); err != nil {
+		return err
+	}
+	if strings.TrimSpace(req.ContextContent) == "" && strings.TrimSpace(req.ContextPath) == "" {
+		return errors.New("context_content or context_path is required")
+	}
+	return nil
+}
+
+func validateWireGuardClientsBusinessStart(req *BusinessStartRequest) error {
+	return validateBusinessRuntimeFields(req)
+}
+
+func validateBusinessRuntimeFields(req *BusinessStartRequest) error {
+	req.Duration = normalizeDurationText(req.Duration, "60s")
+	if _, err := time.ParseDuration(req.Duration); err != nil {
+		return fmt.Errorf("duration invalid: %w", err)
+	}
+	if req.Concurrency <= 0 {
+		return errors.New("concurrency must be > 0")
+	}
+	req.Timeout = normalizeDurationText(req.Timeout, "10s")
+	if _, err := time.ParseDuration(req.Timeout); err != nil {
+		return fmt.Errorf("timeout invalid: %w", err)
+	}
+	if req.RPS < 0 {
+		return errors.New("rps must be >= 0")
+	}
+	if req.FailureSampleLimit <= 0 {
+		req.FailureSampleLimit = 50
+	}
+	if req.PullIntervalSec <= 0 {
+		req.PullIntervalSec = 5
+	}
+	if strings.TrimSpace(req.ScenarioContent) == "" && strings.TrimSpace(req.ScenarioPath) == "" {
+		return errors.New("scenario_content or scenario_path is required")
+	}
+	return nil
+}
+
+func validateWGLoadStart(req *WGLoadStartRequest) error {
+	req.URL = strings.TrimSpace(req.URL)
+	if req.URL == "" {
+		return errors.New("url is required")
+	}
+	if _, err := url.ParseRequestURI(req.URL); err != nil {
+		return fmt.Errorf("url invalid: %w", err)
+	}
+	req.Method = strings.ToUpper(strings.TrimSpace(req.Method))
+	if req.Method == "" {
+		req.Method = http.MethodGet
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete:
+	default:
+		return errors.New("method must be GET, POST, PUT or DELETE")
+	}
+	req.Duration = strings.TrimSpace(req.Duration)
+	if req.Duration == "" {
+		req.Duration = "60s"
+	}
+	if _, err := time.ParseDuration(req.Duration); err != nil {
+		return fmt.Errorf("duration invalid: %w", err)
+	}
+	if req.Concurrency <= 0 {
+		req.Concurrency = 1
+	}
+	req.Timeout = strings.TrimSpace(req.Timeout)
+	if req.Timeout == "" {
+		req.Timeout = "10s"
+	}
+	if _, err := time.ParseDuration(req.Timeout); err != nil {
+		return fmt.Errorf("timeout invalid: %w", err)
+	}
+	if req.Headers == nil {
+		req.Headers = map[string]string{}
+	}
+	return nil
+}
+
+func materializeJobInput(jobDir, name, fallback, content, sourcePath string) (string, error) {
+	content = strings.TrimSpace(content)
+	if content != "" {
+		path := filepath.Join(jobDir, cleanName(name, fallback))
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			return "", err
+		}
+		return path, nil
+	}
+	sourcePath = strings.TrimSpace(sourcePath)
+	if sourcePath == "" {
+		return "", errors.New("empty input")
+	}
+	b, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return "", err
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return "", errors.New("input file is empty")
+	}
+	path := filepath.Join(jobDir, cleanName(name, filepath.Base(sourcePath)))
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func cleanName(name, fallback string) string {
+	n := strings.TrimSpace(filepath.Base(name))
+	if n == "" || n == "." || n == string(filepath.Separator) {
+		return fallback
+	}
+	return n
+}
+
+func buildCommandLine(bin string, args []string) string {
+	var b bytes.Buffer
+	b.WriteString(quote(bin))
+	for _, a := range args {
+		b.WriteByte(' ')
+		b.WriteString(quote(a))
+	}
+	return b.String()
+}
+
+func quote(s string) string {
+	if s == "" {
+		return `""`
+	}
+	if strings.ContainsAny(s, " \t\"") {
+		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	}
+	return s
+}
+
+func decodeJSON(r io.Reader, out any) error {
+	dec := json.NewDecoder(r)
+	return dec.Decode(out)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	applyCORS(w)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func applyCORS(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Agent-Token,Access-Control-Request-Private-Network")
+	w.Header().Set("Access-Control-Allow-Private-Network", "true")
+	w.Header().Set("Access-Control-Max-Age", "600")
+}
+
+func handleOptions(w http.ResponseWriter, r *http.Request) bool {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
+}

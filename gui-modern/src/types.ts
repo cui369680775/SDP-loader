@@ -1,0 +1,530 @@
+export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
+
+export interface InterfaceTemplate {
+  id: string;
+  name: string;
+  method: HttpMethod;
+  path: string;
+  headers: Record<string, string>;
+  bodyTemplate: string;
+  extractors: Array<{ key: string; jsonPath: string }>;
+}
+
+export interface ScenarioStep {
+  templateId: string;
+  alias: string;
+  dependsOn: string[];
+  variableBindings: Array<{ from: string; to: string }>;
+}
+
+export interface ScenarioModel {
+  id: string;
+  name: string;
+  steps: ScenarioStep[];
+}
+
+export type WireGuardKeyStrategy = "static" | "per_user" | "per_worker";
+export type LoadProfile = "fixed" | "three_stage" | "step";
+export type ScenarioExecutionMode = "sequence" | "weighted_parallel";
+
+export interface ThreeStagePhaseConfig {
+  key: "warmup" | "steady" | "cooldown";
+  name: string;
+  concurrency: number;
+  scenarioIds?: string[];
+}
+
+export interface RunConfig {
+  host: string;
+  port: number;
+  publicKey: string;
+  wireGuardKeyStrategy: WireGuardKeyStrategy;
+  wireGuardPeerPublicKey: string;
+  wireGuardEndpoint: string;
+  csvPath: string;
+  durationSec: number;
+  concurrency: number;
+  loadProfile: LoadProfile;
+  scenarioExecutionMode?: ScenarioExecutionMode;
+  warmupSec: number;
+  steadySec: number;
+  cooldownSec: number;
+  threeStagePhases?: ThreeStagePhaseConfig[];
+  stepStartConcurrency: number;
+  stepMaxConcurrency: number;
+  stepSize: number;
+  stepDurationSec: number;
+  timeoutSec: number;
+  mode: "reuse_connection" | "new_connection";
+  insecure: boolean;
+  precheckEnabled: boolean;
+  precheckTarget: number;
+  precheckConcurrency: number;
+  accessPolicyRps: number;
+  autoStopEnabled: boolean;
+  maxErrorRatePercent: number;
+  maxP95Ms: number;
+  minSamplesForAutoStop: number;
+  remoteEnabled: boolean;
+  remoteUrl: string;
+  remotePullSec: number;
+  selectedAgentIds?: string[];
+  agentWeights?: Record<string, number>;
+  agentTokens?: Record<string, string>;
+}
+
+export interface TestEnvironmentConfig {
+  name: string;
+  controllerHost: string;
+  controllerPort: number;
+  controllerScheme: "http" | "https";
+  businessBaseUrl: string;
+  gatewayHost: string;
+  gatewayPort: number;
+  csvPath: string;
+  defaultUsername: string;
+  defaultPassword: string;
+  tlsInsecure: boolean;
+  remoteEnabled: boolean;
+  remotePullSec: number;
+  variables: Record<string, string>;
+}
+
+export interface SeedDataConfig {
+  enabled: boolean;
+  executionMode: "local" | "agent";
+  agentId: string;
+  adminBaseUrl: string;
+  authMode: "password" | "token";
+  adminUsername: string;
+  adminPassword: string;
+  oauthBasic: string;
+  loginRandomStr: string;
+  loginCode: string;
+  captchaToken: string;
+  accessToken: string;
+  cleanupBeforeCreate: boolean;
+  cleanupDevices: boolean;
+  createUserGroup: boolean;
+  userGroupNamePrefix: string;
+  deptId: string;
+  userGroupId: string;
+  userCount: number;
+  usernamePrefix: string;
+  userPassword: string;
+  appCount: number;
+  appNamePrefix: string;
+  appTypes: Array<"l4" | "l7" | "l4_l7">;
+  targetIp: string;
+  targetDomain: string;
+  targetPortStart: number;
+  targetPortEnd: number;
+  appCenterId: string;
+  appLabelId: string;
+  gatewayVip: string;
+  appAccountUsername: string;
+  appAccountPassword: string;
+  bindAppAccount: boolean;
+  authorizeApps: boolean;
+  authValidStart: string;
+  authValidEnd: string;
+}
+
+export interface TunnelTestConfig {
+  enabled: boolean;
+  autoServerEnabled?: boolean;
+  serverAgentId?: string;
+  protocol: "tcp" | "udp";
+  server: string;
+  port: number;
+  durationSec: number;
+  parallel: number;
+  bandwidth: string;
+  reverse: boolean;
+}
+
+export interface BusinessInterface {
+  id: string;
+  name: string;
+  kind: "http" | "download" | "upload";
+  method: HttpMethod;
+  url: string;
+  headers: Record<string, string>;
+  cookies?: Record<string, string>;
+  body: string;
+  timeoutSec?: number;
+  validation?: {
+    status_codes?: number[];
+    contains?: string[];
+    json_equals?: Record<string, string>;
+  };
+  extractors?: Array<{ name: string; from: "json" | "header" | "body"; path: string }>;
+  upload?: {
+    field_name?: string;
+    file_path?: string;
+    file_name?: string;
+  };
+  download?: {
+    save_body?: boolean;
+  };
+}
+
+export interface BusinessScenarioStep {
+  interface_id: string;
+  weight?: number;
+  think_ms?: number;
+  enabled?: boolean;
+}
+
+export interface BusinessScenario {
+  id: string;
+  name: string;
+  mode: "sequence" | "weighted_random";
+  weight: number;
+  think_ms?: number;
+  disabled?: boolean;
+  steps: BusinessScenarioStep[];
+}
+
+export interface BusinessTestConfig {
+  enabled: boolean;
+  concurrency: number;
+  durationSec: number;
+  rps: number;
+  loadProfile: LoadProfile;
+  scenarioExecutionMode?: ScenarioExecutionMode;
+  warmupSec: number;
+  steadySec: number;
+  cooldownSec: number;
+  threeStagePhases?: ThreeStagePhaseConfig[];
+  stepStartConcurrency: number;
+  stepMaxConcurrency: number;
+  stepSize: number;
+  stepDurationSec: number;
+  timeoutSec: number;
+  insecureTLS: boolean;
+  keepAlive: boolean;
+  failureSampleLimit: number;
+  autoStopEnabled: boolean;
+  maxErrorRatePercent: number;
+  maxP95Ms: number;
+  minSamplesForAutoStop: number;
+  wireguardInterface: string;
+  contextPath: string;
+  contextContent?: string;
+  autoStartAfterControl?: boolean;
+  selectedScenarioIds?: string[];
+  scenarioOrder?: string[];
+  interfaces: BusinessInterface[];
+  scenarios: BusinessScenario[];
+}
+
+export interface CompositeScenarioConfig {
+  enabled: boolean;
+  profile: "login_storm" | "steady_online" | "mixed_lifecycle";
+  virtualUsers: number;
+  rampUpSec: number;
+  durationSec: number;
+  newUsersPerSec: number;
+  tokenRefreshSec: number;
+  heartbeatSec: number;
+  appListRefreshSec: number;
+  businessRpsPerUser: number;
+  reconnectPercent: number;
+  includeBusinessTraffic: boolean;
+  includeTunnelMetrics: boolean;
+  controlLifecycle: Array<{
+    id: string;
+    name: string;
+    scenarioId: string;
+    durationSec: number;
+    concurrencyPercent: number;
+    accessPolicyRps: number;
+    enabled: boolean;
+  }>;
+  notes: string;
+}
+
+export type MixedJourneyType = "login_tunnel" | "login_business" | "login_business_logout";
+
+export type RealBusinessActionType = "control" | "client" | "business" | "wait" | "cleanup" | "custom" | "system";
+export type RealBusinessStepType = RealBusinessActionType;
+export type RealBusinessLifecyclePhase = "init" | "online" | "business" | "cleanup";
+export type RealBusinessRunMode = "once" | "wait_until" | "interval" | "continuous" | "on_exit" | "delay";
+export type RealBusinessJourneyMode = "long_lived" | "transactional" | "hybrid";
+export type RealBusinessFailurePolicy = "stop_user" | "continue" | "mark_failed_continue" | "retry_then_stop" | "retry_then_continue";
+export type RealBusinessRetryBackoff = "fixed" | "linear" | "exponential";
+export type RealBusinessLoadProfile = "fixed" | "step" | "three_stage";
+export type RealBusinessMixMode = "fixed_concurrency" | "weighted" | "sequence" | "mixed";
+export type RealBusinessUserState = "pending" | "initializing" | "ready" | "online" | "business_running" | "cleanup" | "done" | "failed";
+export type RealBusinessObservationMode = "formal" | "sampled" | "debug";
+
+export type RealBusinessStepAction =
+  | "login"
+  | "access_policy"
+  | "app_list"
+  | "refresh_token"
+  | "logout"
+  | "device_report"
+  | "create_client"
+  | "wait_ready"
+  | "business_access"
+  | "wait"
+  | "cleanup_client"
+  | "custom";
+
+export interface RealBusinessActionSchedule {
+  intervalSec?: number;
+  durationSec?: number;
+  delaySec?: number;
+  maxTimes?: number;
+  waitTimeoutSec?: number;
+  stopWhen?: "stage_end" | "journey_end" | "user_failed" | "manual";
+}
+
+export interface RealBusinessRetryPolicy {
+  maxRetries: number;
+  backoff: RealBusinessRetryBackoff;
+  intervalSec: number;
+}
+
+export interface RealBusinessVariableBinding {
+  from: string;
+  to: string;
+}
+
+export interface RealBusinessScenarioStep {
+  id: string;
+  type: RealBusinessStepType;
+  action: RealBusinessStepAction;
+  name: string;
+  enabled: boolean;
+  phase?: RealBusinessLifecyclePhase;
+  runMode?: RealBusinessRunMode;
+  schedule?: RealBusinessActionSchedule;
+  assetRef?: {
+    kind: "control_interface" | "control_scenario" | "business_interface" | "business_scenario" | "client_action" | "system_action";
+    id: string;
+    name?: string;
+  };
+  inputVars?: string[];
+  outputVars?: string[];
+  variableBindings?: RealBusinessVariableBinding[];
+  failurePolicy: RealBusinessFailurePolicy;
+  retryPolicy?: RealBusinessRetryPolicy;
+  config: {
+    controlRefKind?: "interface" | "scenario";
+    controlInterfaceId?: string;
+    controlScenarioId?: string;
+    businessRefKind?: "interface" | "scenario";
+    businessInterfaceIds?: string[];
+    businessScenarioIds?: string[];
+    clientActionId?: string;
+    durationSec?: number;
+    intervalSec?: number;
+    waitSec?: number;
+  };
+}
+
+export interface RealBusinessScenario {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  mode?: RealBusinessJourneyMode;
+  steps: RealBusinessScenarioStep[];
+}
+
+export interface RealBusinessLoadAssignment {
+  scenarioId: string;
+  concurrency: number;
+  weight: number;
+  enabled: boolean;
+}
+
+export interface RealBusinessStage {
+  id: string;
+  name: string;
+  durationSec: number;
+  concurrency: number;
+  assignments: RealBusinessLoadAssignment[];
+}
+
+export interface RealBusinessLoadPlan {
+  profile: RealBusinessLoadProfile;
+  mixMode: RealBusinessMixMode;
+  totalConcurrency: number;
+  rampUpSec: number;
+  durationSec: number;
+  stepStartConcurrency: number;
+  stepMaxConcurrency: number;
+  stepSize: number;
+  stepDurationSec: number;
+  stages: RealBusinessStage[];
+  assignments: RealBusinessLoadAssignment[];
+  refillTransactionalUsers: boolean;
+  keepLongLivedUsers: boolean;
+}
+
+export interface RealBusinessMetricThresholds {
+  minJourneySuccessRatePercent: number;
+  minReadyRatePercent: number;
+  minRefreshSuccessRatePercent: number;
+  minBusinessSuccessRatePercent: number;
+  maxActionP95Ms: number;
+  maxBusinessP95Ms: number;
+  maxErrorRatePercent: number;
+}
+
+export interface RealBusinessMetricModel {
+  userStates: Record<RealBusinessUserState, number>;
+  journeyMetrics: Array<{ journeyId: string; name: string; active: number; completed: number; failed: number; successRate: number; avgMs: number; p95Ms: number; p99Ms: number }>;
+  actionMetrics: Array<{ actionId: string; name: string; type: RealBusinessActionType; samples: number; success: number; fail: number; rps: number; avgMs: number; p95Ms: number; p99Ms: number }>;
+}
+
+export interface ReadyDiagnosticsSummary {
+  mode: RealBusinessObservationMode;
+  total_ok: number;
+  total_fail: number;
+  reason_top: Array<{ stage: string; reason: string; count: number }>;
+  samples?: Array<Record<string, unknown>>;
+  credibility: {
+    level: "trusted" | "review" | "untrusted";
+    primary_domain: string;
+    reasons: string[];
+  };
+}
+
+export interface RealBusinessScenarioMetric {
+  scenarioId: string;
+  scenarioName: string;
+  scenarioTps: number;
+  completed: number;
+  success: number;
+  failed: number;
+  successRate: number;
+  avgMs: number;
+  p95Ms: number;
+  p99Ms: number;
+}
+
+export interface RealBusinessConfig {
+  enabled: boolean;
+  activeScenarioId: string;
+  observationMode: RealBusinessObservationMode;
+  loadMode: "fixed" | "weighted" | "staged";
+  scenarioAllocationMode?: "concurrency" | "weight";
+  totalConcurrency: number;
+  rampUpSec: number;
+  steadySec: number;
+  timeoutSec: number;
+  businessRpsMode: "total" | "per_user";
+  businessRps: number;
+  keepAlive: boolean;
+  failureSampleLimit: number;
+  readyPreflightUsers: number;
+  cleanupPolicy: "always" | "on_success" | "manual";
+  assignments: RealBusinessLoadAssignment[];
+  stages: RealBusinessStage[];
+  scenarios: RealBusinessScenario[];
+  loadPlan?: RealBusinessLoadPlan;
+  thresholds?: RealBusinessMetricThresholds;
+  metricModel?: RealBusinessMetricModel;
+}
+
+export interface MixedScenarioConfig {
+  enabled: boolean;
+  journeyType: MixedJourneyType;
+  concurrency: number;
+  rampUpSec: number;
+  steadySec: number;
+  timeoutSec: number;
+  selectedAgentIds: string[];
+  agentWeights: Record<string, number>;
+  maxClientsPerAgent: number;
+  deviceReportEnabled: boolean;
+  appListPollEnabled: boolean;
+  appListPollIntervalSec: number;
+  refreshTokenEnabled: boolean;
+  refreshTokenIntervalSec: number;
+  tunnelReadyMode: "config_only" | "handshake" | "business_probe";
+  businessEnabled: boolean;
+  businessScenarioIds: string[];
+  businessRpsMode: "total" | "per_user";
+  businessRps: number;
+  businessDurationSec: number;
+  keepAlive: boolean;
+  failureSampleLimit: number;
+  logoutEnabled: boolean;
+  cleanupPolicy: "always" | "on_success" | "manual";
+  autoStopEnabled: boolean;
+  thresholds: {
+    maxLoginErrorRate: number;
+    maxPolicyErrorRate: number;
+    maxTunnelErrorRate: number;
+    maxBusinessErrorRate: number;
+    maxRefreshErrorRate: number;
+    maxLogoutErrorRate: number;
+    maxLoginP95Ms: number;
+    maxTunnelReadyP95Ms: number;
+    maxBusinessP95Ms: number;
+  };
+}
+
+export interface WireGuardClientSimConfig {
+  enabled: boolean;
+  mode: "existing_tunnel" | "bind_ip_pool" | "namespace_validation" | "managed_namespace";
+  clientCount: number;
+  executionClientCount: number;
+  namespacePrefix: string;
+  sourceIpPool: string;
+  wireguardInterfacePrefix: string;
+  businessProbeUrl: string;
+  cleanupPolicy: "always" | "on_success" | "manual";
+  notes: string;
+}
+
+export interface ResultRow {
+  key: string;
+  label: string;
+  samples: number;
+  success: number;
+  fail: number;
+  avgMs: number;
+  minMs: number;
+  maxMs: number;
+  stddev: number;
+  errorRate: number;
+  tps: number;
+  p95: number;
+  p99: number;
+  latencyPercentilesHidden?: boolean;
+}
+
+export interface TrendPoint {
+  at: string;
+  samples: number;
+  success: number;
+  fail: number;
+  tps: number;
+  avgMs: number;
+  p95: number;
+  p99: number;
+}
+
+export interface AppModel {
+  language: "zh" | "en";
+  goal: string;
+  seedData: SeedDataConfig;
+  environment: TestEnvironmentConfig;
+  templates: InterfaceTemplate[];
+  scenarios: ScenarioModel[];
+  activeScenarioId: string;
+  run: RunConfig;
+  tunnel: TunnelTestConfig;
+  business: BusinessTestConfig;
+  composite: CompositeScenarioConfig;
+  realBusiness: RealBusinessConfig;
+  mixedScenario: MixedScenarioConfig;
+  wireguardClientSim: WireGuardClientSimConfig;
+}

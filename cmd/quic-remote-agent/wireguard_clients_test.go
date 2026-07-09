@@ -1,0 +1,526 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestBuildWireGuardClientInstancesFromContexts(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	content := `{"username":"alice","devId":"dev-1","wireguard":{"private_key":"priv1","public_key":"pub1","peer_public_key":"peer1","endpoint":"192.168.91.249:60002","address":"10.11.112.136","allowed_ips":"10.255.255.1/32,192.0.2.10/32","mtu":"1420"}}` + "\n" +
+		`{"username":"bob","devId":"dev-2","wireguard":{"private_key":"priv2","peer_public_key":"peer2","endpoint":"192.168.91.249:60002","address":"10.11.112.137/32","allowed_ips":"10.255.255.1/32","mtu":"1380"}}` + "\n"
+	if err := os.WriteFile(contextPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := WireGuardClientsStartRequest{
+		ClientCount:              2,
+		NamespacePrefix:          "sdp-client",
+		WireGuardInterfacePrefix: "wg-sdp",
+		CleanupPolicy:            "manual",
+	}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		t.Fatal(err)
+	}
+	instances, err := buildWireGuardClientInstances(contexts, req, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instances) != 2 {
+		t.Fatalf("expected 2 instances, got %d", len(instances))
+	}
+	if instances[0].Namespace != "sdp-client-001" || instances[0].Interface != "wg-sdp1" {
+		t.Fatalf("unexpected first instance naming: %+v", instances[0])
+	}
+	if instances[0].Address != "10.11.112.136/32" {
+		t.Fatalf("expected address to gain /32, got %q", instances[0].Address)
+	}
+	if instances[1].Address != "10.11.112.137/32" {
+		t.Fatalf("expected existing cidr to be preserved, got %q", instances[1].Address)
+	}
+	keyBytes, err := os.ReadFile(instances[0].PrivateKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(keyBytes)) != "priv1" {
+		t.Fatalf("unexpected private key file content: %q", string(keyBytes))
+	}
+}
+
+func TestBuildWireGuardClientInstancesAcceptsTopLevelAliases(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	content := `{"username":"alice","devId":"dev-1","wireguard_private_key":"priv1","wireguard_peer_public_key":"peer1","wireguard_endpoint":"192.168.91.249:60002","wireguard_address":"10.11.112.136","wireguard_allowed_ips":"10.255.255.1/32,192.0.2.10/32","wireguard_gateway_tunnel_ip":"10.255.255.1","wireguard_mtu":"1420"}` + "\n" +
+		`{"username":"bob","devId":"dev-2","private_key":"priv2","l4gwPubkey":"peer2","l4gwIp":"192.168.91.249:60002","vip4":"10.11.112.137","l4gwVip":"10.255.255.2","allowIps":["10.255.255.1/32","192.0.2.20/32"],"MTU":1380}` + "\n"
+	if err := os.WriteFile(contextPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := WireGuardClientsStartRequest{
+		ClientCount:              2,
+		NamespacePrefix:          "sdp-client",
+		WireGuardInterfacePrefix: "wg-sdp",
+		CleanupPolicy:            "manual",
+	}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		t.Fatal(err)
+	}
+	instances, err := buildWireGuardClientInstances(contexts, req, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instances[0].PeerPublicKey != "peer1" || instances[1].PeerPublicKey != "peer2" {
+		t.Fatalf("unexpected peers: %+v", instances)
+	}
+	if instances[1].AllowedIPs != "10.255.255.1/32,192.0.2.20/32" {
+		t.Fatalf("allowed ips = %q", instances[1].AllowedIPs)
+	}
+	if instances[0].GatewayTunnelIP != "10.255.255.1" || instances[1].GatewayTunnelIP != "10.255.255.2" {
+		t.Fatalf("gateway tunnel ips: %+v", instances)
+	}
+	if instances[1].MTU != "1380" {
+		t.Fatalf("mtu = %q", instances[1].MTU)
+	}
+}
+
+func TestBuildWireGuardClientInstancesRejectsDuplicatePrivateKeys(t *testing.T) {
+	dir := t.TempDir()
+	contexts := []WireGuardClientContext{
+		{Username: "alice", WireGuard: map[string]string{"private_key": "same", "endpoint": "192.168.91.249:60002", "address": "10.11.112.136", "allowed_ips": "10.255.255.1/32"}},
+		{Username: "bob", WireGuard: map[string]string{"private_key": "same", "endpoint": "192.168.91.249:60002", "address": "10.11.112.137", "allowed_ips": "10.255.255.1/32"}},
+	}
+	req := WireGuardClientsStartRequest{
+		ClientCount:              2,
+		NamespacePrefix:          "sdp-client",
+		WireGuardInterfacePrefix: "wg-sdp",
+		CleanupPolicy:            "manual",
+	}
+
+	_, err := buildWireGuardClientInstances(contexts, req, dir)
+	if err == nil || !strings.Contains(err.Error(), "duplicates private_key") {
+		t.Fatalf("expected duplicate private key error, got %v", err)
+	}
+}
+
+func TestWireGuardNamespaceListedMatchesFirstFieldOnly(t *testing.T) {
+	output := "sdp-client-001 (id: 3)\nsdp-client-010 (id: 4)\n"
+	if !wireGuardNamespaceListed(output, "sdp-client-001") {
+		t.Fatal("expected namespace to be listed")
+	}
+	if wireGuardNamespaceListed(output, "sdp-client-00") {
+		t.Fatal("partial namespace should not match")
+	}
+}
+
+func TestIsMissingWireGuardNamespaceError(t *testing.T) {
+	err := errors.New(`ip netns delete sdp-client-003 failed: exit status 1: Cannot remove namespace file "/var/run/netns/sdp-client-003": No such file or directory`)
+	if !isMissingWireGuardNamespaceError(err) {
+		t.Fatalf("expected missing namespace error to be ignored, got %v", err)
+	}
+}
+
+func TestWriteJobOutputFileReadsOnlyJobOutput(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "user_contexts.jsonl"), []byte("ctx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nestedDir := filepath.Join(dir, "business", "sdp-client-001")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedDir, "summary.json"), []byte(`{"kind":"business"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	job := &Job{ID: "job-1", OutputDir: dir}
+	req := httptest.NewRequest(http.MethodGet, "/api/run/job-1/file?name=user_contexts.jsonl", nil)
+	rec := httptest.NewRecorder()
+	writeJobOutputFile(rec, req, job)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp JobFileResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "ctx\n" {
+		t.Fatalf("unexpected content: %#v", resp)
+	}
+
+	nestedReq := httptest.NewRequest(http.MethodGet, "/api/run/job-1/file?name=business/sdp-client-001/summary.json", nil)
+	nestedRec := httptest.NewRecorder()
+	writeJobOutputFile(nestedRec, nestedReq, job)
+	if nestedRec.Code != http.StatusOK {
+		t.Fatalf("nested status=%d body=%s", nestedRec.Code, nestedRec.Body.String())
+	}
+
+	badReq := httptest.NewRequest(http.MethodGet, "/api/run/job-1/file?name=../secret", nil)
+	badRec := httptest.NewRecorder()
+	writeJobOutputFile(badRec, badReq, job)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected bad request for path traversal, got %d", badRec.Code)
+	}
+}
+
+func TestValidateWireGuardClientsRequestSanitizesInterfacePrefix(t *testing.T) {
+	req := WireGuardClientsStartRequest{
+		ClientCount:              1,
+		NamespacePrefix:          "bad name!*",
+		WireGuardInterfacePrefix: "very-long-wireguard-interface-name",
+		CleanupPolicy:            "always",
+	}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		t.Fatal(err)
+	}
+	if req.NamespacePrefix != "bad-name" {
+		t.Fatalf("unexpected namespace prefix: %q", req.NamespacePrefix)
+	}
+	if len(req.WireGuardInterfacePrefix) > 11 {
+		t.Fatalf("interface prefix too long: %q", req.WireGuardInterfacePrefix)
+	}
+}
+
+func TestLoadWireGuardClientContextsRequiresEnoughContexts(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	if err := os.WriteFile(contextPath, []byte(`{"wireguard":{"private_key":"priv","endpoint":"e","address":"10.0.0.1","allowed_ips":"10.0.0.0/24"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := loadWireGuardClientContexts(contextPath, 2)
+	if err == nil || !strings.Contains(err.Error(), "only 1 wireguard contexts found") {
+		t.Fatalf("expected not enough contexts error, got %v", err)
+	}
+}
+
+func TestLoadWireGuardClientRawContextsPreservesRecords(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	lines := []string{
+		`{"username":"alice","wireguard":{"address":"10.11.112.136"}}`,
+		`{"username":"bob","wireguard":{"address":"10.11.112.137"}}`,
+	}
+	if err := os.WriteFile(contextPath, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := loadWireGuardClientRawContexts(contextPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("expected 2 raw contexts, got %d", len(raw))
+	}
+	for i, item := range raw {
+		var decoded map[string]any
+		if err := json.Unmarshal(item, &decoded); err != nil {
+			t.Fatalf("raw context %d is not valid json: %v", i, err)
+		}
+	}
+	if !strings.Contains(string(raw[0]), `"alice"`) || !strings.Contains(string(raw[1]), `"bob"`) {
+		t.Fatalf("unexpected raw contexts: %q %q", string(raw[0]), string(raw[1]))
+	}
+}
+
+func TestValidateWireGuardClientsBusinessStartDoesNotRequireContextInput(t *testing.T) {
+	req := BusinessStartRequest{
+		ScenarioContent: `{"interfaces":[],"scenarios":[]}`,
+		Duration:        "1s",
+		Concurrency:     1,
+		Timeout:         "2s",
+	}
+	if err := validateWireGuardClientsBusinessStart(&req); err != nil {
+		t.Fatalf("expected namespace business validation to use parent contexts, got %v", err)
+	}
+}
+
+func TestWireGuardClientsRunAcceptsNestedBusinessStartPath(t *testing.T) {
+	dir := t.TempDir()
+	job := &Job{ID: "wg-clients-1", Kind: "wireguard_clients", OutputDir: dir, Status: "done"}
+	server := &Server{jobs: map[string]*Job{job.ID: job}}
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-1/business/start", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code == http.StatusNotFound {
+		t.Fatalf("nested business/start path should not be rejected as not found: %s", rec.Body.String())
+	}
+}
+
+func TestWireGuardClientsRunStatusAcceptsBusinessJob(t *testing.T) {
+	dir := t.TempDir()
+	job := &Job{ID: "wg-business-1", Kind: "wireguard_business", OutputDir: dir, Status: "done", ExitCode: 0}
+	server := &Server{jobs: map[string]*Job{job.ID: job}}
+	req := httptest.NewRequest(http.MethodGet, "/api/wireguard/clients/wg-business-1/status", nil)
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("business job status should be accepted, status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "wireguard clients job not found") {
+		t.Fatalf("business job status should not use clients-only resolver: %s", rec.Body.String())
+	}
+}
+
+func TestResolveWireGuardClientsJobRecoversFromDisk(t *testing.T) {
+	workDir := t.TempDir()
+	outputDir := filepath.Join(workDir, "wg-clients-recover", "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeWireGuardClientInstances(outputDir, []WireGuardClientInstance{{
+		Index:      1,
+		Namespace:  "sdp-client-001",
+		Interface:  "wg-sdp1",
+		Address:    "10.11.112.136/32",
+		AllowedIPs: "10.255.255.1/32",
+	}})
+	server := &Server{workDir: workDir, jobs: map[string]*Job{}}
+
+	job, err := server.resolveWireGuardClientsJob("wg-clients-recover")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.ID != "wg-clients-recover" || job.Kind != "wireguard_clients" || job.Status != "done" {
+		t.Fatalf("unexpected recovered job: %+v", job)
+	}
+	if job.OutputDir != outputDir {
+		t.Fatalf("output dir = %q", job.OutputDir)
+	}
+	if server.jobs[job.ID] == nil {
+		t.Fatalf("recovered job was not registered")
+	}
+}
+
+func TestWireGuardClientsCleanupRecoversJobFromDisk(t *testing.T) {
+	workDir := t.TempDir()
+	outputDir := filepath.Join(workDir, "wg-clients-cleanup", "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeWireGuardClientInstances(outputDir, []WireGuardClientInstance{{
+		Index:      1,
+		Namespace:  "sdp-client-001",
+		Interface:  "wg-sdp1",
+		Address:    "10.11.112.136/32",
+		AllowedIPs: "10.255.255.1/32",
+	}})
+	server := &Server{workDir: workDir, jobs: map[string]*Job{}}
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-cleanup/cleanup", nil)
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	job := server.jobs["wg-clients-cleanup"]
+	if job == nil {
+		t.Fatalf("expected recovered cleanup job")
+	}
+	if job.Status != "done" || job.ExitCode != 0 || job.Error != "" {
+		t.Fatalf("cleanup should mark job done: %+v", job)
+	}
+}
+
+func TestWireGuardClientsBusinessStartRecoversJobFromDisk(t *testing.T) {
+	workDir := t.TempDir()
+	outputDir := filepath.Join(workDir, "wg-clients-business", "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeWireGuardClientInstances(outputDir, []WireGuardClientInstance{{
+		Index:      1,
+		Namespace:  "sdp-client-001",
+		Interface:  "wg-sdp1",
+		Address:    "10.11.112.136/32",
+		AllowedIPs: "10.255.255.1/32",
+	}})
+	if err := os.WriteFile(filepath.Join(outputDir, "user_contexts.jsonl"), []byte(`{"username":"alice","control":{"token":"token","ipController":"127.0.0.1:1"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{workDir: workDir, jobs: map[string]*Job{}}
+	body := `{"scenario_content":"{\"interfaces\":[],\"scenarios\":[]}","duration":"1s","concurrency":1,"timeout":"1s"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-business/business/start", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code == http.StatusNotFound {
+		t.Fatalf("business/start should recover clients job instead of 404: %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "wireguard clients job not found") {
+		t.Fatalf("business/start should not report missing recovered job: %s", rec.Body.String())
+	}
+}
+
+func TestParseWireGuardTokenContext(t *testing.T) {
+	raw := json.RawMessage(`{
+		"user":"alice",
+		"csv":{"username":"alice","ipPrivate":"172.11.3.16","ipPublic":"1.203.158.118","agentVersion":"V6.2.6_1","devId":"dev-1","osVersion":"Windows 11","osName":"Windows","os":"windows","devType":"1","devName":"pc","brand":"Windows","isRoot":"0","mac":"00:11"},
+		"control":{"token":"token-1","ipController":"192.168.91.249:60001"}
+	}`)
+
+	ctx, err := parseWireGuardTokenContext(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Username != "alice" || ctx.Token != "token-1" || ctx.Host != "192.168.91.249" || ctx.Port != "60001" {
+		t.Fatalf("unexpected ctx: %+v", ctx)
+	}
+	risk := buildWireGuardRefreshRiskData(ctx)
+	if risk["ipController"] != "192.168.91.249:60001" || risk["userId"] != "alice" {
+		t.Fatalf("unexpected risk data: %#v", risk)
+	}
+}
+
+func TestParseWireGuardTokenContextFallsBackToCSVControllerFields(t *testing.T) {
+	raw := json.RawMessage(`{
+		"user":"alice",
+		"csv":{"username":"alice","NginxIP":"192.168.91.243","acePort":"60041"},
+		"control":{"token":"token-1"}
+	}`)
+
+	ctx, err := parseWireGuardTokenContext(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Host != "192.168.91.243" || ctx.Port != "60041" {
+		t.Fatalf("unexpected fallback controller: %+v", ctx)
+	}
+}
+
+func TestMergeWireGuardClientBusinessSummaries(t *testing.T) {
+	merged := mergeWireGuardClientBusinessSummaries([]map[string]any{
+		{
+			"kind":             "business",
+			"elapsed_sec":      10.0,
+			"total_requests":   10,
+			"successful_count": 9,
+			"failed_count":     1,
+			"business_interfaces": map[string]any{
+				"pullApp": map[string]any{"count": 10, "success": 9, "fail": 1, "p95_ms": 20, "sent_bytes": 1000, "received_bytes": 2000},
+			},
+			"error_counter": map[string]any{"HTTP_500": 1},
+		},
+		{
+			"kind":             "business",
+			"elapsed_sec":      8.0,
+			"total_requests":   5,
+			"successful_count": 5,
+			"failed_count":     0,
+			"business_interfaces": map[string]any{
+				"pullApp": map[string]any{"count": 5, "success": 5, "fail": 0, "p95_ms": 12, "sent_bytes": 500, "received_bytes": 1000},
+			},
+		},
+	})
+
+	if merged == nil || merged["kind"] != "business" {
+		t.Fatalf("unexpected merged summary: %#v", merged)
+	}
+	if got := intFromAny(merged["total_requests"]); got != 15 {
+		t.Fatalf("total_requests=%d", got)
+	}
+	if got := numberFromAny(merged["success_rate"]); got < 0.93 || got > 0.94 {
+		t.Fatalf("success_rate=%f", got)
+	}
+	group := mapFromAny(mapFromAny(merged["business_interfaces"])["pullApp"])
+	if intFromAny(group["count"]) != 15 || int64FromAny(group["sent_bytes"]) != 1500 || int64FromAny(group["p95_ms"]) != 20 {
+		t.Fatalf("unexpected merged group: %#v", group)
+	}
+}
+
+func TestApplyWireGuardDumpHealthParsesPeerLine(t *testing.T) {
+	health := WireGuardClientHealth{
+		NamespaceExists:   true,
+		InterfaceExists:   true,
+		AddressConfigured: true,
+		RoutesConfigured:  2,
+		Interface:         "wg-sdp1",
+	}
+	dump := "wg-sdp1\tprivate-key\tlocal-public\t51820\toff\n" +
+		"wg-sdp1\tpeer-public\t(none)\t192.168.91.204:60002\t10.255.255.1/32,10.0.0.0/24\t1710000000\t12345\t67890\t25\n"
+
+	applyWireGuardDumpHealth(&health, dump, "peer-public")
+	health = finalizeWireGuardClientHealth(health)
+
+	if !health.Ready {
+		t.Fatalf("expected client to be ready: %+v", health)
+	}
+	if health.Endpoint != "192.168.91.204:60002" {
+		t.Fatalf("endpoint = %q", health.Endpoint)
+	}
+	if health.LatestHandshakeUnix != 1710000000 {
+		t.Fatalf("latest handshake = %d", health.LatestHandshakeUnix)
+	}
+	if health.TransferRxBytes != 12345 || health.TransferTxBytes != 67890 {
+		t.Fatalf("transfer = %d/%d", health.TransferRxBytes, health.TransferTxBytes)
+	}
+	if health.PersistentKeepaliveSec != 25 {
+		t.Fatalf("keepalive = %d", health.PersistentKeepaliveSec)
+	}
+}
+
+func TestApplyWireGuardDumpHealthParsesInterfaceScopedPeerLine(t *testing.T) {
+	health := WireGuardClientHealth{
+		NamespaceExists:   true,
+		InterfaceExists:   true,
+		AddressConfigured: true,
+		RoutesConfigured:  2,
+		Interface:         "wg-sdp100",
+	}
+	dump := "private-key\tlocal-public\t34666\toff\n" +
+		"gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=\t(none)\t192.168.91.243:60002\t10.255.255.1/32,192.153.0.33/32\t1710000000\t92\t180\t25\n"
+
+	applyWireGuardDumpHealth(&health, dump, "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=")
+	health = finalizeWireGuardClientHealth(health)
+
+	if !health.Ready {
+		t.Fatalf("expected interface scoped dump to be ready: %+v", health)
+	}
+	if health.Endpoint != "192.168.91.243:60002" {
+		t.Fatalf("endpoint = %q", health.Endpoint)
+	}
+	if health.TransferRxBytes != 92 || health.TransferTxBytes != 180 {
+		t.Fatalf("transfer = %d/%d", health.TransferRxBytes, health.TransferTxBytes)
+	}
+}
+
+func TestApplyWireGuardDumpHealthReportsObservedPeerMismatch(t *testing.T) {
+	health := WireGuardClientHealth{
+		NamespaceExists:       true,
+		InterfaceExists:       true,
+		AddressConfigured:     true,
+		RoutesConfigured:      1,
+		Interface:             "wg-sdp1",
+		ExpectedPeerPublicKey: "expected-peer",
+	}
+	dump := "wg-sdp1\tprivate-key\tlocal-public\t51820\toff\n" +
+		"wg-sdp1\tactual-peer\t(none)\t192.168.91.204:60002\t10.255.255.1/32\t0\t0\t0\t25\n"
+
+	applyWireGuardDumpHealth(&health, dump, "expected-peer")
+	health = finalizeWireGuardClientHealth(health)
+
+	if health.PeerConfigured {
+		t.Fatalf("peer should not match: %+v", health)
+	}
+	if len(health.ObservedPeerPublicKeys) != 1 || health.ObservedPeerPublicKeys[0] != "actual-peer" {
+		t.Fatalf("observed peers = %#v", health.ObservedPeerPublicKeys)
+	}
+	if len(health.Warnings) == 0 || !strings.Contains(strings.Join(health.Warnings, "\n"), "peer 未匹配") {
+		t.Fatalf("expected peer mismatch warning, got %#v", health.Warnings)
+	}
+}
