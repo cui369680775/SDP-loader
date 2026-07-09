@@ -1,10 +1,10 @@
 import type { ResultRow, RunConfig } from "./types";
-import type { BusinessExecutionJob, ExecutionJob, TunnelExecutionJob } from "./runJob";
+import type { BusinessExecutionJob, ExecutionJob, TunnelExecutionJob, WireGuardClientsExecutionJob } from "./runJob";
 import type { BusinessTrendPoint } from "./businessResult";
 import type { TunnelSummary } from "./tunnelResult";
 
 const HISTORY_KEY = "quic-loader.run-history.v1";
-const MAX_HISTORY = 100;
+const MAX_HISTORY = 50;
 
 export type TrendPoint = {
   at: string;
@@ -12,8 +12,10 @@ export type TrendPoint = {
   success: number;
   fail: number;
   tps: number;
+  avgMs: number;
   p95: number;
   p99: number;
+  latencyPercentilesHidden?: boolean;
 };
 
 export type RunHistoryRecord = {
@@ -31,6 +33,7 @@ export type RunHistoryRecord = {
   businessJobs?: BusinessExecutionJob[];
   businessSummary?: any;
   businessTrend?: BusinessTrendPoint[];
+  wireGuardClientsJobs?: WireGuardClientsExecutionJob[];
   tunnelJobs?: TunnelExecutionJob[];
   tunnelSummaries?: TunnelSummary[];
   tunnelSamples?: Array<TunnelSummary & { key: string; sampledAt: string; status: string; final?: boolean; jobId?: string }>;
@@ -39,6 +42,44 @@ export type RunHistoryRecord = {
   trend: TrendPoint[];
   error?: string;
 };
+
+
+function compactValue(value: any, maxChars = 12000): any {
+  if (value === undefined || value === null) return value;
+  try {
+    const text = JSON.stringify(value);
+    if (text.length <= maxChars) return value;
+    return { truncated: true, bytes: text.length, note: "large payload kept in task output directory" };
+  } catch {
+    return value;
+  }
+}
+
+function compactJob<T extends { summary?: any; command?: string; error?: string }>(job: T): T {
+  return {
+    ...job,
+    command: job.command ? String(job.command).slice(0, 500) : job.command,
+    error: job.error ? String(job.error).slice(0, 1000) : job.error,
+    summary: compactValue(job.summary, 8000)
+  };
+}
+
+function compactRecord(record: RunHistoryRecord): RunHistoryRecord {
+  return {
+    ...record,
+    jobs: (record.jobs || []).map(compactJob),
+    businessJobs: (record.businessJobs || []).map(compactJob),
+    wireGuardClientsJobs: (record.wireGuardClientsJobs || []).map(compactJob),
+    tunnelJobs: (record.tunnelJobs || []).map((job) => compactJob({ ...job, iperf3ClientLog: job.iperf3ClientLog ? "[see task output]" : job.iperf3ClientLog })),
+    businessSummary: compactValue(record.businessSummary, 12000),
+    tunnelSummaries: (record.tunnelSummaries || []).slice(-20),
+    tunnelSamples: (record.tunnelSamples || []).slice(-50),
+    summary: compactValue(record.summary, 12000),
+    rows: (record.rows || []).slice(0, 200),
+    trend: (record.trend || []).slice(-300),
+    businessTrend: (record.businessTrend || []).slice(-300)
+  };
+}
 
 function readAll(): RunHistoryRecord[] {
   try {
@@ -50,7 +91,26 @@ function readAll(): RunHistoryRecord[] {
 }
 
 function writeAll(records: RunHistoryRecord[]): void {
-  localStorage.setItem(HISTORY_KEY, JSON.stringify(records.slice(0, MAX_HISTORY)));
+  const compacted = records.slice(0, MAX_HISTORY).map(compactRecord);
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(compacted));
+  } catch {
+    const minimal = compacted.slice(0, 20).map((record) => ({
+      ...record,
+      businessSummary: undefined,
+      summary: undefined,
+      rows: [],
+      trend: [],
+      businessTrend: [],
+      tunnelSummaries: [],
+      tunnelSamples: [],
+      jobs: (record.jobs || []).map((job) => ({ ...job, summary: undefined })),
+      businessJobs: (record.businessJobs || []).map((job) => ({ ...job, summary: undefined })),
+      wireGuardClientsJobs: (record.wireGuardClientsJobs || []).map((job) => ({ ...job, summary: undefined })),
+      tunnelJobs: (record.tunnelJobs || []).map((job) => ({ ...job, summary: undefined, iperf3ClientLog: undefined }))
+    }));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(minimal));
+  }
 }
 
 export function listRunHistory(): RunHistoryRecord[] {
@@ -89,8 +149,10 @@ export function buildTrendPoint(rows: ResultRow[]): TrendPoint | null {
     success: overall.success,
     fail: overall.fail,
     tps: overall.tps,
+    avgMs: overall.avgMs,
     p95: overall.p95,
-    p99: overall.p99
+    p99: overall.p99,
+    latencyPercentilesHidden: Boolean(overall.latencyPercentilesHidden || overall.fail > 0)
   };
 }
 

@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,6 +62,14 @@ struct DeliveryReadinessResp {
     missing_bins: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct CsvPreviewResp {
+    path: String,
+    content: String,
+    row_count: usize,
+    truncated: bool,
+}
+
 #[tauri::command]
 fn build_loader_command(run: RunConfig, scenario_file: String) -> String {
     let wireguard_key_strategy = run
@@ -110,6 +118,7 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
     let agent_exe = runtime_bin(&root, "quic-remote-agent.exe");
     let loader_exe = runtime_bin(&root, "quic-loader.exe");
     let business_loader_exe = runtime_bin(&root, "business-loader.exe");
+    let seed_loader_exe = runtime_bin(&root, "seed-loader.exe");
     let work_dir = root.join("result").join("remote-jobs");
 
     let mut manager_running = is_port_open("127.0.0.1:18081");
@@ -131,11 +140,14 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
             .arg(loader_exe.to_string_lossy().to_string())
             .arg("-local-business-loader-bin")
             .arg(business_loader_exe.to_string_lossy().to_string())
+            .arg("-local-seed-loader-bin")
+            .arg(seed_loader_exe.to_string_lossy().to_string())
             .arg("-local-work-dir")
             .arg(work_dir.to_string_lossy().to_string());
-        spawn_detached(cmd)?;
+        let pid = spawn_detached(cmd)?;
+        write_runtime_pid(&root, "manager.pid", pid);
         manager_started = true;
-        manager_running = wait_port("127.0.0.1:18081", 15, 200);
+        manager_running = wait_port("127.0.0.1:18081", 5, 100);
     }
 
     if !manager_running {
@@ -157,14 +169,17 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
                 .arg(loader_exe.to_string_lossy().to_string())
                 .arg("-business-loader-bin")
                 .arg(business_loader_exe.to_string_lossy().to_string())
+                .arg("-seed-loader-bin")
+                .arg(seed_loader_exe.to_string_lossy().to_string())
                 .arg("-work-dir")
                 .arg(work_dir.to_string_lossy().to_string());
-            spawn_detached(cmd)?;
+            let pid = spawn_detached(cmd)?;
+            write_runtime_pid(&root, "agent.pid", pid);
             agent_started = true;
         } else {
             agent_started = true;
         }
-        agent_running = wait_port("127.0.0.1:18080", 15, 200);
+        agent_running = wait_port("127.0.0.1:18080", 5, 100);
     }
 
     if !agent_running {
@@ -218,6 +233,7 @@ fn check_delivery_readiness() -> Result<DeliveryReadinessResp, String> {
     for name in [
         "quic-loader.exe",
         "business-loader.exe",
+        "seed-loader.exe",
         "quic-remote-agent.exe",
         "quic-agent-manager.exe",
     ] {
@@ -249,6 +265,38 @@ fn write_download_file(filename: String, content: String) -> Result<String, Stri
     Ok(path.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+fn read_csv_preview(csv_path: String) -> Result<CsvPreviewResp, String> {
+    let path = resolve_csv_path(&csv_path)?;
+    let file = fs::File::open(&path)
+        .map_err(|e| format!("读取 CSV 失败: {} ({})", path.to_string_lossy(), e))?;
+    let reader = std::io::BufReader::new(file);
+    let mut preview_lines: Vec<String> = Vec::new();
+    let mut row_count = 0usize;
+    let mut non_empty = 0usize;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("读取 CSV 行失败: {e}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if non_empty == 0 {
+            preview_lines.push(line.clone());
+        } else {
+            row_count += 1;
+            if preview_lines.len() < 2 {
+                preview_lines.push(line.clone());
+            }
+        }
+        non_empty += 1;
+    }
+    Ok(CsvPreviewResp {
+        path: path.to_string_lossy().to_string(),
+        content: preview_lines.join("\n"),
+        row_count,
+        truncated: non_empty > preview_lines.len(),
+    })
+}
+
 fn resolve_workspace_root() -> Result<PathBuf, String> {
     if let Ok(root) = std::env::var("QUIC_LOADER_ROOT") {
         let p = PathBuf::from(root);
@@ -277,7 +325,7 @@ fn resolve_workspace_root() -> Result<PathBuf, String> {
         }
     }
 
-    Err("未找到运行时目录。请复制完整发布目录，确保 tools 下包含 quic-loader.exe / business-loader.exe / quic-remote-agent.exe / quic-agent-manager.exe，或设置 QUIC_LOADER_ROOT 指向发布目录。".to_string())
+    Err("未找到运行时目录。请复制完整发布目录，确保 tools 下包含 quic-loader.exe / business-loader.exe / seed-loader.exe / quic-remote-agent.exe / quic-agent-manager.exe，或设置 QUIC_LOADER_ROOT 指向发布目录。".to_string())
 }
 
 fn resolve_root_candidate() -> Result<PathBuf, String> {
@@ -304,6 +352,7 @@ fn resolve_root_candidate() -> Result<PathBuf, String> {
         for name in [
             "quic-loader.exe",
             "business-loader.exe",
+            "seed-loader.exe",
             "quic-remote-agent.exe",
             "quic-agent-manager.exe",
         ] {
@@ -326,6 +375,7 @@ fn resolve_root_candidate() -> Result<PathBuf, String> {
 fn has_required_bins(dir: &Path) -> bool {
     runtime_bin(dir, "quic-loader.exe").exists()
         && runtime_bin(dir, "business-loader.exe").exists()
+        && runtime_bin(dir, "seed-loader.exe").exists()
         && runtime_bin(dir, "quic-remote-agent.exe").exists()
         && runtime_bin(dir, "quic-agent-manager.exe").exists()
 }
@@ -336,6 +386,49 @@ fn runtime_bin(root: &Path, name: &str) -> PathBuf {
         return tools_path;
     }
     root.join(name)
+}
+
+fn resolve_csv_path(csv_path: &str) -> Result<PathBuf, String> {
+    let raw = csv_path.trim();
+    if raw.is_empty() {
+        return Err("CSV 路径为空".to_string());
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        return Ok(fs::canonicalize(&path).unwrap_or(path));
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(root) = resolve_root_candidate() {
+        roots.push(root);
+    }
+    if let Ok(dir) = std::env::current_dir() {
+        roots.push(dir.clone());
+        if let Some(parent) = dir.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(mut exe) = std::env::current_exe() {
+        exe.pop();
+        roots.push(exe.clone());
+        for _ in 0..4 {
+            if !exe.pop() {
+                break;
+            }
+            roots.push(exe.clone());
+        }
+    }
+    for root in &roots {
+        let candidate = root.join(&path);
+        if candidate.exists() {
+            return Ok(fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
+    let base = roots
+        .into_iter()
+        .next()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok(fs::canonicalize(base.join(path)).unwrap_or_else(|_| base.join(raw)))
 }
 
 fn is_port_open(addr: &str) -> bool {
@@ -386,24 +479,117 @@ fn http_status(host: &str, port: u16, method: &str, path: &str) -> Result<u16, S
     Ok(code)
 }
 
-fn spawn_detached(mut cmd: Command) -> Result<(), String> {
+fn spawn_detached(mut cmd: Command) -> Result<u32, String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW
-        cmd.creation_flags(0x0000_0200 | 0x0000_0008 | 0x0800_0000);
+        apply_hidden_process(&mut cmd);
     }
     cmd.spawn()
-        .map(|_| ())
+        .map(|child| child.id())
         .map_err(|e| format!("spawn failed: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+fn apply_hidden_process(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW
+    cmd.creation_flags(0x0000_0200 | 0x0000_0008 | 0x0800_0000);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_hidden_process(_cmd: &mut Command) {}
+
+fn runtime_pid_dir(root: &Path) -> PathBuf {
+    root.join("result").join("local-runtime")
+}
+
+fn write_runtime_pid(root: &Path, filename: &str, pid: u32) {
+    let dir = runtime_pid_dir(root);
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join(filename), pid.to_string());
+}
+
+fn read_runtime_pid(root: &Path, filename: &str) -> Option<u32> {
+    fs::read_to_string(runtime_pid_dir(root).join(filename))
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+}
+
+fn clear_runtime_pid(root: &Path, filename: &str) {
+    let _ = fs::remove_file(runtime_pid_dir(root).join(filename));
+}
+
+fn stop_local_runtime_on_exit() {
+    let Ok(root) = resolve_workspace_root() else {
+        return;
+    };
+
+    if is_port_open("127.0.0.1:18081") {
+        let _ = http_post_status("127.0.0.1", 18081, "/api/local-runtime/stop");
+        let _ = wait_port_closed("127.0.0.1:18081", 20, 100);
+    }
+
+    stop_runtime_pid_if_matches_port(&root, "agent.pid", 18080);
+    stop_runtime_pid_if_matches_port(&root, "manager.pid", 18081);
+}
+
+fn stop_runtime_pid_if_matches_port(root: &Path, filename: &str, port: u16) {
+    let Some(pid) = read_runtime_pid(root, filename) else {
+        return;
+    };
+    let listening_pid = get_listening_pid(port).ok().flatten();
+    if listening_pid == Some(pid) {
+        let mut cmd = Command::new("taskkill");
+        cmd.arg("/PID").arg(pid.to_string()).arg("/F");
+        apply_hidden_process(&mut cmd);
+        let _ = cmd.status();
+    }
+    clear_runtime_pid(root, filename);
+}
+
+fn wait_port_closed(addr: &str, attempts: usize, sleep_ms: u64) -> bool {
+    for _ in 0..attempts {
+        if !is_port_open(addr) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(sleep_ms));
+    }
+    !is_port_open(addr)
+}
+
+fn http_post_status(host: &str, port: u16, path: &str) -> Result<u16, String> {
+    let mut stream =
+        TcpStream::connect((host, port)).map_err(|e| format!("connect failed: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("set timeout failed: {e}"))?;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        path, host, port
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write request failed: {e}"))?;
+    let mut buf = String::new();
+    stream
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("read response failed: {e}"))?;
+    let first = buf.lines().next().ok_or("empty response")?;
+    let code = first
+        .split_whitespace()
+        .nth(1)
+        .ok_or("malformed status line")?
+        .parse::<u16>()
+        .map_err(|e| format!("parse status code failed: {e}"))?;
+    Ok(code)
 }
 
 fn stop_process_by_listen_port(port: u16) -> Result<(), String> {
     if let Some(pid) = get_listening_pid(port)? {
-        let status = Command::new("taskkill")
-            .arg("/PID")
-            .arg(pid.to_string())
-            .arg("/F")
+        let mut cmd = Command::new("taskkill");
+        cmd.arg("/PID").arg(pid.to_string()).arg("/F");
+        apply_hidden_process(&mut cmd);
+        let status = cmd
             .status()
             .map_err(|e| format!("taskkill failed for {}: {}", port, e))?;
         if !status.success() {
@@ -454,12 +640,10 @@ fn http_get_body(host: &str, port: u16, path: &str) -> Result<String, String> {
 }
 
 fn get_listening_pid(port: u16) -> Result<Option<u32>, String> {
-    let out = Command::new("netstat")
-        .arg("-ano")
-        .arg("-p")
-        .arg("tcp")
-        .output()
-        .map_err(|e| format!("query pid failed: {e}"))?;
+    let mut cmd = Command::new("netstat");
+    cmd.arg("-ano").arg("-p").arg("tcp");
+    apply_hidden_process(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("query pid failed: {e}"))?;
     let s = String::from_utf8_lossy(&out.stdout);
     let needle = format!(":{}", port);
     for line in s.lines() {
@@ -485,13 +669,19 @@ fn get_listening_pid(port: u16) -> Result<Option<u32>, String> {
 
 fn main() {
     tauri::Builder::default()
+        .on_window_event(|_window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                stop_local_runtime_on_exit();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             build_loader_command,
             ensure_local_services,
             restart_local_services,
             diagnose_local_services,
             check_delivery_readiness,
-            write_download_file
+            write_download_file,
+            read_csv_preview
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

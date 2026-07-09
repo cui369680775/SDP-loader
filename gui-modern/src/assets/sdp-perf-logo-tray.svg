@@ -1,0 +1,46 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="tileTray" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#126BFF"/>
+      <stop offset="0.62" stop-color="#0F8FDD"/>
+      <stop offset="1" stop-color="#15A88F"/>
+    </linearGradient>
+    <linearGradient id="warmPulseTray" x1="100" y1="276" x2="412" y2="276" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FAAD14" stop-opacity="0"/>
+      <stop offset="0.22" stop-color="#FAAD14"/>
+      <stop offset="0.72" stop-color="#FF7A45"/>
+      <stop offset="1" stop-color="#FF7A45" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed background, no transparent corners -->
+  <rect width="512" height="512" fill="url(#tileTray)"/>
+
+  <!-- S-curve scaled and centered to fill canvas -->
+  <g transform="translate(-67.6, -49.6) scale(1.6)">
+    <path d="M144 329C181 307 221 308 257 326C295 344 343 347 369 311C395 275 372 235 319 223L231 203C185 192 162 161 178 129C195 94 247 86 291 105C321 118 344 141 360 170" stroke="#CDEBFF" stroke-width="70" stroke-linecap="round" stroke-linejoin="round" opacity="0.42"/>
+    <path d="M144 329C181 307 221 308 257 326C295 344 343 347 369 311C395 275 372 235 319 223L231 203C185 192 162 161 178 129C195 94 247 86 291 105C321 118 344 141 360 170" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M151 328C184 312 220 313 254 330C293 349 346 350 375 312" stroke="#DFF7FF" stroke-width="10" stroke-linecap="round" opacity="0.72"/>
+    <path d="M181 130C199 101 246 96 287 114C313 125 335 144 351 169" stroke="#DFF7FF" stroke-width="10" stroke-linecap="round" opacity="0.68"/>
+  </g>
+
+  <!-- Dragon eye scaled -->
+  <g transform="translate(-67.6, -49.6) scale(1.6)">
+    <path d="M342 151C360 143 380 145 398 156C381 164 365 175 352 192C351 176 348 163 342 151Z" fill="#FFFFFF"/>
+    <path d="M362 159C373 157 383 160 392 166" stroke="#1677FF" stroke-width="5" stroke-linecap="round" opacity="0.86"/>
+  </g>
+
+  <!-- Performance pulse line scaled -->
+  <g transform="translate(-67.6, -49.6) scale(1.6)">
+    <path d="M137 279H194L212 259L232 298L255 235L281 318L305 279H375" stroke="url(#warmPulseTray)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M137 279H194L212 259L232 298L255 235L281 318L305 279H375" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+  </g>
+
+  <!-- Bottom progress bar scaled -->
+  <g transform="translate(-67.6, -49.6) scale(1.6)">
+    <path d="M121 382H391" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.36"/>
+    <path d="M121 382H250" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round"/>
+    <path d="M271 382H313" stroke="#7EF7DD" stroke-width="10" stroke-linecap="round"/>
+    <path d="M334 382H391" stroke="#FAAD14" stroke-width="10" stroke-linecap="round"/>
+  </g>
+</svg>

@@ -1,4 +1,4 @@
-import type { AppModel, ScenarioModel, ScenarioStep } from "./types";
+import type { AppModel, ScenarioModel, ScenarioStep, ThreeStagePhaseConfig } from "./types";
 
 const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
 
@@ -53,6 +53,10 @@ export function buildDebugScenarioContent(model: AppModel, steps: ScenarioStep[]
 export function buildScenarioContent(model: AppModel, runOrder: string[], runEnabled: Record<string, boolean>): string {
   const selectedIds = runOrder.filter((id) => runEnabled[id]);
   const selectedScenarios = selectedIds.map((id) => model.scenarios.find((s) => s.id === id)).filter((x): x is ScenarioModel => Boolean(x));
+  const controlPhases = buildControlLoadPhases(model, selectedScenarios[0]?.id || "");
+  const phaseScenarioIds = controlPhases.flatMap((phase) => String(phase.scenarioRef || "").split(",").map((item) => item.trim()).filter(Boolean));
+  const allScenarioIds = [...new Set([...selectedIds, ...phaseScenarioIds])];
+  const allScenarios = allScenarioIds.map((id) => model.scenarios.find((s) => s.id === id)).filter((x): x is ScenarioModel => Boolean(x));
   const interfaces = model.templates.map((tpl) => ({
     name: tpl.id,
     method: tpl.method,
@@ -60,15 +64,16 @@ export function buildScenarioContent(model: AppModel, runOrder: string[], runEna
     body: asJsonBody(tpl.bodyTemplate),
     extract: Object.fromEntries(tpl.extractors.map((e) => [e.key, e.jsonPath]))
   }));
-  const scenarios = selectedScenarios.map((sc) => ({
+  const scenarios = allScenarios.map((sc) => ({
     name: sc.id,
     steps: sc.steps.map((s) => ({
       interface: s.templateId,
       alias: s.alias,
       dependsOn: s.dependsOn,
       variableBindings: s.variableBindings
-    }))
+      }))
   }));
+  const phaseScenarioRef = controlPhases[0]?.scenarioRef || selectedScenarios[0]?.id || "";
   const payload = {
     host: model.run.host,
     port: model.run.port,
@@ -85,11 +90,67 @@ export function buildScenarioContent(model: AppModel, runOrder: string[], runEna
     precheckTarget: model.run.precheckTarget,
     precheckConcurrency: model.run.precheckConcurrency,
     accessPolicyRps: model.run.accessPolicyRps,
-    scenarioRef: selectedScenarios[0]?.id || "",
+    scenarioRef: phaseScenarioRef,
+    ...(controlPhases.length ? { phases: controlPhases } : {}),
     interfaces,
     scenarios
   };
   return JSON.stringify(payload, null, 2);
+}
+
+function defaultThreeStagePhases(totalConcurrency: number, fallbackScenarioId: string): ThreeStagePhaseConfig[] {
+  const total = Math.max(1, Math.round(Number(totalConcurrency || 1)));
+  const warmup = Math.max(1, Math.floor(total * 0.4));
+  const steady = Math.max(1, Math.floor(total * 0.4));
+  const cooldown = Math.max(1, total - warmup - steady);
+  return [
+    { key: "warmup", name: "预热", concurrency: warmup, scenarioIds: fallbackScenarioId ? [fallbackScenarioId] : [] },
+    { key: "steady", name: "稳态", concurrency: steady, scenarioIds: fallbackScenarioId ? [fallbackScenarioId] : [] },
+    { key: "cooldown", name: "冷却", concurrency: cooldown, scenarioIds: fallbackScenarioId ? [fallbackScenarioId] : [] }
+  ];
+}
+
+export type ControlLoadPhase = { name: string; duration: string; durationSec: number; concurrency: number; accessPolicyRps: number; scenarioRef: string };
+
+export function buildControlLoadPhases(model: AppModel, scenarioRef: string): ControlLoadPhase[] {
+	const run = model.run;
+	const ref = scenarioRef || "";
+	if (!ref || run.loadProfile === "fixed") return [];
+	const phase = (name: string, durationSec: number, concurrency: number, scenarioIds?: string[], accessPolicyRps = run.accessPolicyRps): ControlLoadPhase => {
+		const safeDuration = Math.max(1, Math.round(durationSec || 1));
+		return {
+		name,
+		durationSec: safeDuration,
+		duration: `${safeDuration}s`,
+		concurrency: Math.max(1, Math.round(concurrency || 1)),
+		accessPolicyRps: Math.max(0, Math.round(accessPolicyRps || 0)),
+		scenarioRef: (scenarioIds || []).filter(Boolean).join(",") || ref
+		};
+	};
+  if (run.loadProfile === "three_stage") {
+    const configured = (run.threeStagePhases?.length ? run.threeStagePhases : defaultThreeStagePhases(run.concurrency, ref));
+    const byKey = Object.fromEntries(configured.map((item) => [item.key, item]));
+    return [
+      phase("预热", run.warmupSec, byKey.warmup?.concurrency || 1, byKey.warmup?.scenarioIds),
+      phase("稳态", run.steadySec || run.durationSec, byKey.steady?.concurrency || 1, byKey.steady?.scenarioIds),
+      phase("冷却", run.cooldownSec, byKey.cooldown?.concurrency || 1, byKey.cooldown?.scenarioIds)
+    ];
+  }
+  if (run.loadProfile === "step") {
+    const start = Math.max(1, Math.round(run.stepStartConcurrency || 1));
+    const max = Math.max(start, Math.round(run.stepMaxConcurrency || run.concurrency || start));
+    const size = Math.max(1, Math.round(run.stepSize || 1));
+    const out = [];
+    for (let cur = start; cur <= max; cur += size) {
+      out.push(phase(`阶梯${out.length + 1}`, run.stepDurationSec || run.durationSec, cur));
+      if (out.length > 100) break;
+    }
+    if (out.length && out[out.length - 1].concurrency < max) {
+      out.push(phase(`阶梯${out.length + 1}`, run.stepDurationSec || run.durationSec, max));
+    }
+    return out;
+  }
+  return [];
 }
 
 export function buildCompositeScenarioContent(model: AppModel, phasesOverride?: AppModel["composite"]["controlLifecycle"]): string {

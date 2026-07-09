@@ -10,6 +10,7 @@ export type StepVariableAnalysis = {
   inferredBindings: VariableBinding[];
   missingRefs: string[];
   unboundRefs: string[];
+  csvRefs: string[];
 };
 
 export const BUILTIN_VARIABLES = new Set([
@@ -86,7 +87,8 @@ export function analyzeStepConfig(
   scenario: ScenarioModel | null | undefined,
   templates: InterfaceTemplate[],
   step: ScenarioStep,
-  index: number
+  index: number,
+  csvVars: string[] = []
 ): StepVariableAnalysis {
   const tpl = templates.find((item) => item.id === step.templateId);
   if (!tpl) {
@@ -96,7 +98,8 @@ export function analyzeStepConfig(
       detail: "当前步骤关联的接口模板不存在",
       inferredBindings: [],
       missingRefs: [],
-      unboundRefs: []
+      unboundRefs: [],
+      csvRefs: []
     };
   }
   const priorVars = collectUpstreamVariables(scenario, templates, index);
@@ -105,7 +108,10 @@ export function analyzeStepConfig(
   const refs = extractTemplateRefs(tpl.bodyTemplate).filter((name) => !BUILTIN_VARIABLES.has(name));
   const boundTargets = new Set((step.variableBindings || []).map((item) => item.to));
   const upstreamKeys = new Set(priorVars.map((item) => item.split(".").pop() || item));
-  const missingRefs = refs.filter((name) => !boundTargets.has(name) && !upstreamKeys.has(name));
+  const csvKeyMap = new Map(csvVars.map((name) => [name.toLowerCase(), name]));
+  const csvRefs = refs.filter((name) => csvKeyMap.has(name.toLowerCase()));
+  const csvKeys = new Set(csvRefs.map((name) => name.toLowerCase()));
+  const missingRefs = refs.filter((name) => !boundTargets.has(name) && !upstreamKeys.has(name) && !csvKeys.has(name.toLowerCase()));
   const unboundRefs = refs.filter((name) => !boundTargets.has(name) && upstreamKeys.has(name));
   const bindingCompare = compareBindings(step.variableBindings || [], inferredBindings);
   const dependsOnMatches = uniqueStrings(step.dependsOn || []).join("|") === inferredDependsOn.join("|");
@@ -117,7 +123,8 @@ export function analyzeStepConfig(
       detail: `缺少变量来源: ${missingRefs.join(", ")}`,
       inferredBindings,
       missingRefs,
-      unboundRefs
+      unboundRefs,
+      csvRefs
     };
   }
   if (unboundRefs.length) {
@@ -127,7 +134,8 @@ export function analyzeStepConfig(
       detail: `上游存在同名变量但未显式绑定: ${unboundRefs.join(", ")}`,
       inferredBindings,
       missingRefs,
-      unboundRefs
+      unboundRefs,
+      csvRefs
     };
   }
   if (bindingCompare.matches && dependsOnMatches) {
@@ -137,7 +145,8 @@ export function analyzeStepConfig(
       detail: "当前配置与自动推断结果一致",
       inferredBindings,
       missingRefs,
-      unboundRefs
+      unboundRefs,
+      csvRefs
     };
   }
   return {
@@ -146,6 +155,7 @@ export function analyzeStepConfig(
     detail: "当前配置与自动推断结果存在差异",
     inferredBindings,
     missingRefs,
-    unboundRefs
+    unboundRefs,
+    csvRefs
   };
 }

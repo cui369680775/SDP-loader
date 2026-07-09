@@ -2,6 +2,7 @@ export interface Agent {
   id: string;
   label?: string;
   name?: string;
+  display_name?: string;
   host?: string;
   agent_port: number;
   base_url: string;
@@ -29,11 +30,53 @@ export interface Agent {
   business_loader_path?: string;
   wg_loader?: boolean;
   wg_loader_path?: string;
+  mixed_journey?: boolean;
+  real_business?: boolean;
   namespace_mode?: boolean;
   ip_cmd_path?: string;
   ip_cmd_error?: string;
   wg_cmd_path?: string;
   wg_cmd_error?: string;
+  transport?: string;
+  ssh_host?: string;
+  ssh_port?: number;
+  ssh_user?: string;
+  ssh_auto_reconnect?: boolean;
+  remote_agent_url?: string;
+}
+
+export interface AgentUpdateResponse {
+  job_id?: string;
+  status?: string;
+  command?: string;
+}
+
+export interface SSHManagedAgentRequest {
+  name?: string;
+  host: string;
+  port?: number;
+  user: string;
+  password?: string;
+  private_key?: string;
+  remote_agent_host?: string;
+  remote_agent_port?: number;
+  local_port?: number;
+  install_dir?: string;
+  auth_token?: string;
+  ensure_agent?: boolean;
+  upload_bundle?: boolean;
+  auto_reconnect?: boolean;
+}
+
+export interface SSHManagedAgentResponse {
+  ok?: boolean;
+  agent?: Agent;
+  tunnel_id?: string;
+  local_port?: number;
+  base_url?: string;
+  remote_url?: string;
+  logs?: string[];
+  message?: string;
 }
 
 function trimBaseUrl(value: string): string {
@@ -126,6 +169,84 @@ export async function deleteAgentById(managerBase: string, id: string): Promise<
     body: JSON.stringify({ id })
   });
   if (!resp.ok) throw new Error(await resp.text());
+}
+
+
+export async function renameAgent(managerBase: string, agent: Pick<Agent, "id" | "base_url">, displayName: string): Promise<void> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/rename`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: agent.id, base_url: agent.base_url, display_name: displayName.trim() })
+  });
+  if (!resp.ok) throw new Error(`Agent 名称保存失败: HTTP ${resp.status} | ${await resp.text()}`);
+}
+
+export async function updateAgent(managerBase: string, agent: Pick<Agent, "id" | "base_url">): Promise<AgentUpdateResponse> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/update`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: agent.id, base_url: agent.base_url })
+  });
+  const text = await resp.text();
+  let parsed: AgentUpdateResponse = {};
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = { status: text };
+  }
+  if (!resp.ok) throw new Error(`Agent 更新失败: HTTP ${resp.status} | ${text}`);
+  return parsed;
+}
+
+export async function testSSHManagedAgent(managerBase: string, req: SSHManagedAgentRequest): Promise<{ ok?: boolean; output?: string }> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/ssh/test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req)
+  });
+  const text = await resp.text();
+  if (!resp.ok) throw new Error(`SSH 测试失败: HTTP ${resp.status} | ${text}`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: true, output: text };
+  }
+}
+
+export async function connectSSHManagedAgent(managerBase: string, req: SSHManagedAgentRequest): Promise<SSHManagedAgentResponse> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/ssh/connect`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req)
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    try {
+      const parsed = JSON.parse(text);
+      const logs = Array.isArray(parsed.logs) ? parsed.logs.filter(Boolean).join("\n") : "";
+      const detail = [parsed.error || text, logs].filter(Boolean).join("\n\n");
+      throw new Error(`SSH 托管 Agent 连接失败: HTTP ${resp.status} | ${detail}`);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new Error(`SSH 托管 Agent 连接失败: HTTP ${resp.status} | ${text}`);
+      }
+      throw error;
+    }
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: true, message: text };
+  }
+}
+
+export async function disconnectSSHManagedAgent(managerBase: string, agent: Pick<Agent, "id" | "base_url">): Promise<void> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/ssh/disconnect`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: agent.id, base_url: agent.base_url })
+  });
+  if (!resp.ok) throw new Error(`SSH 隧道断开失败: HTTP ${resp.status} | ${await resp.text()}`);
 }
 
 export async function ensureLocalAgent(managerBase: string): Promise<{ base_url?: string }> {

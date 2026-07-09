@@ -5,10 +5,14 @@ export type ExecutionJob = {
   jobId: string;
   status: string;
   concurrency: number;
+  startedAt?: string;
+  finishedAt?: string;
+  durationSec?: number;
   outputDir?: string;
   command?: string;
   error?: string;
   summary?: any;
+  journeyDebug?: any;
 };
 
 export type TunnelExecutionJob = {
@@ -18,10 +22,16 @@ export type TunnelExecutionJob = {
   baseUrl: string;
   jobId: string;
   status: string;
+  startedAt?: string;
+  finishedAt?: string;
+  durationSec?: number;
   command?: string;
   outputDir?: string;
   error?: string;
   summary?: any;
+  iperf3ClientLog?: string;
+  iperf3ClientLogPath?: string;
+  iperf3ClientLogTruncated?: boolean;
 };
 
 export type BusinessExecutionJob = {
@@ -32,8 +42,30 @@ export type BusinessExecutionJob = {
   jobId: string;
   status: string;
   concurrency: number;
+  scenarioNames?: string[];
+  strategy?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  durationSec?: number;
   outputDir?: string;
   command?: string;
+  error?: string;
+  summary?: any;
+};
+
+export type WireGuardClientsExecutionJob = {
+  kind: "wireguard_clients";
+  agentId: string;
+  label: string;
+  baseUrl: string;
+  jobId: string;
+  status: string;
+  plannedClients?: number;
+  contextStart?: number;
+  contextEnd?: number;
+  contextRows?: number;
+  command?: string;
+  outputDir?: string;
   error?: string;
   summary?: any;
 };

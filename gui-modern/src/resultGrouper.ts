@@ -1,4 +1,5 @@
 import type { ResultRow, ScenarioModel } from "./types";
+import { aggregateResultRows } from "./resultParser";
 
 export type LayeredResultRow = ResultRow & {
   level: "overall" | "scenario" | "interface";
@@ -7,53 +8,18 @@ export type LayeredResultRow = ResultRow & {
   parentLabel?: string;
 };
 
-function emptyRow(key: string, label: string): ResultRow {
-  return {
-    key,
-    label,
-    samples: 0,
-    success: 0,
-    fail: 0,
-    avgMs: 0,
-    minMs: 0,
-    maxMs: 0,
-    stddev: 0,
-    errorRate: 0,
-    tps: 0,
-    p95: 0,
-    p99: 0
-  };
-}
-
-function mergeRows(key: string, label: string, rows: ResultRow[]): ResultRow {
-  const out = emptyRow(key, label);
-  for (const row of rows) {
-    out.samples += Number(row.samples || 0);
-    out.success += Number(row.success || 0);
-    out.fail += Number(row.fail || 0);
-    out.tps += Number(row.tps || 0);
-    out.p95 = Math.max(out.p95, Number(row.p95 || 0));
-    out.p99 = Math.max(out.p99, Number(row.p99 || 0));
-    out.avgMs = Math.max(out.avgMs, Number(row.avgMs || 0));
-  }
-  out.tps = Number(out.tps.toFixed(2));
-  out.errorRate = out.samples > 0 ? Number(((out.fail / out.samples) * 100).toFixed(2)) : 0;
-  return out;
-}
-
 function matchStepRow(stepAlias: string, templateId: string, rows: ResultRow[]): ResultRow | null {
   return rows.find((row) => row.label === stepAlias) || rows.find((row) => row.label === templateId) || null;
 }
 
 export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioModel[], scenarioOrder: string[], enabled: Record<string, boolean>): LayeredResultRow[] {
   if (!rows.length) return [];
-  const overall = rows.find((row) => row.label === "overall") || mergeRows("overall", "overall", rows.filter((row) => row.label !== "overall"));
   const selectedIds = scenarioOrder.filter((id) => enabled[id]);
   const selectedScenarios = (selectedIds.length ? selectedIds : scenarios.map((s) => s.id))
     .map((id) => scenarios.find((scenario) => scenario.id === id))
     .filter((item): item is ScenarioModel => Boolean(item));
 
-  const out: LayeredResultRow[] = [{ ...overall, level: "overall", label: "总体汇总" }];
+  const out: LayeredResultRow[] = [];
   const usedStepKeys = new Set<string>();
 
   for (const scenario of selectedScenarios) {
@@ -74,7 +40,7 @@ export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioMod
     }
     if (!interfaceRows.length) continue;
     out.push({
-      ...mergeRows(`scenario:${scenario.id}`, scenario.name, interfaceRows),
+      ...aggregateResultRows(`scenario:${scenario.id}`, scenario.name, interfaceRows),
       level: "scenario",
       scenarioId: scenario.id,
       scenarioName: scenario.name
@@ -85,7 +51,7 @@ export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioMod
   const unmatched = rows.filter((row) => row.label !== "overall" && !usedStepKeys.has(row.key));
   if (unmatched.length) {
     out.push({
-      ...mergeRows("scenario:unmatched", "未匹配场景", unmatched),
+      ...aggregateResultRows("scenario:unmatched", "未匹配场景", unmatched),
       level: "scenario",
       scenarioId: "unmatched",
       scenarioName: "未匹配场景"
@@ -100,5 +66,8 @@ export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioMod
     })));
   }
 
-  return out;
+  const childRows = out.filter((row) => row.level === "scenario");
+  const fallbackOverall = rows.find((row) => row.label === "overall") || rows[0];
+  const overall = childRows.length ? aggregateResultRows("overall", "总体汇总", childRows) : fallbackOverall;
+  return overall ? [{ ...overall, level: "overall", label: "总体汇总" }, ...out] : out;
 }

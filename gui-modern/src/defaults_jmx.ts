@@ -1,4 +1,4 @@
-﻿import type { AppModel, InterfaceTemplate } from "./types";
+import type { AppModel, InterfaceTemplate } from "./types";
 
 const JSON_HEADER = { "Content-Type": "application/json" };
 
@@ -51,7 +51,7 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
     headers: JSON_HEADER,
     bodyTemplate:
       "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"},\"extData\":{\"token\":\"${token}\",\"pubkey\":\"${PublicKey}\"}}",
-    extractors: []
+    extractors: [{ key: "privateKey", jsonPath: "$.privateKey" }, { key: "publicKey", jsonPath: "$.publicKey" }, { key: "wireguard_private_key", jsonPath: "$.wireguard_private_key" }, { key: "wireguard_public_key", jsonPath: "$.wireguard_public_key" }, { key: "vip4", jsonPath: "$.data.dataCenterList.vip4" }, { key: "allowIps", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "MTU", jsonPath: "$.data.dataCenterList.MTU" }, { key: "l4gwVip", jsonPath: "$.data.dataCenterList.l4gwVip" }, { key: "l4gwPubkey", jsonPath: "$.data.dataCenterList.l4gwPubkey" }, { key: "dnsServers", jsonPath: "$.data.dataCenterList.dnsServers" }, { key: "appList", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "wireguard_peer_public_key", jsonPath: "$.data.dataCenterList.l4gwPubkey" }, { key: "wireguard_address", jsonPath: "$.data.dataCenterList.vip4" }, { key: "wireguard_allowed_ips", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "wireguard_mtu", jsonPath: "$.data.dataCenterList.MTU" }, { key: "wireguard_gateway_tunnel_ip", jsonPath: "$.data.dataCenterList.l4gwVip" }]
   },
   {
     id: "getDistributeServer",
@@ -101,7 +101,7 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
     headers: JSON_HEADER,
     bodyTemplate:
       "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"},\"extData\":{\"token\":\"${token}\",\"pubkey\":\"${PublicKey}\"}}",
-    extractors: []
+    extractors: [{ key: "privateKey", jsonPath: "$.privateKey" }, { key: "publicKey", jsonPath: "$.publicKey" }, { key: "wireguard_private_key", jsonPath: "$.wireguard_private_key" }, { key: "wireguard_public_key", jsonPath: "$.wireguard_public_key" }, { key: "vip4", jsonPath: "$.data.dataCenterList.vip4" }, { key: "allowIps", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "MTU", jsonPath: "$.data.dataCenterList.MTU" }, { key: "l4gwVip", jsonPath: "$.data.dataCenterList.l4gwVip" }, { key: "l4gwPubkey", jsonPath: "$.data.dataCenterList.l4gwPubkey" }, { key: "dnsServers", jsonPath: "$.data.dataCenterList.dnsServers" }, { key: "appList", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "wireguard_peer_public_key", jsonPath: "$.data.dataCenterList.l4gwPubkey" }, { key: "wireguard_address", jsonPath: "$.data.dataCenterList.vip4" }, { key: "wireguard_allowed_ips", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "wireguard_mtu", jsonPath: "$.data.dataCenterList.MTU" }, { key: "wireguard_gateway_tunnel_ip", jsonPath: "$.data.dataCenterList.l4gwVip" }]
   },
   {
     id: "appList",
@@ -111,7 +111,7 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
     headers: JSON_HEADER,
     bodyTemplate:
       "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"},\"extData\":{\"token\":\"${token}\",\"app\":{\"pageNum\":1,\"pageSize\":20,\"tag\":\"\",\"appIds\":[]}}}",
-    extractors: []
+    extractors: [{ key: "appList", jsonPath: "$.data" }, { key: "appCount", jsonPath: "$.data.total" }]
   },
   {
     id: "appLabelList",
@@ -141,7 +141,7 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
     headers: JSON_HEADER,
     bodyTemplate:
       "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"},\"extData\":{\"token\":\"${token}\"}}",
-    extractors: []
+    extractors: [{ key: "token", jsonPath: "$.data.token" }, { key: "refreshResult", jsonPath: "$.code" }]
   },
   {
     id: "logout",
@@ -151,13 +151,52 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
     headers: JSON_HEADER,
     bodyTemplate:
       "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"},\"extData\":{\"token\":\"${token}\"}}",
-    extractors: []
+    extractors: [{ key: "logoutResult", jsonPath: "$.code" }]
   }
 ];
 
 export const DEFAULT_MODEL: AppModel = {
   language: "zh",
   goal: "验证 SDP 控制层登录认证、业务访问和隧道链路的综合性能",
+  seedData: {
+    enabled: false,
+    executionMode: "local",
+    agentId: "",
+    adminBaseUrl: "https://192.168.91.249:65443",
+    authMode: "password",
+    adminUsername: "SuperAdmin",
+    adminPassword: "",
+    oauthBasic: "Basic cGlnOnBpZw==",
+    loginRandomStr: "",
+    loginCode: "",
+    captchaToken: "",
+    accessToken: "",
+    cleanupBeforeCreate: false,
+    cleanupDevices: true,
+    createUserGroup: true,
+    userGroupNamePrefix: "性能压测用户组",
+    deptId: "1815337657354457089",
+    userGroupId: "",
+    userCount: 10,
+    usernamePrefix: "test",
+    userPassword: "Trusfort@2025",
+    appCount: 3,
+    appNamePrefix: "性能压测应用",
+    appTypes: ["l4", "l7", "l4_l7"],
+    targetIp: "192.153.0.33",
+    targetDomain: "192.153.0.33",
+    targetPortStart: 18080,
+    targetPortEnd: 18082,
+    appCenterId: "1838776160025145346",
+    appLabelId: "1704466587358134274",
+    gatewayVip: "10.255.255.1",
+    appAccountUsername: "root",
+    appAccountPassword: "",
+    bindAppAccount: true,
+    authorizeApps: true,
+    authValidStart: "",
+    authValidEnd: ""
+  },
   environment: {
     name: "默认测试环境",
     controllerHost: "192.168.91.249",
@@ -166,7 +205,7 @@ export const DEFAULT_MODEL: AppModel = {
     businessBaseUrl: "https://10.0.0.10",
     gatewayHost: "",
     gatewayPort: 0,
-    csvPath: ".\\users-platform-password.csv",
+    csvPath: ".\\samples\\users_base_info.csv",
     defaultUsername: "",
     defaultPassword: "Trusfort@20151010",
     tlsInsecure: true,
@@ -223,12 +262,26 @@ export const DEFAULT_MODEL: AppModel = {
     host: "192.168.91.249",
     port: 60001,
     publicKey: "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=",
-    wireGuardKeyStrategy: "static",
+    wireGuardKeyStrategy: "per_user",
     wireGuardPeerPublicKey: "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=",
     wireGuardEndpoint: "",
-    csvPath: ".\\users-platform-password.csv",
+    csvPath: ".\\samples\\users_base_info.csv",
     durationSec: 60,
     concurrency: 20,
+    loadProfile: "fixed",
+    scenarioExecutionMode: "sequence",
+    warmupSec: 60,
+    steadySec: 300,
+    cooldownSec: 60,
+    threeStagePhases: [
+      { key: "warmup", name: "预热", concurrency: 10, scenarioIds: ["login_full_chain"] },
+      { key: "steady", name: "稳态", concurrency: 6, scenarioIds: ["login_full_chain"] },
+      { key: "cooldown", name: "冷却", concurrency: 4, scenarioIds: ["login_full_chain"] }
+    ],
+    stepStartConcurrency: 10,
+    stepMaxConcurrency: 100,
+    stepSize: 10,
+    stepDurationSec: 120,
     timeoutSec: 10,
     mode: "reuse_connection",
     insecure: true,
@@ -236,6 +289,10 @@ export const DEFAULT_MODEL: AppModel = {
     precheckTarget: 500,
     precheckConcurrency: 20,
     accessPolicyRps: 0,
+    autoStopEnabled: false,
+    maxErrorRatePercent: 5,
+    maxP95Ms: 3000,
+    minSamplesForAutoStop: 100,
     remoteEnabled: false,
     remoteUrl: "http://127.0.0.1:18081",
     remotePullSec: 5,
@@ -259,10 +316,28 @@ export const DEFAULT_MODEL: AppModel = {
     concurrency: 20,
     durationSec: 60,
     rps: 0,
+    loadProfile: "fixed",
+    scenarioExecutionMode: "sequence",
+    warmupSec: 60,
+    steadySec: 300,
+    cooldownSec: 60,
+    threeStagePhases: [
+      { key: "warmup", name: "预热", concurrency: 10, scenarioIds: ["business-default"] },
+      { key: "steady", name: "稳态", concurrency: 6, scenarioIds: ["business-default"] },
+      { key: "cooldown", name: "冷却", concurrency: 4, scenarioIds: ["business-default"] }
+    ],
+    stepStartConcurrency: 10,
+    stepMaxConcurrency: 100,
+    stepSize: 10,
+    stepDurationSec: 120,
     timeoutSec: 10,
     insecureTLS: true,
     keepAlive: true,
     failureSampleLimit: 50,
+    autoStopEnabled: false,
+    maxErrorRatePercent: 5,
+    maxP95Ms: 3000,
+    minSamplesForAutoStop: 100,
     wireguardInterface: "wg0",
     contextPath: "user_contexts.jsonl",
     autoStartAfterControl: false,
@@ -341,16 +416,182 @@ export const DEFAULT_MODEL: AppModel = {
     ],
     notes: "真实用户生命周期：登录认证 -> 拉取授权应用 -> 在线刷新/心跳 -> 通过隧道访问授权应用。"
   },
+  mixedScenario: {
+    enabled: false,
+    journeyType: "login_business_logout",
+    concurrency: 100,
+    rampUpSec: 60,
+    steadySec: 300,
+    timeoutSec: 30,
+    selectedAgentIds: [],
+    agentWeights: {},
+    maxClientsPerAgent: 200,
+    deviceReportEnabled: true,
+    appListPollEnabled: true,
+    appListPollIntervalSec: 60,
+    refreshTokenEnabled: true,
+    refreshTokenIntervalSec: 300,
+    tunnelReadyMode: "business_probe",
+    businessEnabled: true,
+    businessScenarioIds: ["business-default"],
+    businessRpsMode: "per_user",
+    businessRps: 1,
+    businessDurationSec: 30,
+    keepAlive: true,
+    failureSampleLimit: 50,
+    logoutEnabled: true,
+    cleanupPolicy: "always",
+    autoStopEnabled: true,
+    thresholds: {
+      maxLoginErrorRate: 1,
+      maxPolicyErrorRate: 1,
+      maxTunnelErrorRate: 3,
+      maxBusinessErrorRate: 3,
+      maxRefreshErrorRate: 1,
+      maxLogoutErrorRate: 1,
+      maxLoginP95Ms: 1000,
+      maxTunnelReadyP95Ms: 5000,
+      maxBusinessP95Ms: 1000
+    }
+  },
+  realBusiness: {
+    enabled: true,
+    activeScenarioId: "real-login-business-logout",
+    observationMode: "formal",
+    loadMode: "fixed",
+    scenarioAllocationMode: "concurrency",
+    totalConcurrency: 100,
+    rampUpSec: 60,
+    steadySec: 300,
+    timeoutSec: 30,
+    businessRpsMode: "per_user",
+    businessRps: 1,
+    keepAlive: true,
+    failureSampleLimit: 50,
+    readyPreflightUsers: 10,
+    cleanupPolicy: "always",
+    assignments: [
+      { scenarioId: "real-online-idle", concurrency: 30, weight: 30, enabled: true },
+      { scenarioId: "real-online-business", concurrency: 50, weight: 50, enabled: true },
+      { scenarioId: "real-login-business-logout", concurrency: 20, weight: 20, enabled: true }
+    ],
+    stages: [
+      {
+        id: "stage-warmup",
+        name: "预热",
+        durationSec: 60,
+        concurrency: 30,
+        assignments: [
+          { scenarioId: "real-online-idle", concurrency: 9, weight: 30, enabled: true },
+          { scenarioId: "real-online-business", concurrency: 15, weight: 50, enabled: true },
+          { scenarioId: "real-login-business-logout", concurrency: 6, weight: 20, enabled: true }
+        ]
+      },
+      {
+        id: "stage-steady",
+        name: "稳态",
+        durationSec: 300,
+        concurrency: 100,
+        assignments: [
+          { scenarioId: "real-online-idle", concurrency: 30, weight: 30, enabled: true },
+          { scenarioId: "real-online-business", concurrency: 50, weight: 50, enabled: true },
+          { scenarioId: "real-login-business-logout", concurrency: 20, weight: 20, enabled: true }
+        ]
+      }
+    ],
+    scenarios: [
+      {
+        id: "real-online-idle",
+        name: "在线不操作",
+        description: "模拟用户登录、创建隧道、保持在线，不发起业务访问，用于验证最大在线用户容量。",
+        enabled: true,
+        mode: "long_lived",
+        steps: [
+          { id: "step-login", type: "control", action: "login", name: "客户端登录", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "control_scenario", id: "login_full_chain", name: "登录获取策略场景" }, inputVars: ["csv.username", "csv.password", "devId", "pubkey"], outputVars: ["token", "privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip", "appList"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "login_full_chain" } },
+          { id: "step-client", type: "client", action: "create_client", name: "创建 WireGuard 客户端", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "client_action", id: "create_namespace_client", name: "创建 namespace 客户端" }, inputVars: ["privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip"], outputVars: ["namespace", "wgInterface", "clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 1, backoff: "fixed", intervalSec: 2 }, config: { clientActionId: "create_namespace_client" } },
+          { id: "step-ready", type: "wait", action: "wait_ready", name: "等待隧道握手 Ready", enabled: true, phase: "init", runMode: "wait_until", schedule: { waitTimeoutSec: 30 }, inputVars: ["namespace", "wgInterface"], outputVars: ["clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { waitSec: 30 } },
+          { id: "step-refresh", type: "control", action: "refresh_token", name: "保持在线会话", enabled: true, phase: "online", runMode: "interval", schedule: { intervalSec: 15, stopWhen: "journey_end" }, assetRef: { kind: "control_scenario", id: "online_refresh_token", name: "Token 刷新场景" }, inputVars: ["token"], outputVars: ["token"], failurePolicy: "mark_failed_continue", retryPolicy: { maxRetries: 1, backoff: "fixed", intervalSec: 2 }, config: { controlScenarioId: "online_refresh_token", intervalSec: 15 } },
+          { id: "step-logout", type: "cleanup", action: "logout", name: "退出登录", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "control_scenario", id: "logout", name: "登出场景" }, inputVars: ["token", "namespace"], outputVars: ["logoutResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "logout" } },
+          { id: "step-cleanup", type: "cleanup", action: "cleanup_client", name: "清理客户端资源", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "system_action", id: "cleanup_client", name: "断开隧道并清理 namespace" }, inputVars: ["namespace", "wgInterface"], outputVars: ["cleanupResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: {} }
+        ]
+      },
+      {
+        id: "real-online-business",
+        name: "在线持续访问业务",
+        description: "模拟用户登录、创建隧道、保持在线，并持续访问授权业务应用。",
+        enabled: true,
+        mode: "long_lived",
+        steps: [
+          { id: "step-login", type: "control", action: "login", name: "客户端登录", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "control_scenario", id: "login_full_chain", name: "登录获取策略场景" }, inputVars: ["csv.username", "csv.password", "devId", "pubkey"], outputVars: ["token", "privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip", "appList"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "login_full_chain" } },
+          { id: "step-client", type: "client", action: "create_client", name: "创建 WireGuard 客户端", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "client_action", id: "create_namespace_client", name: "创建 namespace 客户端" }, inputVars: ["privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip"], outputVars: ["namespace", "wgInterface", "clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 1, backoff: "fixed", intervalSec: 2 }, config: { clientActionId: "create_namespace_client" } },
+          { id: "step-ready", type: "wait", action: "wait_ready", name: "等待隧道握手 Ready", enabled: true, phase: "init", runMode: "wait_until", schedule: { waitTimeoutSec: 30 }, inputVars: ["namespace", "wgInterface"], outputVars: ["clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { waitSec: 30 } },
+          { id: "step-refresh", type: "control", action: "refresh_token", name: "保持在线会话", enabled: true, phase: "online", runMode: "interval", schedule: { intervalSec: 15, stopWhen: "journey_end" }, assetRef: { kind: "control_scenario", id: "online_refresh_token", name: "Token 刷新场景" }, inputVars: ["token"], outputVars: ["token"], failurePolicy: "mark_failed_continue", retryPolicy: { maxRetries: 1, backoff: "fixed", intervalSec: 2 }, config: { controlScenarioId: "online_refresh_token", intervalSec: 15 } },
+          { id: "step-business", type: "business", action: "business_access", name: "持续访问授权应用", enabled: true, phase: "business", runMode: "continuous", schedule: { stopWhen: "journey_end" }, assetRef: { kind: "business_scenario", id: "business-default", name: "默认业务访问场景" }, inputVars: ["namespace", "wgInterface", "appList", "allowIps"], outputVars: ["businessResult", "businessRps", "businessP95"], failurePolicy: "mark_failed_continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { businessScenarioIds: ["business-default"] } },
+          { id: "step-logout", type: "cleanup", action: "logout", name: "退出登录", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "control_scenario", id: "logout", name: "登出场景" }, inputVars: ["token", "namespace"], outputVars: ["logoutResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "logout" } },
+          { id: "step-cleanup", type: "cleanup", action: "cleanup_client", name: "清理客户端资源", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "system_action", id: "cleanup_client", name: "断开隧道并清理 namespace" }, inputVars: ["namespace", "wgInterface"], outputVars: ["cleanupResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: {} }
+        ]
+      },
+      {
+        id: "real-login-business-logout",
+        name: "登录后访问应用并退出",
+        description: "模拟真实客户端登录、获取策略、创建隧道、访问授权应用、刷新应用列表和退出登录。",
+        enabled: true,
+        mode: "transactional",
+        steps: [
+          { id: "step-login", type: "control", action: "login", name: "客户端登录", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "control_scenario", id: "login_full_chain", name: "登录获取策略场景" }, inputVars: ["csv.username", "csv.password", "devId", "pubkey"], outputVars: ["token", "privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip", "appList"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "login_full_chain" } },
+          { id: "step-client", type: "client", action: "create_client", name: "创建 WireGuard 客户端", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "client_action", id: "create_namespace_client", name: "创建 namespace 客户端" }, inputVars: ["privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip"], outputVars: ["namespace", "wgInterface", "clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 1, backoff: "fixed", intervalSec: 2 }, config: { clientActionId: "create_namespace_client" } },
+          { id: "step-ready", type: "wait", action: "wait_ready", name: "等待隧道握手 Ready", enabled: true, phase: "init", runMode: "wait_until", schedule: { waitTimeoutSec: 30 }, inputVars: ["namespace", "wgInterface"], outputVars: ["clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { waitSec: 30 } },
+          { id: "step-business", type: "business", action: "business_access", name: "访问一次授权应用", enabled: true, phase: "business", runMode: "once", assetRef: { kind: "business_scenario", id: "business-default", name: "默认业务访问场景" }, inputVars: ["namespace", "wgInterface", "appList", "allowIps"], outputVars: ["businessResult", "businessRps", "businessP95"], failurePolicy: "mark_failed_continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { businessScenarioIds: ["business-default"] } },
+          { id: "step-logout", type: "cleanup", action: "logout", name: "退出登录", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "control_scenario", id: "logout", name: "登出场景" }, inputVars: ["token", "namespace"], outputVars: ["logoutResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "logout" } },
+          { id: "step-cleanup", type: "cleanup", action: "cleanup_client", name: "清理客户端资源", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "system_action", id: "cleanup_client", name: "断开隧道并清理 namespace" }, inputVars: ["namespace", "wgInterface"], outputVars: ["cleanupResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: {} }
+        ]
+      }
+    ],
+    loadPlan: {
+      profile: "fixed",
+      mixMode: "fixed_concurrency",
+      totalConcurrency: 100,
+      rampUpSec: 60,
+      durationSec: 300,
+      stepStartConcurrency: 100,
+      stepMaxConcurrency: 1000,
+      stepSize: 100,
+      stepDurationSec: 300,
+      stages: [],
+      assignments: [
+        { scenarioId: "real-online-idle", concurrency: 30, weight: 30, enabled: true },
+        { scenarioId: "real-online-business", concurrency: 50, weight: 50, enabled: true },
+        { scenarioId: "real-login-business-logout", concurrency: 20, weight: 20, enabled: true }
+      ],
+      refillTransactionalUsers: true,
+      keepLongLivedUsers: true
+    },
+    thresholds: {
+      minJourneySuccessRatePercent: 95,
+      minReadyRatePercent: 95,
+      minRefreshSuccessRatePercent: 99,
+      minBusinessSuccessRatePercent: 95,
+      maxActionP95Ms: 3000,
+      maxBusinessP95Ms: 3000,
+      maxErrorRatePercent: 5
+    },
+    metricModel: {
+      userStates: { pending: 0, initializing: 0, ready: 0, online: 0, business_running: 0, cleanup: 0, done: 0, failed: 0 },
+      journeyMetrics: [],
+      actionMetrics: []
+    }
+  },
   wireguardClientSim: {
     enabled: false,
-    mode: "existing_tunnel",
+    mode: "managed_namespace",
     clientCount: 10,
+    executionClientCount: 1,
     namespacePrefix: "sdp-client",
     sourceIpPool: "",
     wireguardInterfacePrefix: "wg-sdp",
     businessProbeUrl: "https://10.0.0.10/",
-    cleanupPolicy: "always",
-    notes: "第一阶段使用已有隧道或源IP绑定验证业务流量；多 namespace 托管客户端需要 Linux Agent 具备 ip netns 和 wg 工具链。"
+    cleanupPolicy: "manual",
+    notes: "启用后在 Linux Agent 上创建多 namespace WireGuard 客户端池，客户端隧道地址和路由来自控制层返回的 vip4、allowIps、l4gwVip 和 MTU。"
   }
 };
 
