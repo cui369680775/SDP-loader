@@ -1,6 +1,7 @@
 # Build outputs
 dist/
 results/
+result/
 remote-jobs/
 manager-data/
 manager-data-*/
@@ -15,7 +16,9 @@ gui-modern/.vite/
 gui-modern/dev-*.log
 gui-modern/*.log
 gui-modern/.playwright-cli/
+gui-modern/.tmp-*/
 gui-modern/output/
+gui-modern/public/build-info.json
 *.tsbuildinfo
 
 # Go/Rust binaries
@@ -36,3 +39,4 @@ tools/iperf3/src/
 *.tmp
 *.tmp-*
 *.go.[0-9]*
+*.previous.ico
