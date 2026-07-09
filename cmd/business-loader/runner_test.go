@@ -100,3 +100,32 @@ func TestBuildBusinessSummaryGroupsScenarioAndInterface(t *testing.T) {
 		t.Fatalf("unexpected error counter: %+v", summary.ErrorCounter)
 	}
 }
+
+func TestRunBusinessLoadIterationsRunsFixedScenarioCount(t *testing.T) {
+	var hits int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	scenarios := BusinessScenarioFile{
+		Interfaces: []BusinessInterface{{ID: "one", Name: "One", Kind: "api", Method: "GET", URL: server.URL}},
+		Scenarios:  []BusinessScenario{{ID: "s1", Name: "业务链路", Mode: "sequence", Steps: []BusinessScenarioStep{{InterfaceID: "one"}}}},
+	}
+	cfg := BusinessConfig{
+		Duration:           time.Minute,
+		Iterations:         1,
+		Concurrency:        3,
+		Timeout:            2 * time.Second,
+		KeepAlive:          true,
+		FailureSampleLimit: 10,
+	}
+	result := runBusinessLoad(cfg, scenarios, []UserContext{{User: "sdp001", CSV: map[string]string{}, Control: map[string]string{}, Business: map[string]string{}}})
+	if got := len(result.Metrics); got != 3 {
+		t.Fatalf("metrics = %d, want one scenario per worker", got)
+	}
+	if hits != 3 {
+		t.Fatalf("http hits = %d, want 3", hits)
+	}
+}

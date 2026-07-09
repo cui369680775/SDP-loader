@@ -76,7 +76,14 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 		go func(workerID int) {
 			defer workers.Done()
 			rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(workerID)))
+			iteration := 0
 			for time.Now().Before(deadline) {
+				if cfg.Iterations > 0 {
+					if iteration >= cfg.Iterations {
+						return
+					}
+					iteration++
+				}
 				if rate != nil {
 					select {
 					case <-rate:

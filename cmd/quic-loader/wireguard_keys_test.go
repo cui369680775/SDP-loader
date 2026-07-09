@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/base64"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -175,6 +178,62 @@ func TestExtractWireGuardContextIncludesGeneratedKeys(t *testing.T) {
 	}
 	if got["peer_public_key"] != "peer-public" {
 		t.Fatalf("peer_public_key = %q, want peer-public", got["peer_public_key"])
+	}
+}
+
+func TestUserContextWriterPreservesAllWireGuardContexts(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "user_contexts.jsonl")
+	writer, err := newUserContextWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := User{Username: "test1", DevID: "dev-1"}
+	ctx := map[string]string{
+		"wireguard_private_key": "private-1",
+		"wireguard_public_key":  "public-1",
+		"wireguard_endpoint":    "192.168.91.249:60002",
+		"wireguard_address":     "10.11.1.1",
+		"wireguard_allowed_ips": "10.255.255.1/32",
+	}
+	if err := writer.Write(user, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Write(user, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected both contexts to be preserved, got %d: %s", len(lines), string(b))
+	}
+}
+
+func TestPrecheckUsersKeepsDuplicateUsernamesWhenTheyAreDistinctRows(t *testing.T) {
+	cfg := Config{
+		Host:                "127.0.0.1",
+		Port:                443,
+		Timeout:             time.Second,
+		PrecheckConcurrency: 1,
+		PrecheckTarget:      2,
+	}
+	users := []User{
+		{Username: "test1", DevID: "dev-1"},
+		{Username: "test1", DevID: "dev-2"},
+	}
+
+	out, err := precheckUsers(cfg, users)
+	if err == nil {
+		t.Fatalf("expected precheck to fail against unreachable server, got output=%v", out)
+	}
+	if strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("precheck should not collapse duplicate usernames silently: %v", err)
 	}
 }
 

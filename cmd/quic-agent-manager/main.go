@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ type Agent struct {
 	BaseURL            string    `json:"base_url"`
 	Label              string    `json:"label"`
 	Name               string    `json:"name,omitempty"`
+	DisplayName        string    `json:"display_name,omitempty"`
 	Host               string    `json:"host,omitempty"`
 	AgentPort          int       `json:"agent_port,omitempty"`
 	Status             string    `json:"status"`
@@ -55,11 +57,46 @@ type Agent struct {
 	BusinessLoaderPath string    `json:"business_loader_path,omitempty"`
 	WGLoader           bool      `json:"wg_loader,omitempty"`
 	WGLoaderPath       string    `json:"wg_loader_path,omitempty"`
+	MixedJourney       bool      `json:"mixed_journey,omitempty"`
+	RealBusiness       bool      `json:"real_business,omitempty"`
 	NamespaceMode      bool      `json:"namespace_mode,omitempty"`
 	IPCmdPath          string    `json:"ip_cmd_path,omitempty"`
 	IPCmdError         string    `json:"ip_cmd_error,omitempty"`
 	WGCmdPath          string    `json:"wg_cmd_path,omitempty"`
 	WGCmdError         string    `json:"wg_cmd_error,omitempty"`
+	Transport          string    `json:"transport,omitempty"`
+	SSHHost            string    `json:"ssh_host,omitempty"`
+	SSHPort            int       `json:"ssh_port,omitempty"`
+	SSHUser            string    `json:"ssh_user,omitempty"`
+	SSHPassword        string    `json:"ssh_password,omitempty"`
+	SSHPrivateKey      string    `json:"ssh_private_key,omitempty"`
+	SSHInstallDir      string    `json:"ssh_install_dir,omitempty"`
+	SSHRemoteHost      string    `json:"ssh_remote_host,omitempty"`
+	SSHRemotePort      int       `json:"ssh_remote_port,omitempty"`
+	SSHLocalPort       int       `json:"ssh_local_port,omitempty"`
+	SSHAutoReconnect   bool      `json:"ssh_auto_reconnect,omitempty"`
+	SSHEnsureAgent     bool      `json:"ssh_ensure_agent,omitempty"`
+	SSHUploadBundle    bool      `json:"ssh_upload_bundle,omitempty"`
+	RemoteAgentURL     string    `json:"remote_agent_url,omitempty"`
+}
+
+type SSHTunnel struct {
+	ID             string
+	SSHHost        string
+	SSHPort        int
+	SSHUser        string
+	LocalPort      int
+	RemoteHost     string
+	RemotePort     int
+	AgentBaseURL   string
+	DisplayName    string
+	LastError      string
+	StartedAt      time.Time
+	listener       net.Listener
+	client         *ssh.Client
+	stop           chan struct{}
+	stopOnce       sync.Once
+	activeConnWait sync.WaitGroup
 }
 
 type Server struct {
@@ -71,15 +108,17 @@ type Server struct {
 	localAgentBin          string
 	localLoaderBin         string
 	localBusinessLoaderBin string
+	localSeedLoaderBin     string
 	localAgentListen       string
 	localAgentURL          string
 	localRunWorkDir        string
 	localAgentProcess      *os.Process
 	bundleDir              string
 	historyPath            string
+	sshTunnels             map[string]*SSHTunnel
 }
 
-const expectedLocalAgentVersion = "0.4.0"
+const expectedLocalAgentVersion = "0.4.40"
 
 func main() {
 	port := flag.Int("port", 18081, "manager listen port")
@@ -88,6 +127,7 @@ func main() {
 	localAgentBin := flag.String("local-agent-bin", "./quic-remote-agent.exe", "path to local quic-remote-agent binary")
 	localLoaderBin := flag.String("local-loader-bin", "./quic-loader.exe", "path to local quic-loader binary")
 	localBusinessLoaderBin := flag.String("local-business-loader-bin", "./business-loader.exe", "path to local business-loader binary")
+	localSeedLoaderBin := flag.String("local-seed-loader-bin", "./seed-loader.exe", "path to local seed-loader binary")
 	localAgentListen := flag.String("local-agent-listen", ":18080", "listen address for local quic-remote-agent")
 	localAgentURL := flag.String("local-agent-url", "http://127.0.0.1:18080", "base url for local quic-remote-agent")
 	localRunWorkDir := flag.String("local-work-dir", "./remote-jobs", "work dir for local quic-remote-agent")
@@ -107,11 +147,13 @@ func main() {
 		localAgentBin:          *localAgentBin,
 		localLoaderBin:         *localLoaderBin,
 		localBusinessLoaderBin: *localBusinessLoaderBin,
+		localSeedLoaderBin:     *localSeedLoaderBin,
 		localAgentListen:       *localAgentListen,
 		localAgentURL:          strings.TrimSuffix(*localAgentURL, "/"),
 		localRunWorkDir:        *localRunWorkDir,
 		bundleDir:              *bundleDir,
 		historyPath:            *historyPath,
+		sshTunnels:             make(map[string]*SSHTunnel),
 	}
 	if abs, err := filepath.Abs(s.localAgentBin); err == nil {
 		s.localAgentBin = abs
@@ -121,6 +163,9 @@ func main() {
 	}
 	if abs, err := filepath.Abs(s.localBusinessLoaderBin); err == nil {
 		s.localBusinessLoaderBin = abs
+	}
+	if abs, err := filepath.Abs(s.localSeedLoaderBin); err == nil {
+		s.localSeedLoaderBin = abs
 	}
 	if abs, err := filepath.Abs(s.localRunWorkDir); err == nil {
 		s.localRunWorkDir = abs
@@ -132,6 +177,7 @@ func main() {
 		s.historyPath = abs
 	}
 	s.loadStore()
+	go s.restoreSSHTunnels()
 
 	go s.startHealthCheckLoop()
 
@@ -140,6 +186,11 @@ func main() {
 	http.HandleFunc("/api/agent/delete", s.handleDelete)
 	http.HandleFunc("/api/agent/refresh", s.handleRefresh)
 	http.HandleFunc("/api/agent/deploy", s.handleDeploy)
+	http.HandleFunc("/api/agent/ssh/test", s.handleSSHTest)
+	http.HandleFunc("/api/agent/ssh/connect", s.handleSSHConnect)
+	http.HandleFunc("/api/agent/ssh/disconnect", s.handleSSHDisconnect)
+	http.HandleFunc("/api/agent/update", s.handleAgentUpdate)
+	http.HandleFunc("/api/agent/rename", s.handleAgentRename)
 	http.HandleFunc("/api/agent/proxy", s.handleAgentProxy)
 	http.HandleFunc("/api/agent/proxy/", s.handleAgentProxy)
 	http.HandleFunc("/api/bundle/install.sh", s.handleInstallScript)
@@ -147,8 +198,10 @@ func main() {
 	http.HandleFunc("/api/bundle/quic-remote-agent", s.handleBundleAgentBinary)
 	http.HandleFunc("/api/bundle/quic-loader", s.handleBundleLoaderBinary)
 	http.HandleFunc("/api/bundle/business-loader", s.handleBundleBusinessLoaderBinary)
+	http.HandleFunc("/api/bundle/seed-loader", s.handleBundleSeedLoaderBinary)
 	http.HandleFunc("/api/bundle/wg-loader", s.handleBundleWGLoaderBinary)
 	http.HandleFunc("/api/bundle/iperf3", s.handleBundleIperf3Binary)
+	http.HandleFunc("/api/bundle/linux-rpms/", s.handleBundleLinuxRPM)
 	http.HandleFunc("/api/health", s.handleHealth)
 	http.HandleFunc("/api/local-agent/ensure", s.handleEnsureLocalAgent)
 	http.HandleFunc("/api/local-agent/stop", s.handleStopLocalAgent)
@@ -210,6 +263,10 @@ func (s *Server) handleEnsureLocalAgent(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, fmt.Sprintf("local-business-loader-bin not found: %v", err), http.StatusInternalServerError)
 		return
 	}
+	if _, err := os.Stat(s.localSeedLoaderBin); err != nil {
+		http.Error(w, fmt.Sprintf("local-seed-loader-bin not found: %v", err), http.StatusInternalServerError)
+		return
+	}
 	if err := os.MkdirAll(s.localRunWorkDir, 0o755); err != nil {
 		http.Error(w, fmt.Sprintf("mkdir local work dir failed: %v", err), http.StatusInternalServerError)
 		return
@@ -219,6 +276,7 @@ func (s *Server) handleEnsureLocalAgent(w http.ResponseWriter, r *http.Request) 
 		"-listen", s.localAgentListen,
 		"-loader-bin", s.localLoaderBin,
 		"-business-loader-bin", s.localBusinessLoaderBin,
+		"-seed-loader-bin", s.localSeedLoaderBin,
 		"-work-dir", s.localRunWorkDir,
 	)
 	applyHiddenProcess(cmd)
@@ -545,7 +603,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	s.dedupeAgentsLocked()
 	list := make([]Agent, 0, len(s.agents))
 	for _, a := range s.agents {
-		list = append(list, a)
+		list = append(list, sanitizeAgentForResponse(a))
 	}
 	s.mu.Unlock()
 	writeJSON(w, map[string]any{"agents": list})
@@ -584,8 +642,8 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		return
 	}
-	s.refreshHealthOnce()
-	writeJSON(w, map[string]any{"ok": true})
+	go s.refreshHealthOnce()
+	writeJSON(w, map[string]any{"ok": true, "refreshing": true})
 }
 
 func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
@@ -615,6 +673,277 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"status": "deploying", "message": "Deployment started in background"})
 }
 
+type sshAgentRequest struct {
+	Name            string `json:"name"`
+	Host            string `json:"host"`
+	Port            int    `json:"port"`
+	User            string `json:"user"`
+	Password        string `json:"password"`
+	PrivateKey      string `json:"private_key"`
+	RemoteAgentHost string `json:"remote_agent_host"`
+	RemoteAgentPort int    `json:"remote_agent_port"`
+	LocalPort       int    `json:"local_port"`
+	InstallDir      string `json:"install_dir"`
+	AuthToken       string `json:"auth_token"`
+	EnsureAgent     bool   `json:"ensure_agent"`
+	UploadBundle    bool   `json:"upload_bundle"`
+	AutoReconnect   bool   `json:"auto_reconnect"`
+}
+
+func (s *Server) handleSSHTest(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req sshAgentRequest
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	client, err := sshDialFromRequest(req)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("ssh connect failed: %v", err), http.StatusBadGateway)
+		return
+	}
+	defer client.Close()
+	out, err := runSSHCommand(client, "printf 'host='; hostname; printf 'user='; whoami; printf 'pwd='; pwd")
+	if err != nil {
+		http.Error(w, fmt.Sprintf("ssh command failed: %v; output=%s", err, out), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "output": out})
+}
+
+func (s *Server) handleSSHConnect(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req sshAgentRequest
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	agent, tunnel, logs, err := s.connectSSHManagedAgent(req)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+			"logs":  logs,
+		})
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":         true,
+		"agent":      sanitizeAgentForResponse(agent),
+		"tunnel_id":  tunnel.ID,
+		"local_port": tunnel.LocalPort,
+		"base_url":   agent.BaseURL,
+		"remote_url": agent.RemoteAgentURL,
+		"logs":       logs,
+		"message":    "SSH tunnel established and agent registered",
+		"started_at": tunnel.StartedAt,
+	})
+}
+
+func sanitizeAgentForResponse(a Agent) Agent {
+	a.SSHPassword = ""
+	a.SSHPrivateKey = ""
+	return a
+}
+
+func (s *Server) handleSSHDisconnect(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		BaseURL string `json:"base_url"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	key := strings.TrimSpace(req.ID)
+	if key == "" && strings.TrimSpace(req.BaseURL) != "" {
+		key = strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	}
+	if key == "" {
+		http.Error(w, "missing id or base_url", http.StatusBadRequest)
+		return
+	}
+	stopped := s.stopSSHTunnel(key)
+	s.mu.Lock()
+	if agent, ok := s.agents[key]; ok {
+		agent.Status = "offline"
+		agent.LastError = "SSH 隧道已手动断开"
+		agent.SSHAutoReconnect = false
+		s.agents[key] = agent
+	}
+	s.mu.Unlock()
+	s.saveStore()
+	writeJSON(w, map[string]any{"ok": true, "stopped": stopped})
+}
+
+func (s *Server) handleAgentUpdate(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		BaseURL string `json:"base_url"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	agent, ok := s.findAgentForUpdate(req.ID, req.BaseURL)
+	if !ok {
+		http.Error(w, "agent not found", http.StatusNotFound)
+		return
+	}
+	managerURL := "http://" + managerPublicHost(r.Host)
+	payload := map[string]any{"manager_url": managerURL}
+	data, status, err := s.postAgentJSON(agent, "/api/self/update", payload)
+	if err != nil {
+		if isSelfUpdateConnectionDrop(err) {
+			w.WriteHeader(http.StatusAccepted)
+			writeJSON(w, map[string]any{
+				"ok":      true,
+				"status":  "accepted",
+				"message": "Agent 自更新已触发，连接在重启过程中被关闭；请稍后刷新 Agent 状态。",
+				"detail":  err.Error(),
+			})
+			return
+		}
+		http.Error(w, fmt.Sprintf("%v. If the agent is stuck or returns an empty response, redeploy it through SSH/install script from Agent management.", err), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleAgentRename(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID          string `json:"id"`
+		BaseURL     string `json:"base_url"`
+		DisplayName string `json:"display_name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	displayName := strings.TrimSpace(req.DisplayName)
+	agent, ok := s.findAgentForUpdate(req.ID, req.BaseURL)
+	if !ok {
+		http.Error(w, "agent not found", http.StatusNotFound)
+		return
+	}
+	s.mu.Lock()
+	if current, exists := s.agents[agent.ID]; exists {
+		current.DisplayName = displayName
+		s.agents[agent.ID] = current
+	} else {
+		agent.DisplayName = displayName
+		s.agents[agent.ID] = agent
+	}
+	s.mu.Unlock()
+	s.saveStore()
+	writeJSON(w, map[string]any{"ok": true, "id": agent.ID, "display_name": displayName})
+}
+
+func (s *Server) findAgentForUpdate(id, baseURL string) (Agent, bool) {
+	id = strings.TrimSpace(id)
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id != "" {
+		if agent, ok := s.agents[id]; ok {
+			return agent, true
+		}
+	}
+	if baseURL != "" {
+		for _, agent := range s.agents {
+			if strings.TrimRight(agent.BaseURL, "/") == baseURL {
+				return agent, true
+			}
+		}
+	}
+	return Agent{}, false
+}
+
+func isSelfUpdateConnectionDrop(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "connection reset") ||
+		strings.Contains(text, "forcibly closed") ||
+		strings.Contains(text, "eof") ||
+		strings.Contains(text, "server closed idle connection") ||
+		strings.Contains(text, "wsarecv")
+}
+
+func (s *Server) postAgentJSON(agent Agent, apiPath string, payload any) ([]byte, int, error) {
+	target := strings.TrimRight(agent.BaseURL, "/") + apiPath
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(agent.AuthToken) != "" {
+		req.Header.Set("X-Agent-Token", strings.TrimSpace(agent.AuthToken))
+	}
+	client := &http.Client{
+		Timeout: 6 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal agent management channel.
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return data, resp.StatusCode, fmt.Errorf("agent update request failed: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return data, resp.StatusCode, nil
+}
+
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	managerIP := managerPublicHost(r.Host)
@@ -630,12 +959,86 @@ cleanup() {
 }
 trap cleanup EXIT
 
+detect_pkg_manager() {
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "apt"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "dnf"
+  elif command -v yum >/dev/null 2>&1; then
+    echo "yum"
+  else
+    echo ""
+  fi
+}
+
+install_network_tools() {
+  missing_ip=0
+  missing_wg=0
+  command -v ip >/dev/null 2>&1 || missing_ip=1
+  command -v wg >/dev/null 2>&1 || missing_wg=1
+  if [ "$missing_ip" -eq 0 ] && [ "$missing_wg" -eq 0 ]; then
+    echo "Network namespace dependencies are already available: ip, wg"
+    return 0
+  fi
+
+  pkg_manager="$(detect_pkg_manager)"
+  if [ -z "$pkg_manager" ]; then
+    echo "No supported package manager found. Please install iproute2/iproute and wireguard-tools manually."
+    return 0
+  fi
+
+  echo "Installing network namespace dependencies with $pkg_manager..."
+  if [ "$pkg_manager" = "apt" ]; then
+    if ! (apt-get update && apt-get install -y iproute2 wireguard-tools); then
+      echo "Failed to install iproute2/wireguard-tools with apt-get. Please install them manually."
+    fi
+  elif [ "$pkg_manager" = "dnf" ]; then
+    if ! dnf install -y iproute wireguard-tools; then
+      echo "Failed to install iproute/wireguard-tools with dnf. Trying bundled offline RPM if available..."
+      install_bundled_wireguard_rpm
+    fi
+  elif [ "$pkg_manager" = "yum" ]; then
+    if ! yum install -y iproute wireguard-tools; then
+      echo "Failed to install iproute/wireguard-tools with yum. Trying bundled offline RPM if available..."
+      install_bundled_wireguard_rpm
+    fi
+  fi
+
+  if command -v ip >/dev/null 2>&1 && command -v wg >/dev/null 2>&1; then
+    echo "Network namespace dependencies are ready: ip=$(command -v ip), wg=$(command -v wg)"
+  else
+    echo "Network namespace dependencies are still incomplete. ip=$(command -v ip 2>/dev/null || true), wg=$(command -v wg 2>/dev/null || true)"
+  fi
+}
+
+install_bundled_wireguard_rpm() {
+  rpm_name="wireguard-tools-1.0.20210914-1.el8.x86_64.rpm"
+  rpm_path="$tmp_dir/$rpm_name"
+  if ! curl -fL http://%s/api/bundle/linux-rpms/$rpm_name -o "$rpm_path"; then
+    rm -f "$rpm_path"
+    echo "Bundled wireguard-tools RPM not found. Please put $rpm_name under tools/linux-rpms before packaging, or install wireguard-tools manually."
+    return 0
+  fi
+  echo "Installing bundled wireguard-tools RPM: $rpm_name"
+  if command -v dnf >/dev/null 2>&1; then
+    dnf install -y "$rpm_path" || rpm -Uvh --replacepkgs "$rpm_path" || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y "$rpm_path" || rpm -Uvh --replacepkgs "$rpm_path" || true
+  else
+    rpm -Uvh --replacepkgs "$rpm_path" || true
+  fi
+}
+
+install_network_tools
+
 curl -fL http://%s/api/bundle/quic-remote-agent -o "$tmp_dir/quic-remote-agent"
 chmod +x "$tmp_dir/quic-remote-agent"
 	curl -fL http://%s/api/bundle/quic-loader -o "$tmp_dir/quic-loader"
 chmod +x "$tmp_dir/quic-loader"
 curl -fL http://%s/api/bundle/business-loader -o "$tmp_dir/business-loader"
 chmod +x "$tmp_dir/business-loader"
+curl -fL http://%s/api/bundle/seed-loader -o "$tmp_dir/seed-loader"
+chmod +x "$tmp_dir/seed-loader"
 if curl -fL http://%s/api/bundle/wg-loader -o "$tmp_dir/wg-loader"; then
   chmod +x "$tmp_dir/wg-loader"
   echo "Bundled wg-loader installed: /opt/quic-remote/wg-loader"
@@ -657,6 +1060,7 @@ systemctl stop quic-remote-agent 2>/dev/null || true
 mv -f "$tmp_dir/quic-remote-agent" /opt/quic-remote/quic-remote-agent
 mv -f "$tmp_dir/quic-loader" /opt/quic-remote/quic-loader
 mv -f "$tmp_dir/business-loader" /opt/quic-remote/business-loader
+mv -f "$tmp_dir/seed-loader" /opt/quic-remote/seed-loader
 if [ -f "$tmp_dir/wg-loader" ]; then
   mv -f "$tmp_dir/wg-loader" /opt/quic-remote/wg-loader
 fi
@@ -682,7 +1086,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/quic-remote
-ExecStart=/opt/quic-remote/quic-remote-agent -listen :18080 -loader-bin /opt/quic-remote/quic-loader -business-loader-bin /opt/quic-remote/business-loader -work-dir /opt/quic-remote/remote-jobs -manager-url http://%s -public-url http://${AGENT_HOST}:18080 -agent-name ${AGENT_NAME}${AGENT_AUTH_ARG}
+ExecStart=/opt/quic-remote/quic-remote-agent -listen :18080 -loader-bin /opt/quic-remote/quic-loader -business-loader-bin /opt/quic-remote/business-loader -seed-loader-bin /opt/quic-remote/seed-loader -work-dir /opt/quic-remote/remote-jobs -manager-url http://%s -public-url http://${AGENT_HOST}:18080 -agent-name ${AGENT_NAME}${AGENT_AUTH_ARG}
 Restart=always
 RestartSec=5
 
@@ -702,7 +1106,7 @@ if [ -n "$AGENT_HOST" ]; then
   curl -fsS "http://%s/api/agent/refresh" >/dev/null 2>&1 || true
 fi
 echo "Install complete."
-	`, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP)
+	`, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP)
 	w.Header().Set("Content-Type", "text/x-shellscript")
 	_, _ = w.Write([]byte(script))
 }
@@ -713,14 +1117,17 @@ func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 	manifest := s.bundleManifest()
 	writeJSON(w, map[string]any{
 		"ok":                  true,
+		"bundle_version":      expectedLocalAgentVersion,
 		"base_url":            base,
 		"install_script":      base + "/api/bundle/install.sh",
 		"loader_url":          base + "/api/bundle/quic-loader",
 		"business_loader_url": base + "/api/bundle/business-loader",
+		"seed_loader_url":     base + "/api/bundle/seed-loader",
 		"wg_loader_url":       base + "/api/bundle/wg-loader",
 		"agent_url":           base + "/api/bundle/quic-remote-agent",
 		"iperf3_url":          base + "/api/bundle/iperf3",
 		"wg_loader_bundled":   bundleFileExists(s.bundleDir, "wg-loader"),
+		"seed_loader_bundled": bundleFileExists(s.bundleDir, "seed-loader"),
 		"iperf3_bundled":      bundleFileExists(s.bundleDir, "iperf3"),
 		"curl_command":        fmt.Sprintf("curl -fsSL %s/api/bundle/install.sh | sudo bash", base),
 		"secure_curl_command": fmt.Sprintf(
@@ -807,6 +1214,11 @@ func (s *Server) handleBundleBusinessLoaderBinary(w http.ResponseWriter, r *http
 	s.serveBundleBinary(w, r, "business-loader")
 }
 
+func (s *Server) handleBundleSeedLoaderBinary(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	s.serveBundleBinary(w, r, "seed-loader")
+}
+
 func (s *Server) handleBundleWGLoaderBinary(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	s.serveBundleBinary(w, r, "wg-loader")
@@ -815,6 +1227,20 @@ func (s *Server) handleBundleWGLoaderBinary(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleBundleIperf3Binary(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	s.serveBundleBinary(w, r, "iperf3")
+}
+
+func (s *Server) handleBundleLinuxRPM(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	name := path.Base(strings.TrimPrefix(r.URL.Path, "/api/bundle/linux-rpms/"))
+	if name == "." || name == "/" || !strings.HasSuffix(name, ".rpm") {
+		http.Error(w, "rpm not found", http.StatusNotFound)
+		return
+	}
+	if bundleFileExists(s.bundleDir, filepath.Join("linux-rpms", name)) {
+		s.serveBundleBinary(w, r, filepath.Join("linux-rpms", name))
+		return
+	}
+	s.serveBundleBinary(w, r, name)
 }
 
 func bundleFileExists(bundleDir, name string) bool {
@@ -1101,6 +1527,641 @@ func (s *Server) deployAgent(host string, port int, user, password, managerIP st
 	log.Printf("deployment to %s finished", host)
 }
 
+func (s *Server) connectSSHManagedAgent(req sshAgentRequest) (Agent, *SSHTunnel, []string, error) {
+	req.Host = strings.TrimSpace(req.Host)
+	req.User = strings.TrimSpace(req.User)
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Host == "" || req.User == "" {
+		return Agent{}, nil, nil, fmt.Errorf("ssh host and user are required")
+	}
+	if req.Port <= 0 {
+		req.Port = 22
+	}
+	if strings.TrimSpace(req.RemoteAgentHost) == "" {
+		req.RemoteAgentHost = "127.0.0.1"
+	}
+	if req.RemoteAgentPort <= 0 {
+		req.RemoteAgentPort = 18080
+	}
+	if strings.TrimSpace(req.InstallDir) == "" {
+		req.InstallDir = defaultSSHInstallDir(req.User)
+	}
+	logs := []string{fmt.Sprintf("connecting ssh %s@%s:%d", req.User, req.Host, req.Port)}
+	client, err := sshDialFromRequest(req)
+	if err != nil {
+		return Agent{}, nil, logs, fmt.Errorf("ssh connect failed: %w", err)
+	}
+	resolvedInstallDir, err := resolveSSHInstallDir(client, req.InstallDir)
+	if err != nil {
+		_ = client.Close()
+		return Agent{}, nil, logs, fmt.Errorf("resolve remote install dir failed: %w", err)
+	}
+	if resolvedInstallDir != req.InstallDir {
+		logs = append(logs, fmt.Sprintf("remote install dir resolved: %s -> %s", req.InstallDir, resolvedInstallDir))
+		req.InstallDir = resolvedInstallDir
+	}
+	if req.User != "root" && strings.HasPrefix(req.InstallDir, "/opt/") {
+		logs = append(logs, fmt.Sprintf("warning: user %s may not have write permission to %s; ordinary users should use $HOME/quic-remote or another writable directory", req.User, req.InstallDir))
+	}
+	if req.UploadBundle {
+		out, uploadErr := s.uploadRemoteAgentBundleOverSSH(client, req)
+		logs = append(logs, out)
+		if uploadErr != nil {
+			_ = client.Close()
+			return Agent{}, nil, logs, fmt.Errorf("upload remote agent bundle failed: %w", uploadErr)
+		}
+	}
+	if req.EnsureAgent {
+		out, ensureErr := ensureRemoteAgentOverSSH(client, req)
+		logs = append(logs, out)
+		if ensureErr != nil {
+			_ = client.Close()
+			return Agent{}, nil, logs, fmt.Errorf("ensure remote agent failed: %w", ensureErr)
+		}
+	}
+	localPort := req.LocalPort
+	if localPort <= 0 {
+		localPort, err = pickFreeLocalPort()
+		if err != nil {
+			_ = client.Close()
+			return Agent{}, nil, logs, fmt.Errorf("allocate local port failed: %w", err)
+		}
+	}
+	localAddr := fmt.Sprintf("127.0.0.1:%d", localPort)
+	baseURL := "http://" + localAddr
+	tunnelID := baseURL
+	s.stopSSHTunnel(tunnelID)
+	ln, err := net.Listen("tcp", localAddr)
+	if err != nil {
+		_ = client.Close()
+		return Agent{}, nil, logs, fmt.Errorf("listen local tunnel %s failed: %w", localAddr, err)
+	}
+	tunnel := &SSHTunnel{
+		ID:           tunnelID,
+		SSHHost:      req.Host,
+		SSHPort:      req.Port,
+		SSHUser:      req.User,
+		LocalPort:    localPort,
+		RemoteHost:   req.RemoteAgentHost,
+		RemotePort:   req.RemoteAgentPort,
+		AgentBaseURL: baseURL,
+		DisplayName:  firstNonEmpty(req.Name, req.Host),
+		StartedAt:    time.Now(),
+		listener:     ln,
+		client:       client,
+		stop:         make(chan struct{}),
+	}
+	s.mu.Lock()
+	s.sshTunnels[tunnelID] = tunnel
+	s.mu.Unlock()
+	go tunnel.serve()
+	if err := waitForAgentHealth(baseURL, 10*time.Second); err != nil {
+		tunnel.stopTunnel()
+		return Agent{}, nil, append(logs, fmt.Sprintf("ssh tunnel health failed: %v", err)), fmt.Errorf("ssh tunnel established but agent health check failed: %w", err)
+	}
+	logs = append(logs, "ssh managed agent health check passed")
+	agent := Agent{
+		ID:            tunnelID,
+		BaseURL:       baseURL,
+		Label:         firstNonEmpty(req.Name, req.Host),
+		Name:          firstNonEmpty(req.Name, req.Host),
+		DisplayName:   firstNonEmpty(req.Name, req.Host),
+		Host:          "127.0.0.1",
+		AgentPort:     localPort,
+		Status:        "online",
+		LastSeen:      time.Now(),
+		AuthToken:     strings.TrimSpace(req.AuthToken),
+		Transport:     "ssh_tunnel",
+		SSHHost:       req.Host,
+		SSHPort:       req.Port,
+		SSHUser:       req.User,
+		SSHInstallDir: req.InstallDir,
+		SSHRemoteHost: req.RemoteAgentHost,
+		SSHRemotePort: req.RemoteAgentPort,
+		SSHLocalPort:  localPort,
+		SSHAutoReconnect: req.AutoReconnect && (strings.TrimSpace(req.Password) != "" ||
+			strings.TrimSpace(req.PrivateKey) != ""),
+		SSHEnsureAgent:  req.EnsureAgent,
+		SSHUploadBundle: req.UploadBundle,
+		RemoteAgentURL:  fmt.Sprintf("http://%s:%d", req.RemoteAgentHost, req.RemoteAgentPort),
+	}
+	if agent.SSHAutoReconnect {
+		agent.SSHPassword = req.Password
+		agent.SSHPrivateKey = req.PrivateKey
+	}
+	s.upsert(agent)
+	go func() {
+		time.Sleep(2 * time.Second)
+		s.refreshHealthOnce()
+	}()
+	logs = append(logs, fmt.Sprintf("ssh tunnel ready: %s -> %s:%d", baseURL, req.RemoteAgentHost, req.RemoteAgentPort))
+	return agent, tunnel, logs, nil
+}
+
+func (s *Server) restoreSSHTunnels() {
+	time.Sleep(300 * time.Millisecond)
+	s.mu.Lock()
+	agents := make([]Agent, 0, len(s.agents))
+	for _, agent := range s.agents {
+		if agent.Transport == "ssh_tunnel" && agent.SSHAutoReconnect {
+			agents = append(agents, agent)
+		}
+	}
+	s.mu.Unlock()
+	for _, agent := range agents {
+		req := sshAgentRequest{
+			Name:            firstNonEmpty(agent.DisplayName, agent.Name, agent.Label, agent.SSHHost),
+			Host:            agent.SSHHost,
+			Port:            agent.SSHPort,
+			User:            agent.SSHUser,
+			Password:        agent.SSHPassword,
+			PrivateKey:      agent.SSHPrivateKey,
+			RemoteAgentHost: firstNonEmpty(agent.SSHRemoteHost, remoteHostFromURL(agent.RemoteAgentURL), "127.0.0.1"),
+			RemoteAgentPort: firstNonZero(agent.SSHRemotePort, remotePortFromURL(agent.RemoteAgentURL), 18080),
+			LocalPort:       firstNonZero(agent.SSHLocalPort, agent.AgentPort, 0),
+			InstallDir:      firstNonEmpty(agent.SSHInstallDir, defaultSSHInstallDir(agent.SSHUser)),
+			AuthToken:       agent.AuthToken,
+			EnsureAgent:     agent.SSHEnsureAgent,
+			UploadBundle:    agent.SSHUploadBundle,
+			AutoReconnect:   true,
+		}
+		if strings.TrimSpace(req.Host) == "" || strings.TrimSpace(req.User) == "" ||
+			(strings.TrimSpace(req.Password) == "" && strings.TrimSpace(req.PrivateKey) == "") {
+			s.markSSHRestoreFailed(agent.ID, "SSH 自动恢复缺少 host/user/password/private_key")
+			continue
+		}
+		if _, _, logs, err := s.connectSSHManagedAgent(req); err != nil {
+			detail := err.Error()
+			if len(logs) > 0 {
+				detail = detail + " | " + strings.Join(logs, " | ")
+			}
+			s.markSSHRestoreFailed(agent.ID, detail)
+			log.Printf("restore ssh managed agent %s failed: %v", agent.ID, err)
+			continue
+		}
+		log.Printf("restored ssh managed agent %s via %s:%d", agent.ID, req.Host, req.Port)
+	}
+}
+
+func (s *Server) markSSHRestoreFailed(id string, detail string) {
+	s.mu.Lock()
+	if agent, ok := s.agents[id]; ok {
+		agent.Status = "offline"
+		agent.LastError = "SSH 自动恢复失败: " + detail
+		s.agents[id] = agent
+	}
+	s.mu.Unlock()
+	s.saveStore()
+}
+
+func remoteHostFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+func remotePortFromURL(raw string) int {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return 0
+	}
+	port := u.Port()
+	if port == "" {
+		return 0
+	}
+	n, _ := strconv.Atoi(port)
+	return n
+}
+
+func firstNonZero(values ...int) int {
+	for _, value := range values {
+		if value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+func waitForAgentHealth(baseURL string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal SSH tunnel health probe.
+		},
+	}
+	var lastErr error
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(strings.TrimRight(baseURL, "/") + "/health")
+		if err == nil && resp != nil && resp.StatusCode == http.StatusOK {
+			_ = resp.Body.Close()
+			return nil
+		}
+		if resp != nil {
+			lastErr = fmt.Errorf("health status %d", resp.StatusCode)
+			_ = resp.Body.Close()
+		} else if err != nil {
+			lastErr = err
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("health probe timed out")
+	}
+	return lastErr
+}
+
+func sshDialFromRequest(req sshAgentRequest) (*ssh.Client, error) {
+	auths := []ssh.AuthMethod{}
+	if strings.TrimSpace(req.Password) != "" {
+		auths = append(auths, ssh.Password(req.Password))
+	}
+	if strings.TrimSpace(req.PrivateKey) != "" {
+		signer, err := ssh.ParsePrivateKey([]byte(req.PrivateKey))
+		if err != nil {
+			return nil, fmt.Errorf("parse private key failed: %w", err)
+		}
+		auths = append(auths, ssh.PublicKeys(signer))
+	}
+	if len(auths) == 0 {
+		return nil, fmt.Errorf("password or private_key is required")
+	}
+	port := req.Port
+	if port <= 0 {
+		port = 22
+	}
+	config := &ssh.ClientConfig{
+		User:            strings.TrimSpace(req.User),
+		Auth:            auths,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         10 * time.Second,
+	}
+	return ssh.Dial("tcp", net.JoinHostPort(strings.TrimSpace(req.Host), strconv.Itoa(port)), config)
+}
+
+func ensureRemoteAgentOverSSH(client *ssh.Client, req sshAgentRequest) (string, error) {
+	dir := strings.TrimSpace(req.InstallDir)
+	if dir == "" {
+		dir = defaultSSHInstallDir(req.User)
+	}
+	resolvedDir, err := resolveSSHInstallDir(client, dir)
+	if err != nil {
+		return "", err
+	}
+	dir = resolvedDir
+	listen := fmt.Sprintf("127.0.0.1:%d", req.RemoteAgentPort)
+	tokenArg := ""
+	if strings.TrimSpace(req.AuthToken) != "" {
+		tokenArg = " -auth-token " + shellQuote(req.AuthToken)
+	}
+	cmd := fmt.Sprintf(`set -e
+mkdir -p %[1]s/remote-jobs
+if [ ! -x %[1]s/quic-remote-agent ]; then
+  echo "remote agent binary not found: %[1]s/quic-remote-agent"
+  exit 11
+fi
+if curl -fsS --max-time 2 http://127.0.0.1:%[2]d/health >/dev/null 2>&1; then
+  echo "remote agent already running on 127.0.0.1:%[2]d"
+  exit 0
+fi
+nohup %[1]s/quic-remote-agent -listen %[3]s -loader-bin %[1]s/quic-loader -business-loader-bin %[1]s/business-loader -seed-loader-bin %[1]s/seed-loader -work-dir %[1]s/remote-jobs -agent-name %[4]s%[5]s > %[1]s/ssh-managed-agent.log 2>&1 &
+sleep 1
+curl -fsS --max-time 5 http://127.0.0.1:%[2]d/health
+`, shellQuote(dir), req.RemoteAgentPort, shellQuote(listen), shellQuote(firstNonEmpty(req.Name, req.Host)), tokenArg)
+	return runSSHCommand(client, cmd)
+}
+
+func (s *Server) uploadRemoteAgentBundleOverSSH(client *ssh.Client, req sshAgentRequest) (string, error) {
+	dir := strings.TrimSpace(req.InstallDir)
+	if dir == "" {
+		dir = defaultSSHInstallDir(req.User)
+	}
+	resolvedDir, err := resolveSSHInstallDir(client, dir)
+	if err != nil {
+		return "", err
+	}
+	dir = resolvedDir
+	files, err := s.remoteBundleFiles()
+	if err != nil {
+		return "", err
+	}
+	tmpDir := fmt.Sprintf("%s/.upload-%d", dir, time.Now().UnixNano())
+	var logs []string
+	setupCmd := fmt.Sprintf(`if ! mkdir -p %[1]s %[2]s/remote-jobs %[2]s/tools/linux-rpms 2>&1; then
+  echo "failed to create install dir %[2]s as user $(id -un). Use a writable directory such as $HOME/quic-remote, or grant permission to %[2]s."
+  exit 21
+fi
+`, shellQuote(tmpDir), shellQuote(dir))
+	if out, err := runSSHCommand(client, setupCmd); err != nil {
+		return out, err
+	} else if strings.TrimSpace(out) != "" {
+		logs = append(logs, out)
+	}
+	for _, file := range files {
+		remotePath := tmpDir + "/" + file.RemoteName
+		if file.SubDir != "" {
+			if out, err := runSSHCommand(client, fmt.Sprintf("mkdir -p %s", shellQuote(tmpDir+"/"+file.SubDir))); err != nil {
+				return strings.Join(logs, "\n") + "\n" + out, err
+			}
+			remotePath = tmpDir + "/" + file.SubDir + "/" + file.RemoteName
+		}
+		if err := scpFileToRemote(client, file.LocalPath, remotePath, file.Mode); err != nil {
+			return strings.Join(logs, "\n"), err
+		}
+		logs = append(logs, fmt.Sprintf("uploaded %s -> %s", filepath.Base(file.LocalPath), remotePath))
+	}
+	installCmd := fmt.Sprintf(`set -e
+systemctl stop quic-remote-agent 2>/dev/null || true
+for f in quic-remote-agent quic-loader business-loader seed-loader wg-loader iperf3; do
+  if [ -f %[1]s/$f ]; then
+    mv -f %[1]s/$f %[2]s/$f
+    chmod +x %[2]s/$f || true
+  fi
+done
+if [ -d %[1]s/linux-rpms ]; then
+  mkdir -p %[2]s/tools/linux-rpms
+  cp -f %[1]s/linux-rpms/*.rpm %[2]s/tools/linux-rpms/ 2>/dev/null || true
+fi
+rm -rf %[1]s
+echo "bundle installed to %[2]s"
+`, shellQuote(tmpDir), shellQuote(dir))
+	out, err := runSSHCommand(client, installCmd)
+	logs = append(logs, out)
+	return strings.Join(logs, "\n"), err
+}
+
+type remoteBundleFile struct {
+	LocalPath  string
+	RemoteName string
+	SubDir     string
+	Mode       os.FileMode
+	Required   bool
+}
+
+func (s *Server) remoteBundleFiles() ([]remoteBundleFile, error) {
+	specs := []remoteBundleFile{
+		{RemoteName: "quic-remote-agent", Mode: 0o755, Required: true},
+		{RemoteName: "quic-loader", Mode: 0o755, Required: true},
+		{RemoteName: "business-loader", Mode: 0o755, Required: true},
+		{RemoteName: "seed-loader", Mode: 0o755, Required: true},
+		{RemoteName: "wg-loader", Mode: 0o755},
+		{RemoteName: "iperf3", Mode: 0o755},
+		{RemoteName: "wireguard-tools-1.0.20210914-1.el8.x86_64.rpm", SubDir: "linux-rpms", Mode: 0o644},
+	}
+	out := []remoteBundleFile{}
+	for _, spec := range specs {
+		name := spec.RemoteName
+		if spec.SubDir != "" {
+			name = filepath.Join(spec.SubDir, spec.RemoteName)
+		}
+		path, ok := s.findBundleFile(name)
+		if !ok {
+			if spec.Required {
+				return nil, fmt.Errorf("required bundle file not found: %s under %s", name, s.bundleDir)
+			}
+			continue
+		}
+		spec.LocalPath = path
+		out = append(out, spec)
+	}
+	return out, nil
+}
+
+func (s *Server) findBundleFile(name string) (string, bool) {
+	candidates := []string{
+		filepath.Join(s.bundleDir, name),
+		filepath.Join(".", "dist", "quic-remote-bundle-linux-amd64", name),
+		filepath.Join("..", "..", "dist", "quic-remote-bundle-linux-amd64", name),
+		filepath.Join(".", "tools", name),
+		filepath.Join(".", "tools", "linux-rpms", filepath.Base(name)),
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c, true
+		}
+	}
+	return "", false
+}
+
+func scpFileToRemote(client *ssh.Client, localPath, remotePath string, mode os.FileMode) error {
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return err
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return err
+	}
+	var out bytes.Buffer
+	session.Stdout = &out
+	session.Stderr = &out
+	if err := session.Start(fmt.Sprintf("scp -t %s", shellQuote(remotePath))); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(stdin, "C%04o %d %s\n", mode.Perm(), len(data), path.Base(remotePath)); err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	if _, err := stdin.Write(data); err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	if _, err := fmt.Fprint(stdin, "\x00"); err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	if err := stdin.Close(); err != nil {
+		return err
+	}
+	if err := session.Wait(); err != nil {
+		return fmt.Errorf("scp failed: %w; output=%s", err, strings.TrimSpace(out.String()))
+	}
+	return nil
+}
+
+func runSSHCommand(client *ssh.Client, cmd string) (string, error) {
+	session, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	var out bytes.Buffer
+	session.Stdout = &out
+	session.Stderr = &out
+	err = session.Run(cmd)
+	return out.String(), err
+}
+
+func pickFreeLocalPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0, fmt.Errorf("unexpected listener addr %T", ln.Addr())
+	}
+	return addr.Port, nil
+}
+
+func (t *SSHTunnel) serve() {
+	for {
+		conn, err := t.listener.Accept()
+		if err != nil {
+			select {
+			case <-t.stop:
+				return
+			default:
+				t.LastError = err.Error()
+				return
+			}
+		}
+		t.activeConnWait.Add(1)
+		go func() {
+			defer t.activeConnWait.Done()
+			t.handleConn(conn)
+		}()
+	}
+}
+
+func (t *SSHTunnel) handleConn(local net.Conn) {
+	defer local.Close()
+	remote, err := t.client.Dial("tcp", net.JoinHostPort(t.RemoteHost, strconv.Itoa(t.RemotePort)))
+	if err != nil {
+		t.LastError = err.Error()
+		return
+	}
+	defer remote.Close()
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(remote, local)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(local, remote)
+		done <- struct{}{}
+	}()
+	<-done
+}
+
+func (t *SSHTunnel) stopTunnel() {
+	t.stopOnce.Do(func() {
+		close(t.stop)
+		if t.listener != nil {
+			_ = t.listener.Close()
+		}
+		if t.client != nil {
+			_ = t.client.Close()
+		}
+	})
+}
+
+func (s *Server) stopSSHTunnel(key string) bool {
+	key = strings.TrimRight(strings.TrimSpace(key), "/")
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	tunnel := s.sshTunnels[key]
+	if tunnel == nil {
+		for id, item := range s.sshTunnels {
+			if strings.TrimRight(item.AgentBaseURL, "/") == key {
+				tunnel = item
+				key = id
+				break
+			}
+		}
+	}
+	if tunnel != nil {
+		delete(s.sshTunnels, key)
+	}
+	s.mu.Unlock()
+	if tunnel == nil {
+		return false
+	}
+	tunnel.stopTunnel()
+	return true
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func defaultSSHInstallDir(user string) string {
+	if strings.TrimSpace(user) == "root" {
+		return "/opt/quic-remote"
+	}
+	return "$HOME/quic-remote"
+}
+
+func resolveSSHInstallDir(client *ssh.Client, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		raw = "$HOME/quic-remote"
+	}
+	if strings.HasPrefix(raw, "/") {
+		return path.Clean(raw), nil
+	}
+	home, err := remoteHomeDir(client)
+	if err != nil {
+		return "", err
+	}
+	return normalizeSSHInstallDir(raw, home), nil
+}
+
+func remoteHomeDir(client *ssh.Client) (string, error) {
+	out, err := runSSHCommand(client, `printf '%s' "$HOME"`)
+	if err != nil {
+		return "", err
+	}
+	home := strings.TrimSpace(out)
+	if home == "" {
+		return "", errors.New("remote $HOME is empty")
+	}
+	return home, nil
+}
+
+func normalizeSSHInstallDir(raw string, home string) string {
+	raw = strings.TrimSpace(raw)
+	home = strings.TrimRight(strings.TrimSpace(home), "/")
+	if home == "" {
+		home = "."
+	}
+	switch {
+	case raw == "":
+		return path.Clean(path.Join(home, "quic-remote"))
+	case raw == "~", raw == "$HOME", raw == "${HOME}":
+		return path.Clean(home)
+	case strings.HasPrefix(raw, "~/"):
+		return path.Clean(path.Join(home, strings.TrimPrefix(raw, "~/")))
+	case strings.HasPrefix(raw, "$HOME/"):
+		return path.Clean(path.Join(home, strings.TrimPrefix(raw, "$HOME/")))
+	case strings.HasPrefix(raw, "${HOME}/"):
+		return path.Clean(path.Join(home, strings.TrimPrefix(raw, "${HOME}/")))
+	case strings.HasPrefix(raw, "/"):
+		return path.Clean(raw)
+	default:
+		return path.Clean(path.Join(home, raw))
+	}
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
 func (s *Server) startHealthCheckLoop() {
 	ticker := time.NewTicker(15 * time.Second)
 	for {
@@ -1111,79 +2172,100 @@ func (s *Server) startHealthCheckLoop() {
 
 func (s *Server) refreshHealthOnce() {
 	s.mu.Lock()
-	ids := make([]string, 0, len(s.agents))
-	for id := range s.agents {
-		ids = append(ids, id)
+	agents := make([]Agent, 0, len(s.agents))
+	for _, agent := range s.agents {
+		agents = append(agents, agent)
 	}
 	s.mu.Unlock()
 
-	for _, id := range ids {
-		s.mu.Lock()
-		a, ok := s.agents[id]
-		s.mu.Unlock()
-		if !ok {
-			continue
-		}
-
-		status := "offline"
-		u := strings.TrimSuffix(a.BaseURL, "/") + "/health"
-		client := &http.Client{
-			Timeout: 3 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal test health check.
-			},
-		}
-		resp, err := client.Get(u)
-		if err != nil {
-			a.LastError = err.Error()
-			log.Printf("[debug] health check offline for agent %s (%s): %v", id, u, err)
-		} else {
-			if resp.StatusCode == http.StatusOK {
-				status = "online"
-				a.LastSeen = time.Now()
-				a.LastError = ""
-				var health map[string]any
-				if err := json.NewDecoder(resp.Body).Decode(&health); err == nil {
-					if version := strings.TrimSpace(fmt.Sprintf("%v", health["version"])); version != "" && version != "<nil>" {
-						a.Version = version
-					}
-					if service := strings.TrimSpace(fmt.Sprintf("%v", health["service"])); service != "" && service != "<nil>" && a.Label == "" {
-						a.Label = service
-					}
-					a.Iperf3Available = healthBool(health["iperf3_available"])
-					a.Iperf3Version = healthString(health["iperf3_version"])
-					a.Iperf3Path = healthString(health["iperf3_path"])
-					a.Iperf3Source = healthString(health["iperf3_source"])
-					a.Iperf3Error = healthString(health["iperf3_error"])
-					a.PID = healthInt(health["pid"])
-					a.OS = healthString(health["os"])
-					a.Arch = healthString(health["arch"])
-					a.CPUNum = healthInt(health["cpu_num"])
-					a.Goroutines = healthInt(health["goroutines"])
-					a.UptimeSec = int64(healthInt(health["uptime_sec"]))
-					a.MemAllocMB = healthFloat(health["mem_alloc_mb"])
-					a.MemSysMB = healthFloat(health["mem_sys_mb"])
-					a.JobsTotal = healthInt(health["jobs_total"])
-					a.JobsRunning = healthInt(health["jobs_running"])
-					a.BusinessLoader = healthBool(health["business_loader"])
-					a.BusinessLoaderPath = healthString(health["business_loader_path"])
-					a.WGLoader = healthBool(health["wg_loader"])
-					a.WGLoaderPath = healthString(health["wg_loader_path"])
-					a.NamespaceMode = healthBool(health["namespace_mode"])
-					a.IPCmdPath = healthString(health["ip_cmd_path"])
-					a.IPCmdError = healthString(health["ip_cmd_error"])
-					a.WGCmdPath = healthString(health["wg_cmd_path"])
-					a.WGCmdError = healthString(health["wg_cmd_error"])
-				}
-			} else {
-				a.LastError = fmt.Sprintf("health status %d", resp.StatusCode)
-				log.Printf("[debug] agent %s (%s) returned status %d", id, u, resp.StatusCode)
-			}
-			resp.Body.Close()
-		}
-		a.Status = status
-		s.upsert(a)
+	var wg sync.WaitGroup
+	updates := make(chan Agent, len(agents))
+	for _, agent := range agents {
+		agent := agent
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			updates <- s.probeAgentHealth(agent)
+		}()
 	}
+	wg.Wait()
+	close(updates)
+
+	s.mu.Lock()
+	for agent := range updates {
+		if existing, ok := s.agents[agent.ID]; ok && agent.AuthToken == "" {
+			agent.AuthToken = existing.AuthToken
+		}
+		s.agents[agent.ID] = agent
+	}
+	s.dedupeAgentsLocked()
+	s.mu.Unlock()
+	s.saveStore()
+}
+
+func (s *Server) probeAgentHealth(a Agent) Agent {
+	status := "offline"
+	u := strings.TrimSuffix(a.BaseURL, "/") + "/health"
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal test health check.
+		},
+	}
+	resp, err := client.Get(u)
+	if err != nil {
+		a.LastError = err.Error()
+		log.Printf("[debug] health check offline for agent %s (%s): %v", a.ID, u, err)
+		a.Status = status
+		return a
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		a.LastError = fmt.Sprintf("health status %d", resp.StatusCode)
+		log.Printf("[debug] agent %s (%s) returned status %d", a.ID, u, resp.StatusCode)
+		a.Status = status
+		return a
+	}
+	status = "online"
+	a.LastSeen = time.Now()
+	a.LastError = ""
+	var health map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&health); err == nil {
+		if version := strings.TrimSpace(fmt.Sprintf("%v", health["version"])); version != "" && version != "<nil>" {
+			a.Version = version
+		}
+		if service := strings.TrimSpace(fmt.Sprintf("%v", health["service"])); service != "" && service != "<nil>" && a.Label == "" {
+			a.Label = service
+		}
+		a.Iperf3Available = healthBool(health["iperf3_available"])
+		a.Iperf3Version = healthString(health["iperf3_version"])
+		a.Iperf3Path = healthString(health["iperf3_path"])
+		a.Iperf3Source = healthString(health["iperf3_source"])
+		a.Iperf3Error = healthString(health["iperf3_error"])
+		a.PID = healthInt(health["pid"])
+		a.OS = healthString(health["os"])
+		a.Arch = healthString(health["arch"])
+		a.CPUNum = healthInt(health["cpu_num"])
+		a.Goroutines = healthInt(health["goroutines"])
+		a.UptimeSec = int64(healthInt(health["uptime_sec"]))
+		a.MemAllocMB = healthFloat(health["mem_alloc_mb"])
+		a.MemSysMB = healthFloat(health["mem_sys_mb"])
+		a.JobsTotal = healthInt(health["jobs_total"])
+		a.JobsRunning = healthInt(health["jobs_running"])
+		a.BusinessLoader = healthBool(health["business_loader"])
+		a.BusinessLoaderPath = healthString(health["business_loader_path"])
+		a.WGLoader = healthBool(health["wg_loader"])
+		a.WGLoaderPath = healthString(health["wg_loader_path"])
+		a.MixedJourney = healthBool(health["mixed_journey"])
+		a.RealBusiness = healthBool(health["real_business"])
+		a.NamespaceMode = healthBool(health["namespace_mode"])
+		a.IPCmdPath = healthString(health["ip_cmd_path"])
+		a.IPCmdError = healthString(health["ip_cmd_error"])
+		a.WGCmdPath = healthString(health["wg_cmd_path"])
+		a.WGCmdError = healthString(health["wg_cmd_error"])
+	}
+	a.Status = status
+	return a
 }
 
 func healthString(v any) string {
@@ -1247,8 +2329,13 @@ func healthBool(v any) bool {
 
 func (s *Server) upsert(a Agent) {
 	s.mu.Lock()
-	if existing, ok := s.agents[a.ID]; ok && a.AuthToken == "" {
-		a.AuthToken = existing.AuthToken
+	if existing, ok := s.agents[a.ID]; ok {
+		if a.AuthToken == "" {
+			a.AuthToken = existing.AuthToken
+		}
+		if a.DisplayName == "" {
+			a.DisplayName = existing.DisplayName
+		}
 	}
 	s.agents[a.ID] = a
 	s.dedupeAgentsLocked()
@@ -1349,6 +2436,9 @@ func (s *Server) dedupeAgentsLocked() {
 		if !exists || shouldReplaceAgent(current, a) {
 			if a.AuthToken == "" {
 				a.AuthToken = current.AuthToken
+			}
+			if a.DisplayName == "" {
+				a.DisplayName = current.DisplayName
 			}
 			byBaseURL[key] = a
 		}

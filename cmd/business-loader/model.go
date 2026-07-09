@@ -8,6 +8,7 @@ type BusinessConfig struct {
 	OutputDir          string        `json:"output_dir"`
 	Duration           time.Duration `json:"-"`
 	DurationText       string        `json:"duration"`
+	Iterations         int           `json:"iterations"`
 	Concurrency        int           `json:"concurrency"`
 	RPS                float64       `json:"rps"`
 	Timeout            time.Duration `json:"-"`
@@ -166,6 +167,7 @@ type BusinessMetricGroup struct {
 	Fail          int     `json:"fail"`
 	RPS           float64 `json:"rps"`
 	P50Ms         int64   `json:"p50_ms"`
+	AvgMs         int64   `json:"avg_ms"`
 	P95Ms         int64   `json:"p95_ms"`
 	P99Ms         int64   `json:"p99_ms"`
 	SentBytes     int64   `json:"sent_bytes"`

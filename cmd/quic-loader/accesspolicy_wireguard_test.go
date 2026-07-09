@@ -8,7 +8,10 @@ func TestApplyAccessPolicyWireGuardContextExtractsTunnelFields(t *testing.T) {
 		Port:              60001,
 		WireGuardEndpoint: "203.0.113.9:60002",
 	}
-	ctx := map[string]string{}
+	ctx := map[string]string{
+		"private_key": "private",
+		"public_key":  "public",
+	}
 	resp := APIResponse{Data: map[string]any{
 		"dataCenterList": []any{
 			map[string]any{
@@ -22,7 +25,9 @@ func TestApplyAccessPolicyWireGuardContextExtractsTunnelFields(t *testing.T) {
 		},
 	}}
 
-	applyAccessPolicyWireGuardContext(resp, cfg, ctx)
+	if !applyAccessPolicyWireGuardContext(resp, cfg, ctx) {
+		t.Fatalf("expected usable wireguard context")
+	}
 
 	if ctx["wireguard_peer_public_key"] != "peer-public" {
 		t.Fatalf("peer key = %q", ctx["wireguard_peer_public_key"])
@@ -61,5 +66,23 @@ func TestApplyAccessPolicyWireGuardContextDefaultsEndpointToControllerPort60002(
 
 	if ctx["wireguard_endpoint"] != "192.168.91.249:60002" {
 		t.Fatalf("endpoint = %q", ctx["wireguard_endpoint"])
+	}
+}
+
+func TestApplyAccessPolicyWireGuardContextRejectsEmptyDataCenterList(t *testing.T) {
+	cfg := Config{Host: "192.168.91.249", Port: 60001}
+	ctx := map[string]string{
+		"private_key": "private",
+		"public_key":  "public",
+	}
+	resp := APIResponse{Data: map[string]any{
+		"dataCenterList": nil,
+	}}
+
+	if applyAccessPolicyWireGuardContext(resp, cfg, ctx) {
+		t.Fatalf("empty dataCenterList should not produce usable wireguard context: %+v", ctx)
+	}
+	if hasUsableWireGuardContext(ctx) {
+		t.Fatalf("partial key-only context should not be usable: %+v", ctx)
 	}
 }

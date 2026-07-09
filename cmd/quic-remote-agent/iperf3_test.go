@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -49,6 +52,84 @@ func TestBuildIperf3SummaryUDP(t *testing.T) {
 	}
 	if summary["loss_percent"] != 0.3 {
 		t.Fatalf("loss_percent = %v", summary["loss_percent"])
+	}
+}
+
+func TestBuildIperf3SummaryUDPUsesReceivedStats(t *testing.T) {
+	raw := []byte(`{
+		"end": {
+			"sum_sent": {
+				"bits_per_second": 95510000,
+				"packets": 8440
+			},
+			"sum_received": {
+				"bits_per_second": 90030000,
+				"jitter_ms": 0.109,
+				"lost_packets": 17,
+				"packets": 8014,
+				"lost_percent": 0.21
+			}
+		}
+	}`)
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+
+	summary := buildIperf3Summary(parsed, TunnelStartRequest{
+		Server:      "192.168.91.203",
+		Port:        5201,
+		Protocol:    "udp",
+		DurationSec: 30,
+	})
+
+	if summary["sent_mbps"] != 95.51 {
+		t.Fatalf("sent_mbps = %v", summary["sent_mbps"])
+	}
+	if summary["received_mbps"] != 90.03 {
+		t.Fatalf("received_mbps = %v", summary["received_mbps"])
+	}
+	if summary["jitter_ms"] != 0.109 {
+		t.Fatalf("jitter_ms = %v", summary["jitter_ms"])
+	}
+	if summary["lost_packets"] != float64(17) {
+		t.Fatalf("lost_packets = %v", summary["lost_packets"])
+	}
+	if summary["packets"] != float64(8014) {
+		t.Fatalf("packets = %v", summary["packets"])
+	}
+	if summary["loss_percent"] != 0.21 {
+		t.Fatalf("loss_percent = %v", summary["loss_percent"])
+	}
+}
+
+func TestBuildIperf3IntervalSummaryUDPKeepsMissingReceiverStatsEmpty(t *testing.T) {
+	summary := buildIperf3IntervalSummary(map[string]any{
+		"sum": map[string]any{
+			"bits_per_second": float64(95510000),
+			"packets":         float64(8440),
+		},
+	}, TunnelStartRequest{
+		Server:      "192.168.91.203",
+		Port:        5201,
+		Protocol:    "udp",
+		DurationSec: 30,
+	})
+
+	if summary["sent_mbps"] != 95.51 {
+		t.Fatalf("sent_mbps = %v", summary["sent_mbps"])
+	}
+	if summary["received_mbps"] != 95.51 {
+		t.Fatalf("received_mbps = %v", summary["received_mbps"])
+	}
+	if _, ok := summary["jitter_ms"]; ok {
+		t.Fatalf("jitter_ms should be omitted for sender-only interval: %v", summary)
+	}
+	if _, ok := summary["lost_packets"]; ok {
+		t.Fatalf("lost_packets should be omitted for sender-only interval: %v", summary)
+	}
+	if _, ok := summary["loss_percent"]; ok {
+		t.Fatalf("loss_percent should be omitted for sender-only interval: %v", summary)
 	}
 }
 
@@ -154,5 +235,37 @@ func TestBuildIperf3SummaryError(t *testing.T) {
 	}
 	if _, ok := summary["sent_mbps"]; ok {
 		t.Fatalf("sent_mbps should not be present for iperf3 error summary: %v", summary)
+	}
+}
+
+func TestReadIperf3ClientLog(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "iperf3.json")
+	content := `{"event":"interval","data":{"sum":{"bits_per_second":100000000}}}` + "\n" +
+		`{"event":"end","data":{"sum_received":{"bits_per_second":98000000}}}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	logText, logPath, truncated := readIperf3ClientLog(dir, 1024)
+	if truncated {
+		t.Fatalf("truncated = true")
+	}
+	if logPath != path {
+		t.Fatalf("path = %v", logPath)
+	}
+	if logText != content {
+		t.Fatalf("log = %q", logText)
+	}
+
+	logText, _, truncated = readIperf3ClientLog(dir, 72)
+	if !truncated {
+		t.Fatalf("truncated = false")
+	}
+	if strings.Contains(logText, `"interval"`) {
+		t.Fatalf("truncated log should keep tail after first complete newline: %q", logText)
+	}
+	if !strings.Contains(logText, `"end"`) {
+		t.Fatalf("truncated log should include final event: %q", logText)
 	}
 }

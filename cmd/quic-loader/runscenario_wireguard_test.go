@@ -55,7 +55,7 @@ func TestRunScenarioInjectsWireGuardPerUserKeyBeforeRendering(t *testing.T) {
 	transport := &captureTransport{}
 	metricsCh := make(chan StepMetric, 1)
 
-	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, mgr, nil, nil, metricsCh, false)
+	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, "test", mgr, nil, nil, metricsCh, false)
 
 	if !ok {
 		t.Fatalf("runScenario() returned false")
@@ -89,7 +89,7 @@ func TestRunScenarioInjectsWireGuardPerWorkerKey(t *testing.T) {
 	transport := &captureTransport{}
 	metricsCh := make(chan StepMetric, 1)
 
-	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, mgr, &workerPair, nil, metricsCh, false)
+	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, "test", mgr, &workerPair, nil, metricsCh, false)
 
 	if !ok {
 		t.Fatalf("runScenario() returned false")
@@ -119,7 +119,7 @@ func TestRunScenarioFailsWireGuardPerWorkerWithoutWorkerKey(t *testing.T) {
 	transport := &captureTransport{}
 	metricsCh := make(chan StepMetric, 1)
 
-	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, mgr, nil, nil, metricsCh, false)
+	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, "test", mgr, nil, nil, metricsCh, false)
 
 	if ok {
 		t.Fatalf("runScenario() returned true without worker key")
@@ -143,7 +143,7 @@ func TestRunScenarioInjectsWireGuardStaticKey(t *testing.T) {
 	transport := &captureTransport{}
 	metricsCh := make(chan StepMetric, 1)
 
-	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, mgr, nil, nil, metricsCh, false)
+	ok, ctx := runScenario(cfg, User{Username: "alice", DevID: "dev-a"}, &http.Client{Transport: transport}, []scenarioStep{wireGuardRenderStep()}, "test", mgr, nil, nil, metricsCh, false)
 
 	if !ok {
 		t.Fatalf("runScenario() returned false")

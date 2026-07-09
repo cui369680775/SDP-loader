@@ -54,6 +54,7 @@ type Summary struct {
 	SuccessRate     float64        `json:"success_rate"`
 	RPS             float64        `json:"rps"`
 	P50Ms           int64          `json:"p50_ms"`
+	AvgMs           int64          `json:"avg_ms"`
 	P95Ms           int64          `json:"p95_ms"`
 	P99Ms           int64          `json:"p99_ms"`
 	StatusCounter   map[string]int `json:"status_counter"`
@@ -330,11 +331,23 @@ func buildSummary(cfg Config, start, end time.Time, metrics []Metric) Summary {
 		SuccessRate:     successRate,
 		RPS:             float64(total) / elapsedSec,
 		P50Ms:           percentileMs(durations, 50),
+		AvgMs:           averageDurationMs(durations),
 		P95Ms:           percentileMs(durations, 95),
 		P99Ms:           percentileMs(durations, 99),
 		StatusCounter:   statusCounter,
 		ErrorCounter:    errorCounter,
 	}
+}
+
+func averageDurationMs(durations []time.Duration) int64 {
+	if len(durations) == 0 {
+		return 0
+	}
+	var total int64
+	for _, d := range durations {
+		total += d.Milliseconds()
+	}
+	return total / int64(len(durations))
 }
 
 func percentileMs(durations []time.Duration, p int) int64 {

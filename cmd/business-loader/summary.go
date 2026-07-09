@@ -138,12 +138,24 @@ func finalizeGroups(groups map[string]BusinessMetricGroup, latencies map[string]
 		lats := latencies[name]
 		group.RPS = float64(group.Count) / elapsed
 		group.P50Ms = percentile(lats, 0.50)
+		group.AvgMs = averageInt64(lats)
 		group.P95Ms = percentile(lats, 0.95)
 		group.P99Ms = percentile(lats, 0.99)
 		group.UploadMbps = bytesToMbps(group.SentBytes, elapsed)
 		group.DownloadMbps = bytesToMbps(group.ReceivedBytes, elapsed)
 		groups[name] = group
 	}
+}
+
+func averageInt64(values []int64) int64 {
+	if len(values) == 0 {
+		return 0
+	}
+	var total int64
+	for _, value := range values {
+		total += value
+	}
+	return total / int64(len(values))
 }
 
 func percentile(values []int64, p float64) int64 {

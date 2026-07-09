@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -167,6 +168,7 @@ type User struct {
 	OSTypeDetails   string
 	Token           string
 	PreTicket       string
+	CSV             map[string]string
 }
 
 func (u User) IsSecondAuth() bool {
@@ -187,14 +189,29 @@ func (u User) IsSecondAuthValue() any {
 }
 
 type StepMetric struct {
+	Phase      string        `json:"phase,omitempty"`
 	Step       string        `json:"step"`
+	User       string        `json:"user,omitempty"`
 	Success    bool          `json:"success"`
 	LatencyMs  int64         `json:"latency_ms"`
 	StatusCode int           `json:"status_code"`
 	ErrorType  string        `json:"error_type,omitempty"`
 	ErrorMsg   string        `json:"error_msg,omitempty"`
+	Request    string        `json:"request,omitempty"`
+	Response   string        `json:"response,omitempty"`
 	At         time.Time     `json:"at"`
 	Duration   time.Duration `json:"-"`
+}
+
+type FailureSample struct {
+	At         time.Time `json:"at"`
+	User       string    `json:"user,omitempty"`
+	Step       string    `json:"step"`
+	StatusCode int       `json:"status_code"`
+	ErrorType  string    `json:"error_type"`
+	ErrorMsg   string    `json:"error_msg"`
+	Request    string    `json:"request,omitempty"`
+	Response   string    `json:"response,omitempty"`
 }
 
 type UserContextRecord struct {
@@ -222,14 +239,32 @@ type Summary struct {
 	SuccessRate       float64                   `json:"success_rate"`
 	OverallRPS        float64                   `json:"overall_rps"`
 	OverallP50Ms      int64                     `json:"overall_p50_ms"`
+	OverallAvgMs      int64                     `json:"overall_avg_ms"`
 	OverallP95Ms      int64                     `json:"overall_p95_ms"`
 	OverallP99Ms      int64                     `json:"overall_p99_ms"`
 	Steps             map[string]StepAgg        `json:"steps"`
+	LoadStages        []LoadStageSummary        `json:"load_stages,omitempty"`
 	ErrorTypeCounter  map[string]int            `json:"error_type_counter"`
 	PerStepErrors     map[string]map[string]int `json:"per_step_errors"`
 	ErrorMsgCounter   map[string]int            `json:"error_msg_counter,omitempty"`
 	PerStepErrorMsgs  map[string]map[string]int `json:"per_step_error_msgs,omitempty"`
+	FailureSamples    []FailureSample           `json:"failure_samples,omitempty"`
 	TargetDurationSec int                       `json:"target_duration_sec"`
+}
+
+type LoadStageSummary struct {
+	Name        string  `json:"name"`
+	DurationSec int     `json:"duration_sec"`
+	Concurrency int     `json:"concurrency"`
+	ScenarioRef string  `json:"scenario_ref,omitempty"`
+	TotalSteps  int     `json:"total_steps"`
+	Success     int     `json:"success"`
+	Fail        int     `json:"fail"`
+	SuccessRate float64 `json:"success_rate"`
+	RPS         float64 `json:"rps"`
+	AvgMs       int64   `json:"avg_ms"`
+	P95Ms       int64   `json:"p95_ms"`
+	P99Ms       int64   `json:"p99_ms"`
 }
 
 type ConfigView struct {
@@ -261,15 +296,16 @@ type StepAgg struct {
 	RPS         float64 `json:"rps"`
 	SuccessRate float64 `json:"success_rate"`
 	P50Ms       int64   `json:"p50_ms"`
+	AvgMs       int64   `json:"avg_ms"`
 	P95Ms       int64   `json:"p95_ms"`
 	P99Ms       int64   `json:"p99_ms"`
 }
 
 type APIResponse struct {
-	Code    any            `json:"code"`
-	Message string         `json:"message"`
-	Msg     string         `json:"msg"`
-	Data    map[string]any `json:"data"`
+	Code    any    `json:"code"`
+	Message string `json:"message"`
+	Msg     string `json:"msg"`
+	Data    any    `json:"data"`
 }
 
 func main() {
@@ -775,6 +811,15 @@ func buildTemplateVars(user User, cfg Config, ctx map[string]string) map[string]
 		"preTicket":       user.PreTicket,
 		"riskData":        buildRiskData(user, cfg),
 	}
+	for k, v := range user.CSV {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if _, ok := vars[k]; !ok {
+			vars[k] = v
+		}
+	}
 	for k, v := range ctx {
 		vars[k] = v
 	}
@@ -806,7 +851,7 @@ func renderTemplateString(in string, vars map[string]any) any {
 	trim := strings.TrimSpace(in)
 	if strings.HasPrefix(trim, "${") && strings.HasSuffix(trim, "}") && strings.Count(trim, "${") == 1 {
 		key := strings.TrimSpace(trim[2 : len(trim)-1])
-		if v, ok := vars[key]; ok {
+		if v, ok := lookupTemplateVar(vars, key); ok {
 			return v
 		}
 	}
@@ -823,12 +868,25 @@ func renderTemplateString(in string, vars map[string]any) any {
 		end = start + 2 + end
 		key := strings.TrimSpace(out[start+2 : end])
 		repl := ""
-		if v, ok := vars[key]; ok {
+		if v, ok := lookupTemplateVar(vars, key); ok {
 			repl = fmt.Sprintf("%v", v)
 		}
 		out = out[:start] + repl + out[end+1:]
 	}
 	return out
+}
+
+func lookupTemplateVar(vars map[string]any, key string) (any, bool) {
+	if v, ok := vars[key]; ok {
+		return v, true
+	}
+	lowerKey := strings.ToLower(key)
+	for k, v := range vars {
+		if strings.ToLower(k) == lowerKey {
+			return v, true
+		}
+	}
+	return nil, false
 }
 
 func applyExtracts(resp APIResponse, extracts map[string]string, ctx map[string]string) {
@@ -1103,6 +1161,18 @@ func loadUsers(path string) ([]User, error) {
 		if e != nil {
 			return nil, e
 		}
+		rawCSV := map[string]string{}
+		for i, h := range header {
+			key := strings.TrimSpace(h)
+			if key == "" {
+				continue
+			}
+			if i < len(row) {
+				rawCSV[key] = strings.TrimSpace(row[i])
+			} else {
+				rawCSV[key] = ""
+			}
+		}
 		u := User{
 			Username:        value(row, index, "username"),
 			IPPrivate:       value(row, index, "ipPrivate"),
@@ -1128,6 +1198,7 @@ func loadUsers(path string) ([]User, error) {
 			OSTypeDetails:   value(row, index, "osTypeDetails"),
 			Token:           value(row, index, "token"),
 			PreTicket:       value(row, index, "preTicket"),
+			CSV:             rawCSV,
 		}
 		if strings.TrimSpace(u.Username) == "" && len(row) > 0 {
 			u.Username = strings.TrimSpace(row[0])
@@ -1186,9 +1257,26 @@ func (w *userContextWriter) Write(user User, ctx map[string]string) error {
 	return w.enc.Encode(record)
 }
 
-func writeSuccessfulUserContext(w *userContextWriter, user User, ctx map[string]string) {
+func hasUsableWireGuardContext(ctx map[string]string) bool {
+	wg := extractWireGuardContext(ctx)
+	return strings.TrimSpace(wg["private_key"]) != "" && strings.TrimSpace(wg["public_key"]) != "" && strings.TrimSpace(wg["address"]) != "" && strings.TrimSpace(wg["allowed_ips"]) != ""
+}
+
+func writeSuccessfulUserContext(w *userContextWriter, user User, ctx map[string]string, cfg Config) {
 	if w == nil {
 		return
+	}
+	if _, ok := ctx["ipController"]; !ok {
+		if ip := strings.TrimSpace(ctx["IP"]); ip != "" {
+			if port := strings.TrimSpace(ctx["ControllerPort"]); port != "" {
+				ctx["ipController"] = net.JoinHostPort(ip, port)
+			}
+		}
+	}
+	if extractWireGuardContext(ctx)["endpoint"] == "" {
+		if endpoint := resolveWireGuardEndpoint(cfg); endpoint != "" {
+			setWireGuardContextAliases(ctx, "endpoint", endpoint)
+		}
 	}
 	if err := w.Write(user, ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "write user context failed: %v\n", err)
@@ -1196,32 +1284,32 @@ func writeSuccessfulUserContext(w *userContextWriter, user User, ctx map[string]
 }
 
 func userCSVMap(u User) map[string]string {
-	return map[string]string{
-		"username":        u.Username,
-		"ipPrivate":       u.IPPrivate,
-		"NginxIP":         u.NginxIP,
-		"acePort":         u.AcePort,
-		"ipPublic":        u.IPPublic,
-		"agentVersion":    u.AgentVersion,
-		"devId":           u.DevID,
-		"osVersion":       u.OSVersion,
-		"osName":          u.OSName,
-		"os":              u.OS,
-		"devType":         u.DevType,
-		"devName":         u.DevName,
-		"brand":           u.Brand,
-		"isRoot":          u.IsRoot,
-		"mac":             u.Mac,
-		"authType":        u.AuthType,
-		"isSecondAuth":    u.IsSecondAuthRaw,
-		"code":            u.Code,
-		"cpuArchitecture": u.CPUArchitecture,
-		"brandName":       u.BrandName,
-		"brandModel":      u.BrandModel,
-		"osTypeDetails":   u.OSTypeDetails,
-		"token":           u.Token,
-		"preTicket":       u.PreTicket,
-	}
+	out := cloneStringMap(u.CSV)
+	out["username"] = u.Username
+	out["ipPrivate"] = u.IPPrivate
+	out["NginxIP"] = u.NginxIP
+	out["acePort"] = u.AcePort
+	out["ipPublic"] = u.IPPublic
+	out["agentVersion"] = u.AgentVersion
+	out["devId"] = u.DevID
+	out["osVersion"] = u.OSVersion
+	out["osName"] = u.OSName
+	out["os"] = u.OS
+	out["devType"] = u.DevType
+	out["devName"] = u.DevName
+	out["brand"] = u.Brand
+	out["isRoot"] = u.IsRoot
+	out["mac"] = u.Mac
+	out["authType"] = u.AuthType
+	out["isSecondAuth"] = u.IsSecondAuthRaw
+	out["code"] = u.Code
+	out["cpuArchitecture"] = u.CPUArchitecture
+	out["brandName"] = u.BrandName
+	out["brandModel"] = u.BrandModel
+	out["osTypeDetails"] = u.OSTypeDetails
+	out["token"] = u.Token
+	out["preTicket"] = u.PreTicket
+	return out
 }
 
 func cloneStringMap(in map[string]string) map[string]string {
@@ -1390,9 +1478,9 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 				transportToClose = newHTTP3Transport(cfg)
 				client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 			}
-			ok, ctx := runScenario(cfg, user, client, steps, keyManager, workerPair, nil, metricsCh, true)
-			if ok {
-				writeSuccessfulUserContext(contextWriter, user, ctx)
+			_, ctx := runScenario(cfg, user, client, steps, "固定负载", keyManager, workerPair, nil, metricsCh, true)
+			if hasUsableWireGuardContext(ctx) {
+				writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
 			}
 			if transportToClose != nil {
 				_ = transportToClose.Close()
@@ -1447,9 +1535,9 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 						client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 					}
 
-					ok, ctx := runScenario(cfg, user, client, phaseSteps, keyManager, workerPair, accessPolicyLimiter, metricsCh, false)
-					if ok {
-						writeSuccessfulUserContext(contextWriter, user, ctx)
+					_, ctx := runScenario(cfg, user, client, phaseSteps, phase.Name, keyManager, workerPair, accessPolicyLimiter, metricsCh, false)
+					if hasUsableWireGuardContext(ctx) {
+						writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
 					}
 
 					if transportToClose != nil {
@@ -1489,6 +1577,8 @@ func precheckUsers(cfg Config, users []User) ([]User, error) {
 	var stop int32
 	var validCount uint64
 	var workers sync.WaitGroup
+	var sampleMu sync.Mutex
+	failureSamples := make([]string, 0, 5)
 
 	for i := 0; i < cfg.PrecheckConcurrency; i++ {
 		workers.Add(1)
@@ -1499,13 +1589,20 @@ func precheckUsers(cfg Config, users []User) ([]User, error) {
 					continue
 				}
 				state := map[string]string{"sessionId": newJMeterSessionID()}
-				_, _, err := doPOST(client, cfg, "/controller/authn/authInfo", nil, bodyAuthInfo(u, cfg, state))
+				body := bodyAuthInfo(u, cfg, state)
+				_, status, respBody, err := doPOST(client, cfg, "/controller/authn/authInfo", nil, body)
 				if err == nil {
 					n := atomic.AddUint64(&validCount, 1)
 					validCh <- u
 					if int(n) >= target {
 						atomic.StoreInt32(&stop, 1)
 					}
+				} else {
+					sampleMu.Lock()
+					if len(failureSamples) < 5 {
+						failureSamples = append(failureSamples, fmt.Sprintf("username=%s devId=%s status=%d err=%v request=%s response=%s", u.Username, u.DevID, status, err, compactJSONForLog(body, 800), limitString(respBody, 800)))
+					}
+					sampleMu.Unlock()
 				}
 			}
 		}()
@@ -1527,22 +1624,28 @@ func precheckUsers(cfg Config, users []User) ([]User, error) {
 	}()
 
 	out := make([]User, 0, target)
-	seen := make(map[string]struct{}, target)
 	for u := range validCh {
 		if len(out) >= target {
 			continue
 		}
-		if _, ok := seen[u.Username]; ok {
-			continue
-		}
-		seen[u.Username] = struct{}{}
 		out = append(out, u)
 	}
 
 	if len(out) == 0 {
-		return nil, errors.New("all users failed authInfo precheck")
+		if len(failureSamples) > 0 {
+			return nil, fmt.Errorf("all users failed authInfo precheck; samples: %s", strings.Join(failureSamples, " || "))
+		}
+		return nil, errors.New("all users failed authInfo precheck; no failure sample captured")
 	}
 	return out, nil
+}
+
+func compactJSONForLog(v any, max int) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return limitString(fmt.Sprintf("%v", v), max)
+	}
+	return limitString(string(b), max)
 }
 
 func newHTTP3Transport(cfg Config) *http3.Transport {
@@ -1554,12 +1657,15 @@ func newHTTP3Transport(cfg Config) *http3.Transport {
 	}
 }
 
-func runScenario(cfg Config, user User, client *http.Client, steps []scenarioStep, keyManager *wireGuardKeyManager, workerPair *wireGuardKeyPair, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool) (bool, map[string]string) {
+func runScenario(cfg Config, user User, client *http.Client, steps []scenarioStep, phaseName string, keyManager *wireGuardKeyManager, workerPair *wireGuardKeyPair, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool) (bool, map[string]string) {
 	sessionID := newJMeterSessionID()
 	ctx := map[string]string{
-		"token":     user.Token,
-		"preTicket": user.PreTicket,
-		"sessionId": sessionID,
+		"token":          user.Token,
+		"preTicket":      user.PreTicket,
+		"sessionId":      sessionID,
+		"IP":             cfg.Host,
+		"ControllerPort": strconv.Itoa(cfg.Port),
+		"ipController":   net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
 	}
 	if keyManager != nil {
 		pair, err := keyManager.Resolve(user, workerPair)
@@ -1584,6 +1690,7 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 			}
 		}
 		reqPayload := step.body(user, cfg, ctx)
+		requestPreview := requestEvidence(step.method, cfg, step.path, step.headers, reqPayload)
 		if debugOnce {
 			if bs, e := json.Marshal(reqPayload); e == nil {
 				raw := string(bs)
@@ -1594,7 +1701,7 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 			}
 		}
 		start := time.Now()
-		resp, status, err := doRequest(
+		resp, status, rawResponse, err := doRequest(
 			client,
 			cfg,
 			step.method,
@@ -1607,7 +1714,9 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 		latency := time.Since(start)
 
 		m := StepMetric{
+			Phase:      phaseName,
 			Step:       step.name,
+			User:       user.Username,
 			Success:    err == nil,
 			LatencyMs:  latency.Milliseconds(),
 			StatusCode: status,
@@ -1617,6 +1726,8 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 		if err != nil {
 			m.ErrorMsg = err.Error()
 			m.ErrorType = classifyError(err)
+			m.Request = requestPreview
+			m.Response = trimEvidence(rawResponse, 4000)
 			if debugOnce {
 				fmt.Printf("[debug] step=%s fail status=%d err=%s\n", step.name, status, err.Error())
 			}
@@ -1636,7 +1747,9 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 			step.after(resp, ctx)
 		}
 		if isAccessPolicyStep(step) {
-			applyAccessPolicyWireGuardContext(resp, cfg, ctx)
+			if !applyAccessPolicyWireGuardContext(resp, cfg, ctx) && debugOnce {
+				fmt.Printf("[debug] accessPolicy returned no usable wireguard data: dataCenterList/vip4/allowIps missing or empty\n")
+			}
 		}
 		if debugOnce {
 			msg := strings.TrimSpace(resp.Message)
@@ -1792,13 +1905,13 @@ func isAccessPolicyStep(step scenarioStep) bool {
 	return strings.Contains(strings.ToLower(step.path), "/strategy/accesspolicy")
 }
 
-func applyAccessPolicyWireGuardContext(resp APIResponse, cfg Config, ctx map[string]string) {
+func applyAccessPolicyWireGuardContext(resp APIResponse, cfg Config, ctx map[string]string) bool {
 	if ctx == nil {
-		return
+		return false
 	}
 	dc, ok := firstAccessPolicyDataCenter(resp)
 	if !ok {
-		return
+		return false
 	}
 	if value := extractStringFromMap(dc, "l4gwPubkey"); value != "" {
 		setWireGuardContextAliases(ctx, "peer_public_key", value)
@@ -1818,11 +1931,12 @@ func applyAccessPolicyWireGuardContext(resp APIResponse, cfg Config, ctx map[str
 	if endpoint := resolveWireGuardEndpoint(cfg); endpoint != "" {
 		setWireGuardContextAliases(ctx, "endpoint", endpoint)
 	}
+	return hasUsableWireGuardContext(ctx)
 }
 
 func firstAccessPolicyDataCenter(resp APIResponse) (map[string]any, bool) {
-	raw, ok := resp.Data["dataCenterList"]
-	if !ok {
+	raw := findValueByKey(resp.Data, "dataCenterList")
+	if raw == nil {
 		return nil, false
 	}
 	items, ok := raw.([]any)
@@ -1957,26 +2071,25 @@ func firstNonEmpty(values ...string) string {
 }
 
 func buildRiskData(u User, cfg Config) any {
-	return map[string]any{
-		"brandName":  u.BrandName,
-		"brandModel": u.BrandModel,
-		"osType":     u.OSTypeDetails,
-		"isRoot":     u.IsRoot,
-	}
+	risk := buildControlRiskData(u, cfg)
+	risk["brandName"] = u.BrandName
+	risk["brandModel"] = u.BrandModel
+	risk["osType"] = u.OSTypeDetails
+	return risk
 }
 
-func doPOST(client *http.Client, cfg Config, path string, headers map[string]string, body any) (APIResponse, int, error) {
+func doPOST(client *http.Client, cfg Config, path string, headers map[string]string, body any) (APIResponse, int, string, error) {
 	return doRequest(client, cfg, http.MethodPost, path, headers, body, nil, false)
 }
 
-func doRequest(client *http.Client, cfg Config, method, path string, headers map[string]string, body any, successCodes map[string]struct{}, skipBusinessCode bool) (APIResponse, int, error) {
+func doRequest(client *http.Client, cfg Config, method, path string, headers map[string]string, body any, successCodes map[string]struct{}, skipBusinessCode bool) (APIResponse, int, string, error) {
 	body = coerceStructuredBody(body, headers)
 	body = normalizeRequestBody(path, body)
 	var bodyReader io.Reader
 	if body != nil {
 		bs, err := json.Marshal(body)
 		if err != nil {
-			return APIResponse{}, 0, err
+			return APIResponse{}, 0, "", err
 		}
 		bodyReader = bytes.NewReader(bs)
 	}
@@ -1984,7 +2097,7 @@ func doRequest(client *http.Client, cfg Config, method, path string, headers map
 	url := fmt.Sprintf("https://%s:%d%s", cfg.Host, cfg.Port, path)
 	req, err := http.NewRequest(method, url, bodyReader)
 	if err != nil {
-		return APIResponse{}, 0, err
+		return APIResponse{}, 0, "", err
 	}
 
 	if body != nil {
@@ -1996,12 +2109,12 @@ func doRequest(client *http.Client, cfg Config, method, path string, headers map
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return APIResponse{}, 0, err
+		return APIResponse{}, 0, "", err
 	}
 	defer resp.Body.Close()
 	respBody, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		return APIResponse{}, resp.StatusCode, readErr
+		return APIResponse{}, resp.StatusCode, string(respBody), readErr
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -2009,16 +2122,16 @@ func doRequest(client *http.Client, cfg Config, method, path string, headers map
 			if _, ok := successCodes[strconv.Itoa(resp.StatusCode)]; ok {
 				// Continue
 			} else {
-				return APIResponse{}, resp.StatusCode, fmt.Errorf("http status %d", resp.StatusCode)
+				return APIResponse{}, resp.StatusCode, string(respBody), fmt.Errorf("http status %d", resp.StatusCode)
 			}
 		} else {
-			return APIResponse{}, resp.StatusCode, fmt.Errorf("http status %d", resp.StatusCode)
+			return APIResponse{}, resp.StatusCode, string(respBody), fmt.Errorf("http status %d", resp.StatusCode)
 		}
 	}
 
 	var apiResp APIResponse
 	if err := json.Unmarshal(respBody, &apiResp); err != nil {
-		return APIResponse{}, resp.StatusCode, err
+		return APIResponse{}, resp.StatusCode, string(respBody), err
 	}
 
 	if !skipBusinessCode {
@@ -2026,15 +2139,29 @@ func doRequest(client *http.Client, cfg Config, method, path string, headers map
 		if codeStr != "0" && codeStr != "200" {
 			if successCodes != nil {
 				if _, ok := successCodes[codeStr]; !ok {
-					return apiResp, resp.StatusCode, fmt.Errorf("business code %s: %s", codeStr, apiFailureDetail(apiResp, respBody))
+					return apiResp, resp.StatusCode, string(respBody), fmt.Errorf("business code %s: %s", codeStr, apiFailureDetail(apiResp, respBody))
 				}
 			} else {
-				return apiResp, resp.StatusCode, fmt.Errorf("business code %s: %s", codeStr, apiFailureDetail(apiResp, respBody))
+				return apiResp, resp.StatusCode, string(respBody), fmt.Errorf("business code %s: %s", codeStr, apiFailureDetail(apiResp, respBody))
 			}
 		}
 	}
 
-	return apiResp, resp.StatusCode, nil
+	return apiResp, resp.StatusCode, string(respBody), nil
+}
+
+func requestEvidence(method string, cfg Config, path string, headers map[string]string, body any) string {
+	url := fmt.Sprintf("https://%s:%d%s", cfg.Host, cfg.Port, path)
+	return compactJSONForLog(map[string]any{
+		"method":  method,
+		"url":     url,
+		"headers": headers,
+		"body":    body,
+	}, 4000)
+}
+
+func trimEvidence(value string, max int) string {
+	return limitString(value, max)
 }
 
 func apiFailureDetail(resp APIResponse, raw []byte) string {
@@ -2045,7 +2172,7 @@ func apiFailureDetail(resp APIResponse, raw []byte) string {
 	if msg := strings.TrimSpace(resp.Msg); msg != "" && msg != strings.TrimSpace(resp.Message) {
 		parts = append(parts, "msg="+msg)
 	}
-	if len(resp.Data) > 0 {
+	if resp.Data != nil {
 		if b, err := json.Marshal(resp.Data); err == nil {
 			parts = append(parts, "data="+limitString(string(b), 800))
 		}
@@ -2227,9 +2354,11 @@ func classifyError(err error) string {
 	}
 }
 
-func extractString(data map[string]any, key string) string {
-	if v, ok := data[key]; ok {
-		return strings.TrimSpace(fmt.Sprintf("%v", v))
+func extractString(data any, key string) string {
+	if m, ok := data.(map[string]any); ok {
+		if v, ok := m[key]; ok {
+			return strings.TrimSpace(fmt.Sprintf("%v", v))
+		}
 	}
 	if v := findValueByKey(data, key); v != nil {
 		return strings.TrimSpace(fmt.Sprintf("%v", v))
@@ -2251,6 +2380,7 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 	perStepErrors := make(map[string]map[string]int)
 	errMsgs := make(map[string]int)
 	perStepErrMsgs := make(map[string]map[string]int)
+	failureSamples := make([]FailureSample, 0, 20)
 
 	for _, m := range metrics {
 		all = append(all, m.Duration)
@@ -2258,6 +2388,18 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 			totalSuccess++
 		} else {
 			errs[m.ErrorType]++
+			if len(failureSamples) < 20 {
+				failureSamples = append(failureSamples, FailureSample{
+					At:         m.At,
+					User:       m.User,
+					Step:       m.Step,
+					StatusCode: m.StatusCode,
+					ErrorType:  m.ErrorType,
+					ErrorMsg:   m.ErrorMsg,
+					Request:    trimEvidence(m.Request, 4000),
+					Response:   trimEvidence(m.Response, 4000),
+				})
+			}
 			if perStepErrors[m.Step] == nil {
 				perStepErrors[m.Step] = make(map[string]int)
 			}
@@ -2300,6 +2442,7 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 			}
 		}
 		s.P50Ms = percentileMs(stepDurations, 50)
+		s.AvgMs = averageDurationMs(stepDurations)
 		s.P95Ms = percentileMs(stepDurations, 95)
 		s.P99Ms = percentileMs(stepDurations, 99)
 		stepAgg[name] = s
@@ -2341,15 +2484,79 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 		SuccessRate:       successRate,
 		OverallRPS:        float64(len(metrics)) / elapsedSec,
 		OverallP50Ms:      percentileMs(all, 50),
+		OverallAvgMs:      averageDurationMs(all),
 		OverallP95Ms:      percentileMs(all, 95),
 		OverallP99Ms:      percentileMs(all, 99),
 		Steps:             stepAgg,
+		LoadStages:        buildLoadStageSummaries(cfg, metrics, elapsedSec),
 		ErrorTypeCounter:  errs,
 		PerStepErrors:     perStepErrors,
 		ErrorMsgCounter:   errMsgs,
 		PerStepErrorMsgs:  perStepErrMsgs,
+		FailureSamples:    failureSamples,
 		TargetDurationSec: effectiveDurationSec(cfg),
 	}
+}
+
+func buildLoadStageSummaries(cfg Config, metrics []StepMetric, elapsedSec float64) []LoadStageSummary {
+	phases := resolvePhases(cfg)
+	if len(phases) == 0 {
+		return nil
+	}
+	metricsByPhase := make(map[string][]StepMetric)
+	for _, m := range metrics {
+		name := strings.TrimSpace(m.Phase)
+		if name == "" {
+			name = "固定负载"
+		}
+		metricsByPhase[name] = append(metricsByPhase[name], m)
+	}
+	out := make([]LoadStageSummary, 0, len(phases))
+	for _, phase := range phases {
+		items := metricsByPhase[phase.Name]
+		success := 0
+		durations := make([]time.Duration, 0, len(items))
+		for _, m := range items {
+			durations = append(durations, m.Duration)
+			if m.Success {
+				success++
+			}
+		}
+		stageElapsed := phase.Duration.Seconds()
+		if stageElapsed <= 0 {
+			stageElapsed = elapsedSec
+		}
+		successRate := 0.0
+		if len(items) > 0 {
+			successRate = float64(success) / float64(len(items))
+		}
+		out = append(out, LoadStageSummary{
+			Name:        phase.Name,
+			DurationSec: int(phase.Duration.Seconds()),
+			Concurrency: phase.Concurrency,
+			ScenarioRef: phase.ScenarioRef,
+			TotalSteps:  len(items),
+			Success:     success,
+			Fail:        len(items) - success,
+			SuccessRate: successRate,
+			RPS:         float64(len(items)) / stageElapsed,
+			AvgMs:       averageDurationMs(durations),
+			P95Ms:       percentileMs(durations, 95),
+			P99Ms:       percentileMs(durations, 99),
+		})
+	}
+	return out
+}
+
+func averageDurationMs(durations []time.Duration) int64 {
+	if len(durations) == 0 {
+		return 0
+	}
+	var total int64
+	for _, d := range durations {
+		total += d.Milliseconds()
+	}
+	return total / int64(len(durations))
 }
 
 func effectiveDurationSec(cfg Config) int {
