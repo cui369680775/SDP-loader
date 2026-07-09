@@ -7,6 +7,7 @@ manager-data/
 manager-data-*/
 exports/
 .superpowers/
+docs/superpowers/
 users-*.csv
 
 # Frontend artifacts

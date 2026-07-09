@@ -53,7 +53,6 @@
 
 6. `docs: capture real business simulation design`
    - `docs/REAL_BUSINESS_*.md`
-   - `docs/superpowers/**`
    - HTML 原型文件如需保留，应确认其仍有产品设计价值。
 
 ## 提交前检查
