@@ -8,6 +8,8 @@ const MAX_HISTORY = 50;
 
 export type TrendPoint = {
   at: string;
+  phase?: string;
+  concurrency?: number;
   samples: number;
   success: number;
   fail: number;

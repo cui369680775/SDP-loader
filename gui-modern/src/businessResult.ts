@@ -217,19 +217,20 @@ export function businessOverview(summary: any) {
   };
 }
 
-export function mergeBusinessSummaries(summaries: any[]): any {
+export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "sequential" = "parallel"): any {
   const valid = summaries.filter((item) => item && typeof item === "object");
   if (!valid.length) return null;
   if (valid.length === 1) return valid[0];
   const merged: any = {
     kind: "business",
-    elapsed_sec: Math.max(...valid.map((item) => Number(item.elapsed_sec || 0))),
+    elapsed_sec: mode === "sequential" ? valid.reduce((acc, item) => acc + Number(item.elapsed_sec || 0), 0) : Math.max(...valid.map((item) => Number(item.elapsed_sec || 0))),
     total_requests: 0,
     successful_count: 0,
     failed_count: 0,
     business_rps: 0,
     business_upload_mbps: 0,
     business_download_mbps: 0,
+    business_phases: [],
     wireguard_tx_mbps: 0,
     wireguard_rx_mbps: 0,
     capacity: {
@@ -248,9 +249,11 @@ export function mergeBusinessSummaries(summaries: any[]): any {
     merged.total_requests += numberValue(summary.total_requests);
     merged.successful_count += numberValue(summary.successful_count);
     merged.failed_count += numberValue(summary.failed_count);
-    merged.business_rps += effectiveRps(summary);
-    merged.business_upload_mbps += effectiveMbps(summary, "business_upload_mbps", "sent_bytes");
-    merged.business_download_mbps += effectiveMbps(summary, "business_download_mbps", "received_bytes");
+    if (mode === "parallel") {
+      merged.business_rps += effectiveRps(summary);
+      merged.business_upload_mbps += effectiveMbps(summary, "business_upload_mbps", "sent_bytes");
+      merged.business_download_mbps += effectiveMbps(summary, "business_download_mbps", "received_bytes");
+    }
     merged.wireguard_tx_mbps += numberValue(summary.wireguard_tx_mbps);
     merged.wireguard_rx_mbps += numberValue(summary.wireguard_rx_mbps);
     const cap = summary.capacity || {};
@@ -264,13 +267,29 @@ export function mergeBusinessSummaries(summaries: any[]): any {
       merged.error_counter[key] = (merged.error_counter[key] || 0) + numberValue(count);
     }
     merged.failure_samples.push(...(summary.failure_samples || []));
+    if (mode === "sequential") {
+      merged.business_phases.push({
+        name: summary.phase_name || summary.name || `阶段${merged.business_phases.length + 1}`,
+        elapsed_sec: numberValue(summary.elapsed_sec),
+        total_requests: numberValue(summary.total_requests),
+        successful_count: numberValue(summary.successful_count),
+        failed_count: numberValue(summary.failed_count),
+        business_rps: effectiveRps(summary),
+        business_upload_mbps: effectiveMbps(summary, "business_upload_mbps", "sent_bytes"),
+        business_download_mbps: effectiveMbps(summary, "business_download_mbps", "received_bytes")
+      });
+    }
   }
   if (merged.total_requests > 0) {
     merged.success_rate = merged.successful_count / merged.total_requests;
   }
   if (merged.elapsed_sec > 0) {
     merged.capacity.new_business_connections_per_sec = merged.capacity.new_business_connections / merged.elapsed_sec;
-    if (merged.business_rps <= 0) {
+    if (mode === "sequential") {
+      merged.business_rps = merged.total_requests / merged.elapsed_sec;
+      merged.business_upload_mbps = bytesToMbps(groupBytes(merged, "sent_bytes"), merged.elapsed_sec);
+      merged.business_download_mbps = bytesToMbps(groupBytes(merged, "received_bytes"), merged.elapsed_sec);
+    } else if (merged.business_rps <= 0) {
       merged.business_rps = merged.total_requests / merged.elapsed_sec;
     }
   }

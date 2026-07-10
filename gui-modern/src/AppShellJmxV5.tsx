@@ -1234,7 +1234,7 @@ function percentileValue(values: number[], percentile: number): number {
   return sorted[index] || 0;
 }
 
-function parseControlTimelineCsv(content: string, bucketSec = 5): TrendPoint[] {
+function parseControlTimelineCsv(content: string, bucketSec = 5, summary?: any): TrendPoint[] {
   const lines = String(content || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter(Boolean);
   if (lines.length < 2) return [];
   const headers = parseCsvLine(lines[0]).map((item) => item.trim().toLowerCase());
@@ -1243,6 +1243,7 @@ function parseControlTimelineCsv(content: string, bucketSec = 5): TrendPoint[] {
   const latencyIndex = headers.indexOf("latency_ms");
   if (atIndex < 0 || successIndex < 0 || latencyIndex < 0) return [];
   const bucketMs = Math.max(1, bucketSec) * 1000;
+  const stages = Array.isArray(summary?.load_stages) ? summary.load_stages.map((row: any) => ({ name: String(row?.name || row?.phase || "").trim(), durationSec: Math.max(0, Number(row?.duration_sec ?? row?.durationSec ?? 0)), concurrency: Math.max(0, Number(row?.concurrency ?? 0)) })).filter((row: any) => row.concurrency > 0) : [];
   const buckets = new Map<number, { samples: number; success: number; fail: number; latencies: number[] }>();
   for (const line of lines.slice(1)) {
     const cols = parseCsvLine(line);
@@ -1258,10 +1259,17 @@ function parseControlTimelineCsv(content: string, bucketSec = 5): TrendPoint[] {
     if (Number.isFinite(latency) && latency >= 0) item.latencies.push(latency);
     buckets.set(bucket, item);
   }
-  return [...buckets.entries()].sort((a, b) => a[0] - b[0]).map(([bucket, item]) => {
+  const sortedBuckets = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
+  const firstBucket = sortedBuckets[0]?.[0] ?? 0;
+  return sortedBuckets.map(([bucket, item]) => {
     const avgMs = item.latencies.length ? item.latencies.reduce((acc, value) => acc + value, 0) / item.latencies.length : 0;
+    const elapsedSec = Math.max(0, (bucket - firstBucket) / 1000);
+    let cursorSec = 0;
+    const stage = stages.find((row: any) => { const duration = Math.max(0, Number(row.durationSec || 0)); const matched = duration === 0 || elapsedSec < cursorSec + duration; cursorSec += duration; return matched; }) || stages[stages.length - 1];
     return {
       at: new Date(bucket).toISOString(),
+      phase: stage?.name || undefined,
+      concurrency: stage?.concurrency || undefined,
       samples: item.samples,
       success: item.success,
       fail: item.fail,
@@ -1275,14 +1283,15 @@ function parseControlTimelineCsv(content: string, bucketSec = 5): TrendPoint[] {
 }
 
 function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
-  const buckets = new Map<string, { samples: number; success: number; fail: number; tps: number; avgWeighted: number; p95: number; p99: number; hidden: boolean }>();
+  const buckets = new Map<string, { samples: number; success: number; fail: number; tps: number; concurrency: number; avgWeighted: number; p95: number; p99: number; hidden: boolean }>();
   for (const points of series) {
     for (const point of points) {
-      const item = buckets.get(point.at) || { samples: 0, success: 0, fail: 0, tps: 0, avgWeighted: 0, p95: 0, p99: 0, hidden: false };
+      const item = buckets.get(point.at) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0, hidden: false };
       item.samples += Number(point.samples || 0);
       item.success += Number(point.success || 0);
       item.fail += Number(point.fail || 0);
       item.tps += Number(point.tps || 0);
+      item.concurrency += Number(point.concurrency || 0);
       item.avgWeighted += Number(point.avgMs || 0) * Number(point.samples || 0);
       item.p95 = Math.max(item.p95, Number(point.p95 || 0));
       item.p99 = Math.max(item.p99, Number(point.p99 || 0));
@@ -1296,6 +1305,7 @@ function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
     success: item.success,
     fail: item.fail,
     tps: Number(item.tps.toFixed(2)),
+    concurrency: item.concurrency > 0 ? item.concurrency : undefined,
     avgMs: item.samples > 0 ? Number((item.avgWeighted / item.samples).toFixed(2)) : 0,
     p95: item.p95,
     p99: item.p99,
@@ -1382,7 +1392,7 @@ function controlLatencyChartOption(points: TrendPoint[]) {
   };
 }
 
-function controlThroughputChartOption(points: TrendPoint[], concurrency: number) {
+function controlThroughputChartOption(points: TrendPoint[]) {
   return {
     tooltip: { trigger: "axis" },
     legend: { data: ["TPS", "并发数"], bottom: 0 },
@@ -1391,7 +1401,7 @@ function controlThroughputChartOption(points: TrendPoint[], concurrency: number)
     yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "并发" }],
     series: [
       { name: "TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.tps), lineStyle: { width: 3 } },
-      { name: "并发数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map(() => concurrency), lineStyle: { width: 2, type: "dashed" } }
+      { name: "并发数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => Number.isFinite(Number(item.concurrency)) ? Number(item.concurrency) : null), lineStyle: { width: 2, type: "dashed" } }
     ]
   };
 }
@@ -4276,7 +4286,7 @@ sudo rm -rf /opt/quic-remote`}
     if (!timelineJobs.length) return;
     const settled = await Promise.allSettled(timelineJobs.map(async (job) => {
       const file = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/file?name=timeline.csv`) as RemoteJobFileResponse;
-      return parseControlTimelineCsv(file.content || "");
+      return parseControlTimelineCsv(file.content || "", 5, job.summary);
     }));
     const series = settled
       .filter((item): item is PromiseFulfilledResult<TrendPoint[]> => item.status === "fulfilled")
@@ -4678,7 +4688,19 @@ sudo rm -rf /opt/quic-remote`}
     businessJobsRef.current = nextJobs;
     setBusinessJobs(nextJobs);
     setBusinessPhase(phaseFromJobs(nextJobs));
-    const merged = mergeBusinessSummaries(nextJobs.map((job) => job.summary).filter(Boolean));
+    const businessSummaryGroups = new Map<string, any[]>();
+    for (const job of nextJobs) {
+      if (!job.summary) continue;
+      const phaseName = job.label.includes("/") ? job.label.split("/").slice(1).join("/") : "";
+      const summaryWithPhase = phaseName ? { ...job.summary, phase_name: phaseName } : job.summary;
+      const key = phaseName || "__parallel__";
+      businessSummaryGroups.set(key, [...(businessSummaryGroups.get(key) || []), summaryWithPhase]);
+    }
+    const businessPhaseSummaries = [...businessSummaryGroups.entries()].map(([phaseName, summaries]) => {
+      const mergedPhase = mergeBusinessSummaries(summaries, "parallel");
+      return phaseName && mergedPhase ? { ...mergedPhase, phase_name: phaseName } : mergedPhase;
+    }).filter(Boolean);
+    const merged = businessPhaseSummaries.length > 1 ? mergeBusinessSummaries(businessPhaseSummaries, "sequential") : (businessPhaseSummaries[0] || null);
     if (merged) {
       setBusinessSummaryRaw(merged);
       const nextBusinessTrend = appendBusinessTrendPoint(businessTrendPointsRef.current, buildBusinessTrendPoint(merged));
@@ -5898,7 +5920,7 @@ sudo rm -rf /opt/quic-remote`}
     setRows(parseSummaryObject(mixedSummary));
     setResultSource("mixed");
     const businessSummaries = summaries.map((item: any) => item?.business || item).filter((item: any) => item?.business_interfaces || item?.business_scenarios || item?.total_requests);
-    const mergedBusiness = mergeBusinessSummaries(businessSummaries);
+    const mergedBusiness = mergeBusinessSummaries(businessSummaries, "parallel");
     if (mergedBusiness) {
       setBusinessSummaryRaw(mergedBusiness);
       const point = buildBusinessTrendPoint(mergedBusiness);
@@ -11601,7 +11623,7 @@ sudo rm -rf /opt/quic-remote`}
                       {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlLatencyChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
                     </Card>
                     <Card size="small" title="并发数与吞吐量趋势">
-                      {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlThroughputChartOption(controlTrendPoints, model.run.concurrency)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
+                      {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlThroughputChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
                     </Card>
                   </div>
 

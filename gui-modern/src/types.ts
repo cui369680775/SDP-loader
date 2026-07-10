@@ -503,6 +503,8 @@ export interface ResultRow {
 
 export interface TrendPoint {
   at: string;
+  phase?: string;
+  concurrency?: number;
   samples: number;
   success: number;
   fail: number;

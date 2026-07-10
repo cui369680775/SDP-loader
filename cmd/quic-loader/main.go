@@ -2619,12 +2619,13 @@ func writeOutputs(dir string, summary Summary, metrics []StepMetric) error {
 	w := csv.NewWriter(f)
 	defer w.Flush()
 
-	if err := w.Write([]string{"at", "step", "success", "latency_ms", "status_code", "error_type", "error_msg"}); err != nil {
+	if err := w.Write([]string{"at", "phase", "step", "success", "latency_ms", "status_code", "error_type", "error_msg"}); err != nil {
 		return err
 	}
 	for _, m := range metrics {
 		if err := w.Write([]string{
 			m.At.Format(time.RFC3339Nano),
+			m.Phase,
 			m.Step,
 			strconv.FormatBool(m.Success),
 			strconv.FormatInt(m.LatencyMs, 10),

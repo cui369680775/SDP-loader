@@ -143,7 +143,8 @@ export function mergeSummaries(summaries: any[]): any {
     per_step_error_msgs: {},
     error_type_counter: {},
     error_msg_counter: {},
-    failure_samples: []
+    failure_samples: [],
+    load_stages: []
   };
   let overallAvgWeighted = 0;
   for (const summary of valid) {
@@ -183,12 +184,36 @@ export function mergeSummaries(summaries: any[]): any {
         merged.per_step_error_msgs[step][k] = (merged.per_step_error_msgs[step][k] || 0) + Number(n || 0);
       }
     }
+
+    if (Array.isArray(summary.load_stages)) {
+      for (const stage of summary.load_stages) {
+        const key = String(stage?.name || "").trim() || `stage-${merged.load_stages.length + 1}`;
+        const target = merged.load_stages.find((item: any) => item.name === key) || { name: key, duration_sec: 0, concurrency: 0, scenario_ref: stage?.scenario_ref, total_steps: 0, success: 0, fail: 0, success_rate: 0, rps: 0, avg_ms: 0, p95_ms: 0, p99_ms: 0, _avg_weighted_sum: 0 };
+        if (!merged.load_stages.includes(target)) merged.load_stages.push(target);
+        const count = Number(stage?.total_steps || 0);
+        const avg = Number(stage?.avg_ms ?? 0);
+        target.duration_sec = Math.max(Number(target.duration_sec || 0), Number(stage?.duration_sec || 0));
+        target.concurrency += Number(stage?.concurrency || 0);
+        target.total_steps += count;
+        target.success += Number(stage?.success || 0);
+        target.fail += Number(stage?.fail || 0);
+        target.rps += Number(stage?.rps || 0);
+        target._avg_weighted_sum = Number(target._avg_weighted_sum || 0) + avg * count;
+        target.avg_ms = target.total_steps > 0 ? Number((target._avg_weighted_sum / target.total_steps).toFixed(2)) : 0;
+        target.p95_ms = Math.max(Number(target.p95_ms || 0), Number(stage?.p95_ms || 0));
+        target.p99_ms = Math.max(Number(target.p99_ms || 0), Number(stage?.p99_ms || 0));
+        target.success_rate = target.total_steps > 0 ? target.success / target.total_steps : 0;
+      }
+    }
     if (Array.isArray(summary.failure_samples)) {
       merged.failure_samples.push(...summary.failure_samples.slice(0, Math.max(0, 50 - merged.failure_samples.length)));
     }
   }
   merged.overall_avg_ms = merged.total_steps > 0 ? Number((overallAvgWeighted / merged.total_steps).toFixed(2)) : 0;
   for (const value of Object.values(merged.steps || {})) {
+    delete (value as Record<string, any>)._avg_weighted_sum;
+  }
+  for (const value of merged.load_stages || []) {
     delete (value as Record<string, any>)._avg_weighted_sum;
   }
   const stepRows = parseSummaryObject({ steps: merged.steps }).filter((row) => row.label !== "overall");
