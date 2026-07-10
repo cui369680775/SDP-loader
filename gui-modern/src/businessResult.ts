@@ -1,3 +1,6 @@
+import type { LatencyHistogram } from "./loadModel";
+import { mergeLatencyHistograms, percentileFromHistogram } from "./latencyStats";
+
 export type BusinessGroupRow = {
   key: string;
   name: string;
@@ -72,6 +75,16 @@ function displayLatencyValue(value: unknown): number {
   return n >= 30000 ? 0 : n;
 }
 
+function successLatencyValue(item: any, field: "p50_ms" | "avg_ms" | "p95_ms" | "p99_ms", fallback?: unknown): number {
+  return displayLatencyValue(item?.latency_success?.[field] ?? fallback ?? item?.[field]);
+}
+
+function latencyHistogram(value: unknown): LatencyHistogram | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const histogram = value as LatencyHistogram;
+  return Array.isArray(histogram.buckets) ? histogram : undefined;
+}
+
 function elapsedSec(summary: any): number {
   return numberValue(summary?.elapsed_sec ?? summary?.elapsedSec);
 }
@@ -112,10 +125,10 @@ export function businessGroupRows(groups: Record<string, any> | undefined, prefi
     success: numberValue(item?.success),
     fail: numberValue(item?.fail),
     rps: numberValue(item?.rps) || (parentElapsedSec > 0 ? numberValue(item?.count) / parentElapsedSec : 0),
-    p50Ms: displayLatencyValue(item?.p50_ms),
-    avgMs: displayLatencyValue(item?.avg_ms ?? item?.p50_ms),
-    p95Ms: displayLatencyValue(item?.p95_ms),
-    p99Ms: displayLatencyValue(item?.p99_ms),
+    p50Ms: successLatencyValue(item, "p50_ms"),
+    avgMs: successLatencyValue(item, "avg_ms", item?.p50_ms),
+    p95Ms: successLatencyValue(item, "p95_ms"),
+    p99Ms: successLatencyValue(item, "p99_ms"),
     uploadMbps: numberValue(item?.upload_mbps) || bytesToMbps(numberValue(item?.sent_bytes), parentElapsedSec),
     downloadMbps: numberValue(item?.download_mbps) || bytesToMbps(numberValue(item?.received_bytes), parentElapsedSec)
   })).sort((a, b) => b.count - a.count);
@@ -124,9 +137,9 @@ export function businessGroupRows(groups: Record<string, any> | undefined, prefi
 export function buildBusinessTrendPoint(summary: any, at = new Date().toISOString()): BusinessTrendPoint | null {
   if (!summary || typeof summary !== "object") return null;
   const interfaceRows = businessGroupRows(summary.business_interfaces, "interface", elapsedSec(summary));
-  const avgMs = weightedAverageLatency(interfaceRows);
-  const maxP95 = interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0);
-  const maxP99 = interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0);
+  const avgMs = successLatencyValue(summary, "avg_ms") || weightedAverageLatency(interfaceRows);
+  const maxP95 = successLatencyValue(summary, "p95_ms") || interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0);
+  const maxP99 = successLatencyValue(summary, "p99_ms") || interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0);
   const capacity = summary.capacity || {};
   return {
     at,
@@ -172,9 +185,9 @@ export function businessAgentRows(jobs: Array<{ agentId: string; label: string; 
       fail,
       successRate: total > 0 ? success / total : 0,
       rps: effectiveRps(summary),
-      avgMs: weightedAverageLatency(interfaceRows),
-      p95Ms: interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0),
-      p99Ms: interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0),
+      avgMs: successLatencyValue(summary, "avg_ms") || weightedAverageLatency(interfaceRows),
+      p95Ms: successLatencyValue(summary, "p95_ms") || interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0),
+      p99Ms: successLatencyValue(summary, "p99_ms") || interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0),
       uploadMbps: effectiveMbps(summary, "business_upload_mbps", "sent_bytes"),
       downloadMbps: effectiveMbps(summary, "business_download_mbps", "received_bytes"),
       maxConnections: numberValue(capacity.max_business_tcp_tls_connections),
@@ -326,11 +339,22 @@ function mergeBusinessGroups(target: Record<string, any>, source: Record<string,
     row.fail += Number(item?.fail || 0);
     row.rps += Number(item?.rps || 0);
     const count = Number(item?.count || 0);
-    row._avg_weighted_sum = Number(row._avg_weighted_sum || 0) + displayLatencyValue(item?.avg_ms ?? item?.p50_ms) * count;
-    row.p50_ms = Math.max(row.p50_ms, Number(item?.p50_ms || 0));
+    row._avg_weighted_sum = Number(row._avg_weighted_sum || 0) + successLatencyValue(item, "avg_ms", item?.p50_ms) * count;
+    row.p50_ms = Math.max(row.p50_ms, successLatencyValue(item, "p50_ms"));
     row.avg_ms = row.count > 0 ? Number((row._avg_weighted_sum / row.count).toFixed(2)) : 0;
-    row.p95_ms = Math.max(row.p95_ms, displayLatencyValue(item?.p95_ms));
-    row.p99_ms = Math.max(row.p99_ms, displayLatencyValue(item?.p99_ms));
+    const successHistogram = latencyHistogram(item?.success_latency_histogram);
+    const allTimedHistogram = latencyHistogram(item?.all_timed_latency_histogram);
+    if (successHistogram) {
+      row.success_latency_histogram = mergeLatencyHistograms([latencyHistogram(row.success_latency_histogram), successHistogram]);
+      row.p95_ms = percentileFromHistogram(row.success_latency_histogram, 95);
+      row.p99_ms = percentileFromHistogram(row.success_latency_histogram, 99);
+    } else {
+      row.p95_ms = Math.max(row.p95_ms, successLatencyValue(item, "p95_ms"));
+      row.p99_ms = Math.max(row.p99_ms, successLatencyValue(item, "p99_ms"));
+    }
+    if (allTimedHistogram) {
+      row.all_timed_latency_histogram = mergeLatencyHistograms([latencyHistogram(row.all_timed_latency_histogram), allTimedHistogram]);
+    }
     row.sent_bytes += Number(item?.sent_bytes || 0);
     row.received_bytes += Number(item?.received_bytes || 0);
     row.upload_mbps += Number(item?.upload_mbps || 0);
