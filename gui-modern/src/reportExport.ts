@@ -117,7 +117,7 @@ function fixed(value: unknown, digits = 2): string {
 
 function controlLatencyText(row: { fail?: number; latencyPercentilesHidden?: boolean } | undefined, value: unknown): string {
   if (!row) return "-";
-  if (row.latencyPercentilesHidden || Number(row.fail || 0) > 0) return "失败时不参考";
+  if (row.latencyPercentilesHidden) return "无可用百分位";
   const n = Number(value || 0);
   return Number.isFinite(n) && n > 0 ? fixed(n) : "-";
 }

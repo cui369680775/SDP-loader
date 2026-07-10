@@ -519,8 +519,8 @@ function valueWithDelta(value: unknown, baseline?: unknown, unit = "", digits = 
 
 function latencyPercentileText(row?: { fail?: number; latencyPercentilesHidden?: boolean }, value?: unknown): ReactNode {
   if (!row) return "-";
-  if (row.latencyPercentilesHidden || Number(row.fail || 0) > 0) {
-    return <Text type="secondary">-（有失败）</Text>;
+  if (row.latencyPercentilesHidden) {
+    return <Text type="secondary">-（无可用百分位）</Text>;
   }
   const n = Number(value || 0);
   return n > 0 ? fixedNumber(n) : "-";
@@ -1277,7 +1277,7 @@ function parseControlTimelineCsv(content: string, bucketSec = 5, summary?: any):
       avgMs: Number(avgMs.toFixed(2)),
       p95: percentileValue(item.latencies, 95),
       p99: percentileValue(item.latencies, 99),
-      latencyPercentilesHidden: item.fail > 0
+      latencyPercentilesHidden: false
     };
   });
 }
@@ -1295,7 +1295,7 @@ function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
       item.avgWeighted += Number(point.avgMs || 0) * Number(point.samples || 0);
       item.p95 = Math.max(item.p95, Number(point.p95 || 0));
       item.p99 = Math.max(item.p99, Number(point.p99 || 0));
-      item.hidden = Boolean(item.hidden || point.latencyPercentilesHidden || Number(point.fail || 0) > 0);
+      item.hidden = Boolean(item.hidden || point.latencyPercentilesHidden);
       buckets.set(point.at, item);
     }
   }
@@ -8212,7 +8212,7 @@ sudo rm -rf /opt/quic-remote`}
     const samples = Number(overallRow?.samples || 0);
     const p95 = Number(overallRow?.p95 || 0);
     if (samples > 0 && fail / samples > 0.05) out.push("错误率超过 5%，建议先查看错误排行榜和失败接口，不要直接扩大并发。");
-    if (fail > 0) out.push("当前存在失败请求，P95/P99 已隐藏；请优先按错误排行榜定位失败根因，再看平均响应时间。");
+    if (fail > 0) out.push("当前存在失败请求，P95/P99 按有效耗时样本继续展示；请同时按错误排行榜定位失败根因。");
     if (fail <= 0 && p95 > 3000) out.push("P95 超过 3s，建议用阶梯加压复跑，定位从哪个并发台阶开始劣化。");
     if (failureDetails.some((item) => item.errorMsg.includes("preTicket") || item.errorMsg.includes("token"))) out.push("失败信息包含 preTicket/token，优先检查变量绑定、CSV 第一条数据和登录链路提取器。");
     if (failureDetails.some((item) => item.errorType.includes("http") || item.errorMsg.includes("timeout"))) out.push("存在 HTTP/timeout 类错误，建议同时观察 Agent 资源、控制器负载和网络丢包。");
