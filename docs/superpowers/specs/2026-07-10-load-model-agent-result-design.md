@@ -327,6 +327,48 @@ Specialty charts:
 - Network link tests: Mbps trend, packet loss and jitter trend, direction comparison.
 - Real-business tests: online user trend, journey completion TPS, action latency trend, failed user trend.
 
+### UI and Visual Design Requirements
+
+The result page is an operational analysis surface for performance engineers and delivery engineers. It should feel dense, reliable, and scan-friendly rather than decorative or marketing-oriented.
+
+Layout requirements:
+
+- Use a clear top-down reading flow: run context, health summary, trend diagnosis, dimension drilldown, then errors and raw evidence.
+- Keep metric cards compact and comparable. Cards should show label, value, unit, delta or status, and warning state without oversized hero styling.
+- Put the most diagnostic charts above the table: throughput trend, latency trend, concurrency plus TPS trend, and error trend.
+- Use a two-level chart layout on desktop: primary trend charts first, supporting error or specialty charts below.
+- On narrower screens, stack charts in priority order and keep the tree table horizontally usable.
+- Keep Agent, stage, and specialty filters sticky or easy to reach during analysis.
+- Avoid nested cards. Use full-width bands, tool panels, and tables instead of card-in-card layouts.
+
+Visual hierarchy requirements:
+
+- Status should be readable at a glance with restrained color: green for healthy, amber for threshold warning, red for failure, blue or neutral for informational metrics.
+- P95/P99 basis must be visually explicit. The UI must distinguish successful-sample latency from all-timed-sample latency.
+- Partial Agent completion, legacy percentile aggregation, missing histograms, and telemetry backoff must be shown as visible badges or warnings.
+- Long Agent names, scenario names, interface names, and business application names must truncate predictably with tooltips.
+- Chart legends and table columns must use consistent metric names: TPS, success rate, P95, P99, active concurrency, errors.
+
+Interaction requirements:
+
+- Chart hover should reveal time bucket, concurrency, TPS, success/fail counts, latency basis, and error rate.
+- Clicking a trend point should filter or highlight the corresponding stage, Agent, and result rows when possible.
+- Clicking a tree row should update side details with latency breakdown, histogram availability, Top errors, and raw evidence links.
+- Users should be able to compare Agents and stages without leaving the page.
+- Empty, loading, partial, and failed telemetry states must be designed explicitly.
+
+Motion and effects requirements:
+
+- Use subtle transitions for chart updates, row expansion, warning badge changes, and filter changes.
+- Avoid decorative effects that reduce trust or data readability.
+- Live runs may use lightweight pulse or progress indicators for active Agents and incoming telemetry.
+- Animations must not block interaction, shift layout, or make dense data harder to scan.
+
+Design quality gate before implementation completion:
+
+- Review the result page with a design checklist covering product fit, UX flow, information architecture, visual hierarchy, and frontend resilience.
+- Verify desktop and narrow-width layouts with realistic long names, no data, partial Agent failure, high error rate, and missing histogram states.
+- Treat unclear primary diagnosis, unreadable charts, ambiguous latency basis, or hidden partial-failure state as blocking issues.
 ## First Implementation Phase
 
 Recommended first phase:
