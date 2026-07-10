@@ -14,6 +14,6 @@
     "strict": true,
     "types": ["vite/client"]
   },
-  "include": ["src/main.tsx", "src/AppShellJmxV5.tsx", "src/debugLogParser.ts", "src/defaults_jmx.ts", "src/download.ts", "src/jmx_import_v2.ts", "src/managerClient.ts", "src/reportExport.ts", "src/resultGrouper.ts", "src/resultParser.ts", "src/runHistory.ts", "src/runJob.ts", "src/scenarioBuilder.ts", "src/storage.ts", "src/tunnelResult.ts", "src/types.ts", "src/variablePlanner.ts", "src/styles.css"],
+  "include": ["src/main.tsx", "src/AppShellJmxV5.tsx", "src/debugLogParser.ts", "src/defaults_jmx.ts", "src/download.ts", "src/jmx_import_v2.ts", "src/latencyStats.ts", "src/managerClient.ts", "src/reportExport.ts", "src/resultGrouper.ts", "src/resultParser.ts", "src/runHistory.ts", "src/runJob.ts", "src/scenarioBuilder.ts", "src/storage.ts", "src/tunnelResult.ts", "src/types.ts", "src/variablePlanner.ts", "src/styles.css"],
   "exclude": ["src/App.tsx", "src/AppModern.tsx", "src/AppShell.tsx", "src/AppShellV2.tsx", "src/AppShellV3.tsx", "src/AppShellClean.tsx", "src/defaults.ts", "src/defaults_clean.ts", "src/AppShellJmx.tsx", "src/AppShellJmxNew.tsx", "src/AppShellJmxV2.tsx", "src/AppShellJmxV3.tsx", "src/AppShellJmxV4.tsx", "src/jmx_import.ts"]
 }
