@@ -501,19 +501,6 @@ export interface ResultRow {
   latencyPercentilesHidden?: boolean;
 }
 
-export interface TrendPoint {
-  at: string;
-  phase?: string;
-  concurrency?: number;
-  samples: number;
-  success: number;
-  fail: number;
-  tps: number;
-  avgMs: number;
-  p95: number;
-  p99: number;
-}
-
 export interface AppModel {
   language: "zh" | "en";
   goal: string;
@@ -530,3 +517,21 @@ export interface AppModel {
   mixedScenario: MixedScenarioConfig;
   wireguardClientSim: WireGuardClientSimConfig;
 }
+
+export type {
+  AgentAllocation,
+  AgentPlan,
+  ErrorStats,
+  LatencyHistogram,
+  LatencyStats,
+  LoadGoal,
+  LoadModel,
+  LoadStage,
+  ResultNode,
+  ResultNodeLevel,
+  ResultSeries,
+  TelemetryPolicy,
+  TpsConstraint,
+  TrendPoint
+} from "./loadModel";
+
