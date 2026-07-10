@@ -123,7 +123,7 @@ export type ResultNode = {
   warnings?: string[];
 };
 
-export type TrendPoint = {
+export type ResultTrendPoint = {
   at: string;
   elapsedSec: number;
   activeConcurrency?: number;
@@ -138,5 +138,6 @@ export type TrendPoint = {
 
 export type ResultSeries = {
   intervalSec: number;
-  points: TrendPoint[];
+  points: ResultTrendPoint[];
 };
+

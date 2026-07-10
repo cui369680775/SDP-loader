@@ -501,6 +501,19 @@ export interface ResultRow {
   latencyPercentilesHidden?: boolean;
 }
 
+export interface TrendPoint {
+  at: string;
+  phase?: string;
+  concurrency?: number;
+  samples: number;
+  success: number;
+  fail: number;
+  tps: number;
+  avgMs: number;
+  p95: number;
+  p99: number;
+}
+
 export interface AppModel {
   language: "zh" | "en";
   goal: string;
@@ -532,7 +545,7 @@ export type {
   ResultSeries,
   TelemetryPolicy,
   TpsConstraint,
-  TrendPoint
+  ResultTrendPoint
 } from "./loadModel";
 
 export { DEFAULT_TELEMETRY_POLICY } from "./loadModel";
