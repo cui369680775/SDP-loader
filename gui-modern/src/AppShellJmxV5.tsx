@@ -23,6 +23,27 @@ import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
 
 const { Sider, Content } = Layout;
 const { Title, Text } = Typography;
+const STATUS_LOG_TAIL = 120;
+const DETAIL_LOG_TAIL = 240;
+const MIN_LOG_PULL_SEC = 2;
+const MAX_LOG_PULL_SEC = 60;
+
+function effectiveLogPullSec(value: unknown): number {
+  const n = Math.floor(Number(value || 0));
+  if (!Number.isFinite(n) || n <= 0) return 5;
+  return Math.max(MIN_LOG_PULL_SEC, Math.min(MAX_LOG_PULL_SEC, n));
+}
+
+function logTailQuery(tail = STATUS_LOG_TAIL): string {
+  const safeTail = Math.max(0, Math.min(DETAIL_LOG_TAIL, Math.floor(Number(tail || STATUS_LOG_TAIL))));
+  return `log_tail=${safeTail}`;
+}
+
+function logTrimmedText(job: { logLines?: number; logTrimmed?: boolean }): string {
+  if (!job.logTrimmed) return "";
+  return `，日志已裁剪，仅拉取最近 ${job.logLines || 0} 行中的尾部`;
+}
+
 
 function HelpTip({ title, children }: { title: ReactNode; children?: ReactNode }) {
   return (
@@ -119,7 +140,7 @@ function compactMixedFailureSamples(samples: any[], limit = 100) {
   return [...byKey.values()].slice(0, limit);
 }
 
-function mixedJobErrorDetail(job: { label?: string; status?: string; error?: string; summary?: any }) {
+function mixedJobErrorDetail(job: { label?: string; status?: string; error?: string; summary?: any; logLines?: number; logTrimmed?: boolean }) {
   const summary = job.summary || {};
   const top = Array.isArray(summary.failure_top) ? summary.failure_top : [];
   const sample = compactMixedFailureSamples([
@@ -1790,6 +1811,7 @@ export default function AppShellJmxV5() {
   const lastExecutionStatusKeyRef = useRef("");
   const lastTunnelStatusKeyRef = useRef("");
   const lastTunnelSummaryKeyRef = useRef("");
+  const lastBusinessStatusKeyRef = useRef("");
   const lastWireGuardClientsLogKeyRef = useRef("");
   const autoBusinessStartedRef = useRef(false);
   const managerBase = (model.run.remoteUrl || "http://127.0.0.1:18081").replace(/\/+$/, "");
@@ -2002,7 +2024,7 @@ export default function AppShellJmxV5() {
   };
 
   const pollSeedJob = async (baseUrl: string, jobId: string) => {
-    const status = await proxyAgent(baseUrl, `/api/seed/${jobId}/status?log_tail=240`) as RemoteStatusResponse;
+    const status = await proxyAgent(baseUrl, `/api/seed/${jobId}/status?${logTailQuery(DETAIL_LOG_TAIL)}`) as RemoteStatusResponse;
     setSeedLog(String(status.logs || "").split("\n").filter(Boolean).slice(-240));
     setSeedOutputDir(status.output_dir || "");
     if (status.summary) setSeedSummaryRaw(status.summary);
@@ -3877,7 +3899,7 @@ sudo rm -rf /opt/quic-remote`}
       let status: RemoteStatusResponse | null = null;
       for (let i = 0; i < 45; i += 1) {
         await new Promise((resolve) => window.setTimeout(resolve, i === 0 ? 500 : 1000));
-        status = await proxyAgent(localBaseUrl, `/api/run/${started.job_id}/status?log_tail=120`) as RemoteStatusResponse;
+        status = await proxyAgent(localBaseUrl, `/api/run/${started.job_id}/status?${logTailQuery()}`) as RemoteStatusResponse;
         if (isTerminalJobStatus(status.status)) break;
       }
       if (!status) throw new Error("未获取到控制层任务状态");
@@ -4194,7 +4216,7 @@ sudo rm -rf /opt/quic-remote`}
     keep_alive: model.business.keepAlive,
     failure_sample_limit: model.business.failureSampleLimit,
     wireguard_interface: model.business.wireguardInterface,
-    pull_interval_sec: Math.max(1, model.run.remotePullSec),
+    pull_interval_sec: effectiveLogPullSec(model.run.remotePullSec),
     scenario_content: createBusinessScenarioContent(phaseScenarios),
     scenario_name: "business-scenario.generated.json",
     context_content: contextContent,
@@ -4249,7 +4271,7 @@ sudo rm -rf /opt/quic-remote`}
       let status: RemoteStatusResponse | null = null;
       for (let i = 0; i < 30; i += 1) {
         await new Promise((resolve) => window.setTimeout(resolve, i === 0 ? 300 : 800));
-        status = await proxyAgent(localBaseUrl, `/api/business/${started.job_id}/status?log_tail=200`) as RemoteStatusResponse;
+        status = await proxyAgent(localBaseUrl, `/api/business/${started.job_id}/status?${logTailQuery(200)}`) as RemoteStatusResponse;
         if (isTerminalJobStatus(status.status)) break;
       }
       if (!status) throw new Error("未获取到业务调试状态");
@@ -4516,7 +4538,7 @@ sudo rm -rf /opt/quic-remote`}
     const nextJobs: ExecutionJob[] = [];
     for (const job of currentJobs) {
       try {
-        const data = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/status?log_tail=120`) as RemoteStatusResponse;
+        const data = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/status?${logTailQuery()}`) as RemoteStatusResponse;
         nextJobs.push({
           ...job,
           status: data.status || job.status,
@@ -4525,7 +4547,9 @@ sudo rm -rf /opt/quic-remote`}
           error: data.error || "",
           command: data.command || job.command,
           outputDir: data.output_dir || job.outputDir,
-          summary: data.summary || job.summary
+          summary: data.summary || job.summary,
+          logLines: data.log_lines ?? job.logLines,
+          logTrimmed: data.log_trimmed ?? job.logTrimmed
         });
       } catch (e) {
         nextJobs.push({ ...job, status: "failed", error: (e as Error).message });
@@ -4546,10 +4570,10 @@ sudo rm -rf /opt/quic-remote`}
       if (updated) upsertManagerHistory(managerBase, updated).catch(() => undefined);
       setHistory(listRunHistory());
     }
-    const statusKey = nextJobs.map((job) => `${job.label}:${job.status}:${job.error || ""}`).join("|");
+    const statusKey = nextJobs.map((job) => `${job.label}:${job.status}:${job.error || ""}:${job.logLines || 0}:${job.logTrimmed ? 1 : 0}`).join("|");
     if (statusKey !== lastExecutionStatusKeyRef.current) {
       lastExecutionStatusKeyRef.current = statusKey;
-      appendExecLog(nextJobs.map((job) => `[${job.label}] ${job.status}${job.error ? ` | ${job.error}` : ""}`));
+      appendExecLog(nextJobs.map((job) => `[${job.label}] ${job.status}${job.error ? ` | ${job.error}` : ""}${logTrimmedText(job)}`));
     }
     const summaryApplied = applyMergedSummary(nextJobs, source);
     const mergedSummary = mergeSummaries(nextJobs.map((job) => job.summary));
@@ -4599,7 +4623,7 @@ sudo rm -rf /opt/quic-remote`}
         continue;
       }
       try {
-        const data = await proxyAgent(job.baseUrl, `/api/tunnel/iperf3/${job.jobId}/status?log_tail=120`) as RemoteStatusResponse;
+        const data = await proxyAgent(job.baseUrl, `/api/tunnel/iperf3/${job.jobId}/status?${logTailQuery()}`) as RemoteStatusResponse;
         const summaryError = typeof data.summary?.error === "string" ? data.summary.error : "";
         nextJobs.push({
           ...job,
@@ -4609,6 +4633,8 @@ sudo rm -rf /opt/quic-remote`}
           error: data.error || summaryError || "",
           command: data.command || job.command,
           summary: data.summary || job.summary,
+          logLines: data.log_lines ?? job.logLines,
+          logTrimmed: data.log_trimmed ?? job.logTrimmed,
           iperf3ClientLog: data.iperf3_client_log ?? job.iperf3ClientLog,
           iperf3ClientLogPath: data.iperf3_client_log_path ?? job.iperf3ClientLogPath,
           iperf3ClientLogTruncated: data.iperf3_client_log_truncated ?? job.iperf3ClientLogTruncated
@@ -4620,7 +4646,7 @@ sudo rm -rf /opt/quic-remote`}
     const nextSummaries = nextJobs
       .map((job) => normalizeTunnelSummary(job.summary, job.label))
       .filter((item): item is TunnelSummary => Boolean(item));
-    const statusKey = nextJobs.map((job) => `${job.label}:${job.status}:${job.error || ""}`).join("|");
+    const statusKey = nextJobs.map((job) => `${job.label}:${job.status}:${job.error || ""}:${job.logLines || 0}:${job.logTrimmed ? 1 : 0}`).join("|");
     const summaryKey = JSON.stringify(nextSummaries.map((item) => ({
       agent: item.agent,
       sent: Number(item.sentMbps || 0).toFixed(3),
@@ -4717,7 +4743,7 @@ sudo rm -rf /opt/quic-remote`}
     const nextJobs: BusinessExecutionJob[] = [];
     for (const job of currentJobs) {
       try {
-        const path = `${businessJobApiPath(job, "status")}?log_tail=120`;
+        const path = `${businessJobApiPath(job, "status")}?${logTailQuery()}`;
         const data = await proxyAgent(job.baseUrl, path) as RemoteStatusResponse;
         nextJobs.push({
           ...job,
@@ -4725,7 +4751,9 @@ sudo rm -rf /opt/quic-remote`}
           error: data.error || "",
           command: data.command || job.command,
           outputDir: data.output_dir || job.outputDir,
-          summary: data.summary || job.summary
+          summary: data.summary || job.summary,
+          logLines: data.log_lines ?? job.logLines,
+          logTrimmed: data.log_trimmed ?? job.logTrimmed
         });
       } catch (error) {
         nextJobs.push({ ...job, status: "failed", error: (error as Error).message });
@@ -4772,11 +4800,15 @@ sudo rm -rf /opt/quic-remote`}
       const firstSummary = nextJobs.find((job) => job.summary)?.summary;
       if (firstSummary) setBusinessSummaryRaw(firstSummary);
     }
-    setBusinessLog((prev) => [
-      ...prev,
-      ...nextJobs.map((job) => `[${job.label}] ${job.status}${job.error ? ` | ${job.error}` : ""}`),
-      `结果来源: ${source}${nextJobs.some((job) => job.summary) ? "，已获取业务层 summary" : "，等待业务层 summary"}`
-    ].slice(-240));
+    const businessStatusKey = nextJobs.map((job) => `${job.label}:${job.status}:${job.error || ""}:${job.logLines || 0}:${job.logTrimmed ? 1 : 0}`).join("|");
+    if (businessStatusKey !== lastBusinessStatusKeyRef.current || source !== "status") {
+      lastBusinessStatusKeyRef.current = businessStatusKey;
+      setBusinessLog((prev) => [
+        ...prev,
+        ...nextJobs.map((job) => `[${job.label}] ${job.status}${job.error ? ` | ${job.error}` : ""}${logTrimmedText(job)}`),
+        `结果来源: ${source}${nextJobs.some((job) => job.summary) ? "，已获取业务层 summary" : "，等待业务层 summary"}`
+      ].slice(-240));
+    }
     if (nextJobs.every((job) => isTerminalJobStatus(job.status)) && !source.startsWith("business-phase-")) {
       setBusinessRunning(false);
       if (businessPollTimerRef.current) {
@@ -4819,6 +4851,7 @@ sudo rm -rf /opt/quic-remote`}
     setBusinessTrendPoints([]);
     businessJobsRef.current = [];
     businessTrendPointsRef.current = [];
+    lastBusinessStatusKeyRef.current = "";
     businessStopRequestedRef.current = false;
     businessAutoStoppedRef.current = false;
     setBusinessLog([`开始业务层压测 ${new Date().toLocaleString()}`]);
@@ -4863,7 +4896,7 @@ sudo rm -rf /opt/quic-remote`}
         `负载模型: ${model.business.loadProfile || "fixed"}，阶段: ${phases.map((phase) => `${phase.name}/${phase.concurrency}/${phase.duration}`).join(" -> ")}`,
         `上下文来源: ${model.business.contextContent ? "手动上传/粘贴" : latestControlContextPath()}`,
         `实际执行业务场景: ${selectedBusinessScenarios.map((item) => `${item.name}(${item.id}, weight=${item.weight})`).join(" -> ")}`,
-        `日志拉取频率: ${Math.max(1, model.run.remotePullSec)}s`
+        `日志拉取频率: ${effectiveLogPullSec(model.run.remotePullSec)}s`
       ]);
       message.success("已启动业务层压测");
       let allJobs: BusinessExecutionJob[] = [];
@@ -4904,7 +4937,7 @@ sudo rm -rf /opt/quic-remote`}
           ...phaseJobs.map((job) => `[${job.label}] ${job.command || ""}`)
         ].slice(-240));
         while (!businessStopRequestedRef.current) {
-          await sleep(Math.max(1, model.run.remotePullSec) * 1000);
+          await sleep(effectiveLogPullSec(model.run.remotePullSec) * 1000);
           await pollBusinessJobs(businessJobsRef.current, `business-phase-${phase.name}`);
           const currentById = new Map(businessJobsRef.current.map((job) => [job.jobId, job]));
           const phaseDone = phaseJobs.every((job) => isTerminalJobStatus(currentById.get(job.jobId)?.status || job.status));
@@ -4989,14 +5022,16 @@ sudo rm -rf /opt/quic-remote`}
     const nextJobs: WireGuardClientsExecutionJob[] = [];
     for (const job of currentJobs) {
       try {
-        const data = await proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/status?log_tail=160`) as RemoteStatusResponse;
+        const data = await proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/status?${logTailQuery(160)}`) as RemoteStatusResponse;
         nextJobs.push({
           ...job,
           status: data.status || job.status,
           error: data.error || "",
           command: data.command || job.command,
           outputDir: data.output_dir || job.outputDir,
-          summary: data.summary || job.summary
+          summary: data.summary || job.summary,
+          logLines: data.log_lines ?? job.logLines,
+          logTrimmed: data.log_trimmed ?? job.logTrimmed
         });
         const logKey = `${job.jobId}:${source}:${data.status || ""}:${data.error || ""}:${data.log_lines || 0}:${String(data.logs || "").length}`;
         if (logKey !== lastWireGuardClientsLogKeyRef.current) {
@@ -5004,7 +5039,7 @@ sudo rm -rf /opt/quic-remote`}
           setWireGuardClientsLog((prev) => {
             const lines = [
               ...prev,
-              `[${source}] ${job.label} task=${job.jobId} status=${data.status || job.status}${data.error ? ` error=${data.error}` : ""}`,
+              `[${source}] ${job.label} task=${job.jobId} status=${data.status || job.status}${data.error ? ` error=${data.error}` : ""}${logTrimmedText({ logLines: data.log_lines, logTrimmed: data.log_trimmed })}`,
               data.logs || ""
             ].filter(Boolean);
             return lines.join("\n").split("\n").slice(-260);
@@ -5169,7 +5204,7 @@ sudo rm -rf /opt/quic-remote`}
         pollWireGuardClientsJobs(wireGuardClientsJobsRef.current).catch((error) => {
           setWireGuardClientsLog((prev) => [...prev, `[ERR] ${(error as Error).message}`].slice(-240));
         });
-      }, Math.max(1, model.run.remotePullSec) * 1000);
+      }, effectiveLogPullSec(model.run.remotePullSec) * 1000);
       await pollWireGuardClientsJobs(jobs, "start");
       message.success("已启动 WireGuard 客户端创建任务");
     } catch (error) {
@@ -5317,7 +5352,7 @@ sudo rm -rf /opt/quic-remote`}
         pollBusinessJobs(businessJobsRef.current, "wireguard-namespace-business").catch((error) => {
           setBusinessLog((prev) => [...prev, `[ERR] ${(error as Error).message}`].slice(-240));
         });
-      }, Math.max(1, model.run.remotePullSec) * 1000);
+      }, effectiveLogPullSec(model.run.remotePullSec) * 1000);
       await pollBusinessJobs(jobs, "wireguard-namespace-business-start");
       message.success("已启动 WireGuard namespace 内业务执行");
     } catch (error) {
@@ -6082,14 +6117,14 @@ sudo rm -rf /opt/quic-remote`}
         `执行端: ${jobs.map((job) => job.label).join(", ")}`,
         `隧道任务ID: ${jobs.map((job) => `${job.label}:${job.jobId}`).join(" | ")}`,
         ...jobs.map((job) => `[${job.label}] ${job.command || ""}`),
-        `日志拉取频率: ${Math.max(1, model.run.remotePullSec)}s`
+        `日志拉取频率: ${effectiveLogPullSec(model.run.remotePullSec)}s`
       ]);
       if (tunnelPollTimerRef.current) window.clearInterval(tunnelPollTimerRef.current);
       tunnelPollTimerRef.current = window.setInterval(() => {
         pollTunnelJobs(tunnelJobsRef.current).catch((error) => {
           setTunnelLog((prev) => [...prev, `[ERR] ${(error as Error).message}`].slice(-200));
         });
-      }, Math.max(1, model.run.remotePullSec) * 1000);
+      }, effectiveLogPullSec(model.run.remotePullSec) * 1000);
       await pollTunnelJobs(jobs);
       message.success("已启动网络链路专项");
     } catch (error) {
@@ -6207,7 +6242,7 @@ sudo rm -rf /opt/quic-remote`}
         `执行端: ${jobs.map((job) => `${job.label}(${job.concurrency})`).join(", ")}`,
         `任务ID: ${jobs.map((job) => `${job.label}:${job.jobId}`).join(" | ")}`,
         `执行场景快照: ${scenarioNames.map((name, index) => `${index + 1}. ${name}`).join(" | ")}`,
-        `日志拉取频率: ${Math.max(1, model.run.remotePullSec)}s`,
+        `日志拉取频率: ${effectiveLogPullSec(model.run.remotePullSec)}s`,
         ...jobs.map((job) => `[${job.label}] ${job.command || ""}`)
       ]);
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
@@ -6215,7 +6250,7 @@ sudo rm -rf /opt/quic-remote`}
         pollExecutionJobs(executionJobsRef.current).catch((err) => {
           appendExecLog([`[ERR] ${String(err)}`]);
         });
-      }, Math.max(1, model.run.remotePullSec) * 1000);
+      }, effectiveLogPullSec(model.run.remotePullSec) * 1000);
       await pollExecutionJobs(jobs);
       message.success("已发送压测任务");
     } catch (e) {
@@ -6384,7 +6419,7 @@ sudo rm -rf /opt/quic-remote`}
         `mixed job: ${mixedJobs.map((job) => `${job.label}:${job.jobId}`).join(" | ")}`,
         `本轮计划: ${realBusinessPlanSummary.modelText} / ${realBusinessPlanSummary.scenarioText} / ${formatDurationSec(realBusinessPlanSummary.durationSec)}`,
         `Agent分片: ${mixedJobs.map((job) => `${job.label}=${job.concurrency}`).join(", ")}`, 
-        `日志拉取频率: ${Math.max(1, model.run.remotePullSec)}s`
+        `日志拉取频率: ${effectiveLogPullSec(model.run.remotePullSec)}s`
       ]);
 
       let currentJobs = mixedJobs;
@@ -6395,7 +6430,7 @@ sudo rm -rf /opt/quic-remote`}
           autoStoppedByDeadline = true;
           appendCompositeLog([`[WARN] 真实业务场景压测超过计划时长 ${formatDurationSec(realBusinessPlannedDurationSec)}，开始自动停止未结束 Agent 并拉取部分结果。`]);
           await Promise.allSettled(currentJobs.filter((job) => job.jobId && !isTerminalJobStatus(job.status)).map((job) => proxyAgent(job.baseUrl, `/api/mixed/${job.jobId}/stop`, "POST")));
-          await sleep(Math.max(1, model.run.remotePullSec) * 1000);
+          await sleep(effectiveLogPullSec(model.run.remotePullSec) * 1000);
           const stoppedJobs: ExecutionJob[] = [];
           for (const job of currentJobs) {
             if (!job.jobId) {
@@ -6403,14 +6438,18 @@ sudo rm -rf /opt/quic-remote`}
               continue;
             }
             try {
-              const data = await proxyAgent(job.baseUrl, `/api/mixed/${job.jobId}/status?log_tail=${mixedLogDetailMode ? 240 : 80}`) as RemoteStatusResponse;
+              const data = await proxyAgent(job.baseUrl, `/api/mixed/${job.jobId}/status?${logTailQuery(mixedLogDetailMode ? DETAIL_LOG_TAIL : 80)}`) as RemoteStatusResponse;
               stoppedJobs.push({
                 ...job,
                 status: data.status || "stopped",
                 command: data.command || job.command,
-                error: mixedJobErrorDetail({ ...job, status: data.status || "stopped", error: data.error || "超过计划时长自动停止", summary: data.summary || job.summary }),
+                error: mixedJobErrorDetail({ ...job, status: data.status || "stopped", error: data.error || "超过计划时长自动停止", summary: data.summary || job.summary,
+          logLines: data.log_lines ?? job.logLines,
+          logTrimmed: data.log_trimmed ?? job.logTrimmed }),
                 outputDir: data.output_dir || job.outputDir,
-                summary: data.summary || job.summary
+                summary: data.summary || job.summary,
+          logLines: data.log_lines ?? job.logLines,
+          logTrimmed: data.log_trimmed ?? job.logTrimmed
               });
             } catch (error) {
               stoppedJobs.push({ ...job, status: "stopped", error: `超过计划时长自动停止，状态拉取失败: ${(error as Error).message}` });
@@ -6421,7 +6460,7 @@ sudo rm -rf /opt/quic-remote`}
           setExecutionJobs(currentJobs);
           break;
         }
-        await sleep(Math.max(1, model.run.remotePullSec) * 1000);
+        await sleep(effectiveLogPullSec(model.run.remotePullSec) * 1000);
         const nextJobs: ExecutionJob[] = [];
         for (const job of currentJobs) {
           if (isTerminalJobStatus(job.status)) {
@@ -6429,14 +6468,18 @@ sudo rm -rf /opt/quic-remote`}
             continue;
           }
           const mixedLogTail = mixedLogDetailMode ? 240 : 40;
-          const data = await proxyAgent(job.baseUrl, `/api/mixed/${job.jobId}/status?log_tail=${mixedLogTail}`) as RemoteStatusResponse;
+          const data = await proxyAgent(job.baseUrl, `/api/mixed/${job.jobId}/status?${logTailQuery(mixedLogTail)}`) as RemoteStatusResponse;
           nextJobs.push({
             ...job,
             status: data.status || job.status,
             command: data.command || job.command,
-            error: mixedJobErrorDetail({ ...job, status: data.status || job.status, error: data.error || "", summary: data.summary || job.summary }),
+            error: mixedJobErrorDetail({ ...job, status: data.status || job.status, error: data.error || "", summary: data.summary || job.summary,
+          logLines: data.log_lines ?? job.logLines,
+          logTrimmed: data.log_trimmed ?? job.logTrimmed }),
             outputDir: data.output_dir || job.outputDir,
-            summary: data.summary || job.summary
+            summary: data.summary || job.summary,
+          logLines: data.log_lines ?? job.logLines,
+          logTrimmed: data.log_trimmed ?? job.logTrimmed
           });
           if (data.logs) {
             appendCompositeLog([`[${job.label}] ${data.status || job.status}`, ...String(data.logs).split(/\r?\n/).slice(-8)]);
@@ -8767,7 +8810,7 @@ sudo rm -rf /opt/quic-remote`}
                     />
                     <Input addonBefore="控制层IP" value={activeEnvironment.controllerHost} style={{ width: 260 }} onChange={(e) => patchEnvironment({ controllerHost: e.target.value })} />
                     <InputNumber addonBefore="控制层端口" value={activeEnvironment.controllerPort} style={{ width: 190 }} onChange={(v) => patchEnvironment({ controllerPort: Number(v) || 0 })} />
-                    <InputNumber addonBefore="日志拉取频率(s)" min={1} value={model.run.remotePullSec} style={{ width: 210 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, remotePullSec: Number(v) || 5 }, environment: { ...model.environment, remotePullSec: Number(v) || 5 } })} />
+                    <InputNumber addonBefore="日志拉取频率(s)" min={2} value={model.run.remotePullSec} style={{ width: 210 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, remotePullSec: Number(v) || 5 }, environment: { ...model.environment, remotePullSec: Number(v) || 5 } })} />
                   </Space>
                 </Card>
                 <Card size="small" title="账号与数据">
@@ -9715,7 +9758,7 @@ sudo rm -rf /opt/quic-remote`}
                               <Text strong>业务场景状态: {compositePhase}</Text>
                               <Text>真实用户并发: {model.realBusiness.totalConcurrency}</Text>
                               <Text>执行场景数: {(realBusinessLiveObservation?.selectedScenarioNames || []).length || realBusinessSelectedScenarioRows.length}</Text>
-                              <Text>日志拉取频率: {Math.max(1, model.run.remotePullSec)}s</Text>
+                              <Text>日志拉取频率: {effectiveLogPullSec(model.run.remotePullSec)}s</Text>
                                 <Space size={8}>
                                   <Text>日志模式</Text>
                                   <Switch checked={mixedLogDetailMode} onChange={setMixedLogDetailMode} />
@@ -10806,7 +10849,7 @@ sudo rm -rf /opt/quic-remote`}
                             <Text strong>状态: {businessPhase}</Text>
                             <Text>业务任务ID: {businessJobId || "-"}</Text>
                             <Text>执行模式: {model.run.remoteEnabled ? "远程 Agent" : "本地 Agent"}</Text>
-                            <Text>日志拉取频率: {Math.max(1, model.run.remotePullSec)}s</Text>
+                            <Text>日志拉取频率: {effectiveLogPullSec(model.run.remotePullSec)}s</Text>
                           </Space>
                         }
                       />
@@ -10955,7 +10998,7 @@ sudo rm -rf /opt/quic-remote`}
                           <Space wrap>
                             <Text strong>状态: {tunnelPhase}</Text>
                             <Text>执行模式: {model.run.remoteEnabled ? "远程 Agent" : "本地 Agent"}</Text>
-                            <Text>日志拉取频率: {Math.max(1, model.run.remotePullSec)}s</Text>
+                            <Text>日志拉取频率: {effectiveLogPullSec(model.run.remotePullSec)}s</Text>
                           </Space>
                         }
                       />

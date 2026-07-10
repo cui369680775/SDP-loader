@@ -13,6 +13,8 @@ export type ExecutionJob = {
   error?: string;
   summary?: any;
   journeyDebug?: any;
+  logLines?: number;
+  logTrimmed?: boolean;
 };
 
 export type TunnelExecutionJob = {
@@ -32,6 +34,8 @@ export type TunnelExecutionJob = {
   iperf3ClientLog?: string;
   iperf3ClientLogPath?: string;
   iperf3ClientLogTruncated?: boolean;
+  logLines?: number;
+  logTrimmed?: boolean;
 };
 
 export type BusinessExecutionJob = {
@@ -51,6 +55,8 @@ export type BusinessExecutionJob = {
   command?: string;
   error?: string;
   summary?: any;
+  logLines?: number;
+  logTrimmed?: boolean;
 };
 
 export type WireGuardClientsExecutionJob = {
@@ -68,6 +74,8 @@ export type WireGuardClientsExecutionJob = {
   outputDir?: string;
   error?: string;
   summary?: any;
+  logLines?: number;
+  logTrimmed?: boolean;
 };
 
 export type RunPhase = "idle" | "starting" | "running" | "stopping" | "done" | "failed" | "stopped";
