@@ -93,8 +93,15 @@ func TestBuildBusinessSummaryGroupsScenarioAndInterface(t *testing.T) {
 	if summary.TotalRequests != 2 || summary.SuccessfulCount != 1 || summary.FailedCount != 1 {
 		t.Fatalf("unexpected summary counts: %+v", summary)
 	}
-	if summary.Scenarios["S"].Count != 2 || summary.Interfaces["A"].P95Ms != 20 {
-		t.Fatalf("unexpected group summary: %+v %+v", summary.Scenarios["S"], summary.Interfaces["A"])
+	group := summary.Interfaces["A"]
+	if summary.Scenarios["S"].Count != 2 || group.P95Ms != 10 {
+		t.Fatalf("unexpected successful-sample group summary: %+v %+v", summary.Scenarios["S"], group)
+	}
+	if group.LatencySuccess.P95Ms != 10 || group.LatencyAllTimed.P95Ms != 20 {
+		t.Fatalf("unexpected latency bases: %+v %+v", group.LatencySuccess, group.LatencyAllTimed)
+	}
+	if len(group.SuccessLatencyHistogram.Buckets) == 0 || len(group.AllTimedLatencyHistogram.Buckets) == 0 {
+		t.Fatalf("expected latency histograms: %+v %+v", group.SuccessLatencyHistogram, group.AllTimedLatencyHistogram)
 	}
 	if summary.ErrorCounter["validation"] != 1 {
 		t.Fatalf("unexpected error counter: %+v", summary.ErrorCounter)

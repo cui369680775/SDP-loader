@@ -27,8 +27,8 @@ func buildBusinessSummary(cfg BusinessConfig, result BusinessRunResult, start, e
 		ErrorCounter:   map[string]int{},
 		FailureSamples: result.FailureSample,
 	}
-	scenarioLatencies := map[string][]int64{}
-	interfaceLatencies := map[string][]int64{}
+	scenarioLatencies := map[string]businessLatencySets{}
+	interfaceLatencies := map[string]businessLatencySets{}
 	var sent, recv int64
 	for _, metric := range result.Metrics {
 		summary.TotalRequests++
@@ -119,28 +119,40 @@ func writeBusinessTimeline(path string, metrics []BusinessMetric) error {
 	return nil
 }
 
-func addMetric(groups map[string]BusinessMetricGroup, latencies map[string][]int64, name string, metric BusinessMetric) {
+type businessLatencySets struct {
+	success  []int64
+	allTimed []int64
+}
+
+func addMetric(groups map[string]BusinessMetricGroup, latencies map[string]businessLatencySets, name string, metric BusinessMetric) {
 	group := groups[name]
 	group.Count++
+	sets := latencies[name]
+	sets.allTimed = append(sets.allTimed, metric.LatencyMs)
 	if metric.Success {
 		group.Success++
+		sets.success = append(sets.success, metric.LatencyMs)
 	} else {
 		group.Fail++
 	}
 	group.SentBytes += metric.BytesSent
 	group.ReceivedBytes += metric.BytesRecv
-	latencies[name] = append(latencies[name], metric.LatencyMs)
+	latencies[name] = sets
 	groups[name] = group
 }
 
-func finalizeGroups(groups map[string]BusinessMetricGroup, latencies map[string][]int64, elapsed float64) {
+func finalizeGroups(groups map[string]BusinessMetricGroup, latencies map[string]businessLatencySets, elapsed float64) {
 	for name, group := range groups {
-		lats := latencies[name]
+		sets := latencies[name]
 		group.RPS = float64(group.Count) / elapsed
-		group.P50Ms = percentile(lats, 0.50)
-		group.AvgMs = averageInt64(lats)
-		group.P95Ms = percentile(lats, 0.95)
-		group.P99Ms = percentile(lats, 0.99)
+		group.LatencySuccess = latencyStats("successful_samples", sets.success)
+		group.LatencyAllTimed = latencyStats("all_timed_samples", sets.allTimed)
+		group.SuccessLatencyHistogram = buildLatencyHistogram(sets.success)
+		group.AllTimedLatencyHistogram = buildLatencyHistogram(sets.allTimed)
+		group.P50Ms = group.LatencySuccess.P50Ms
+		group.AvgMs = group.LatencySuccess.AvgMs
+		group.P95Ms = group.LatencySuccess.P95Ms
+		group.P99Ms = group.LatencySuccess.P99Ms
 		group.UploadMbps = bytesToMbps(group.SentBytes, elapsed)
 		group.DownloadMbps = bytesToMbps(group.ReceivedBytes, elapsed)
 		groups[name] = group
@@ -171,6 +183,49 @@ func percentile(values []int64, p float64) int64 {
 		idx = len(values) - 1
 	}
 	return values[idx]
+}
+
+func latencyStats(basis string, values []int64) BusinessLatencyStats {
+	return BusinessLatencyStats{
+		Basis:   basis,
+		Samples: len(values),
+		AvgMs:   averageInt64(values),
+		P50Ms:   percentile(values, 0.50),
+		P90Ms:   percentile(values, 0.90),
+		P95Ms:   percentile(values, 0.95),
+		P99Ms:   percentile(values, 0.99),
+		MaxMs:   maxInt64(values),
+	}
+}
+
+func maxInt64(values []int64) int64 {
+	var max int64
+	for _, value := range values {
+		if value > max {
+			max = value
+		}
+	}
+	return max
+}
+
+func buildLatencyHistogram(values []int64) BusinessLatencyHistogram {
+	boundaries := []int64{10, 25, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000}
+	histogram := BusinessLatencyHistogram{Unit: "ms", Buckets: make([]BusinessLatencyHistogramBucket, 0, len(boundaries))}
+	for _, boundary := range boundaries {
+		count := 0
+		for _, value := range values {
+			if value <= boundary {
+				count++
+			}
+		}
+		histogram.Buckets = append(histogram.Buckets, BusinessLatencyHistogramBucket{LE: boundary, Count: count})
+	}
+	for _, value := range values {
+		if value > boundaries[len(boundaries)-1] {
+			histogram.OverflowCount++
+		}
+	}
+	return histogram
 }
 
 func bytesToMbps(bytes int64, elapsed float64) float64 {

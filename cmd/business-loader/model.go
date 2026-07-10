@@ -161,19 +161,45 @@ type BusinessCapacitySummary struct {
 	NewBusinessConnectionsPerSec float64 `json:"new_business_connections_per_sec"`
 }
 
+type BusinessLatencyStats struct {
+	Basis   string `json:"basis"`
+	Samples int    `json:"samples"`
+	AvgMs   int64  `json:"avg_ms"`
+	P50Ms   int64  `json:"p50_ms"`
+	P90Ms   int64  `json:"p90_ms"`
+	P95Ms   int64  `json:"p95_ms"`
+	P99Ms   int64  `json:"p99_ms"`
+	MaxMs   int64  `json:"max_ms"`
+}
+
+type BusinessLatencyHistogramBucket struct {
+	LE    int64 `json:"le"`
+	Count int   `json:"count"`
+}
+
+type BusinessLatencyHistogram struct {
+	Unit          string                           `json:"unit"`
+	Buckets       []BusinessLatencyHistogramBucket `json:"buckets"`
+	OverflowCount int                              `json:"overflowCount"`
+}
+
 type BusinessMetricGroup struct {
-	Count         int     `json:"count"`
-	Success       int     `json:"success"`
-	Fail          int     `json:"fail"`
-	RPS           float64 `json:"rps"`
-	P50Ms         int64   `json:"p50_ms"`
-	AvgMs         int64   `json:"avg_ms"`
-	P95Ms         int64   `json:"p95_ms"`
-	P99Ms         int64   `json:"p99_ms"`
-	SentBytes     int64   `json:"sent_bytes"`
-	ReceivedBytes int64   `json:"received_bytes"`
-	UploadMbps    float64 `json:"upload_mbps"`
-	DownloadMbps  float64 `json:"download_mbps"`
+	Count                    int                      `json:"count"`
+	Success                  int                      `json:"success"`
+	Fail                     int                      `json:"fail"`
+	RPS                      float64                  `json:"rps"`
+	P50Ms                    int64                    `json:"p50_ms"`
+	AvgMs                    int64                    `json:"avg_ms"`
+	P95Ms                    int64                    `json:"p95_ms"`
+	P99Ms                    int64                    `json:"p99_ms"`
+	LatencySuccess           BusinessLatencyStats     `json:"latency_success"`
+	LatencyAllTimed          BusinessLatencyStats     `json:"latency_all_timed"`
+	SuccessLatencyHistogram  BusinessLatencyHistogram `json:"success_latency_histogram"`
+	AllTimedLatencyHistogram BusinessLatencyHistogram `json:"all_timed_latency_histogram"`
+	SentBytes                int64                    `json:"sent_bytes"`
+	ReceivedBytes            int64                    `json:"received_bytes"`
+	UploadMbps               float64                  `json:"upload_mbps"`
+	DownloadMbps             float64                  `json:"download_mbps"`
 }
 
 type BusinessFailureSample struct {
