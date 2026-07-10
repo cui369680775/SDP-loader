@@ -57,6 +57,24 @@ function SectionTitle({ title, help }: { title: string; help?: ReactNode }) {
   );
 }
 
+function ResultMetricCard({ label, value, sub, tone = "default" }: { label: string; value: ReactNode; sub?: ReactNode; tone?: "default" | "good" | "warn" | "danger" }) {
+  return (
+    <div className={"result-metric-card result-metric-card-" + tone}>
+      <Text type="secondary">{label}</Text>
+      <div className="result-metric-value">{value}</div>
+      {sub ? <div className="result-metric-sub">{sub}</div> : null}
+    </div>
+  );
+}
+
+function ResultChartCard({ title, note, children }: { title: string; note?: ReactNode; children: ReactNode }) {
+  return (
+    <Card size="small" className="result-chart-card" title={<SectionTitle title={title} help={note} />}>
+      {children}
+    </Card>
+  );
+}
+
 function RunDomainLabel({ title, desc }: { title: string; desc: string }) {
   return (
     <Space direction="vertical" size={0} style={{ minWidth: 118, lineHeight: 1.2 }}>
@@ -1371,24 +1389,18 @@ function buildCsvContentShards(content: string, weights: number[]): CsvShardInfo
 }
 
 function controlLatencyChartOption(points: TrendPoint[]) {
-  const hasFailures = points.some((item) => Number(item.fail || 0) > 0);
-  const legend = hasFailures ? ["平均(ms)"] : ["平均(ms)", "P95(ms)", "P99(ms)"];
-  const series: any[] = [
-    { name: "平均(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 3 } }
-  ];
-  if (!hasFailures) {
-    series.push(
-      { name: "P95(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.p95), lineStyle: { width: 3 } },
-      { name: "P99(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.p99), lineStyle: { width: 3 } }
-    );
-  }
   return {
     tooltip: { trigger: "axis" },
-    legend: { data: legend, bottom: 0 },
-    grid: { left: 44, right: 18, top: 24, bottom: 44 },
+    legend: { data: ["平均(ms)", "P95(ms)", "P99(ms)", "失败数"], bottom: 0 },
+    grid: { left: 44, right: 44, top: 24, bottom: 44 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
-    yAxis: { type: "value", name: "ms" },
-    series
+    yAxis: [{ type: "value", name: "ms" }, { type: "value", name: "失败" }],
+    series: [
+      { name: "平均(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 3 } },
+      { name: "P95(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.p95), lineStyle: { width: 3 } },
+      { name: "P99(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.p99), lineStyle: { width: 3 } },
+      { name: "失败数", type: "bar", yAxisIndex: 1, data: points.map((item) => item.fail), itemStyle: { color: "#d4380d" } }
+    ]
   };
 }
 
@@ -1402,6 +1414,23 @@ function controlThroughputChartOption(points: TrendPoint[]) {
     series: [
       { name: "TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.tps), lineStyle: { width: 3 } },
       { name: "并发数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => Number.isFinite(Number(item.concurrency)) ? Number(item.concurrency) : null), lineStyle: { width: 2, type: "dashed" } }
+    ]
+  };
+}
+
+function controlErrorTrendChartOption(points: TrendPoint[]) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["失败数", "失败率(%)"], bottom: 0 },
+    grid: { left: 44, right: 44, top: 24, bottom: 44 },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    yAxis: [{ type: "value", name: "失败" }, { type: "value", name: "失败率" }],
+    series: [
+      { name: "失败数", type: "bar", data: points.map((item) => item.fail), itemStyle: { color: "#d4380d" } },
+      { name: "失败率(%)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => {
+        const total = Number(item.samples || 0);
+        return total > 0 ? Number(((Number(item.fail || 0) / total) * 100).toFixed(2)) : 0;
+      }), lineStyle: { width: 3 } }
     ]
   };
 }
@@ -1438,12 +1467,12 @@ function businessThroughputChartOption(summary: any) {
   const scenarios = businessGroupRows(summary?.business_scenarios, "scenario").slice(0, 20);
   return {
     tooltip: { trigger: "axis" },
-    legend: { data: ["RPS", "下载 Mbps", "上传 Mbps"], bottom: 0 },
+    legend: { data: ["TPS", "下载 Mbps", "上传 Mbps"], bottom: 0 },
     grid: { left: 54, right: 24, top: 24, bottom: 58 },
     xAxis: { type: "category", data: scenarios.map((item) => item.name) },
-    yAxis: [{ type: "value", name: "RPS" }, { type: "value", name: "Mbps" }],
+    yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "Mbps" }],
     series: [
-      { name: "RPS", type: "bar", data: scenarios.map((item) => Number(item.rps.toFixed(2))) },
+      { name: "TPS", type: "bar", data: scenarios.map((item) => Number(item.rps.toFixed(2))) },
       { name: "下载 Mbps", type: "line", yAxisIndex: 1, smooth: true, data: scenarios.map((item) => Number(item.downloadMbps.toFixed(2))) },
       { name: "上传 Mbps", type: "line", yAxisIndex: 1, smooth: true, data: scenarios.map((item) => Number(item.uploadMbps.toFixed(2))) }
     ]
@@ -1469,12 +1498,12 @@ function businessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
 function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
   return {
     tooltip: { trigger: "axis" },
-    legend: { data: ["业务RPS", "下载 Mbps", "上传 Mbps", "连接数"], bottom: 0 },
+    legend: { data: ["业务TPS", "下载 Mbps", "上传 Mbps", "连接数"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 54 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
-    yAxis: [{ type: "value", name: "RPS/Mbps" }, { type: "value", name: "连接" }],
+    yAxis: [{ type: "value", name: "TPS/Mbps" }, { type: "value", name: "连接" }],
     series: [
-      { name: "业务RPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.rps.toFixed(2))), lineStyle: { width: 3 } },
+      { name: "业务TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.rps.toFixed(2))), lineStyle: { width: 3 } },
       { name: "下载 Mbps", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.downloadMbps.toFixed(2))), lineStyle: { width: 3 } },
       { name: "上传 Mbps", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.uploadMbps.toFixed(2))), lineStyle: { width: 3 } },
       { name: "连接数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.maxConnections), lineStyle: { width: 2, type: "dashed" } }
@@ -1482,6 +1511,23 @@ function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
   };
 }
 
+
+function businessErrorTrendChartOption(points: BusinessTrendPoint[]) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["失败数", "失败率(%)"], bottom: 0 },
+    grid: { left: 54, right: 44, top: 24, bottom: 44 },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    yAxis: [{ type: "value", name: "失败" }, { type: "value", name: "失败率" }],
+    series: [
+      { name: "失败数", type: "bar", data: points.map((item) => item.fail), itemStyle: { color: "#d4380d" } },
+      { name: "失败率(%)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => {
+        const total = Number(item.total || 0);
+        return total > 0 ? Number(((Number(item.fail || 0) / total) * 100).toFixed(2)) : 0;
+      }), lineStyle: { width: 3 } }
+    ]
+  };
+}
 
 function realBusinessStageCapacityChartOption(rows: Array<{ name: string; concurrency: number; completedUsers: number; failedUsers: number; readyClients: number }>) {
   return {
@@ -1502,12 +1548,12 @@ function realBusinessStageCapacityChartOption(rows: Array<{ name: string; concur
 function realBusinessStageQualityChartOption(rows: Array<{ name: string; businessRps: number; businessP95: number; failedUsers: number; totalUsers: number }>) {
   return {
     tooltip: { trigger: "axis" },
-    legend: { data: ["业务RPS", "业务P95(ms)", "失败率(%)"], bottom: 0 },
+    legend: { data: ["业务TPS", "业务P95(ms)", "失败率(%)"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 52 },
     xAxis: { type: "category", data: rows.map((item) => item.name) },
     yAxis: [{ type: "value", name: "RPS/ms" }, { type: "value", name: "失败率" }],
     series: [
-      { name: "业务RPS", type: "line", smooth: true, data: rows.map((item) => roundNumber(item.businessRps, 2)), lineStyle: { width: 3 } },
+      { name: "业务TPS", type: "line", smooth: true, data: rows.map((item) => roundNumber(item.businessRps, 2)), lineStyle: { width: 3 } },
       { name: "业务P95(ms)", type: "line", smooth: true, data: rows.map((item) => roundNumber(item.businessP95, 2)), lineStyle: { width: 3 } },
       { name: "失败率(%)", type: "bar", yAxisIndex: 1, data: rows.map((item) => item.totalUsers > 0 ? roundNumber(item.failedUsers / item.totalUsers * 100, 2) : 0) }
     ]
@@ -7760,7 +7806,7 @@ sudo rm -rf /opt/quic-remote`}
     if (mixedBusinessConclusion.onlineUsers < mixedBusinessConclusion.configuredConcurrency) out.push("在线有效峰值低于计划并发，优先检查认证、策略下发、隧道创建、refresh 和 Agent namespace 能力。");
     if (mixedBusinessConclusion.businessRequests > 0 && mixedBusinessConclusion.businessSuccessRate < 0.97) out.push("业务访问成功率低于 97%，建议先定位失败业务接口或应用授权/路由问题。");
     if (mixedBusinessConclusion.businessP95 > 3000) out.push("业务 P95 超过 3s，建议降低并发或用阶梯压测定位容量拐点。");
-    if (!mixedBusinessConclusion.businessP95 && mixedBusinessConclusion.businessFail > 0) out.push("业务请求存在失败或超时，P95 已隐藏超时哨兵值，请优先查看失败集中位置和业务错误样本。");
+    if (!mixedBusinessConclusion.businessP95 && mixedBusinessConclusion.businessFail > 0) out.push("业务请求存在失败或超时，P95 已过滤超时哨兵值，请优先查看失败集中位置和业务错误样本。");
     if (!out.length) out.push("结果已生成，建议结合历史任务对比确认是否达到目标容量。");
     return out;
   }, [mixedBusinessConclusion, mixedPrimaryBottleneck]);
@@ -8231,7 +8277,7 @@ sudo rm -rf /opt/quic-remote`}
     { title: "样本数", dataIndex: "samples", width: 100 },
     { title: "成功", dataIndex: "success", width: 100 },
     { title: "失败", dataIndex: "fail", width: 100 },
-    { title: "TPS(RPS)", dataIndex: "tps", width: 120 },
+    { title: "TPS", dataIndex: "tps", width: 120 },
     { title: "平均(ms)", dataIndex: "avgMs", width: 120 },
     { title: "P95(ms)", dataIndex: "p95", width: 140, render: (value: number, row: ResultRow) => latencyPercentileText(row, value) },
     { title: "P99(ms)", dataIndex: "p99", width: 140, render: (value: number, row: ResultRow) => latencyPercentileText(row, value) },
@@ -8274,7 +8320,7 @@ sudo rm -rf /opt/quic-remote`}
     { title: "成功", dataIndex: "success", width: 100 },
     { title: "失败", dataIndex: "fail", width: 100, render: (value: number) => <Text type={value > 0 ? "danger" : undefined}>{value}</Text> },
     { title: "异常率(%)", dataIndex: "errorRate", width: 110 },
-    { title: "TPS(RPS)", dataIndex: "tps", width: 120 },
+    { title: "TPS", dataIndex: "tps", width: 120 },
     { title: "平均(ms)", dataIndex: "avgMs", width: 120 },
     { title: "P95(ms)", dataIndex: "p95", width: 140, render: (value: number, row: LayeredResultRow) => latencyPercentileText(row, value) },
     { title: "P99(ms)", dataIndex: "p99", width: 140, render: (value: number, row: LayeredResultRow) => latencyPercentileText(row, value) },
@@ -11159,7 +11205,7 @@ sudo rm -rf /opt/quic-remote`}
           )}
 
           {view === "result" && (
-            <Card bordered={false}>
+            <div className="result-surface">
               <Space style={{ marginBottom: 12 }} wrap>
                 <SectionTitle
                   title={
@@ -11205,7 +11251,7 @@ sudo rm -rf /opt/quic-remote`}
                           <Text>Ready峰值: <Text strong>{mixedBusinessConclusion.readyClients}</Text></Text>
                           <Text>业务请求: <Text strong>{mixedBusinessConclusion.businessRequests}</Text></Text>
                           <Text>业务成功率: <Text strong>{fixedNumber(mixedBusinessConclusion.businessSuccessRate * 100)}%</Text></Text>
-                          <Text>业务RPS: <Text strong>{fixedNumber(mixedBusinessConclusion.businessRps)}</Text></Text>
+                          <Text>业务TPS: <Text strong>{fixedNumber(mixedBusinessConclusion.businessRps)}</Text></Text>
                           <Text>业务P95: <Text strong>{fixedNumber(mixedBusinessConclusion.businessP95)} ms</Text></Text>
                           <Text>计划时长: <Text strong>{formatDurationSec(mixedBusinessConclusion.plannedSec)}</Text></Text>
                           <Text>实际耗时: <Text strong>{formatDurationSec(mixedBusinessConclusion.elapsedSec)}</Text></Text>
@@ -11279,7 +11325,7 @@ sudo rm -rf /opt/quic-remote`}
                               <Text>Ready客户端: <Text strong>{realBusinessLiveObservation?.readyClients || 0}</Text> / {fixedNumber(realBusinessLiveObservation?.readyRate || 0)}%</Text>
                               <Text>累计场景: <Text strong>{realBusinessLiveObservation?.journeyAttempts || 0}</Text></Text>
                               <Text>失败场景: <Text strong type={(realBusinessLiveObservation?.failedJourneys || 0) > 0 ? "danger" : undefined}>{realBusinessLiveObservation?.failedJourneys || 0}</Text></Text>
-                              <Text>业务RPS: <Text strong>{fixedNumber(realBusinessLiveObservation?.businessRps || 0)}</Text></Text>
+                              <Text>业务TPS: <Text strong>{fixedNumber(realBusinessLiveObservation?.businessRps || 0)}</Text></Text>
                               <Text>剩余: <Text strong>{formatDurationSec(realBusinessLiveObservation?.remainingSec || 0)}</Text></Text>
                             </Space>
                             <Progress percent={(realBusinessLiveObservation?.plannedSec || 0) > 0 ? Math.min(100, Number((((realBusinessLiveObservation?.elapsedSec || 0) / (realBusinessLiveObservation?.plannedSec || 1) * 100).toFixed(1)))) : 0} status={(realBusinessLiveObservation?.failedJourneys || 0) > 0 ? "exception" : "active"} />
@@ -11370,7 +11416,7 @@ sudo rm -rf /opt/quic-remote`}
                               { title: "Ready", dataIndex: "readyClients", width: 90 },
                               { title: "Ready率", dataIndex: "readyRate", width: 100, render: (v: number) => `${fixedNumber(v)}%` },
                               { title: "失败", dataIndex: "failedUsers", width: 90, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
-                              { title: "业务RPS", dataIndex: "businessRps", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
+                              { title: "业务TPS", dataIndex: "businessRps", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                               { title: "业务P95", dataIndex: "businessP95", width: 100, render: (v: number) => v > 0 ? `${fixedNumber(v)} ms` : "-" },
                               { title: "错误", dataIndex: "error", ellipsis: true, render: (v: string) => v || "-" }
                             ]}
@@ -11408,7 +11454,7 @@ sudo rm -rf /opt/quic-remote`}
                               { title: "成功", dataIndex: "success", width: 90 },
                               { title: "失败", dataIndex: "fail", width: 90, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
                               { title: "错误率", dataIndex: "errorRate", width: 100, render: (v: number) => `${fixedNumber(v)}%` },
-                              { title: "RPS", dataIndex: "rps", width: 90, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
+                              { title: "TPS", dataIndex: "rps", width: 90, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                               { title: "P95", dataIndex: "p95", width: 100, render: (v: number) => v > 0 ? `${fixedNumber(v)} ms` : "-" },
                               { title: "定位建议", dataIndex: "advice" }
                             ]}
@@ -11461,7 +11507,7 @@ sudo rm -rf /opt/quic-remote`}
                                 { title: "失败场景", dataIndex: "failedUsers", width: 100, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
                                 { title: "Ready峰值", dataIndex: "readyClients", width: 100 },
                                 { title: "业务成功/失败", width: 130, render: (_: unknown, row: any) => `${row.businessSuccess}/${row.businessFail}` },
-                                { title: "业务RPS", dataIndex: "businessRps", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
+                                { title: "业务TPS", dataIndex: "businessRps", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                                 { title: "业务P95", dataIndex: "businessP95", width: 100, render: (v: number) => v > 0 ? `${fixedNumber(v)} ms` : "-" }
                               ]}
                             />
@@ -11483,7 +11529,7 @@ sudo rm -rf /opt/quic-remote`}
                               { title: "完成", dataIndex: "completedUsers", width: 90 },
                               { title: "失败", dataIndex: "failedUsers", width: 90, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
                               { title: "Ready客户端", dataIndex: "readyClients", width: 110 },
-                              { title: "业务RPS", dataIndex: "businessRps", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
+                              { title: "业务TPS", dataIndex: "businessRps", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                               { title: "业务P95", dataIndex: "businessP95", width: 100, render: (v: number) => v > 0 ? `${fixedNumber(v)} ms` : "-" }
                             ]}
                           />
@@ -11524,7 +11570,7 @@ sudo rm -rf /opt/quic-remote`}
                             { title: "成功", dataIndex: "success", width: 90 },
                             { title: "失败", dataIndex: "fail", width: 90, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
                             { title: "失败率", dataIndex: "errorRate", width: 110, render: (v: number) => `${fixedNumber(v)}%` },
-                            { title: "RPS", dataIndex: "rps", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
+                            { title: "TPS", dataIndex: "rps", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                             { title: "P95(ms)", dataIndex: "p95Ms", width: 110, render: (v: number) => v > 0 ? fixedNumber(v) : "-" }
                           ]}
                         />
@@ -11568,7 +11614,7 @@ sudo rm -rf /opt/quic-remote`}
                                   { title: "接口", dataIndex: "name" },
                                   { title: "请求", dataIndex: "total", width: 90 },
                                   { title: "失败", dataIndex: "failed", width: 90, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
-                                  { title: "RPS", dataIndex: "rps", width: 90, render: (v: number) => fixedNumber(v) },
+                                  { title: "TPS", dataIndex: "rps", width: 90, render: (v: number) => fixedNumber(v) },
                                   { title: "P95", dataIndex: "p95Ms", width: 100, render: (v: number) => normalizeBusinessP95ForDisplay(v) ? `${fixedNumber(normalizeBusinessP95ForDisplay(v))} ms` : "-" }
                                 ]}
                               />
@@ -11601,30 +11647,34 @@ sudo rm -rf /opt/quic-remote`}
               ) : null}
 
               {resultSubView === "control" ? (
-                <Space direction="vertical" style={{ width: "100%" }} size={12}>
-                  <Card size="small" title="控制层总览">
-                    <Space wrap size={24}>
-                      <Text>样本数: <Text strong>{overallRow?.samples ?? "-"}</Text></Text>
-                      <Text>成功: <Text strong>{overallRow?.success ?? "-"}</Text></Text>
-                      <Text>失败: <Text strong type={(overallRow?.fail || 0) > 0 ? "danger" : undefined}>{overallRow?.fail ?? "-"}</Text></Text>
-                      <Text>TPS(RPS): <Text strong>{overallRow?.tps ?? "-"}</Text></Text>
-                      <Text>平均(ms): <Text strong>{overallRow?.avgMs ?? "-"}</Text></Text>
-                      <Text>P95(ms): <Text strong>{latencyPercentileText(overallRow, overallRow?.p95)}</Text></Text>
-                      <Text>P99(ms): <Text strong>{latencyPercentileText(overallRow, overallRow?.p99)}</Text></Text>
-                      <Text type="secondary">来源: {resultSource || (remoteJobId ? `执行任务 ${remoteJobId}` : "导入/暂无")}</Text>
-                    </Space>
-                    {(overallRow?.fail || 0) > 0 ? (
-                      <Alert style={{ marginTop: 12 }} type="warning" showIcon message="当前结果存在失败请求，P95/P99 容易被超时哨兵值污染，已在结果展示中隐藏分位数并优先显示平均响应时间。" />
-                    ) : null}
-                  </Card>
+                <Space direction="vertical" style={{ width: "100%" }} size={14}>
+                  <div className="result-metric-grid">
+                    <ResultMetricCard label="样本数" value={overallRow?.samples ?? "-"} sub="控制层请求总量" />
+                    <ResultMetricCard label="成功" value={overallRow?.success ?? "-"} tone="good" sub={overallRow?.samples ? fixedNumber((Number(overallRow.success || 0) / Number(overallRow.samples || 1)) * 100) + "%" : "-"} />
+                    <ResultMetricCard label="失败" value={overallRow?.fail ?? "-"} tone={(overallRow?.fail || 0) > 0 ? "danger" : "default"} sub="失败请求数" />
+                    <ResultMetricCard label="TPS" value={overallRow?.tps ?? "-"} sub="控制层吞吐" />
+                    <ResultMetricCard label="平均响应" value={overallRow?.avgMs ?? "-"} sub="ms" />
+                    <ResultMetricCard label="P95 / P99" value={<>{latencyPercentileText(overallRow, overallRow?.p95)} / {latencyPercentileText(overallRow, overallRow?.p99)}</>} sub="成功请求口径" />
+                  </div>
+                  <div className="result-basis-row">
+                    <Tag color="blue">P95/P99 成功请求口径</Tag>
+                    <Tag color="geekblue">多 Agent 优先合并延迟直方图</Tag>
+                    <Text type="secondary">来源: {currentResultTaskLabel}</Text>
+                  </div>
+                  {(overallRow?.fail || 0) > 0 ? (
+                    <Alert type="warning" showIcon message="当前结果存在失败请求，分位数仍按成功请求样本展示；失败影响请结合错误趋势、失败明细和全计时口径分析。" />
+                  ) : null}
 
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))", gap: 12 }}>
-                    <Card size="small" title="响应时间趋势">
+                  <div className="result-chart-grid result-chart-grid-3">
+                    <ResultChartCard title="响应时长趋势" note="平均、P95、P99 与失败数同屏观察，便于判断延迟抖动是否伴随错误。">
                       {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlLatencyChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
-                    </Card>
-                    <Card size="small" title="并发数与吞吐量趋势">
+                    </ResultChartCard>
+                    <ResultChartCard title="并发量和 TPS 趋势" note="用于核对压测模型阶段推进、并发投放和控制层吞吐是否同步增长。">
                       {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlThroughputChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
-                    </Card>
+                    </ResultChartCard>
+                    <ResultChartCard title="错误趋势" note="失败数和失败率用于定位稳定性拐点。">
+                      {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlErrorTrendChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
+                    </ResultChartCard>
                   </div>
 
                   {failedResultRows.length ? (
@@ -11720,7 +11770,7 @@ sudo rm -rf /opt/quic-remote`}
                           <Text>当前TPS: <Text strong>{trendOverview.last.tps}</Text></Text>
                           <Text>峰值TPS: <Text strong>{trendOverview.maxTps}</Text></Text>
                           <Text>当前平均: <Text strong>{trendOverview.last.avgMs}</Text></Text>
-                          <Text>峰值P95: <Text strong>{Number(trendOverview.maxFail || 0) > 0 ? "已隐藏" : trendOverview.maxP95}</Text></Text>
+                          <Text>峰值P95: <Text strong>{trendOverview.maxP95}</Text></Text>
                         </Space>
                       ) : null}
                       {controlTrendPoints.length > trendDisplayRows.length ? (
@@ -11748,25 +11798,34 @@ sudo rm -rf /opt/quic-remote`}
               ) : null}
 
               {resultSubView === "business" ? (
-                <Space direction="vertical" style={{ width: "100%" }} size={12}>
-                  <Card
-                    size="small"
-                    title={<SectionTitle title="业务层总览" help="这里展示授权应用访问链路的端到端容量，不单独等同于 SDP 产品总容量。若要证明网关自身容量，需要结合网关 CPU、内存、连接数、加解密吞吐和转发吞吐一起解释。" />}
-                  >
-                    <Space wrap size={24}>
-                      <Text>请求数: <Text strong>{businessOverviewData.total || "-"}</Text></Text>
-                      <Text>成功: <Text strong>{businessOverviewData.success || "-"}</Text></Text>
-                      <Text>失败: <Text strong type={businessOverviewData.fail > 0 ? "danger" : undefined}>{businessOverviewData.fail || "-"}</Text></Text>
-                      <Text>成功率: <Text strong>{fixedNumber(businessOverviewData.successRate * 100, 2)}</Text>%</Text>
-                      <Text>业务RPS: <Text strong>{fixedNumber(businessOverviewData.rps)}</Text></Text>
-                      <Text>上传: <Text strong>{fixedNumber(businessOverviewData.uploadMbps)}</Text> Mbps</Text>
-                      <Text>下载: <Text strong>{fixedNumber(businessOverviewData.downloadMbps)}</Text> Mbps</Text>
-                      <Text>WG TX/RX: <Text strong>{fixedNumber(businessOverviewData.wgTxMbps)} / {fixedNumber(businessOverviewData.wgRxMbps)}</Text> Mbps</Text>
-                      <Text>计时: <Text strong>{businessTimingText}</Text></Text>
-                      <Text>状态: <Tag color={businessPhase === "failed" ? "red" : businessPhase === "running" ? "blue" : "green"}>{businessPhase}</Tag></Text>
-                    </Space>
-                    {businessOverviewData.wgError ? <Alert style={{ marginTop: 12 }} type="warning" showIcon message={`WireGuard 网卡统计不可用: ${businessOverviewData.wgError}`} /> : null}
-                  </Card>
+                <Space direction="vertical" style={{ width: "100%" }} size={14}>
+                  <div className="result-metric-grid">
+                    <ResultMetricCard label="请求数" value={businessOverviewData.total || "-"} sub="业务访问样本" />
+                    <ResultMetricCard label="成功率" value={fixedNumber(businessOverviewData.successRate * 100, 2) + "%"} tone={businessOverviewData.fail > 0 ? "warn" : "good"} sub={(businessOverviewData.success || 0) + " 成功"} />
+                    <ResultMetricCard label="失败" value={businessOverviewData.fail || "-"} tone={businessOverviewData.fail > 0 ? "danger" : "default"} sub="失败请求数" />
+                    <ResultMetricCard label="业务TPS" value={fixedNumber(businessOverviewData.rps)} sub="请求/事务每秒" />
+                    <ResultMetricCard label="下载 / 上传" value={<>{fixedNumber(businessOverviewData.downloadMbps)} / {fixedNumber(businessOverviewData.uploadMbps)}</>} sub="Mbps" />
+                    <ResultMetricCard label="连接峰值" value={businessOverviewData.capacity.max_business_tcp_tls_connections ?? "-"} sub="TCP/TLS" />
+                  </div>
+                  <div className="result-basis-row">
+                    <Tag color="blue">P95/P99 成功请求口径</Tag>
+                    <Tag color="cyan">业务 TPS 按执行汇总统计</Tag>
+                    <Text type="secondary">计时: {businessTimingText}</Text>
+                    <Text type="secondary">状态: <Tag color={businessPhase === "failed" ? "red" : businessPhase === "running" ? "blue" : "green"}>{businessPhase}</Tag></Text>
+                  </div>
+                  {businessOverviewData.wgError ? <Alert type="warning" showIcon message={"WireGuard 网卡统计不可用: " + businessOverviewData.wgError} /> : null}
+
+                  <div className="result-chart-grid result-chart-grid-3">
+                    <ResultChartCard title="响应时长趋势" note="平均、P95、P99 与失败数同屏观察，业务层分位数优先采用成功请求样本。">
+                      {businessTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={businessLatencyTrendChartOption(businessTrendPoints)} /> : <Alert type="info" showIcon message="暂无业务层趋势数据，启动业务层访问测试后按日志拉取频率生成。" />}
+                    </ResultChartCard>
+                    <ResultChartCard title="连接和业务 TPS 趋势" note="展示业务 TPS、上下行 Mbps、连接峰值，便于判断吞吐和连接能力是否同步变化。">
+                      {businessTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={businessTrafficTrendChartOption(businessTrendPoints)} /> : <Alert type="info" showIcon message="暂无业务层趋势数据，启动业务层访问测试后显示 TPS、上传/下载 Mbps 和连接数。" />}
+                    </ResultChartCard>
+                    <ResultChartCard title="错误趋势" note="失败数和失败率用于定位业务链路稳定性拐点。">
+                      {businessTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={businessErrorTrendChartOption(businessTrendPoints)} /> : <Alert type="info" showIcon message="暂无业务层趋势数据，启动业务层访问测试后显示错误走势。" />}
+                    </ResultChartCard>
+                  </div>
 
                   <Card size="small" title="业务链路容量指标">
                     <Space wrap size={24}>
@@ -11775,6 +11834,7 @@ sudo rm -rf /opt/quic-remote`}
                       <Text>最大业务 TCP/TLS 连接数: <Text strong>{businessOverviewData.capacity.max_business_tcp_tls_connections ?? "-"}</Text> 个</Text>
                       <Text>新建业务连接数: <Text strong>{businessOverviewData.capacity.new_business_connections ?? "-"}</Text> 个</Text>
                       <Text>每秒新建业务连接数: <Text strong>{fixedNumber(businessOverviewData.capacity.new_business_connections_per_sec)}</Text> 个/s</Text>
+                      <Text>WG TX/RX: <Text strong>{fixedNumber(businessOverviewData.wgTxMbps)} / {fixedNumber(businessOverviewData.wgRxMbps)}</Text> Mbps</Text>
                     </Space>
                   </Card>
 
@@ -11817,8 +11877,8 @@ sudo rm -rf /opt/quic-remote`}
                         { title: "请求数", dataIndex: "total", width: 100 },
                         { title: "成功", dataIndex: "success", width: 90 },
                         { title: "失败", dataIndex: "fail", width: 90, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
-                        { title: "成功率", dataIndex: "successRate", width: 110, render: (v: number) => `${fixedNumber(v * 100, 2)}%` },
-                        { title: "RPS", dataIndex: "rps", width: 100, render: (v: number) => fixedNumber(v) },
+                        { title: "成功率", dataIndex: "successRate", width: 110, render: (v: number) => fixedNumber(v * 100, 2) + "%" },
+                        { title: "TPS", dataIndex: "rps", width: 100, render: (v: number) => fixedNumber(v) },
                         { title: "平均(ms)", dataIndex: "avgMs", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                         { title: "P95(ms)", dataIndex: "p95Ms", width: 100 },
                         { title: "连接峰值(个)", dataIndex: "maxConnections", width: 120 },
@@ -11828,15 +11888,6 @@ sudo rm -rf /opt/quic-remote`}
                       scroll={{ x: 1300 }}
                     />
                   </Card>
-
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))", gap: 12 }}>
-                    <Card size="small" title="业务响应时间趋势">
-                      {businessTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={businessLatencyTrendChartOption(businessTrendPoints)} /> : <Alert type="info" showIcon message="暂无业务层趋势数据，启动业务层访问测试后按日志拉取频率生成。" />}
-                    </Card>
-                    <Card size="small" title="业务吞吐与连接趋势">
-                      {businessTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={businessTrafficTrendChartOption(businessTrendPoints)} /> : <Alert type="info" showIcon message="暂无业务层趋势数据，启动业务层访问测试后显示 RPS、上传/下载 Mbps 和连接数。" />}
-                    </Card>
-                  </div>
 
                   <Card size="small" title="业务场景吞吐对比">
                     {businessScenarioRows.length ? <ReactECharts style={{ height: 320 }} option={businessThroughputChartOption(businessSummaryRaw)} /> : <Alert type="info" showIcon message="暂无业务层结果，启动业务层访问测试后显示。" />}
@@ -11853,7 +11904,7 @@ sudo rm -rf /opt/quic-remote`}
                         { title: "请求数", dataIndex: "count", width: 100 },
                         { title: "成功", dataIndex: "success", width: 100 },
                         { title: "失败", dataIndex: "fail", width: 100, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
-                        { title: "RPS", dataIndex: "rps", width: 100, render: (v: number) => fixedNumber(v) },
+                        { title: "TPS", dataIndex: "rps", width: 100, render: (v: number) => fixedNumber(v) },
                         { title: "平均(ms)", dataIndex: "avgMs", width: 110, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                         { title: "P95(ms)", dataIndex: "p95Ms", width: 110 },
                         { title: "P99(ms)", dataIndex: "p99Ms", width: 110 },
@@ -11875,7 +11926,7 @@ sudo rm -rf /opt/quic-remote`}
                         { title: "请求数", dataIndex: "count", width: 100 },
                         { title: "成功", dataIndex: "success", width: 100 },
                         { title: "失败", dataIndex: "fail", width: 100, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
-                        { title: "RPS", dataIndex: "rps", width: 100, render: (v: number) => fixedNumber(v) },
+                        { title: "TPS", dataIndex: "rps", width: 100, render: (v: number) => fixedNumber(v) },
                         { title: "P50(ms)", dataIndex: "p50Ms", width: 110 },
                         { title: "平均(ms)", dataIndex: "avgMs", width: 110, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                         { title: "P95(ms)", dataIndex: "p95Ms", width: 110 },
@@ -11902,7 +11953,7 @@ sudo rm -rf /opt/quic-remote`}
                           { title: "请求数", dataIndex: "total", width: 100 },
                           { title: "成功", dataIndex: "success", width: 90 },
                           { title: "失败", dataIndex: "fail", width: 90, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
-                          { title: "RPS", dataIndex: "rps", width: 90, render: (v: number) => fixedNumber(v) },
+                          { title: "TPS", dataIndex: "rps", width: 90, render: (v: number) => fixedNumber(v) },
                           { title: "平均(ms)", dataIndex: "avgMs", width: 100, render: (v: number) => v > 0 ? fixedNumber(v) : "-" },
                           { title: "P95(ms)", dataIndex: "p95Ms", width: 100 },
                           { title: "P99(ms)", dataIndex: "p99Ms", width: 100 },
@@ -12084,7 +12135,7 @@ sudo rm -rf /opt/quic-remote`}
                   </Card>
                 </Space>
               ) : null}
-            </Card>
+            </div>
           )}
 
           {view === "history" && (

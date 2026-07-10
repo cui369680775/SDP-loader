@@ -268,6 +268,132 @@ body,
   background: #fff;
 }
 
+.result-surface {
+  width: 100%;
+  padding: 2px 0 12px;
+}
+
+.result-surface > .ant-space:first-child {
+  display: flex;
+  align-items: center;
+  padding: 10px 12px;
+  margin-bottom: 12px !important;
+  border: 1px solid #dbe7f6;
+  border-radius: 8px;
+  background: linear-gradient(180deg, #ffffff 0%, #f7fbff 100%);
+}
+
+.result-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.result-metric-card {
+  position: relative;
+  min-height: 92px;
+  padding: 12px 13px 10px;
+  overflow: hidden;
+  border: 1px solid #dbe7f6;
+  border-radius: 8px;
+  background: #ffffff;
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.result-metric-card:hover {
+  transform: translateY(-1px);
+  border-color: #91caff;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+}
+
+.result-metric-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 4px;
+  background: #1677ff;
+}
+
+.result-metric-card-good::before {
+  background: #16a34a;
+}
+
+.result-metric-card-warn::before {
+  background: #d97706;
+}
+
+.result-metric-card-danger::before {
+  background: #dc2626;
+}
+
+.result-metric-value {
+  margin-top: 8px;
+  color: #0f172a;
+  font-size: 22px;
+  font-weight: 750;
+  line-height: 1.15;
+  word-break: break-word;
+}
+
+.result-metric-sub {
+  margin-top: 6px;
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.result-basis-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.result-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 12px;
+}
+
+.result-chart-grid-3 {
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+}
+
+.result-chart-card {
+  border: 1px solid #dbe7f6 !important;
+  border-radius: 8px !important;
+  background: #ffffff;
+}
+
+.result-chart-card .ant-card-head {
+  min-height: 42px;
+  border-bottom-color: #e8edf4;
+}
+
+.result-chart-card .ant-card-body {
+  padding: 10px 12px 12px;
+}
+
+@media (max-width: 720px) {
+  .result-surface > .ant-space:first-child {
+    align-items: flex-start;
+  }
+
+  .result-metric-grid,
+  .result-chart-grid,
+  .result-chart-grid-3 {
+    grid-template-columns: 1fr;
+  }
+
+  .result-metric-card {
+    min-height: 82px;
+  }
+}
+
 .metric-card {
   border: 1px solid #dbe7f6 !important;
   background: linear-gradient(180deg, #ffffff 0%, #f8fbff 100%);
