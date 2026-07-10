@@ -535,3 +535,5 @@ export type {
   TrendPoint
 } from "./loadModel";
 
+export { DEFAULT_TELEMETRY_POLICY } from "./loadModel";
+
