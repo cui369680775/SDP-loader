@@ -38,6 +38,39 @@ function splitExact(total, weights) {
   return result;
 }
 
+export function validateUnifiedLoadPlan(plan) {
+  if (!plan || !["fixed", "staircase"].includes(plan.model)) throw new Error("不支持的压测模型");
+  if (plan.model === "fixed") {
+    if (Number(plan.targetConcurrency) <= 0) throw new Error("固定并发目标必须大于 0");
+    if (Number(plan.rampUpSec) < 0 || Number(plan.holdSec) <= 0) throw new Error("固定并发时长配置无效");
+    return plan;
+  }
+  if (!Array.isArray(plan.stages) || plan.stages.length === 0) throw new Error("阶梯压测至少需要一个阶段");
+  const ids = new Set();
+  plan.stages.forEach((stage, index) => {
+    const id = String(stage?.id || `stage-${index + 1}`);
+    if (ids.has(id)) throw new Error(`阶段 ID 重复: ${id}`);
+    ids.add(id);
+    if (Number(stage?.targetConcurrency) <= 0) throw new Error(`阶段 ${id} 目标并发必须大于 0`);
+    if (Number(stage?.transitionSec) < 0 || Number(stage?.holdSec) < 0 || Number(stage?.transitionSec || 0) + Number(stage?.holdSec || 0) <= 0) {
+      throw new Error(`阶段 ${id} 时长配置无效`);
+    }
+  });
+  return plan;
+}
+
+export function warmupSteadyCooldownPreset(targetConcurrency = 100) {
+  const target = Math.max(1, Math.floor(Number(targetConcurrency) || 1));
+  return {
+    model: "staircase",
+    stages: [
+      { id: "preset-1", name: "阶段 1", targetConcurrency: Math.max(1, Math.round(target * 0.1)), transitionSec: 10, holdSec: 60 },
+      { id: "preset-2", name: "阶段 2", targetConcurrency: target, transitionSec: 30, holdSec: 300 },
+      { id: "preset-3", name: "阶段 3", targetConcurrency: Math.max(1, Math.round(target * 0.1)), transitionSec: 30, holdSec: 60 }
+    ]
+  };
+}
+
 export function partitionPlanForAgents(plan, agents) {
   const orderedAgents = (Array.isArray(agents) ? agents : [])
     .filter((agent) => String(agent?.agentId || "").trim())

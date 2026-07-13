@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"quic-loader/internal/loadplan"
+	"quic-loader/internal/vuscheduler"
 )
 
 type BusinessConfig struct {
@@ -25,6 +26,7 @@ type BusinessConfig struct {
 	DebugInterfaceID   string         `json:"debug_interface_id"`
 	DebugScenarioID    string         `json:"debug_scenario_id"`
 	LoadPlan           *loadplan.Plan `json:"load_plan,omitempty"`
+	LoadPlanFile       string         `json:"-"`
 }
 
 type BusinessScenarioFile struct {
@@ -128,12 +130,13 @@ type CapacityMetrics struct {
 }
 
 type BusinessRunResult struct {
-	Metrics       []BusinessMetric
-	Capacity      BusinessCapacitySummary
-	WGStart       WGInterfaceStats
-	WGEnd         WGInterfaceStats
-	WGStatsError  string
-	FailureSample []BusinessFailureSample
+	Metrics         []BusinessMetric
+	Capacity        BusinessCapacitySummary
+	WGStart         WGInterfaceStats
+	WGEnd           WGInterfaceStats
+	WGStatsError    string
+	FailureSample   []BusinessFailureSample
+	RuntimeTimeline []vuscheduler.Snapshot
 }
 
 type BusinessSummary struct {
@@ -156,6 +159,9 @@ type BusinessSummary struct {
 	Interfaces               map[string]BusinessMetricGroup `json:"business_interfaces"`
 	ErrorCounter             map[string]int                 `json:"error_counter"`
 	FailureSamples           []BusinessFailureSample        `json:"failure_samples,omitempty"`
+	LoadModel                string                         `json:"load_model,omitempty"`
+	PlannedDurationSec       int                            `json:"planned_duration_sec,omitempty"`
+	RuntimeTimeline          []vuscheduler.Snapshot         `json:"runtime_timeline,omitempty"`
 	LatencySuccess           LatencyStats                   `json:"latency_success"`
 	LatencyAllTimed          LatencyStats                   `json:"latency_all_timed"`
 	LatencyHistogramSuccess  LatencyHistogram               `json:"latency_histogram_success"`

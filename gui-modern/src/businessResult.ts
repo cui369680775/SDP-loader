@@ -1,3 +1,5 @@
+import { latencyStatsFromHistogram, mergeHistograms } from "./latencyStats";
+
 export type BusinessGroupRow = {
   key: string;
   name: string;
@@ -97,6 +99,31 @@ function effectiveMbps(summary: any, field: "business_upload_mbps" | "business_d
   return bytesToMbps(groupBytes(summary, byteField), elapsedSec(summary));
 }
 
+function readBusinessHistogram(raw: any, key: string) {
+  const value = raw?.[key];
+  if (!value || value.unit !== "ms" || !Array.isArray(value.buckets)) return undefined;
+  return {
+    unit: "ms" as const,
+    buckets: value.buckets.map((bucket: any) => ({ le: numberValue(bucket.le), count: numberValue(bucket.count) })),
+    overflowCount: numberValue(value.overflow_count ?? value.overflowCount)
+  };
+}
+
+function applyMergedBusinessLatency(row: any) {
+  const successHistogram = mergeHistograms(row._success_histograms || []);
+  const allTimedHistogram = mergeHistograms(row._all_timed_histograms || []);
+  if (successHistogram) {
+    const stats = latencyStatsFromHistogram("successful_samples", successHistogram, row.success > 0 ? row._success_avg_weighted_sum / row.success : 0);
+    row.latency_success = { samples: stats.samples, avg_ms: stats.avgMs, p50_ms: stats.p50Ms, p90_ms: stats.p90Ms, p95_ms: stats.p95Ms, p99_ms: stats.p99Ms, max_ms: stats.maxMs };
+    row.latency_histogram_success = { unit: "ms", buckets: successHistogram.buckets, overflow_count: successHistogram.overflowCount };
+    row.p50_ms = stats.p50Ms; row.avg_ms = stats.avgMs; row.p95_ms = stats.p95Ms; row.p99_ms = stats.p99Ms;
+  }
+  if (allTimedHistogram) {
+    const stats = latencyStatsFromHistogram("all_timed_samples", allTimedHistogram, row.count > 0 ? row._all_timed_avg_weighted_sum / row.count : 0);
+    row.latency_all_timed = { samples: stats.samples, avg_ms: stats.avgMs, p50_ms: stats.p50Ms, p90_ms: stats.p90Ms, p95_ms: stats.p95Ms, p99_ms: stats.p99Ms, max_ms: stats.maxMs };
+    row.latency_histogram_all_timed = { unit: "ms", buckets: allTimedHistogram.buckets, overflow_count: allTimedHistogram.overflowCount };
+  }
+}
 function weightedAverageLatency(rows: Array<{ count: number; avgMs: number }>): number {
   const total = rows.reduce((acc, item) => acc + numberValue(item.count), 0);
   if (total <= 0) return 0;
@@ -105,20 +132,24 @@ function weightedAverageLatency(rows: Array<{ count: number; avgMs: number }>): 
 }
 
 export function businessGroupRows(groups: Record<string, any> | undefined, prefix: string, parentElapsedSec = 0): BusinessGroupRow[] {
-  return Object.entries(groups || {}).map(([name, item]) => ({
+  return Object.entries(groups || {}).map(([name, item]) => {
+    const successfulSamples = numberValue((item as any)?.latency_success?.samples ?? (item as any)?.success);
+    const hidePercentiles = successfulSamples < 20;
+    return ({
     key: `${prefix}-${name}`,
     name,
     count: numberValue(item?.count),
     success: numberValue(item?.success),
     fail: numberValue(item?.fail),
     rps: numberValue(item?.rps) || (parentElapsedSec > 0 ? numberValue(item?.count) / parentElapsedSec : 0),
-    p50Ms: displayLatencyValue(item?.p50_ms),
-    avgMs: displayLatencyValue(item?.avg_ms ?? item?.p50_ms),
-    p95Ms: displayLatencyValue(item?.p95_ms),
-    p99Ms: displayLatencyValue(item?.p99_ms),
+    p50Ms: displayLatencyValue(item?.latency_success?.p50_ms ?? item?.p50_ms),
+    avgMs: displayLatencyValue(item?.latency_success?.avg_ms ?? item?.avg_ms ?? item?.p50_ms),
+    p95Ms: hidePercentiles ? 0 : displayLatencyValue(item?.latency_success?.p95_ms ?? item?.p95_ms),
+    p99Ms: hidePercentiles ? 0 : displayLatencyValue(item?.latency_success?.p99_ms ?? item?.p99_ms),
     uploadMbps: numberValue(item?.upload_mbps) || bytesToMbps(numberValue(item?.sent_bytes), parentElapsedSec),
     downloadMbps: numberValue(item?.download_mbps) || bytesToMbps(numberValue(item?.received_bytes), parentElapsedSec)
-  })).sort((a, b) => b.count - a.count);
+    });
+  }).sort((a, b) => b.count - a.count);
 }
 
 export function buildBusinessTrendPoint(summary: any, at = new Date().toISOString()): BusinessTrendPoint | null {
@@ -302,6 +333,10 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
 function stripBusinessMergeInternals(groups: Record<string, any>) {
   for (const row of Object.values(groups || {})) {
     delete row._avg_weighted_sum;
+    delete row._success_avg_weighted_sum;
+    delete row._all_timed_avg_weighted_sum;
+    delete row._success_histograms;
+    delete row._all_timed_histograms;
   }
 }
 
@@ -319,7 +354,11 @@ function mergeBusinessGroups(target: Record<string, any>, source: Record<string,
       sent_bytes: 0,
       received_bytes: 0,
       upload_mbps: 0,
-      download_mbps: 0
+      download_mbps: 0,
+      _success_avg_weighted_sum: 0,
+      _all_timed_avg_weighted_sum: 0,
+      _success_histograms: [],
+      _all_timed_histograms: []
     };
     row.count += Number(item?.count || 0);
     row.success += Number(item?.success || 0);
@@ -327,6 +366,14 @@ function mergeBusinessGroups(target: Record<string, any>, source: Record<string,
     row.rps += Number(item?.rps || 0);
     const count = Number(item?.count || 0);
     row._avg_weighted_sum = Number(row._avg_weighted_sum || 0) + displayLatencyValue(item?.avg_ms ?? item?.p50_ms) * count;
+    const successStats = item?.latency_success || {};
+    const allTimedStats = item?.latency_all_timed || {};
+    row._success_avg_weighted_sum += numberValue(successStats.avg_ms) * numberValue(successStats.samples);
+    row._all_timed_avg_weighted_sum += numberValue(allTimedStats.avg_ms) * numberValue(allTimedStats.samples);
+    const successHistogram = readBusinessHistogram(item, "latency_histogram_success");
+    const allTimedHistogram = readBusinessHistogram(item, "latency_histogram_all_timed");
+    if (successHistogram) row._success_histograms.push(successHistogram);
+    if (allTimedHistogram) row._all_timed_histograms.push(allTimedHistogram);
     row.p50_ms = Math.max(row.p50_ms, Number(item?.p50_ms || 0));
     row.avg_ms = row.count > 0 ? Number((row._avg_weighted_sum / row.count).toFixed(2)) : 0;
     row.p95_ms = Math.max(row.p95_ms, displayLatencyValue(item?.p95_ms));
@@ -335,6 +382,7 @@ function mergeBusinessGroups(target: Record<string, any>, source: Record<string,
     row.received_bytes += Number(item?.received_bytes || 0);
     row.upload_mbps += Number(item?.upload_mbps || 0);
     row.download_mbps += Number(item?.download_mbps || 0);
+    applyMergedBusinessLatency(row);
     target[name] = row;
   }
 }

@@ -12,11 +12,14 @@ import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, disconne
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportMeta, type ReportMetricMappingRow, type WireGuardClientsReportData } from "./reportExport";
 import { buildLayeredResultRows, type LayeredResultRow } from "./resultGrouper";
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
+import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
-import { clampPercent, isTerminalJobStatus, phaseFromJobs, splitConcurrency, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
-import { buildCompositeScenarioContent, buildControlLoadPhases, buildDebugScenarioContent, buildScenarioContent, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
+import { clampPercent, isTerminalJobStatus, phaseFromJobs, splitConcurrency, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
+import { buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { normalizeTunnelSummary, parseIperf3ClientLogSamples, type TunnelSummary } from "./tunnelResult";
+import { LoadPlanEditor } from "./loadPlanEditor";
+import { defaultUnifiedLoadPlan, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents } from "./loadModel";
 import { buildProjectTemplate, parseProjectTemplate } from "./projectTemplate";
 import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, businessFailureRows, businessGroupRows, businessOverview, mergeBusinessSummaries, type BusinessTrendPoint } from "./businessResult";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
@@ -442,7 +445,7 @@ function mixedReadyDiagnostics(summary: any): ReadyDiagnosticsSummary | null {
 function realBusinessScenarioMetrics(summary: any): RealBusinessScenarioMetric[] {
   const metricModel = summary?.metric_model || {};
   const journeys = Array.isArray(metricModel.journey_metrics) ? metricModel.journey_metrics : [];
-  const elapsedSec = Math.max(1, Number(summary?.elapsed_sec || summary?.planned_duration_sec || 1));
+  const elapsedSec = Math.max(1, Number(summary?.elapsed_sec || 1));
   if (journeys.length) {
     return journeys.map((item: any) => {
       const completed = Number(item.completed || 0);
@@ -470,7 +473,7 @@ function realBusinessScenarioMetrics(summary: any): RealBusinessScenarioMetric[]
     return {
       scenarioId: String(item.scenario_id || `scenario-${index}`),
       scenarioName: String(item.scenario_name || item.scenario_id || "-"),
-      scenarioTps: completed > 0 ? completed / elapsedSec : 0,
+      scenarioTps: Number(item.scenario_tps || item.scenarioTps || (completed > 0 ? completed / elapsedSec : 0)),
       completed,
       success: completed,
       failed,
@@ -519,7 +522,7 @@ function valueWithDelta(value: unknown, baseline?: unknown, unit = "", digits = 
 
 function latencyPercentileText(row?: { fail?: number; latencyPercentilesHidden?: boolean }, value?: unknown): ReactNode {
   if (!row) return "-";
-  if (row.latencyPercentilesHidden || Number(row.fail || 0) > 0) {
+  if (row.latencyPercentilesHidden) {
     return <Text type="secondary">-（有失败）</Text>;
   }
   const n = Number(value || 0);
@@ -1547,17 +1550,6 @@ function realBusinessScenarioAttributionChartOption(rows: Array<{ name: string; 
 function buildBusinessLoadPhases(business: AppModel["business"]): BusinessLoadPhase[] {
   const selectedIds = (business.selectedScenarioIds || []).filter(Boolean);
   const defaultScenarioIds = selectedIds.length ? selectedIds : (business.scenarios[0]?.id ? [business.scenarios[0].id] : []);
-  const defaultThreeStagePhases = () => {
-    const total = Math.max(1, Math.round(Number(business.concurrency || 1)));
-    const warmup = Math.max(1, Math.floor(total * 0.4));
-    const steady = Math.max(1, Math.floor(total * 0.4));
-    const cooldown = Math.max(1, total - warmup - steady);
-    return [
-      { key: "warmup", name: "预热", concurrency: warmup, scenarioIds: defaultScenarioIds },
-      { key: "steady", name: "稳态", concurrency: steady, scenarioIds: defaultScenarioIds },
-      { key: "cooldown", name: "冷却", concurrency: cooldown, scenarioIds: defaultScenarioIds }
-    ];
-  };
   const phase = (name: string, durationSec: number, concurrency: number, rps = business.rps, scenarioIds = defaultScenarioIds): BusinessLoadPhase => {
     const safeDuration = Math.max(1, Math.round(Number(durationSec || 1)));
     return {
@@ -1569,48 +1561,43 @@ function buildBusinessLoadPhases(business: AppModel["business"]): BusinessLoadPh
       scenarioIds: scenarioIds.filter(Boolean)
     };
   };
-  if ((business.loadProfile || "fixed") === "fixed") {
-    return [phase("固定负载", business.durationSec, business.concurrency)];
+  const plan = normalizeUnifiedLoadPlan(
+    business.loadPlan || business,
+    defaultUnifiedLoadPlan(Math.max(1, Number(business.concurrency || 1)), Math.max(1, Number(business.durationSec || 60)))
+  );
+  if (plan.model === "fixed") {
+    return [phase("固定并发", plan.rampUpSec + plan.holdSec, plan.targetConcurrency)];
   }
-  if (business.loadProfile === "three_stage") {
-    const configured = (business.threeStagePhases?.length ? business.threeStagePhases : defaultThreeStagePhases());
-    const byKey = Object.fromEntries(configured.map((item) => [item.key, item]));
-    return [
-      phase("预热", business.warmupSec, byKey.warmup?.concurrency || 1, business.rps, byKey.warmup?.scenarioIds),
-      phase("稳态", business.steadySec || business.durationSec, byKey.steady?.concurrency || 1, business.rps, byKey.steady?.scenarioIds),
-      phase("冷却", business.cooldownSec, byKey.cooldown?.concurrency || 1, business.rps, byKey.cooldown?.scenarioIds)
-    ];
-  }
-  if (business.loadProfile === "step") {
-    const start = Math.max(1, Math.round(business.stepStartConcurrency || 1));
-    const max = Math.max(start, Math.round(business.stepMaxConcurrency || business.concurrency || start));
-    const size = Math.max(1, Math.round(business.stepSize || 1));
-    const out: BusinessLoadPhase[] = [];
-    for (let cur = start; cur <= max; cur += size) {
-      out.push(phase(`阶梯${out.length + 1}`, business.stepDurationSec || business.durationSec, cur));
-      if (out.length > 100) break;
-    }
-    if (out.length && out[out.length - 1].concurrency < max) {
-      out.push(phase(`阶梯${out.length + 1}`, business.stepDurationSec || business.durationSec, max));
-    }
-    return out;
-  }
-  return [phase("固定负载", business.durationSec, business.concurrency)];
+  return plan.stages.map((stage, index) => phase(
+    stage.name || `阶段 ${index + 1}`,
+    stage.transitionSec + stage.holdSec,
+    stage.targetConcurrency
+  ));
 }
 
 function buildControlLoadPhasesPreview(model: AppModel, scenarioRef: string): ControlLoadPhase[] {
-  if ((model.run.loadProfile || "fixed") === "fixed") {
-    const safeDuration = Math.max(1, Math.round(Number(model.run.durationSec || 1)));
+  const plan = normalizeUnifiedLoadPlan(
+    model.run.loadPlan || model.run,
+    defaultUnifiedLoadPlan(Math.max(1, Number(model.run.concurrency || 1)), Math.max(1, Number(model.run.durationSec || 60)))
+  );
+  if (plan.model === "fixed") {
     return [{
-      name: "固定负载",
-      durationSec: safeDuration,
-      duration: `${safeDuration}s`,
-      concurrency: Math.max(1, Math.round(Number(model.run.concurrency || 1))),
+      name: "固定并发",
+      durationSec: plan.rampUpSec + plan.holdSec,
+      duration: `${plan.rampUpSec + plan.holdSec}s`,
+      concurrency: plan.targetConcurrency,
       accessPolicyRps: Math.max(0, Math.round(Number(model.run.accessPolicyRps || 0))),
       scenarioRef
     }];
   }
-  return buildControlLoadPhases(model, scenarioRef);
+  return plan.stages.map((stage, index) => ({
+    name: stage.name || `阶段 ${index + 1}`,
+    durationSec: stage.transitionSec + stage.holdSec,
+    duration: `${stage.transitionSec + stage.holdSec}s`,
+    concurrency: stage.targetConcurrency,
+    accessPolicyRps: Math.max(0, Math.round(Number(model.run.accessPolicyRps || 0))),
+    scenarioRef
+  }));
 }
 
 export default function AppShellJmxV5() {
@@ -2600,7 +2587,7 @@ sudo rm -rf /opt/quic-remote`}
           }
         }
       }
-      const debugLogs = String(finalStatus?.logs || "");
+      const debugLogs = trimPolledLogs(finalStatus?.logs);
       const debugLogMap = parseDebugLogs(debugLogs);
       const loginStep = stepViews.find((step) => step.templateId === "login" || step.name === "login" || step.alias.toLowerCase().includes("login"));
       const loginDetail = loginStep ? debugLogMap.get(loginStep.alias) : undefined;
@@ -2661,6 +2648,32 @@ sudo rm -rf /opt/quic-remote`}
   const patchModel = (next: AppModel) => {
     setModel(next);
     saveModel(next);
+  };
+  const controlLoadPlan = useMemo(() => normalizeUnifiedLoadPlan(model.run.loadPlan || model.run, defaultUnifiedLoadPlan(model.run.concurrency, model.run.durationSec)), [model.run]);
+  const businessLoadPlan = useMemo(() => normalizeUnifiedLoadPlan(model.business.loadPlan || model.business, defaultUnifiedLoadPlan(model.business.concurrency, model.business.durationSec)), [model.business]);
+  const realBusinessUnifiedLoadPlan = useMemo(() => model.realBusiness.unifiedLoadPlan || normalizeUnifiedLoadPlan({ ...model.realBusiness, loadProfile: model.realBusiness.loadMode, concurrency: model.realBusiness.totalConcurrency, durationSec: model.realBusiness.steadySec, rampUpSec: model.realBusiness.rampUpSec }, defaultUnifiedLoadPlan(model.realBusiness.totalConcurrency, model.realBusiness.steadySec)), [model.realBusiness]);
+  const clientUnifiedLoadPlan = useMemo(() => model.wireguardClientSim.unifiedLoadPlan || defaultUnifiedLoadPlan(model.wireguardClientSim.clientCount, 60), [model.wireguardClientSim]);
+  const patchControlLoadPlan = (loadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
+    patchModel({ ...model, run: { ...model.run, loadPlan, loadProfile: loadPlan.model, concurrency: planPeakConcurrency(loadPlan), durationSec: planDurationSec(loadPlan) } });
+  };
+  const patchBusinessLoadPlan = (loadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
+    patchModel({ ...model, business: { ...model.business, loadPlan, loadProfile: loadPlan.model, concurrency: planPeakConcurrency(loadPlan), durationSec: planDurationSec(loadPlan) } });
+  };
+  const patchRealBusinessUnifiedLoadPlan = (unifiedLoadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
+    const stages = unifiedLoadPlan.model === "staircase" ? unifiedLoadPlan.stages.map((stage) => ({ id: stage.id, name: stage.name, durationSec: stage.transitionSec + stage.holdSec, concurrency: stage.targetConcurrency, assignments: [] })) : model.realBusiness.stages;
+    patchRealBusiness({ unifiedLoadPlan, loadMode: unifiedLoadPlan.model, totalConcurrency: planPeakConcurrency(unifiedLoadPlan), rampUpSec: unifiedLoadPlan.model === "fixed" ? unifiedLoadPlan.rampUpSec : 0, steadySec: unifiedLoadPlan.model === "fixed" ? unifiedLoadPlan.holdSec : planDurationSec(unifiedLoadPlan), stages });
+  };
+  const patchClientUnifiedLoadPlan = (unifiedLoadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
+    const peak = planPeakConcurrency(unifiedLoadPlan);
+    patchModel({
+      ...model,
+      wireguardClientSim: {
+        ...model.wireguardClientSim,
+        unifiedLoadPlan,
+        executionClientCount: peak,
+        clientCount: Math.max(model.wireguardClientSim.clientCount, peak)
+      }
+    });
   };
 
   const saveTemplate = (tpl: InterfaceTemplate) => {
@@ -2755,10 +2768,10 @@ sudo rm -rf /opt/quic-remote`}
       .join(", ") || "-";
   };
   const maxPhaseConcurrency = (phases?: Array<{ concurrency: number }>) => (phases || []).reduce((acc, phase) => Math.max(acc, Math.max(0, Number(phase.concurrency || 0))), 0);
-  const controlThreeStageMaxConcurrency = maxPhaseConcurrency(model.run.threeStagePhases);
-  const businessThreeStageMaxConcurrency = maxPhaseConcurrency(model.business.threeStagePhases);
-  const controlThreeStageInvalid = model.run.loadProfile === "three_stage" && controlThreeStageMaxConcurrency > model.run.concurrency;
-  const businessThreeStageInvalid = model.business.loadProfile === "three_stage" && businessThreeStageMaxConcurrency > model.business.concurrency;
+  const controlThreeStageMaxConcurrency = model.run.stages?.length ? Math.max(...model.run.stages.map((stage) => stage.target.kind === "concurrency" ? Number(stage.target.target || 0) : 0)) : maxPhaseConcurrency(model.run.threeStagePhases);
+  const businessThreeStageMaxConcurrency = model.business.stages?.length ? Math.max(...model.business.stages.map((stage) => stage.target.kind === "concurrency" ? Number(stage.target.target || 0) : 0)) : maxPhaseConcurrency(model.business.threeStagePhases);
+  const controlThreeStageInvalid = model.run.loadProfile === "staircase" && controlThreeStageMaxConcurrency > model.run.concurrency;
+  const businessThreeStageInvalid = model.business.loadProfile === "staircase" && businessThreeStageMaxConcurrency > model.business.concurrency;
   const patchControlThreeStagePhase = (key: "warmup" | "steady" | "cooldown", patch: Partial<NonNullable<AppModel["run"]["threeStagePhases"]>[number]>) => {
     const fallbackId = runOrder.find((id) => runEnabled[id]) || model.scenarios[0]?.id || "";
     const base = model.run.threeStagePhases?.length ? model.run.threeStagePhases : [
@@ -2766,7 +2779,14 @@ sudo rm -rf /opt/quic-remote`}
       { key: "steady" as const, name: "稳态", concurrency: Math.max(1, Math.floor(model.run.concurrency * 0.4)), scenarioIds: fallbackId ? [fallbackId] : [] },
       { key: "cooldown" as const, name: "冷却", concurrency: Math.max(1, model.run.concurrency - Math.max(1, Math.floor(model.run.concurrency * 0.4)) * 2), scenarioIds: fallbackId ? [fallbackId] : [] }
     ];
-    patchModel({ ...model, run: { ...model.run, threeStagePhases: base.map((phase) => phase.key === key ? { ...phase, ...patch } : phase) } });
+    const next = base.map((phase) => phase.key === key ? { ...phase, ...patch } : phase);
+    patchModel({ ...model, run: { ...model.run, threeStagePhases: next, stages: next.map((phase, index) => ({
+      id: `preset-${phase.key}-${index}`,
+      name: phase.name,
+      durationSec: phase.key === "warmup" ? model.run.warmupSec : phase.key === "steady" ? model.run.steadySec : model.run.cooldownSec,
+      target: { kind: "concurrency", target: phase.concurrency, unit: "user" },
+      scenarioIds: phase.scenarioIds
+    })) } });
   };
   const patchBusinessThreeStagePhase = (key: "warmup" | "steady" | "cooldown", patch: Partial<NonNullable<AppModel["business"]["threeStagePhases"]>[number]>) => {
     const fallbackIds = selectedBusinessScenarios.length ? selectedBusinessScenarios.map((item) => item.id) : (model.business.scenarios[0]?.id ? [model.business.scenarios[0].id] : []);
@@ -2775,9 +2795,32 @@ sudo rm -rf /opt/quic-remote`}
       { key: "steady" as const, name: "稳态", concurrency: Math.max(1, Math.floor(model.business.concurrency * 0.4)), scenarioIds: fallbackIds },
       { key: "cooldown" as const, name: "冷却", concurrency: Math.max(1, model.business.concurrency - Math.max(1, Math.floor(model.business.concurrency * 0.4)) * 2), scenarioIds: fallbackIds }
     ];
-    patchModel({ ...model, business: { ...model.business, threeStagePhases: base.map((phase) => phase.key === key ? { ...phase, ...patch } : phase) } });
+    const next = base.map((phase) => phase.key === key ? { ...phase, ...patch } : phase);
+    patchModel({ ...model, business: { ...model.business, threeStagePhases: next, stages: next.map((phase, index) => ({
+      id: `preset-${phase.key}-${index}`,
+      name: phase.name,
+      durationSec: phase.key === "warmup" ? model.business.warmupSec : phase.key === "steady" ? model.business.steadySec : model.business.cooldownSec,
+      target: { kind: "concurrency", target: phase.concurrency, unit: "worker" },
+      scenarioIds: phase.scenarioIds
+    })) } });
   };
-  const loadPhasesPreview = useMemo(() => {
+  const patchControlStageDuration = (name: string, durationSec: number) => {
+    const safe = Math.max(1, Number(durationSec || 1));
+    const legacy = name === "预热" ? { warmupSec: safe } : name === "稳态" ? { steadySec: safe } : name === "冷却" ? { cooldownSec: safe } : {};
+    patchModel({ ...model, run: { ...model.run, ...legacy, stages: (model.run.stages || []).map((stage) => stage.name === name ? { ...stage, durationSec: safe } : stage) } });
+  };
+  const patchBusinessStageDuration = (name: string, durationSec: number) => {
+    const safe = Math.max(1, Number(durationSec || 1));
+    const legacy = name === "预热" ? { warmupSec: safe } : name === "稳态" ? { steadySec: safe } : name === "冷却" ? { cooldownSec: safe } : {};
+    patchModel({ ...model, business: { ...model.business, ...legacy, stages: (model.business.stages || []).map((stage) => stage.name === name ? { ...stage, durationSec: safe } : stage) } });
+  };  const patchControlStage = (name: string, patch: { name?: string; durationSec?: number; target?: { kind: "concurrency"; target: number; unit: "user" }; scenarioIds?: string[] }) => {
+    const stages = model.run.stages || [];
+    patchModel({ ...model, run: { ...model.run, stages: stages.map((stage) => stage.name === name ? { ...stage, ...patch, target: patch.target || stage.target } : stage) } });
+  };
+  const patchBusinessStage = (name: string, patch: { name?: string; durationSec?: number; target?: { kind: "concurrency"; target: number; unit: "worker" }; scenarioIds?: string[] }) => {
+    const stages = model.business.stages || [];
+    patchModel({ ...model, business: { ...model.business, stages: stages.map((stage) => stage.name === name ? { ...stage, ...patch, target: patch.target || stage.target } : stage) } });
+  };  const loadPhasesPreview = useMemo(() => {
     const firstScenarioId = runOrder.find((id) => runEnabled[id]) || model.scenarios[0]?.id || "";
     return buildControlLoadPhasesPreview(model, firstScenarioId).map((phase) => ({
       ...phase,
@@ -3799,7 +3842,8 @@ sudo rm -rf /opt/quic-remote`}
       csv_path: csvPathForAgentTarget(effectiveCsv.path, overrides.targetBaseUrl),
       scenario_content: scenarioContent,
       scenario_name: "scenario.generated.json",
-      user_context_output: "user_contexts.jsonl"
+      user_context_output: "user_contexts.jsonl",
+      load_plan: model.run.loadPlan
     };
   };
 
@@ -4152,8 +4196,9 @@ sudo rm -rf /opt/quic-remote`}
     scenario_content: createBusinessScenarioContent(phaseScenarios),
     scenario_name: "business-scenario.generated.json",
     context_content: contextContent,
-    context_name: "user_contexts.jsonl",
-    context_path: contextContent ? "" : (overrides.contextPath || latestControlContextPath())
+     context_name: "user_contexts.jsonl",
+     context_path: contextContent ? "" : (overrides.contextPath || latestControlContextPath()),
+     load_plan: model.business.loadPlan
   });
   };
 
@@ -4762,10 +4807,6 @@ sudo rm -rf /opt/quic-remote`}
       message.error("请先运行控制层生成 user_contexts.jsonl，或填写执行端可读取的上下文路径");
       return;
     }
-    if (businessThreeStageInvalid) {
-      message.error(`业务三阶段任一阶段并发不能大于总并发 ${model.business.concurrency}`);
-      return;
-    }
     setBusinessPhase("starting");
     setBusinessRunning(true);
     setBusinessJobs([]);
@@ -5213,12 +5254,23 @@ sudo rm -rf /opt/quic-remote`}
       message.error(msg);
       return;
     }
-    const desiredClientCount = Math.max(1, Math.min(
-      Number(model.wireguardClientSim.executionClientCount || 1),
-      availableHealthRows.length || model.wireguardClientSim.clientCount || 1
-    ));
-    const activeClientJobs = clientJobs.slice(0, desiredClientCount);
-    const allocations = splitConcurrency(desiredClientCount, activeClientJobs.map(() => 1));
+    const clientPlanPeak = planPeakConcurrency(clientUnifiedLoadPlan);
+    const availableClientCount = availableHealthRows.length || model.wireguardClientSim.clientCount || 1;
+    if (clientPlanPeak > availableClientCount) {
+      message.error(`统一压测模型峰值并发 ${clientPlanPeak} 超过客户端池可用数量 ${availableClientCount}，请扩大客户端池或降低峰值并发。`);
+      return;
+    }
+    const activeClientJobs = clientJobs;
+    const agentPlans = partitionPlanForAgents(
+      clientUnifiedLoadPlan,
+      activeClientJobs.map((job) => ({ agentId: job.agentId, label: job.label, weight: clampPercent(agentWeights[job.agentId] || 0) }))
+    );
+    const agentPlanById = new Map(agentPlans.map((plan) => [plan.agentId, plan]));
+    const executableClientJobs = activeClientJobs.filter((job) => (agentPlanById.get(job.agentId)?.peakConcurrency || 0) > 0);
+    if (!executableClientJobs.length) {
+      message.error("统一压测模型没有分配到可执行的 Agent");
+      return;
+    }
     setBusinessPhase("starting");
     setBusinessRunning(true);
     setBusinessJobs([]);
@@ -5226,17 +5278,21 @@ sudo rm -rf /opt/quic-remote`}
     setBusinessLog([`开始在 WireGuard namespace 客户端池内执行业务场景 ${new Date().toLocaleString()}`]);
     try {
       const jobs: BusinessExecutionJob[] = [];
-      for (let i = 0; i < activeClientJobs.length; i++) {
-        const clientJob = activeClientJobs[i];
-        const clientCount = Math.max(1, allocations[i] || 1);
+      for (const clientJob of executableClientJobs) {
+        const agentPlan = agentPlanById.get(clientJob.agentId);
+        if (!agentPlan || agentPlan.peakConcurrency <= 0) continue;
+        const localPlan = agentPlan.globalPlan.model === "fixed"
+          ? { ...agentPlan.globalPlan, targetConcurrency: agentPlan.peakConcurrency }
+          : { model: "staircase" as const, stages: agentPlan.stages };
         const payload = {
           ...createBusinessPayload(1, {
-            durationSec: model.business.durationSec,
+            durationSec: planDurationSec(localPlan),
             contextContent: "",
             contextPath: ""
           }),
-          concurrency: clientCount,
-          client_count: clientCount,
+          load_plan: localPlan,
+          concurrency: agentPlan.peakConcurrency,
+          client_count: agentPlan.peakConcurrency,
           token_refresh_sec: Math.max(0, Number(model.composite.tokenRefreshSec) || 0),
           context_content: "",
           context_path: ""
@@ -5251,8 +5307,8 @@ sudo rm -rf /opt/quic-remote`}
           jobId: data.job_id,
           status: data.status || "running",
           command: data.command,
-          concurrency: clientCount,
-          durationSec: model.business.durationSec,
+          concurrency: agentPlan.peakConcurrency,
+          durationSec: planDurationSec(localPlan),
           scenarioNames: selectedBusinessScenarios.map((item) => item.name),
           strategy: "wireguard_namespace"
         });
@@ -5264,7 +5320,7 @@ sudo rm -rf /opt/quic-remote`}
       setBusinessLog((prev) => [
         ...prev,
         ...jobs.map((job) => `${job.label}: ${job.jobId}，客户端数 ${job.concurrency || 1}，场景 ${(job.scenarioNames || []).join(" -> ") || "-"}`),
-        `本次执行客户端数: ${desiredClientCount}/${availableHealthRows.length || model.wireguardClientSim.clientCount}`
+        `本次执行客户端数: 峰值 ${clientPlanPeak}/${availableClientCount}，Agent 按统一计划分片 ${executableClientJobs.length} 个`
       ].filter(Boolean));
       if (businessPollTimerRef.current) window.clearInterval(businessPollTimerRef.current);
       businessPollTimerRef.current = window.setInterval(() => {
@@ -5422,7 +5478,7 @@ sudo rm -rf /opt/quic-remote`}
     });
   };
 
-  const effectiveRealBusinessLoadMode = model.realBusiness.loadMode === "weighted" ? "fixed" : model.realBusiness.loadMode;
+  const effectiveRealBusinessLoadMode = model.realBusiness.unifiedLoadPlan?.model || (model.realBusiness.loadMode === "weighted" ? "fixed" : model.realBusiness.loadMode);
   const realBusinessAllocationMode = model.realBusiness.scenarioAllocationMode || (model.realBusiness.loadMode === "weighted" ? "weight" : "concurrency");
 
   const balancedRealBusinessAssignments = (allocationMode = realBusinessAllocationMode, total = model.realBusiness.totalConcurrency) => {
@@ -5439,7 +5495,7 @@ sudo rm -rf /opt/quic-remote`}
   };
 
   const realBusinessSelectedScenarioRows = useMemo(() => {
-    if (effectiveRealBusinessLoadMode === "staged") {
+    if (effectiveRealBusinessLoadMode === "staircase") {
       const seen = new Set<string>();
       const rows: Array<{ scenarioId: string; enabled: boolean; concurrency: number; weight: number }> = [];
       (model.realBusiness.stages || []).forEach((stage) => {
@@ -5462,14 +5518,14 @@ sudo rm -rf /opt/quic-remote`}
   }, [model.realBusiness.scenarios, realBusinessSelectedScenarioRows]);
 
   const realBusinessPlannedDurationSec = useMemo(() => {
-    if (effectiveRealBusinessLoadMode === "staged") {
-      return (model.realBusiness.stages || []).reduce((acc, stage) => acc + Math.max(1, Number(stage.durationSec || 0)), 0);
+    if (effectiveRealBusinessLoadMode === "staircase") {
+      return planDurationSec(realBusinessUnifiedLoadPlan);
     }
     return Math.max(1, Number(model.realBusiness.rampUpSec || 0) + Number(model.realBusiness.steadySec || 0));
-  }, [effectiveRealBusinessLoadMode, model.realBusiness.rampUpSec, model.realBusiness.stages, model.realBusiness.steadySec]);
+  }, [effectiveRealBusinessLoadMode, model.realBusiness.rampUpSec, model.realBusiness.stages, model.realBusiness.steadySec, realBusinessUnifiedLoadPlan]);
 
   const realBusinessPeakConcurrency = useMemo(() => {
-    if (effectiveRealBusinessLoadMode !== "staged") {
+    if (effectiveRealBusinessLoadMode !== "staircase") {
       return Math.max(1, Number(model.realBusiness.totalConcurrency || 1));
     }
     const peak = Math.max(...(model.realBusiness.stages || []).map((stage) => Number(stage.concurrency || 0)), 0);
@@ -5500,7 +5556,7 @@ sudo rm -rf /opt/quic-remote`}
       const sum = realBusinessAssignmentRows.filter((item) => item.enabled).reduce((acc, item) => acc + Number(item.weight || 0), 0);
       if (sum !== 100) issues.push(`权重合计为 ${sum}%，需要等于 100%`);
     }
-    if (effectiveRealBusinessLoadMode === "staged") {
+    if (effectiveRealBusinessLoadMode === "staircase") {
       if (!(model.realBusiness.stages || []).length) {
         issues.push("阶梯加压至少需要一个阶段");
       }
@@ -5576,7 +5632,7 @@ sudo rm -rf /opt/quic-remote`}
   }, [agentWeights, model.run.remoteEnabled, realBusinessPeakConcurrency, selectedAgents]);
 
   const realBusinessStagePlanRows = useMemo(() => {
-    if (effectiveRealBusinessLoadMode !== "staged") {
+    if (effectiveRealBusinessLoadMode !== "staircase") {
       return [{
         key: "steady",
         name: "固定并发",
@@ -5663,8 +5719,9 @@ sudo rm -rf /opt/quic-remote`}
     return selectedBusinessScenarios;
   };
 
-  const createMixedJourneyPayload = (concurrency: number, csvShard?: CsvShardInfo, targetBaseUrl = "http://127.0.0.1:18080") => {
+  const createMixedJourneyPayload = (concurrency: number, csvShard?: CsvShardInfo, targetBaseUrl = "http://127.0.0.1:18080", agentPlan?: any) => {
     const mixed = syncMixedScenarioFromRealBusiness(concurrency);
+    const effectiveUnifiedPlan = agentPlan?.stages?.length ? { model: "staircase" as const, stages: agentPlan.stages } : realBusinessUnifiedLoadPlan;
     const businessScenarios = selectedMixedBusinessScenarios();
     const effectiveCsv = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath);
     const controlScenarioIds = uniqueStrings(
@@ -5722,7 +5779,7 @@ sudo rm -rf /opt/quic-remote`}
         weight: explicitTotal > 0 ? 0 : Number(item.weight || 0)
       }));
     };
-    const realStages = effectiveRealBusinessLoadMode === "staged"
+    const realStages = effectiveRealBusinessLoadMode === "staircase"
       ? (model.realBusiness.stages || []).map((stage) => {
         const scaledConcurrency = Math.max(1, Math.round(Number(stage.concurrency || 1) * Math.max(1, concurrency) / realBusinessPeakConcurrency));
         return {
@@ -5735,9 +5792,10 @@ sudo rm -rf /opt/quic-remote`}
       })
       : [];
     return {
-      duration: `${Math.max(1, Number(effectiveRealBusinessLoadMode === "fixed" ? model.realBusiness.steadySec : realBusinessPlannedDurationSec || mixed.steadySec || 1))}s`,
-      concurrency: Math.max(1, Math.round(concurrency || mixed.concurrency || 1)),
-      ramp_up: `${effectiveRealBusinessLoadMode === "fixed" ? 0 : Math.max(0, Number(mixed.rampUpSec || 0))}s`,
+      duration: `${Math.max(1, planDurationSec(effectiveUnifiedPlan))}s`,
+      concurrency: Math.max(1, Number(agentPlan?.peakConcurrency || concurrency || mixed.concurrency || 1)),
+      ramp_up: `${effectiveUnifiedPlan.model === "fixed" ? Math.max(0, Number(effectiveUnifiedPlan.rampUpSec || 0)) : 0}s`,
+      load_plan: effectiveUnifiedPlan,
       log_mode: mixedLogDetailMode ? "debug" : "compact",
       csv_content: csvShard?.content || effectiveCsv.content,
       csv_name: csvShard ? `${effectiveCsv.displayName || csvName || "users.csv"}#rows-${csvShard.startRow}-${csvShard.endRow}` : (csvName || effectiveCsv.displayName || fileNameFromPath(model.environment.csvPath || model.run.csvPath || "users.csv")),
@@ -5759,7 +5817,7 @@ sudo rm -rf /opt/quic-remote`}
         ready_preflight_users: Math.max(1, Number(model.realBusiness.readyPreflightUsers || 10)),
         load_mode: effectiveRealBusinessLoadMode,
         scenario_allocation_mode: realBusinessAllocationMode,
-        total_concurrency: effectiveRealBusinessLoadMode === "staged" ? Math.max(...(model.realBusiness.stages || []).map((stage) => Number(stage.concurrency || 0)), model.realBusiness.totalConcurrency) : model.realBusiness.totalConcurrency,
+        total_concurrency: effectiveRealBusinessLoadMode === "staircase" ? Math.max(...(model.realBusiness.stages || []).map((stage) => Number(stage.concurrency || 0)), model.realBusiness.totalConcurrency) : model.realBusiness.totalConcurrency,
         planned_duration_sec: realBusinessPlannedDurationSec,
         assets_snapshot: {
           control_scenarios: model.scenarios.filter((scenario) => controlScenarioIds.includes(scenario.id)),
@@ -5772,7 +5830,7 @@ sudo rm -rf /opt/quic-remote`}
         assignments: realAssignments,
         stages: realStages,
         load_plan: {
-          profile: effectiveRealBusinessLoadMode === "staged" ? "step" : "fixed",
+          profile: effectiveRealBusinessLoadMode,
           mix_mode: realBusinessAllocationMode === "weight" ? "weighted" : "fixed_concurrency",
           total_concurrency: model.realBusiness.totalConcurrency,
           ramp_up_sec: model.realBusiness.rampUpSec,
@@ -5782,6 +5840,7 @@ sudo rm -rf /opt/quic-remote`}
           refill_transactional_users: model.realBusiness.loadPlan?.refillTransactionalUsers ?? true,
           keep_long_lived_users: model.realBusiness.loadPlan?.keepLongLivedUsers ?? true
         },
+        unified_load_plan: effectiveUnifiedPlan,
         thresholds: model.realBusiness.thresholds || {}
       },
       control: {
@@ -6088,10 +6147,6 @@ sudo rm -rf /opt/quic-remote`}
       message.error("请至少启用一个场景");
       return;
     }
-    if (controlThreeStageInvalid) {
-      message.error(`控制层三阶段任一阶段并发不能大于总并发 ${model.run.concurrency}`);
-      return;
-    }
     setRunPhase("starting");
     setRunning(true);
     setRows([]);
@@ -6283,7 +6338,8 @@ sudo rm -rf /opt/quic-remote`}
       if (model.run.remoteEnabled && (targets.some((target) => target.weight <= 0) || targets.reduce((acc, item) => acc + item.weight, 0) !== 100)) {
         throw new Error("远程 Agent 分压比例必须合计 100%，且每个已选 Agent 比例需要大于 0");
       }
-      const allocations = splitConcurrency(realBusinessPeakConcurrency, targets.map((target) => target.weight));
+      const agentPlans = partitionPlanForAgents(realBusinessUnifiedLoadPlan, targets.map((target) => ({ agentId: target.id, label: target.label, weight: target.weight })));
+      const allocations = agentPlans.map((item) => item.peakConcurrency);
       const csvShards = effectiveCsv.content.trim()
         ? buildCsvContentShards(effectiveCsv.content, targets.map((target) => target.weight))
         : [];
@@ -6310,7 +6366,7 @@ sudo rm -rf /opt/quic-remote`}
         const target = targets[i];
         let data: RemoteStartResponse;
         try {
-          data = await proxyAgent(target.baseUrl, "/api/mixed/start", "POST", createMixedJourneyPayload(allocations[i] || 1, csvShards[i], target.baseUrl)) as RemoteStartResponse;
+          data = await proxyAgent(target.baseUrl, "/api/mixed/start", "POST", createMixedJourneyPayload(allocations[i] || 1, csvShards[i], target.baseUrl, agentPlans[i])) as RemoteStartResponse;
         } catch (error) {
           const messageText = (error as Error).message || "";
           if (messageText.includes("HTTP 404") || messageText.includes("404 page not found")) {
@@ -6337,7 +6393,7 @@ sudo rm -rf /opt/quic-remote`}
       appendCompositeLog([
         `mixed job: ${mixedJobs.map((job) => `${job.label}:${job.jobId}`).join(" | ")}`,
         `本轮计划: ${realBusinessPlanSummary.modelText} / ${realBusinessPlanSummary.scenarioText} / ${formatDurationSec(realBusinessPlanSummary.durationSec)}`,
-        `Agent分片: ${mixedJobs.map((job) => `${job.label}=${job.concurrency}`).join(", ")}`, 
+        `Agent分片: ${mixedJobs.map((job) => `${job.label}=${job.concurrency}`).join(", ")}`,
         `日志拉取频率: ${Math.max(1, model.run.remotePullSec)}s`
       ]);
 
@@ -6770,6 +6826,7 @@ sudo rm -rf /opt/quic-remote`}
     downloadText(`history-compare-${Date.now()}.md`, buildHistoryCompareMarkdown(historyCompareRows, historyBaselineRow), "text/markdown;charset=utf-8");
   };
   const overallRow = useMemo(() => rows.find((row) => row.label === "overall") || rows[0], [rows]);
+  const normalizedControlNodes = useMemo(() => buildResultNodes(summaryRaw, "interface"), [summaryRaw]);
   const layeredRows = useMemo(() => buildLayeredResultRows(rows, model.scenarios, runOrder, runEnabled), [rows, model.scenarios, runOrder, runEnabled]);
   const failedResultRows = useMemo(() => rows.filter((row) => row.label !== "overall" && row.fail > 0), [rows]);
   const controlTrendPoints = useMemo(() => {
@@ -7288,6 +7345,7 @@ sudo rm -rf /opt/quic-remote`}
     await starter();
   };
   const businessOverviewData = useMemo(() => businessOverview(businessSummaryRaw), [businessSummaryRaw]);
+  const normalizedBusinessNodes = useMemo(() => buildResultNodes(businessSummaryRaw, "business_app"), [businessSummaryRaw]);
   const businessTimingText = useMemo(() => jobsTimingText(businessJobs), [businessJobs]);
   const wireGuardBusinessJobs = useMemo(() => businessJobs.filter((job) => job.label.includes("WG客户端池")), [businessJobs]);
   const wireGuardBusinessActive = wireGuardBusinessJobs.some((job) => !isTerminalJobStatus(job.status));
@@ -7300,6 +7358,26 @@ sudo rm -rf /opt/quic-remote`}
   const businessScenarioRows = useMemo(() => businessGroupRows(businessSummaryRaw?.business_scenarios, "scenario", Number(businessSummaryRaw?.elapsed_sec || 0)), [businessSummaryRaw]);
   const businessInterfaceRows = useMemo(() => businessGroupRows(businessSummaryRaw?.business_interfaces, "interface", Number(businessSummaryRaw?.elapsed_sec || 0)), [businessSummaryRaw]);
   const businessFailureDetails = useMemo(() => businessFailureRows(businessSummaryRaw), [businessSummaryRaw]);
+  const businessPhaseRows = useMemo(() => {
+    const rows = Array.isArray(businessSummaryRaw?.business_phases) ? businessSummaryRaw.business_phases : [];
+    return rows.map((item: any, index: number) => {
+      const total = Number(item?.total_requests || 0);
+      const success = Number(item?.successful_count || 0);
+      const fail = Number(item?.failed_count || 0);
+      return {
+        key: `${item?.name || "phase"}-${index}`,
+        name: item?.name || `阶段${index + 1}`,
+        elapsedSec: Number(item?.elapsed_sec || 0),
+        total,
+        success,
+        fail,
+        successRate: total > 0 ? success / total : 0,
+        rps: Number(item?.business_rps || 0),
+        uploadMbps: Number(item?.business_upload_mbps || 0),
+        downloadMbps: Number(item?.business_download_mbps || 0)
+      };
+    });
+  }, [businessSummaryRaw]);
   const businessErrorRankingRows = useMemo(() => {
     const byType = new Map<string, number>();
     const byMsg = new Map<string, number>();
@@ -7581,22 +7659,23 @@ sudo rm -rf /opt/quic-remote`}
       acc.p95_ms = Math.max(Number(acc.p95_ms || 0), Number(stage.p95_ms || 0));
       return acc;
     }, { success: 0, fail: 0, rps: 0, p95_ms: 0 });
+    const liveRemainingValues = liveSummaries.map((item: any) => Number(item?.remaining_sec ?? Math.max(0, Number(item?.planned_duration_sec || 0) - Number(item?.elapsed_sec || 0))));
     const liveSummary = liveSummaries.length ? {
       kind: "mixed_journey_live",
-      configured_concurrency: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.configured_concurrency || item?.worker_count || 0), 0),
-      worker_count: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.worker_count || item?.configured_concurrency || 0), 0),
-      active_workers: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.active_workers || 0), 0),
+      configured_concurrency: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.configured_concurrency || item?.worker_count || item?.runtime?.target || 0), 0),
+      worker_count: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.worker_count || item?.configured_concurrency || item?.runtime?.target || 0), 0),
+      active_workers: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.active_workers || item?.runtime?.started || 0), 0),
       journey_attempts: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.journey_attempts || item?.cumulative_journeys || item?.total_users || 0), 0),
       cumulative_journeys: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.cumulative_journeys || item?.journey_attempts || item?.total_users || 0), 0),
       completed_users: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.completed_users || 0), 0),
       failed_users: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.failed_users || 0), 0),
-      online_effective_current: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.online_effective_current || item?.online_effective_peak || item?.peak_online_users || 0), 0),
-      online_effective_peak: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.online_effective_peak || item?.peak_online_users || 0), 0),
-      peak_online_users: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.online_effective_peak || item?.peak_online_users || 0), 0),
-      peak_ready_clients: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.peak_ready_clients || 0), 0),
+      online_effective_current: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.online_effective_current || item?.runtime?.online || 0), 0),
+      online_effective_peak: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.online_effective_peak || item?.peak_online_users || item?.runtime?.online || 0), 0),
+      peak_online_users: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.online_effective_peak || item?.peak_online_users || item?.runtime?.online || 0), 0),
+      peak_ready_clients: liveSummaries.reduce((acc: number, item: any) => acc + Number(item?.peak_ready_clients || item?.runtime?.ready || 0), 0),
       elapsed_sec: Math.max(...liveSummaries.map((item: any) => Number(item?.elapsed_sec || 0))),
       planned_duration_sec: Math.max(...liveSummaries.map((item: any) => Number(item?.planned_duration_sec || item?.real_business?.planned_duration_sec || realBusinessPlannedDurationSec || 0))),
-      remaining_sec: Math.max(...liveSummaries.map((item: any) => Number(item?.remaining_sec || 0))),
+      remaining_sec: Math.max(...liveRemainingValues),
       stages: {
         login: aggregateStage("login"),
         policy: aggregateStage("policy"),
@@ -7702,6 +7781,7 @@ sudo rm -rf /opt/quic-remote`}
       refreshFail: Number(refresh.fail || 0),
       businessRps: Number(business.rps || sourceSummary.business?.business_rps || 0),
       businessFail: Number(business.fail || sourceSummary.business?.failed_count || 0),
+      currentStage: String(sourceSummary.runtime?.stage_id || sourceSummary.current_stage_id || ""),
       elapsedSec: elapsedSecValue,
       plannedSec: plannedSecValue,
       remainingSec: Number(sourceSummary.remaining_sec ?? Math.max(0, plannedSecValue - elapsedSecValue)),
@@ -8806,23 +8886,23 @@ sudo rm -rf /opt/quic-remote`}
                 }}>导入接口库(JSON)</Button>
                 <input ref={jmxInputRef} type="file" accept=".jmx,.xml" style={{ display: "none" }} onChange={(e) => readJmx(e.target.files?.[0])} />
               </Space>
-              <Table 
-                rowKey="id" 
-                pagination={false} 
-                dataSource={model.templates} 
+              <Table
+                rowKey="id"
+                pagination={false}
+                dataSource={model.templates}
                 columns={[
-                  { title: "名称", dataIndex: "name", width: 260 }, 
-                  { title: "方法", dataIndex: "method", width: 80 }, 
-                  { title: "路径", dataIndex: "path" }, 
+                  { title: "名称", dataIndex: "name", width: 260 },
+                  { title: "方法", dataIndex: "method", width: 80 },
+                  { title: "路径", dataIndex: "path" },
                   { title: "提取变量", render: (_, row) => row.extractors.map((x) => x.key).join(", ") || "-" },
-                  { 
-                    title: "操作", 
-                    width: 100, 
+                  {
+                    title: "操作",
+                    width: 100,
                     render: (_, row) => (
                       <Button size="small" onClick={() => { setEditingTemplate(row); setTemplateModalOpen(true); setDebugResult(null); }}>编辑</Button>
                     )
                   }
-                ]} 
+                ]}
               />
             </Card>
           )}
@@ -9402,7 +9482,8 @@ sudo rm -rf /opt/quic-remote`}
                       )}
                       {compositeWorkStep === "load" && (
                         <Space direction="vertical" style={{ width: "100%" }} size={12}>
-                          <Card size="small" title="压测模型">
+                          <LoadPlanEditor value={realBusinessUnifiedLoadPlan} onChange={patchRealBusinessUnifiedLoadPlan} title="真实业务场景统一压测模型" />
+                          <Card size="small" title="压测模型" style={{ display: "none" }}>
                             <Space direction="vertical" style={{ width: "100%" }} size={10}>
                               <Space wrap>
                                 <Select
@@ -9410,7 +9491,7 @@ sudo rm -rf /opt/quic-remote`}
                                   value={effectiveRealBusinessLoadMode}
                                   options={[
                                     { label: "固定并发", value: "fixed" },
-                                    { label: "阶梯加压", value: "staged" }
+                                    { label: "阶梯压测", value: "staircase" }
                                   ]}
                                   onChange={(v) => {
                                     const assignments = v === "fixed" ? balancedRealBusinessAssignments(realBusinessAllocationMode) : model.realBusiness.assignments;
@@ -9419,7 +9500,7 @@ sudo rm -rf /opt/quic-remote`}
                                       assignments,
                                       loadPlan: {
                                         ...(model.realBusiness.loadPlan || {} as NonNullable<AppModel["realBusiness"]["loadPlan"]>),
-                                        profile: v === "staged" ? "step" : "fixed",
+                                        profile: v,
                                         totalConcurrency: model.realBusiness.totalConcurrency,
                                         durationSec: realBusinessPlannedDurationSec,
                                         assignments,
@@ -9428,14 +9509,14 @@ sudo rm -rf /opt/quic-remote`}
                                     });
                                   }}
                                 />
-                                {effectiveRealBusinessLoadMode !== "staged" ? (
+                                {effectiveRealBusinessLoadMode !== "staircase" ? (
                                   <InputNumber addonBefore="真实并发用户" min={1} value={model.realBusiness.totalConcurrency} style={{ width: 210 }} onChange={(v) => { const total = Number(v) || 1; const assignments = realBusinessAllocationMode === "concurrency" ? balancedRealBusinessAssignments("concurrency", total) : model.realBusiness.assignments; patchRealBusiness({ totalConcurrency: total, assignments, loadPlan: { ...(model.realBusiness.loadPlan || {} as NonNullable<AppModel["realBusiness"]["loadPlan"]>), totalConcurrency: total, assignments } }); }} />
                                 ) : null}
                                 {effectiveRealBusinessLoadMode === "fixed" ? (
                                   <InputNumber addonBefore="持续时间" addonAfter="秒" min={1} value={model.realBusiness.steadySec} style={{ width: 190 }} onChange={(v) => { const steadySec = Number(v) || 1; patchRealBusiness({ steadySec, rampUpSec: 0, loadPlan: { ...(model.realBusiness.loadPlan || {} as NonNullable<AppModel["realBusiness"]["loadPlan"]>), durationSec: steadySec, rampUpSec: 0 } }); }} />
                                 ) : null}
                               </Space>
-                              {effectiveRealBusinessLoadMode === "staged" ? (
+                              {effectiveRealBusinessLoadMode === "staircase" ? (
                                 <Table
                                   size="small"
                                   rowKey="id"
@@ -9689,6 +9770,7 @@ sudo rm -rf /opt/quic-remote`}
                                   <Text>累计场景: <Text strong>{realBusinessLiveObservation?.journeyAttempts || 0}</Text></Text>
                                   <Text>失败场景: <Text strong type={(realBusinessLiveObservation?.failedJourneys || 0) > 0 ? "danger" : undefined}>{realBusinessLiveObservation?.failedJourneys || 0}</Text></Text>
                                   <Text>业务RPS: <Text strong>{fixedNumber(realBusinessLiveObservation?.businessRps || 0)}</Text></Text>
+                                  <Text>当前阶段: <Text strong>{realBusinessLiveObservation?.currentStage || "-"}</Text></Text>
                                   <Text>剩余: <Text strong>{formatDurationSec(realBusinessLiveObservation?.remainingSec || 0)}</Text></Text>
                                 </Space>
                                 <Progress percent={(realBusinessLiveObservation?.plannedSec || 0) > 0 ? Math.min(100, Number((((realBusinessLiveObservation?.elapsedSec || 0) / (realBusinessLiveObservation?.plannedSec || 1) * 100).toFixed(1)))) : 0} status={(realBusinessLiveObservation?.failedJourneys || 0) > 0 ? "exception" : "active"} />
@@ -9815,6 +9897,17 @@ sudo rm -rf /opt/quic-remote`}
                           { key: "pool", label: <RunDomainLabel title="客户端池" desc="数量/Agent/清理" /> },
                           { key: "business", label: <RunDomainLabel title="池内业务" desc="场景/客户端数" /> }
                         ]}
+                      />
+                      <LoadPlanEditor
+                        value={clientUnifiedLoadPlan}
+                        onChange={patchClientUnifiedLoadPlan}
+                        title="客户端专项统一压测模型"
+                      />
+                      <Alert
+                        type={planPeakConcurrency(clientUnifiedLoadPlan) <= model.wireguardClientSim.clientCount ? "info" : "warning"}
+                        showIcon
+                        message={`模型峰值并发 ${planPeakConcurrency(clientUnifiedLoadPlan)}；客户端池容量 ${model.wireguardClientSim.clientCount}`}
+                        description="客户端池是执行资源，统一压测模型决定每个阶段实际启动多少个客户端。客户端池容量必须覆盖模型峰值，模型阶段不会重复创建已经在线的客户端。"
                       />
                       <Space wrap style={{ display: clientWorkStep === "pool" ? undefined : "none" }}>
                         <InputNumber addonBefore="客户端数" value={model.wireguardClientSim.clientCount} style={{ width: 180 }} min={1} onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, clientCount: Number(v) || 1 } })} />
@@ -10278,94 +10371,12 @@ sudo rm -rf /opt/quic-remote`}
                 )}
                 {assetMode === "none" && controlWorkStep === "execution" && (
                   <>
+                <LoadPlanEditor value={controlLoadPlan} onChange={patchControlLoadPlan} title="控制层统一压测模型" />
                 <Space wrap style={{ width: "100%" }}>
-                  <InputNumber addonBefore="并发" value={model.run.concurrency} style={{ width: 180 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, concurrency: Number(v) || 1 } })} />
-                  <InputNumber addonBefore="时长(s)" value={model.run.durationSec} style={{ width: 180 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, durationSec: Number(v) || 1 } })} />
+                  <InputNumber addonBefore="并发" value={model.run.concurrency} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, concurrency: Number(v) || 1 } })} />
+                  <InputNumber addonBefore="时长(s)" value={model.run.durationSec} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, durationSec: Number(v) || 1 } })} />
                   <InputNumber addonBefore="超时(s)" value={model.run.timeoutSec} style={{ width: 180 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, timeoutSec: Number(v) || 1 } })} />
                 </Space>
-                <Card size="small" title="负载模型">
-                  <Space direction="vertical" style={{ width: "100%" }} size={10}>
-                    <Space wrap>
-                      <Select
-                        style={{ width: 200 }}
-                        value={model.run.loadProfile || "fixed"}
-                        options={[
-                          { label: "固定负载", value: "fixed" },
-                          { label: "预热-稳态-冷却", value: "three_stage" },
-                          { label: "阶梯加压", value: "step" }
-                        ]}
-                        onChange={(v) => patchModel({ ...model, run: { ...model.run, loadProfile: v as AppModel["run"]["loadProfile"] } })}
-                      />
-                      {model.run.loadProfile === "three_stage" && (
-                        <>
-                          <InputNumber addonBefore="预热(s)" min={1} value={model.run.warmupSec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, warmupSec: Number(v) || 1 } })} />
-                          <InputNumber addonBefore="稳态(s)" min={1} value={model.run.steadySec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, steadySec: Number(v) || 1 } })} />
-                          <InputNumber addonBefore="冷却(s)" min={1} value={model.run.cooldownSec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, cooldownSec: Number(v) || 1 } })} />
-                        </>
-                      )}
-                      {model.run.loadProfile === "step" && (
-                        <>
-                          <InputNumber addonBefore="起始并发" min={1} value={model.run.stepStartConcurrency} style={{ width: 190 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, stepStartConcurrency: Number(v) || 1 } })} />
-                          <InputNumber addonBefore="最大并发" min={1} value={model.run.stepMaxConcurrency} style={{ width: 190 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, stepMaxConcurrency: Number(v) || 1 } })} />
-                          <InputNumber addonBefore="并发增量" min={1} max={Math.max(1, Number(model.run.stepMaxConcurrency || 1) - Number(model.run.stepStartConcurrency || 1))} value={model.run.stepSize} style={{ width: 190 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, stepSize: Number(v) || 1 } })} />
-                          <InputNumber addonBefore="每阶(s)" min={1} value={model.run.stepDurationSec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, run: { ...model.run, stepDurationSec: Number(v) || 1 } })} />
-                        </>
-                      )}
-                    </Space>
-                    {loadPhasesPreview.length ? (
-                      <Space direction="vertical" style={{ width: "100%" }}>
-                        <Text type={controlThreeStageInvalid ? "danger" : "secondary"}>
-                          {model.run.loadProfile === "three_stage"
-                            ? `总压测时长: ${controlLoadTotalDuration}s；阶段串行执行；最大阶段并发: ${controlThreeStageMaxConcurrency}/${model.run.concurrency}${controlThreeStageInvalid ? "，任一阶段不能大于总并发" : ""}`
-                            : model.run.loadProfile === "step"
-                              ? `总压测时长: ${controlLoadTotalDuration}s；阶段数: ${loadPhasesPreview.length}；阶梯并发: ${model.run.stepStartConcurrency}-${model.run.stepMaxConcurrency}，每阶并发增量 ${model.run.stepSize}`
-                              : `总压测时长: ${controlLoadTotalDuration}s；固定并发: ${model.run.concurrency}`}
-                        </Text>
-                        <Table<(typeof loadPhasesPreview)[number]>
-                          rowKey="name"
-                          size="small"
-                          pagination={false}
-                          dataSource={loadPhasesPreview}
-                          columns={[
-                            { title: "阶段", dataIndex: "name", width: 160 },
-                            { title: "时长", dataIndex: "duration", width: 120 },
-                            {
-                              title: "并发",
-                              dataIndex: "concurrency",
-                              width: 140,
-                              render: (value: number, row) => {
-                                const key = row.name === "预热" ? "warmup" : row.name === "稳态" ? "steady" : "cooldown";
-                                return model.run.loadProfile === "three_stage"
-                                  ? <InputNumber min={1} value={value} onChange={(v) => patchControlThreeStagePhase(key, { concurrency: Number(v) || 1 })} />
-                                  : value;
-                              }
-                            },
-                            {
-                              title: "场景",
-                              dataIndex: "scenarioName",
-                              render: (_, row) => {
-                                const key = row.name === "预热" ? "warmup" : row.name === "稳态" ? "steady" : "cooldown";
-                                const value = String(row.scenarioRef || "").split(",").map((item) => item.trim()).filter(Boolean);
-                                return model.run.loadProfile === "three_stage" ? (
-                                  <Select
-                                    mode="multiple"
-                                    style={{ width: "100%" }}
-                                    placeholder="选择阶段场景"
-                                    value={value}
-                                    options={controlScenarioOptions}
-                                    onChange={(ids) => patchControlThreeStagePhase(key, { scenarioIds: ids })}
-                                  />
-                                ) : row.scenarioName;
-                              }
-                            }
-                          ]}
-                        />
-                      </Space>
-                    ) : (
-                      <Text type="secondary">固定负载模式会使用上方并发和时长直接执行；长期容量测试建议使用三阶段或阶梯加压。</Text>
-                    )}
-                  </Space>
-                </Card>
                 {renderAgentAssignmentCard("控制器 Agent 压测分配")}
                 <Space wrap style={{ width: "100%" }}>
                   <Select style={{ width: 200 }} value={model.run.mode} options={[{ label: "连接复用", value: "reuse_connection" }, { label: "新建连接", value: "new_connection" }]} onChange={(v) => patchModel({ ...model, run: { ...model.run, mode: v } })} />
@@ -10468,95 +10479,14 @@ sudo rm -rf /opt/quic-remote`}
                       ) : null}
                       {businessWorkStep === "execution" && (
                         <>
+                      <LoadPlanEditor value={businessLoadPlan} onChange={patchBusinessLoadPlan} title="业务访问统一压测模型" />
                       <Space wrap>
-                        <InputNumber addonBefore="业务并发" value={model.business.concurrency} style={{ width: 180 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, concurrency: Number(v) || 1 } })} />
-                        <InputNumber addonBefore="业务时长(s)" value={model.business.durationSec} style={{ width: 190 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, durationSec: Number(v) || 1 } })} />
-                        {model.business.loadProfile === "three_stage" ? null : <InputNumber addonBefore="业务RPS" value={model.business.rps} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, rps: Number(v) || 0 } })} />}
+                        <InputNumber addonBefore="业务并发" value={model.business.concurrency} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, business: { ...model.business, concurrency: Number(v) || 1 } })} />
+                        <InputNumber addonBefore="业务时长(s)" value={model.business.durationSec} style={{ width: 190, display: "none" }} onChange={(v) => patchModel({ ...model, business: { ...model.business, durationSec: Number(v) || 1 } })} />
+                        <InputNumber addonBefore="业务RPS" value={model.business.rps} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, rps: Number(v) || 0 } })} />
                         <InputNumber addonBefore="超时(s)" value={model.business.timeoutSec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, timeoutSec: Number(v) || 1 } })} />
                         <Input addonBefore="WG接口" value={model.business.wireguardInterface} style={{ width: 190 }} placeholder="wg0" onChange={(e) => patchModel({ ...model, business: { ...model.business, wireguardInterface: e.target.value } })} />
                       </Space>
-                      <Card size="small" title="业务负载模型">
-                        <Space direction="vertical" style={{ width: "100%" }} size={10}>
-                          <Space wrap>
-                            <Select
-                              style={{ width: 200 }}
-                              value={model.business.loadProfile || "fixed"}
-                              options={[
-                                { label: "固定负载", value: "fixed" },
-                                { label: "预热-稳态-冷却", value: "three_stage" },
-                                { label: "阶梯加压", value: "step" }
-                              ]}
-                              onChange={(v) => patchModel({ ...model, business: { ...model.business, loadProfile: v as AppModel["business"]["loadProfile"] } })}
-                            />
-                            {model.business.loadProfile === "three_stage" && (
-                              <>
-                                <InputNumber addonBefore="预热(s)" min={1} value={model.business.warmupSec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, warmupSec: Number(v) || 1 } })} />
-                                <InputNumber addonBefore="稳态(s)" min={1} value={model.business.steadySec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, steadySec: Number(v) || 1 } })} />
-                                <InputNumber addonBefore="冷却(s)" min={1} value={model.business.cooldownSec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, cooldownSec: Number(v) || 1 } })} />
-                              </>
-                            )}
-                            {model.business.loadProfile === "step" && (
-                              <>
-                                <InputNumber addonBefore="起始并发" min={1} value={model.business.stepStartConcurrency} style={{ width: 190 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, stepStartConcurrency: Number(v) || 1 } })} />
-                                <InputNumber addonBefore="最大并发" min={1} value={model.business.stepMaxConcurrency} style={{ width: 190 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, stepMaxConcurrency: Number(v) || 1 } })} />
-                                <InputNumber addonBefore="并发增量" min={1} max={Math.max(1, Number(model.business.stepMaxConcurrency || 1) - Number(model.business.stepStartConcurrency || 1))} value={model.business.stepSize} style={{ width: 190 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, stepSize: Number(v) || 1 } })} />
-                                <InputNumber addonBefore="每阶(s)" min={1} value={model.business.stepDurationSec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, stepDurationSec: Number(v) || 1 } })} />
-                              </>
-                            )}
-                          </Space>
-                          <Space direction="vertical" style={{ width: "100%" }}>
-                            <Text type={businessThreeStageInvalid || !selectedBusinessScenarios.length ? "danger" : "secondary"}>
-                              {model.business.loadProfile === "three_stage"
-                                ? `总压测时长: ${businessLoadTotalDuration}s；阶段串行执行；最大阶段并发: ${businessThreeStageMaxConcurrency}/${model.business.concurrency}${businessThreeStageInvalid ? "，任一阶段不能大于业务总并发" : ""}`
-                                : model.business.loadProfile === "step"
-                                  ? `总压测时长: ${businessLoadTotalDuration}s；阶段数: ${businessLoadPhasesPreview.length}；阶梯并发: ${model.business.stepStartConcurrency}-${model.business.stepMaxConcurrency}，每阶并发增量 ${model.business.stepSize}`
-                                  : `总压测时长: ${businessLoadTotalDuration}s；固定并发: ${model.business.concurrency}`}
-                              ；执行业务场景: {selectedBusinessScenarios.map((item) => item.name).join(" -> ") || "未选择"}
-                            </Text>
-                            <Table
-                              rowKey="name"
-                              size="small"
-                              pagination={false}
-                              dataSource={businessLoadPhasesPreview}
-                              columns={[
-                                { title: "阶段", dataIndex: "name", width: 160 },
-                                { title: "时长", dataIndex: "duration", width: 120 },
-                                {
-                                  title: "并发",
-                                  dataIndex: "concurrency",
-                                  width: 140,
-                                  render: (value: number, row: BusinessLoadPhase) => {
-                                    const key = row.name === "预热" ? "warmup" : row.name === "稳态" ? "steady" : "cooldown";
-                                    return model.business.loadProfile === "three_stage"
-                                      ? <InputNumber min={1} value={value} onChange={(v) => patchBusinessThreeStagePhase(key, { concurrency: Number(v) || 1 })} />
-                                      : value;
-                                  }
-                                },
-                                { title: "业务RPS", dataIndex: "rps", width: 120, render: (value: number) => value || "不限速" },
-                                {
-                                  title: "业务场景",
-                                  width: 360,
-                                  render: (_, row: BusinessLoadPhase) => {
-                                    const key = row.name === "预热" ? "warmup" : row.name === "稳态" ? "steady" : "cooldown";
-                                    return model.business.loadProfile === "three_stage"
-                                      ? (
-                                        <Select
-                                          mode="multiple"
-                                          style={{ width: "100%" }}
-                                          placeholder="选择阶段业务场景"
-                                          value={row.scenarioIds}
-                                          options={businessScenarioOptions}
-                                          onChange={(ids) => patchBusinessThreeStagePhase(key, { scenarioIds: ids })}
-                                        />
-                                      )
-                                      : scenarioNames(row.scenarioIds, "business");
-                                  }
-                                }
-                              ]}
-                            />
-                          </Space>
-                        </Space>
-                      </Card>
                       {renderAgentAssignmentCard("业务访问 Agent 压测分配")}
                       <Space wrap>
                         <Checkbox checked={model.business.insecureTLS} onChange={(e) => patchModel({ ...model, business: { ...model.business, insecureTLS: e.target.checked } })}>跳过业务 TLS 校验</Checkbox>
@@ -11614,9 +11544,32 @@ sudo rm -rf /opt/quic-remote`}
                       <Text type="secondary">来源: {resultSource || (remoteJobId ? `执行任务 ${remoteJobId}` : "导入/暂无")}</Text>
                     </Space>
                     {(overallRow?.fail || 0) > 0 ? (
-                      <Alert style={{ marginTop: 12 }} type="warning" showIcon message="当前结果存在失败请求，P95/P99 容易被超时哨兵值污染，已在结果展示中隐藏分位数并优先显示平均响应时间。" />
+                      <Alert style={{ marginTop: 12 }} type="warning" showIcon message="当前结果包含失败请求。P95/P99 按成功样本口径展示；全计时口径和失败原因请查看明细。" />
                     ) : null}
                   </Card>
+
+                  {normalizedControlNodes.length ? (
+                    <Card size="small" title="统一结果树">
+                      <Table
+                        rowKey="id"
+                        size="small"
+                        pagination={false}
+                        dataSource={normalizedControlNodes}
+                        columns={[
+                          { title: "层级", dataIndex: "level", width: 100 },
+                          { title: "对象", dataIndex: "name", width: 220 },
+                          { title: "样本", dataIndex: "samples", width: 90 },
+                          { title: "成功率", width: 110, render: (_: unknown, row: any) => `${fixedNumber(Number(row.successRate || 0) * 100, 2)}%` },
+                          { title: "TPS", width: 100, render: (_: unknown, row: any) => fixedNumber(row.actualTps) },
+                          { title: "平均(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.avgMs) },
+                          { title: "P95(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.p95Ms) },
+                          { title: "P99(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.p99Ms) },
+                          { title: "口径", width: 160, render: (_: unknown, row: any) => row.warnings?.length ? "旧摘要口径" : "成功样本" }
+                        ]}
+                        scroll={{ x: 1100 }}
+                      />
+                    </Card>
+                  ) : null}
 
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))", gap: 12 }}>
                     <Card size="small" title="响应时间趋势">
@@ -11768,6 +11721,29 @@ sudo rm -rf /opt/quic-remote`}
                     {businessOverviewData.wgError ? <Alert style={{ marginTop: 12 }} type="warning" showIcon message={`WireGuard 网卡统计不可用: ${businessOverviewData.wgError}`} /> : null}
                   </Card>
 
+                  {normalizedBusinessNodes.length ? (
+                    <Card size="small" title="统一结果树">
+                      <Table
+                        rowKey="id"
+                        size="small"
+                        pagination={false}
+                        dataSource={normalizedBusinessNodes}
+                        columns={[
+                          { title: "层级", dataIndex: "level", width: 100 },
+                          { title: "对象", dataIndex: "name", width: 220 },
+                          { title: "样本", dataIndex: "samples", width: 90 },
+                          { title: "成功率", width: 110, render: (_: unknown, row: any) => `${fixedNumber(Number(row.successRate || 0) * 100, 2)}%` },
+                          { title: "RPS", width: 100, render: (_: unknown, row: any) => fixedNumber(row.actualTps) },
+                          { title: "平均(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.avgMs) },
+                          { title: "P95(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.p95Ms) },
+                          { title: "P99(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.p99Ms) },
+                          { title: "口径", width: 160, render: (_: unknown, row: any) => row.warnings?.length ? "旧摘要口径" : "成功样本" }
+                        ]}
+                        scroll={{ x: 1100 }}
+                      />
+                    </Card>
+                  ) : null}
+
                   <Card size="small" title="业务链路容量指标">
                     <Space wrap size={24}>
                       <Text>最大虚拟用户数: <Text strong>{businessOverviewData.capacity.max_virtual_users ?? "-"}</Text></Text>
@@ -11777,6 +11753,32 @@ sudo rm -rf /opt/quic-remote`}
                       <Text>每秒新建业务连接数: <Text strong>{fixedNumber(businessOverviewData.capacity.new_business_connections_per_sec)}</Text> 个/s</Text>
                     </Space>
                   </Card>
+
+                  {businessPhaseRows.length ? (
+                    <Card
+                      size="small"
+                      title={<SectionTitle title="业务阶段明细" help="预热、稳态、冷却等阶段是串行执行的，这里单独展示每个阶段的请求量、RPS 和吞吐；业务层总览会按总请求数 / 总阶段时长重新计算整体 RPS。" />}
+                    >
+                      <Table
+                        rowKey="key"
+                        size="small"
+                        pagination={false}
+                        dataSource={businessPhaseRows}
+                        columns={[
+                          { title: "阶段", dataIndex: "name", width: 140 },
+                          { title: "时长(s)", dataIndex: "elapsedSec", width: 100, render: (v: number) => fixedNumber(v, 1) },
+                          { title: "请求数", dataIndex: "total", width: 100 },
+                          { title: "成功", dataIndex: "success", width: 90 },
+                          { title: "失败", dataIndex: "fail", width: 90, render: (v: number) => <Text type={v > 0 ? "danger" : undefined}>{v}</Text> },
+                          { title: "成功率", dataIndex: "successRate", width: 110, render: (v: number) => `${fixedNumber(v * 100, 2)}%` },
+                          { title: "RPS", dataIndex: "rps", width: 100, render: (v: number) => fixedNumber(v) },
+                          { title: "上传Mbps", dataIndex: "uploadMbps", width: 120, render: (v: number) => fixedNumber(v) },
+                          { title: "下载Mbps", dataIndex: "downloadMbps", width: 120, render: (v: number) => fixedNumber(v) }
+                        ]}
+                        scroll={{ x: 980 }}
+                      />
+                    </Card>
+                  ) : null}
 
                   {businessOverviewData.total ? (
                     <Card size="small" title="业务异常判断与错误排行榜">
@@ -12846,7 +12848,7 @@ sudo rm -rf /opt/quic-remote`}
         {debugResult && (() => {
           const data = typeof debugResult.data === "object" && debugResult.data ? debugResult.data : { raw: debugResult.data };
           const stepViews: DebugStepView[] = Array.isArray(data.steps_meta) ? data.steps_meta : [];
-          const logs = String(data?.status?.logs || "");
+          const logs = trimPolledLogs(data?.status?.logs);
           const logMap = parseDebugLogs(logs);
           const validation = data.validation;
           return (

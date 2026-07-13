@@ -1,5 +1,6 @@
 import { DEFAULT_MODEL, JMX_DEFAULT_TEMPLATES } from "./defaults_jmx";
 import type { AppModel } from "./types";
+import { normalizeLoadModel, normalizeUnifiedLoadPlan } from "./loadModel";
 
 const KEY = "quic-loader-modern-model-v1";
 
@@ -104,6 +105,8 @@ export function loadModel(): AppModel {
       agentWeights: parsed.run?.agentWeights || {},
       agentTokens: parsed.run?.agentTokens || {}
     };
+    run.loadProfile = normalizeLoadModel(run.loadProfile);
+    run.loadPlan = normalizeUnifiedLoadPlan((parsed.run as any)?.loadPlan || parsed.run, (DEFAULT_MODEL.run as any).loadPlan);
     run.csvPath = normalizeCsvPath(run.csvPath);
     const environment = { ...DEFAULT_MODEL.environment, ...(parsed.environment || {}) };
     environment.csvPath = normalizeCsvPath(environment.csvPath);
@@ -115,7 +118,7 @@ export function loadModel(): AppModel {
       environment,
       run,
       tunnel: { ...DEFAULT_MODEL.tunnel, ...(parsed.tunnel || {}) },
-      business: { ...DEFAULT_MODEL.business, ...(parsed.business || {}) },
+      business: { ...DEFAULT_MODEL.business, ...(parsed.business || {}), loadProfile: normalizeLoadModel((parsed.business as any)?.loadProfile), loadPlan: normalizeUnifiedLoadPlan((parsed.business as any)?.loadPlan || parsed.business, (DEFAULT_MODEL.business as any).loadPlan) },
       composite: { ...DEFAULT_MODEL.composite, ...(parsed.composite || {}) },
       realBusiness: {
         ...DEFAULT_MODEL.realBusiness,
@@ -125,7 +128,9 @@ export function loadModel(): AppModel {
           : DEFAULT_MODEL.realBusiness.observationMode,
         assignments: parsed.realBusiness?.assignments?.length ? parsed.realBusiness.assignments : DEFAULT_MODEL.realBusiness.assignments,
         stages: parsed.realBusiness?.stages?.length ? parsed.realBusiness.stages : DEFAULT_MODEL.realBusiness.stages,
-        scenarios: normalizeRealBusinessScenarios(parsed.realBusiness?.scenarios)
+        scenarios: normalizeRealBusinessScenarios(parsed.realBusiness?.scenarios),
+        loadPlan: { ...DEFAULT_MODEL.realBusiness.loadPlan, ...(parsed.realBusiness as any)?.loadPlan, profile: normalizeLoadModel((parsed.realBusiness as any)?.loadPlan?.profile) },
+        unifiedLoadPlan: normalizeUnifiedLoadPlan((parsed.realBusiness as any)?.unifiedLoadPlan || (parsed.realBusiness as any)?.loadPlan || parsed.realBusiness, (DEFAULT_MODEL.realBusiness as any).unifiedLoadPlan)
       },
       mixedScenario: {
         ...DEFAULT_MODEL.mixedScenario,
@@ -135,7 +140,14 @@ export function loadModel(): AppModel {
           ...(parsed.mixedScenario?.thresholds || {})
         }
       },
-      wireguardClientSim: { ...DEFAULT_MODEL.wireguardClientSim, ...(parsed.wireguardClientSim || {}) }
+      wireguardClientSim: {
+        ...DEFAULT_MODEL.wireguardClientSim,
+        ...(parsed.wireguardClientSim || {}),
+        unifiedLoadPlan: normalizeUnifiedLoadPlan(
+          (parsed.wireguardClientSim as any)?.unifiedLoadPlan || parsed.wireguardClientSim,
+          (DEFAULT_MODEL.wireguardClientSim as any).unifiedLoadPlan
+        )
+      }
     };
   } catch {
     return { ...DEFAULT_MODEL, templates: mergeDefaultTemplateExtractors(DEFAULT_MODEL.templates) };
@@ -143,5 +155,31 @@ export function loadModel(): AppModel {
 }
 
 export function saveModel(model: AppModel): void {
-  localStorage.setItem(KEY, JSON.stringify(model));
+  const stripLegacyLoadFields = (value: Record<string, any>) => {
+    const next = { ...value };
+    ["warmupSec", "steadySec", "cooldownSec", "threeStagePhases", "stepStartConcurrency", "stepMaxConcurrency", "stepSize", "stepDurationSec"].forEach((key) => delete next[key]);
+    return next;
+  };
+  const persisted = {
+    ...model,
+    run: {
+      ...stripLegacyLoadFields(model.run as any),
+      loadProfile: model.run.loadPlan?.model || normalizeLoadModel(model.run.loadProfile),
+      loadPlan: normalizeUnifiedLoadPlan(model.run.loadPlan || model.run)
+    },
+    business: {
+      ...stripLegacyLoadFields(model.business as any),
+      loadProfile: model.business.loadPlan?.model || normalizeLoadModel(model.business.loadProfile),
+      loadPlan: normalizeUnifiedLoadPlan(model.business.loadPlan || model.business)
+    },
+    realBusiness: {
+      ...stripLegacyLoadFields(model.realBusiness as any),
+      unifiedLoadPlan: normalizeUnifiedLoadPlan(model.realBusiness.unifiedLoadPlan || model.realBusiness)
+    },
+    wireguardClientSim: {
+      ...model.wireguardClientSim,
+      unifiedLoadPlan: normalizeUnifiedLoadPlan(model.wireguardClientSim.unifiedLoadPlan || model.wireguardClientSim)
+    }
+  };
+  localStorage.setItem(KEY, JSON.stringify(persisted));
 }

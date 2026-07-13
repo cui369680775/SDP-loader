@@ -196,3 +196,31 @@ tunnel from being misrepresented as business-application performance.
 - Existing scenario weight controls migrate to `scenarioAllocation`; they do
   not remain in the load-model selector.
 - Existing Agent weights migrate to task-level `agentAllocation`.
+
+## 12. Implementation Evidence (2026-07-13)
+
+- `internal/loadplan` is the canonical fixed/staircase contract. It validates
+  plans, computes target concurrency and planned duration, accepts the GUI
+  camel-case wire form, and migrates legacy three-stage profiles to ordinary
+  staircase rows.
+- `internal/vuscheduler` owns virtual-user lifetime. A user keeps its assigned
+  CSV row and scenario while stages add or retire only the required user delta.
+- Control, business access, namespace-client business execution, and real
+  business scenarios all submit normalized `load_plan` data to the same
+  scheduler semantics. Agent allocation partitions every stage deterministically
+  and assigns disjoint CSV ranges.
+- The real-business executor preserves ordered actions and context flow. A
+  tunnel-dependent action runs only after Ready/handshake success. Long-lived
+  continuous business access is one namespace business execution per virtual
+  user, while interval actions continue on their own schedule; retirement first
+  stops that execution and then performs cleanup.
+- A failed control request is retained as a measured failed sample. It does not
+  retire the virtual user or silently reduce configured pressure.
+- Runtime results report target, pending, started, Ready, online, looping,
+  cleanup, and failed-user state. Final results retain scheduler timelines and
+  distinguish whole-scenario results from action-level diagnostics. Percentiles
+  are hidden when fewer than twenty successful samples exist; average latency
+  remains available.
+- Browser persistence removes obsolete three-stage and step fields on save.
+  Legacy fields remain reader-only migration inputs; all visible configuration
+  paths use the shared fixed/staircase editor.

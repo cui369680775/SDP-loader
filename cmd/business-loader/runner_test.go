@@ -95,7 +95,7 @@ func TestBuildBusinessSummaryGroupsScenarioAndInterface(t *testing.T) {
 	if summary.TotalRequests != 2 || summary.SuccessfulCount != 1 || summary.FailedCount != 1 {
 		t.Fatalf("unexpected summary counts: %+v", summary)
 	}
-	if summary.Scenarios["S"].Count != 2 || summary.Interfaces["A"].P95Ms != 20 {
+	if summary.Scenarios["S"].Count != 2 || summary.Interfaces["A"].P95Ms != 0 || summary.Interfaces["A"].AvgMs != 10 {
 		t.Fatalf("unexpected group summary: %+v %+v", summary.Scenarios["S"], summary.Interfaces["A"])
 	}
 	if summary.Interfaces["A"].LatencySuccess.Samples != 1 || summary.Interfaces["A"].LatencyAllTimed.Samples != 2 {

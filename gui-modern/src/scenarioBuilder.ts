@@ -1,4 +1,5 @@
 import type { AppModel, ScenarioModel, ScenarioStep, ThreeStagePhaseConfig } from "./types";
+import { normalizeLoadModel } from "./loadModel";
 
 const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
 
@@ -114,8 +115,10 @@ export type ControlLoadPhase = { name: string; duration: string; durationSec: nu
 
 export function buildControlLoadPhases(model: AppModel, scenarioRef: string): ControlLoadPhase[] {
 	const run = model.run;
-	const ref = scenarioRef || "";
-	if (!ref || run.loadProfile === "fixed") return [];
+	const loadModel = normalizeLoadModel(run.loadProfile);
+	const legacyStepModel = run.loadProfile === 'step';
+  const ref = scenarioRef || "";
+  if (!ref || loadModel === "fixed") return [];
 	const phase = (name: string, durationSec: number, concurrency: number, scenarioIds?: string[], accessPolicyRps = run.accessPolicyRps): ControlLoadPhase => {
 		const safeDuration = Math.max(1, Math.round(durationSec || 1));
 		return {
@@ -127,7 +130,23 @@ export function buildControlLoadPhases(model: AppModel, scenarioRef: string): Co
 		scenarioRef: (scenarioIds || []).filter(Boolean).join(",") || ref
 		};
 	};
-  if (run.loadProfile === "three_stage") {
+  if (loadModel === "staircase" && run.loadPlan?.model === "staircase") {
+    return run.loadPlan.stages.map((stage) => phase(
+      stage.name || stage.id,
+      Number(stage.transitionSec || 0) + Number(stage.holdSec || 0),
+      stage.targetConcurrency,
+      [ref]
+    ));
+  }
+  if (loadModel === "staircase" && Array.isArray(run.stages) && run.stages.length) {
+    return run.stages.map((stage) => phase(
+      stage.name || stage.id,
+      stage.durationSec,
+      stage.target.kind === "concurrency" ? stage.target.target : run.concurrency,
+      stage.scenarioIds
+    ));
+  }
+  if (loadModel === "staircase" && !legacyStepModel) {
     const configured = (run.threeStagePhases?.length ? run.threeStagePhases : defaultThreeStagePhases(run.concurrency, ref));
     const byKey = Object.fromEntries(configured.map((item) => [item.key, item]));
     return [
@@ -136,7 +155,7 @@ export function buildControlLoadPhases(model: AppModel, scenarioRef: string): Co
       phase("冷却", run.cooldownSec, byKey.cooldown?.concurrency || 1, byKey.cooldown?.scenarioIds)
     ];
   }
-  if (run.loadProfile === "step") {
+  if (loadModel === "staircase" && legacyStepModel) {
     const start = Math.max(1, Math.round(run.stepStartConcurrency || 1));
     const max = Math.max(start, Math.round(run.stepMaxConcurrency || run.concurrency || start));
     const size = Math.max(1, Math.round(run.stepSize || 1));

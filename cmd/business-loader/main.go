@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
@@ -8,10 +9,16 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"quic-loader/internal/loadplan"
 )
 
 func main() {
 	cfg := parseFlags()
+	if err := loadConfiguredPlan(&cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "[ERR] load plan failed: %v\n", err)
+		os.Exit(2)
+	}
 	if err := validateBusinessConfig(&cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "[ERR] invalid config: %v\n", err)
 		os.Exit(2)
@@ -76,6 +83,7 @@ func parseFlags() BusinessConfig {
 	collectInterval := flag.Int("collect-interval-sec", 5, "live collection interval seconds")
 	debugInterfaceID := flag.String("debug-interface-id", "", "run a single business debug chain until this interface id")
 	debugScenarioID := flag.String("debug-scenario-id", "", "optional business scenario id for debug")
+	loadPlanFile := flag.String("load-plan-file", "", "normalized fixed/staircase load plan JSON file")
 	flag.Parse()
 
 	return BusinessConfig{
@@ -96,7 +104,28 @@ func parseFlags() BusinessConfig {
 		CollectIntervalSec: *collectInterval,
 		DebugInterfaceID:   strings.TrimSpace(*debugInterfaceID),
 		DebugScenarioID:    strings.TrimSpace(*debugScenarioID),
+		LoadPlanFile:       strings.TrimSpace(*loadPlanFile),
 	}
+}
+
+func loadConfiguredPlan(cfg *BusinessConfig) error {
+	if strings.TrimSpace(cfg.LoadPlanFile) == "" {
+		return nil
+	}
+	b, err := os.ReadFile(cfg.LoadPlanFile)
+	if err != nil {
+		return fmt.Errorf("read load plan failed: %w", err)
+	}
+	var plan loadplan.Plan
+	if err := json.Unmarshal(b, &plan); err != nil {
+		return fmt.Errorf("decode load plan failed: %w", err)
+	}
+	validated, err := plan.Validated()
+	if err != nil {
+		return err
+	}
+	cfg.LoadPlan = &validated
+	return nil
 }
 
 func validateBusinessConfig(cfg *BusinessConfig) error {

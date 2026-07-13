@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -105,7 +106,23 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 			rng:        rand.New(rand.NewSource(time.Now().UnixNano() + int64(assignment.UserID))),
 		}
 	}
-	runUnifiedBusinessPlan(context.Background(), plan, source, factory, vuscheduler.Options{Tick: 10 * time.Millisecond})
+	runtimeSnapshots := make([]vuscheduler.Snapshot, 0, 600)
+	var runtimeMu sync.Mutex
+	writeRuntime := func(snapshot vuscheduler.Snapshot) {
+		runtimeMu.Lock()
+		runtimeSnapshots = append(runtimeSnapshots, snapshot)
+		if len(runtimeSnapshots) > 600 {
+			runtimeSnapshots = runtimeSnapshots[len(runtimeSnapshots)-600:]
+		}
+		timeline := append([]vuscheduler.Snapshot(nil), runtimeSnapshots...)
+		runtimeMu.Unlock()
+		if cfg.OutputDir != "" {
+			_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "scheduler_runtime.json"), map[string]any{
+				"load_model": plan.Model, "planned_duration_sec": int(plan.PlannedDuration() / time.Second), "runtime_timeline": timeline, "runtime": snapshot,
+			})
+		}
+	}
+	schedulerResult := runUnifiedBusinessPlan(context.Background(), plan, source, factory, vuscheduler.Options{Tick: 10 * time.Millisecond, Snapshot: writeRuntime})
 	close(metricsCh)
 	collector.Wait()
 	close(stats.failureSamples)
@@ -115,6 +132,7 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 		}
 	}
 	result.Metrics = metrics
+	result.RuntimeTimeline = schedulerResult.Snapshots
 	result.Capacity = BusinessCapacitySummary{
 		MaxVirtualUsers:              int64(plan.PeakConcurrency()),
 		MaxBusinessUsers:             atomic.LoadInt64(&stats.maxUsers),

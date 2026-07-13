@@ -24,7 +24,10 @@ export interface ScenarioModel {
 }
 
 export type WireGuardKeyStrategy = "static" | "per_user" | "per_worker";
-export type LoadProfile = "fixed" | "three_stage" | "step";
+import type { LoadModel, LegacyLoadModel, LoadStage, UnifiedLoadPlan } from "./loadModel";
+
+// Legacy values remain readable for persisted configurations only. New writes use LoadModel.
+export type LoadProfile = LoadModel | LegacyLoadModel;
 export type ScenarioExecutionMode = "sequence" | "weighted_parallel";
 
 export interface ThreeStagePhaseConfig {
@@ -50,6 +53,8 @@ export interface RunConfig {
   steadySec: number;
   cooldownSec: number;
   threeStagePhases?: ThreeStagePhaseConfig[];
+  stages?: LoadStage[];
+  loadPlan?: UnifiedLoadPlan;
   stepStartConcurrency: number;
   stepMaxConcurrency: number;
   stepSize: number;
@@ -197,6 +202,8 @@ export interface BusinessTestConfig {
   steadySec: number;
   cooldownSec: number;
   threeStagePhases?: ThreeStagePhaseConfig[];
+  stages?: LoadStage[];
+  loadPlan?: UnifiedLoadPlan;
   stepStartConcurrency: number;
   stepMaxConcurrency: number;
   stepSize: number;
@@ -254,7 +261,7 @@ export type RealBusinessRunMode = "once" | "wait_until" | "interval" | "continuo
 export type RealBusinessJourneyMode = "long_lived" | "transactional" | "hybrid";
 export type RealBusinessFailurePolicy = "stop_user" | "continue" | "mark_failed_continue" | "retry_then_stop" | "retry_then_continue";
 export type RealBusinessRetryBackoff = "fixed" | "linear" | "exponential";
-export type RealBusinessLoadProfile = "fixed" | "step" | "three_stage";
+export type RealBusinessLoadProfile = LoadModel | LegacyLoadModel;
 export type RealBusinessMixMode = "fixed_concurrency" | "weighted" | "sequence" | "mixed";
 export type RealBusinessUserState = "pending" | "initializing" | "ready" | "online" | "business_running" | "cleanup" | "done" | "failed";
 export type RealBusinessObservationMode = "formal" | "sampled" | "debug";
@@ -412,7 +419,7 @@ export interface RealBusinessConfig {
   enabled: boolean;
   activeScenarioId: string;
   observationMode: RealBusinessObservationMode;
-  loadMode: "fixed" | "weighted" | "staged";
+  loadMode: "fixed" | "weighted" | "staircase" | "staged";
   scenarioAllocationMode?: "concurrency" | "weight";
   totalConcurrency: number;
   rampUpSec: number;
@@ -428,6 +435,7 @@ export interface RealBusinessConfig {
   stages: RealBusinessStage[];
   scenarios: RealBusinessScenario[];
   loadPlan?: RealBusinessLoadPlan;
+  unifiedLoadPlan?: UnifiedLoadPlan;
   thresholds?: RealBusinessMetricThresholds;
   metricModel?: RealBusinessMetricModel;
 }
@@ -482,6 +490,7 @@ export interface WireGuardClientSimConfig {
   businessProbeUrl: string;
   cleanupPolicy: "always" | "on_success" | "manual";
   notes: string;
+  unifiedLoadPlan?: UnifiedLoadPlan;
 }
 
 export interface ResultRow {
@@ -530,3 +539,5 @@ export interface AppModel {
   mixedScenario: MixedScenarioConfig;
   wireguardClientSim: WireGuardClientSimConfig;
 }
+
+export type { AgentAllocation, AgentPlan, AgentPlanRequest, ErrorStats, LatencyHistogram, LatencyStats, LoadGoal, LoadModel, LoadStage, ResultDimensions, ResultNode, ResultNodeLevel, ResultSeries, TelemetryPolicy, TpsConstraint, UnifiedLoadPlan, UnifiedLoadStage } from './loadModel';

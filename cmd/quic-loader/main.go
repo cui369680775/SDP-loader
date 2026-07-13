@@ -2436,6 +2436,14 @@ func buildLatencyStats(durations []time.Duration, basis string) LatencyStats {
 	return LatencyStats{Basis: basis, Samples: len(durations), AvgMs: averageDurationMs(durations), P50Ms: percentileMs(durations, 50), P90Ms: percentileMs(durations, 90), P95Ms: percentileMs(durations, 95), P99Ms: percentileMs(durations, 99), MaxMs: percentileMs(durations, 100)}
 }
 
+func hideInsufficientPercentiles(stats LatencyStats) LatencyStats {
+	if stats.Samples < 20 {
+		stats.P95Ms = 0
+		stats.P99Ms = 0
+	}
+	return stats
+}
+
 func buildLatencyHistogram(durations []time.Duration) LatencyHistogram {
 	bounds := []int{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000}
 	counts := make([]int, len(bounds))
@@ -2539,12 +2547,12 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 				successDurations = append(successDurations, m.Duration)
 			}
 		}
-		// Legacy percentiles stay available for existing consumers, but now use the successful-sample basis.
-		s.P50Ms = percentileMs(successDurations, 50)
-		s.AvgMs = averageDurationMs(successDurations)
-		s.P95Ms = percentileMs(successDurations, 95)
-		s.P99Ms = percentileMs(successDurations, 99)
-		s.LatencySuccess = buildLatencyStats(successDurations, "successful_samples")
+		// Percentiles use successful samples and remain hidden until the sample size is meaningful.
+		s.LatencySuccess = hideInsufficientPercentiles(buildLatencyStats(successDurations, "successful_samples"))
+		s.P50Ms = s.LatencySuccess.P50Ms
+		s.AvgMs = s.LatencySuccess.AvgMs
+		s.P95Ms = s.LatencySuccess.P95Ms
+		s.P99Ms = s.LatencySuccess.P99Ms
 		s.LatencyAllTimed = buildLatencyStats(stepDurations, "all_timed_samples")
 		s.LatencyHistogramSuccess = buildLatencyHistogram(successDurations)
 		s.LatencyHistogramAllTimed = buildLatencyHistogram(stepDurations)
@@ -2558,6 +2566,7 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 
 	successDurations := metricDurations(metrics, true)
 	allTimedDurations := metricDurations(metrics, false)
+	overallSuccessLatency := hideInsufficientPercentiles(buildLatencyStats(successDurations, "successful_samples"))
 
 	return Summary{
 		Config: ConfigView{
@@ -2589,10 +2598,10 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 		FailedSteps:              len(metrics) - totalSuccess,
 		SuccessRate:              successRate,
 		OverallRPS:               float64(len(metrics)) / elapsedSec,
-		OverallP50Ms:             percentileMs(successDurations, 50),
-		OverallAvgMs:             averageDurationMs(successDurations),
-		OverallP95Ms:             percentileMs(successDurations, 95),
-		OverallP99Ms:             percentileMs(successDurations, 99),
+		OverallP50Ms:             overallSuccessLatency.P50Ms,
+		OverallAvgMs:             overallSuccessLatency.AvgMs,
+		OverallP95Ms:             overallSuccessLatency.P95Ms,
+		OverallP99Ms:             overallSuccessLatency.P99Ms,
 		Steps:                    stepAgg,
 		LoadStages:               buildLoadStageSummaries(cfg, metrics, elapsedSec),
 		ErrorTypeCounter:         errs,
@@ -2600,7 +2609,7 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 		ErrorMsgCounter:          errMsgs,
 		PerStepErrorMsgs:         perStepErrMsgs,
 		FailureSamples:           failureSamples,
-		LatencySuccess:           buildLatencyStats(successDurations, "successful_samples"),
+		LatencySuccess:           overallSuccessLatency,
 		LatencyAllTimed:          buildLatencyStats(allTimedDurations, "all_timed_samples"),
 		LatencyHistogramSuccess:  buildLatencyHistogram(successDurations),
 		LatencyHistogramAllTimed: buildLatencyHistogram(allTimedDurations),
@@ -2640,6 +2649,13 @@ func buildLoadStageSummaries(cfg Config, metrics []StepMetric, elapsedSec float6
 		if len(items) > 0 {
 			successRate = float64(success) / float64(len(items))
 		}
+		successDurations := make([]time.Duration, 0, len(items))
+		for _, item := range items {
+			if item.Success {
+				successDurations = append(successDurations, item.Duration)
+			}
+		}
+		successLatency := hideInsufficientPercentiles(buildLatencyStats(successDurations, "successful_samples"))
 		out = append(out, LoadStageSummary{
 			Name:        phase.Name,
 			DurationSec: int(phase.Duration.Seconds()),
@@ -2650,9 +2666,9 @@ func buildLoadStageSummaries(cfg Config, metrics []StepMetric, elapsedSec float6
 			Fail:        len(items) - success,
 			SuccessRate: successRate,
 			RPS:         float64(len(items)) / stageElapsed,
-			AvgMs:       averageDurationMs(durations),
-			P95Ms:       percentileMs(durations, 95),
-			P99Ms:       percentileMs(durations, 99),
+			AvgMs:       successLatency.AvgMs,
+			P95Ms:       successLatency.P95Ms,
+			P99Ms:       successLatency.P99Ms,
 		})
 	}
 	return out

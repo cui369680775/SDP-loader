@@ -56,6 +56,7 @@ type AssignmentSource interface {
 type Options struct {
 	Tick           time.Duration
 	CleanupTimeout time.Duration
+	Snapshot       func(Snapshot)
 }
 
 type Snapshot struct {
@@ -160,6 +161,7 @@ func Run(ctx context.Context, plan loadplan.Plan, assignments AssignmentSource, 
 			if current, ok := rt.users[user.assignment.UserID]; ok && current.state != StateCleanup {
 				current.state = StateCleanup
 				current.cancel()
+				assignments.Retire(current.assignment)
 				rt.result.RetiredUsers++
 			}
 			rt.mu.Unlock()
@@ -175,7 +177,10 @@ func Run(ctx context.Context, plan loadplan.Plan, assignments AssignmentSource, 
 			}
 			startUser(runCtx, rt, assignment, factory, opts.CleanupTimeout)
 		}
-		rt.recordSnapshot(plan, elapsed, now)
+		snapshot := rt.recordSnapshot(plan, elapsed, now)
+		if opts.Snapshot != nil {
+			opts.Snapshot(snapshot)
+		}
 	}
 
 	reconcile(started)
@@ -284,9 +289,8 @@ func setUserState(rt *runtime, userID int, state UserState) {
 	}
 }
 
-func (rt *runtime) recordSnapshot(plan loadplan.Plan, elapsed time.Duration, at time.Time) {
+func (rt *runtime) recordSnapshot(plan loadplan.Plan, elapsed time.Duration, at time.Time) Snapshot {
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	stage, _ := plan.StageAt(elapsed)
 	snapshot := Snapshot{At: at, StageID: stage.ID, Target: plan.TargetAt(elapsed)}
 	for _, user := range rt.users {
@@ -312,6 +316,8 @@ func (rt *runtime) recordSnapshot(plan loadplan.Plan, elapsed time.Duration, at 
 		}
 	}
 	rt.snapshots = append(rt.snapshots, snapshot)
+	rt.mu.Unlock()
+	return snapshot
 }
 
 func (rt *runtime) finish() Result {

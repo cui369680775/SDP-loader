@@ -269,6 +269,7 @@ export const DEFAULT_MODEL: AppModel = {
     durationSec: 60,
     concurrency: 20,
     loadProfile: "fixed",
+    loadPlan: { model: "fixed", targetConcurrency: 20, rampUpSec: 0, holdSec: 60 },
     scenarioExecutionMode: "sequence",
     warmupSec: 60,
     steadySec: 300,
@@ -317,6 +318,7 @@ export const DEFAULT_MODEL: AppModel = {
     durationSec: 60,
     rps: 0,
     loadProfile: "fixed",
+    loadPlan: { model: "fixed", targetConcurrency: 20, rampUpSec: 0, holdSec: 60 },
     scenarioExecutionMode: "sequence",
     warmupSec: 60,
     steadySec: 300,
@@ -459,6 +461,7 @@ export const DEFAULT_MODEL: AppModel = {
     activeScenarioId: "real-login-business-logout",
     observationMode: "formal",
     loadMode: "fixed",
+    unifiedLoadPlan: { model: "fixed", targetConcurrency: 100, rampUpSec: 60, holdSec: 300 },
     scenarioAllocationMode: "concurrency",
     totalConcurrency: 100,
     rampUpSec: 60,
@@ -591,7 +594,8 @@ export const DEFAULT_MODEL: AppModel = {
     wireguardInterfacePrefix: "wg-sdp",
     businessProbeUrl: "https://10.0.0.10/",
     cleanupPolicy: "manual",
-    notes: "启用后在 Linux Agent 上创建多 namespace WireGuard 客户端池，客户端隧道地址和路由来自控制层返回的 vip4、allowIps、l4gwVip 和 MTU。"
+    notes: "启用后在 Linux Agent 上创建多 namespace WireGuard 客户端池，客户端隧道地址和路由来自控制层返回的 vip4、allowIps、l4gwVip 和 MTU。",
+    unifiedLoadPlan: { model: "fixed", targetConcurrency: 10, rampUpSec: 0, holdSec: 60 }
   }
 };
 

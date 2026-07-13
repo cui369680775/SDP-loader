@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,9 +68,9 @@ func (w *controlUnifiedWorker) Iterate(context.Context) error {
 	if w.contextWriter != nil && hasUsableWireGuardContext(vars) {
 		writeSuccessfulUserContext(w.contextWriter, w.user, vars, w.cfg)
 	}
-	if !ok {
-		return fmt.Errorf("control scenario failed for user %s", w.user.Username)
-	}
+	// A scenario failure is measured by runScenario. Retiring this virtual user
+	// would silently reduce configured concurrency after transient service errors.
+	_ = ok
 	return nil
 }
 
@@ -127,7 +129,23 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 			contextWriter: contextWriter,
 		}
 	}
-	runUnifiedMixedPlan(context.Background(), plan, source, runUnifiedControl, vuscheduler.Options{Tick: 10 * time.Millisecond})
+	runtimeSnapshots := make([]vuscheduler.Snapshot, 0, 600)
+	var runtimeMu sync.Mutex
+	writeRuntime := func(snapshot vuscheduler.Snapshot) {
+		runtimeMu.Lock()
+		runtimeSnapshots = append(runtimeSnapshots, snapshot)
+		if len(runtimeSnapshots) > 600 {
+			runtimeSnapshots = runtimeSnapshots[len(runtimeSnapshots)-600:]
+		}
+		timeline := append([]vuscheduler.Snapshot(nil), runtimeSnapshots...)
+		runtimeMu.Unlock()
+		if strings.TrimSpace(cfg.OutputDir) != "" {
+			_ = writeJSONAtomic(filepath.Join(cfg.OutputDir, "scheduler_runtime.json"), map[string]any{
+				"load_model": plan.Model, "planned_duration_sec": int(plan.PlannedDuration() / time.Second), "runtime_timeline": timeline, "runtime": snapshot,
+			})
+		}
+	}
+	runUnifiedMixedPlan(context.Background(), plan, source, runUnifiedControl, vuscheduler.Options{Tick: 10 * time.Millisecond, Snapshot: writeRuntime})
 	close(metricsCh)
 	collector.Wait()
 	if sharedTransport != nil {

@@ -1258,3 +1258,9 @@ Document in the final response:
 - telemetry log limits
 - tests/builds run and any failures
 
+
+## Implementation Status (2026-07-12)
+
+- Completed: shared load/Agent/result contracts, legacy load-profile normalization, success/all-timed latency summaries and histograms for control and business loaders, normalized result-tree adapters, control/business result-tree panels, success-sample latency display preference, and bounded Agent log polling.
+- Verified: `npm run build`; `go test ./cmd/quic-loader ./cmd/business-loader ./cmd/quic-remote-agent ./cmd/quic-agent-manager -count=1`.
+- Deferred by this phase's original non-goals: runtime capacity-search execution, spike/soak/mix execution engines, Agent capacity rebalancing, and full result-center navigation replacement. Unsupported models remain disabled in the UI rather than silently falling back to fixed execution.

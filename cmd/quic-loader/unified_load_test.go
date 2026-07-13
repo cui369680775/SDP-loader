@@ -1,11 +1,20 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"testing"
 	"time"
 
 	"quic-loader/internal/loadplan"
 )
+
+type failingControlRoundTripper struct{}
+
+func (failingControlRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("simulated control request failure")
+}
 
 func TestUnifiedControlPlanDrivesDurationAndPeak(t *testing.T) {
 	plan, err := (loadplan.Plan{Model: loadplan.ModelStaircase, Stages: []loadplan.Stage{
@@ -33,5 +42,28 @@ func TestUnifiedControlPlanRejectsEmptyUsersBeforeRun(t *testing.T) {
 	}
 	if err := validateUnifiedControlCapacity(plan, nil); err == nil {
 		t.Fatal("expected insufficient CSV user error")
+	}
+}
+
+func TestUnifiedControlWorkerRetainsUserAfterScenarioFailure(t *testing.T) {
+	metrics := make(chan StepMetric, 1)
+	worker := &controlUnifiedWorker{
+		cfg:  Config{Host: "controller.test", Port: 443},
+		user: User{Username: "u1"},
+		steps: []scenarioStep{{
+			name:   "authInfo",
+			method: http.MethodPost,
+			path:   "/controller/authn/authInfo",
+			body:   func(User, Config, map[string]string) any { return map[string]any{} },
+		}},
+		sharedClient: &http.Client{Transport: failingControlRoundTripper{}},
+		metrics:      metrics,
+	}
+	if err := worker.Iterate(context.Background()); err != nil {
+		t.Fatalf("request failure must remain a scenario metric, not retire the virtual user: %v", err)
+	}
+	metric := <-metrics
+	if metric.Success {
+		t.Fatal("expected recorded control request failure")
 	}
 }

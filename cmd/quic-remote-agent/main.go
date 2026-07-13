@@ -30,25 +30,26 @@ import (
 )
 
 type StartRequest struct {
-	Host                   string `json:"host"`
-	Port                   int    `json:"port"`
-	PublicKey              string `json:"public_key"`
-	WireGuardKeyStrategy   string `json:"wireguard_key_strategy"`
-	WireGuardPeerPublicKey string `json:"wireguard_peer_public_key"`
-	WireGuardEndpoint      string `json:"wireguard_endpoint"`
-	Username               string `json:"username"`
-	Duration               string `json:"duration"`
-	Iterations             int    `json:"iterations"`
-	Concurrency            int    `json:"concurrency"`
-	Timeout                string `json:"timeout"`
-	Mode                   string `json:"mode"`
-	Scenario               string `json:"scenario"`
-	Insecure               bool   `json:"insecure"`
-	Precheck               bool   `json:"precheck"`
-	PrecheckTarget         int    `json:"precheck_target"`
-	PrecheckConcurrency    int    `json:"precheck_concurrency"`
-	AccessPolicyRPS        int    `json:"access_policy_rps"`
-	PullIntervalSec        int    `json:"pull_interval_sec"`
+	Host                   string         `json:"host"`
+	Port                   int            `json:"port"`
+	PublicKey              string         `json:"public_key"`
+	WireGuardKeyStrategy   string         `json:"wireguard_key_strategy"`
+	WireGuardPeerPublicKey string         `json:"wireguard_peer_public_key"`
+	WireGuardEndpoint      string         `json:"wireguard_endpoint"`
+	Username               string         `json:"username"`
+	Duration               string         `json:"duration"`
+	Iterations             int            `json:"iterations"`
+	Concurrency            int            `json:"concurrency"`
+	Timeout                string         `json:"timeout"`
+	Mode                   string         `json:"mode"`
+	Scenario               string         `json:"scenario"`
+	LoadPlan               *loadplan.Plan `json:"load_plan,omitempty"`
+	Insecure               bool           `json:"insecure"`
+	Precheck               bool           `json:"precheck"`
+	PrecheckTarget         int            `json:"precheck_target"`
+	PrecheckConcurrency    int            `json:"precheck_concurrency"`
+	AccessPolicyRPS        int            `json:"access_policy_rps"`
+	PullIntervalSec        int            `json:"pull_interval_sec"`
 
 	CSVContent string `json:"csv_content"`
 	CSVName    string `json:"csv_name"`
@@ -74,24 +75,25 @@ type TunnelServerStartRequest struct {
 }
 
 type BusinessStartRequest struct {
-	Duration           string  `json:"duration"`
-	Iterations         int     `json:"iterations"`
-	Concurrency        int     `json:"concurrency"`
-	RPS                float64 `json:"rps"`
-	Timeout            string  `json:"timeout"`
-	InsecureTLS        bool    `json:"insecure_tls"`
-	KeepAlive          bool    `json:"keep_alive"`
-	FailureSampleLimit int     `json:"failure_sample_limit"`
-	WireGuardInterface string  `json:"wireguard_interface"`
-	PullIntervalSec    int     `json:"pull_interval_sec"`
-	ScenarioContent    string  `json:"scenario_content"`
-	ScenarioName       string  `json:"scenario_name"`
-	ContextContent     string  `json:"context_content"`
-	ContextName        string  `json:"context_name"`
-	ScenarioPath       string  `json:"scenario_path"`
-	ContextPath        string  `json:"context_path"`
-	DebugInterfaceID   string  `json:"debug_interface_id"`
-	DebugScenarioID    string  `json:"debug_scenario_id"`
+	Duration           string         `json:"duration"`
+	Iterations         int            `json:"iterations"`
+	Concurrency        int            `json:"concurrency"`
+	RPS                float64        `json:"rps"`
+	Timeout            string         `json:"timeout"`
+	InsecureTLS        bool           `json:"insecure_tls"`
+	KeepAlive          bool           `json:"keep_alive"`
+	FailureSampleLimit int            `json:"failure_sample_limit"`
+	WireGuardInterface string         `json:"wireguard_interface"`
+	PullIntervalSec    int            `json:"pull_interval_sec"`
+	ScenarioContent    string         `json:"scenario_content"`
+	ScenarioName       string         `json:"scenario_name"`
+	ContextContent     string         `json:"context_content"`
+	ContextName        string         `json:"context_name"`
+	ScenarioPath       string         `json:"scenario_path"`
+	ContextPath        string         `json:"context_path"`
+	DebugInterfaceID   string         `json:"debug_interface_id"`
+	DebugScenarioID    string         `json:"debug_scenario_id"`
+	LoadPlan           *loadplan.Plan `json:"load_plan,omitempty"`
 }
 
 type WireGuardClientsBusinessStartRequest struct {
@@ -1163,6 +1165,12 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		if req.LoadPlan != nil {
+			if err := injectLoadPlanIntoScenarioFile(scenarioPath, req.LoadPlan); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "load plan input failed: " + err.Error()})
+				return
+			}
+		}
 	}
 
 	outputDir := filepath.Join(jobDir, "output")
@@ -1563,6 +1571,19 @@ func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "context input failed: " + err.Error()})
 		return
 	}
+	loadPlanPath := ""
+	if req.LoadPlan != nil {
+		loadPlanPath = filepath.Join(jobDir, "load-plan.json")
+		body, marshalErr := json.Marshal(req.LoadPlan)
+		if marshalErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "load plan encode failed: " + marshalErr.Error()})
+			return
+		}
+		if writeErr := os.WriteFile(loadPlanPath, body, 0o644); writeErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "load plan write failed: " + writeErr.Error()})
+			return
+		}
+	}
 
 	outputDir := filepath.Join(jobDir, "output")
 	interval := req.PullIntervalSec
@@ -1591,6 +1612,9 @@ func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.DebugScenarioID) != "" {
 		args = append(args, "-debug-scenario-id", strings.TrimSpace(req.DebugScenarioID))
+	}
+	if loadPlanPath != "" {
+		args = append(args, "-load-plan-file", loadPlanPath)
 	}
 
 	cmd := exec.Command(s.businessLoaderBin, args...)
@@ -3132,6 +3156,18 @@ func (s *Server) runMixedJourneyStep(job *Job, req MixedStartRequest, state *mix
 			break
 		}
 		plan := buildRealBusinessActionSchedulePlan(step, req, secondsFromAny(req.Duration))
+		if strings.EqualFold(plan.RunMode, "once") {
+			plan.DurationSec = 1
+			req.Business = cloneAnyMap(req.Business)
+			req.Business["iterations"] = 1
+		} else if strings.EqualFold(plan.RunMode, "continuous") {
+			schedule := mapFromAny(step["schedule"])
+			config := mapFromAny(step["config"])
+			configuredDuration := firstPositiveInt(intFromAny(schedule["durationSec"]), intFromAny(schedule["duration_sec"]), intFromAny(config["durationSec"]), intFromAny(config["duration_sec"]))
+			if configuredDuration <= 0 {
+				plan.DurationSec = 1
+			}
+		}
 		req.Business = cloneAnyMap(req.Business)
 		req.Business["action_duration"] = fmt.Sprintf("%ds", maxInt(1, plan.DurationSec))
 		req.Business["duration"] = fmt.Sprintf("%ds", maxInt(1, plan.DurationSec))
@@ -3928,6 +3964,10 @@ func runWireGuardClientsJobInline(job *Job, instances []WireGuardClientInstance,
 }
 
 func (s *Server) runMixedBusinessStage(job *Job, req MixedStartRequest, contextPath string, limit int) (map[string]any, int, int, error) {
+	return s.runMixedBusinessStageWithStartHook(job, req, contextPath, limit, nil)
+}
+
+func (s *Server) runMixedBusinessStageWithStartHook(job *Job, req MixedStartRequest, contextPath string, limit int, onStart func(*Job)) (map[string]any, int, int, error) {
 	if strings.TrimSpace(s.businessLoaderBin) == "" {
 		return nil, 0, limit, errors.New("business-loader unavailable")
 	}
@@ -3956,10 +3996,14 @@ func (s *Server) runMixedBusinessStage(job *Job, req MixedStartRequest, contextP
 	if err := os.WriteFile(scenarioPath, []byte(scenarioContent), 0o644); err != nil {
 		return nil, 0, limit, err
 	}
+	iterations := maxInt(1, intFromAny(req.Business["iterations"]))
+	if boolFromAny(req.Business["__continuous"]) {
+		iterations = 0
+	}
 	businessReq := WireGuardClientsBusinessStartRequest{
 		BusinessStartRequest: BusinessStartRequest{
 			Duration:           firstNonEmptyString(stringFromAny(req.Business["action_duration"]), stringFromAny(req.Business["duration"]), req.Timeout, "10s"),
-			Iterations:         maxInt(1, intFromAny(req.Business["iterations"])),
+			Iterations:         iterations,
 			Concurrency:        maxInt(1, intFromAny(req.Business["concurrency"])),
 			RPS:                numberFromAny(req.Business["rps"]),
 			Timeout:            firstNonEmptyString(stringFromAny(req.Business["timeout"]), req.Timeout, "10s"),
@@ -3994,6 +4038,9 @@ func (s *Server) runMixedBusinessStage(job *Job, req MixedStartRequest, contextP
 	}
 	if err := os.MkdirAll(businessJob.OutputDir, 0o755); err != nil {
 		return nil, 0, limit, err
+	}
+	if onStart != nil {
+		onStart(businessJob)
 	}
 	s.runWireGuardClientsBusinessJob(businessJob, scenarioPath, instances[:limit], contexts[:limit], businessReq)
 	for _, line := range businessJob.LogLines {
@@ -6742,6 +6789,10 @@ func findStringDeep(raw any, keys ...string) string {
 }
 
 func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, instances []WireGuardClientInstance, contexts []json.RawMessage, req WireGuardClientsBusinessStartRequest) {
+	if req.LoadPlan != nil {
+		s.runUnifiedWireGuardClientsBusinessJob(job, scenarioPath, instances, contexts, req)
+		return
+	}
 	started := time.Now()
 	businessReq := req.BusinessStartRequest
 	interval := businessReq.PullIntervalSec
@@ -8025,15 +8076,47 @@ func jobLogTail(lines []string, r *http.Request) (string, int, int, bool) {
 func readSummaryPreferLive(outputDir string) (map[string]any, string) {
 	livePath := filepath.Join(outputDir, "live_summary.json")
 	sumPath := filepath.Join(outputDir, "summary.json")
+	runtimePath := filepath.Join(outputDir, "scheduler_runtime.json")
 
 	if m, ok := readJSONMap(livePath); ok {
+		attachSchedulerRuntime(m, runtimePath)
 		return m, "live_summary.json"
 	}
 	if m, ok := readJSONMap(sumPath); ok {
+		attachSchedulerRuntime(m, runtimePath)
 		return m, "summary.json"
 	}
 
 	return nil, ""
+}
+
+func attachSchedulerRuntime(summary map[string]any, runtimePath string) {
+	if summary == nil {
+		return
+	}
+	runtime, ok := readJSONMap(runtimePath)
+	if !ok {
+		return
+	}
+	for key, value := range runtime {
+		if key == "runtime_timeline" || key == "runtime" || key == "load_model" || key == "planned_duration_sec" {
+			summary[key] = value
+		}
+	}
+	if runtimeState := mapFromAny(runtime["runtime"]); len(runtimeState) > 0 {
+		if numberFromAny(summary["configured_concurrency"]) <= 0 {
+			summary["configured_concurrency"] = runtimeState["target"]
+		}
+		if numberFromAny(summary["active_workers"]) <= 0 {
+			summary["active_workers"] = runtimeState["started"]
+		}
+		if numberFromAny(summary["online_effective_current"]) <= 0 {
+			summary["online_effective_current"] = runtimeState["online"]
+		}
+		if numberFromAny(summary["peak_ready_clients"]) <= 0 {
+			summary["peak_ready_clients"] = runtimeState["ready"]
+		}
+	}
 }
 
 func readSummaryFromLogs(outputDir, logs string) map[string]any {
