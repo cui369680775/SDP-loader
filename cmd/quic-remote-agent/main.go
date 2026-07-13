@@ -101,20 +101,27 @@ type WireGuardClientsBusinessStartRequest struct {
 }
 
 type MixedStartRequest struct {
-	Duration     string         `json:"duration"`
-	Concurrency  int            `json:"concurrency"`
-	RampUp       string         `json:"ramp_up"`
-	LoadPlan     *loadplan.Plan `json:"load_plan,omitempty"`
-	LogMode      string         `json:"log_mode,omitempty"`
-	CSVContent   string         `json:"csv_content"`
-	CSVName      string         `json:"csv_name"`
-	Timeout      string         `json:"timeout"`
-	Journey      map[string]any `json:"journey"`
-	Control      map[string]any `json:"control"`
-	WireGuard    map[string]any `json:"wireguard"`
-	Business     map[string]any `json:"business"`
-	Thresholds   map[string]any `json:"thresholds"`
-	RealBusiness map[string]any `json:"real_business"`
+	Duration     string             `json:"duration"`
+	Concurrency  int                `json:"concurrency"`
+	RampUp       string             `json:"ramp_up"`
+	LoadPlan     *loadplan.Plan     `json:"load_plan,omitempty"`
+	AgentShard   *AgentShardRequest `json:"agent_shard,omitempty"`
+	LogMode      string             `json:"log_mode,omitempty"`
+	CSVContent   string             `json:"csv_content"`
+	CSVName      string             `json:"csv_name"`
+	Timeout      string             `json:"timeout"`
+	Journey      map[string]any     `json:"journey"`
+	Control      map[string]any     `json:"control"`
+	WireGuard    map[string]any     `json:"wireguard"`
+	Business     map[string]any     `json:"business"`
+	Thresholds   map[string]any     `json:"thresholds"`
+	RealBusiness map[string]any     `json:"real_business"`
+}
+
+type AgentShardRequest struct {
+	AgentID     string `json:"agent_id,omitempty"`
+	CSVStartRow int    `json:"csv_start_row"`
+	CSVEndRow   int    `json:"csv_end_row"`
 }
 
 func mixedObservationMode(req MixedStartRequest) string {

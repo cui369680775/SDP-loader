@@ -24,18 +24,27 @@ type mixedCSVAssignmentSource struct {
 }
 
 func newMixedCSVAssignmentSource(req MixedStartRequest, plan loadplan.Plan) *mixedCSVAssignmentSource {
-	return &mixedCSVAssignmentSource{request: req, maxRows: maxInt(0, countCSVRows(req.CSVContent))}
+	start := 0
+	maxRows := maxInt(0, countCSVRows(req.CSVContent))
+	if req.AgentShard != nil {
+		start = maxInt(0, req.AgentShard.CSVStartRow)
+		if req.AgentShard.CSVEndRow >= start {
+			maxRows = minInt(maxRows, req.AgentShard.CSVEndRow-start+1)
+		}
+	}
+	return &mixedCSVAssignmentSource{request: req, nextRow: start, maxRows: start + maxRows}
 }
 
 func (s *mixedCSVAssignmentSource) Next() (vuscheduler.Assignment, error) {
 	if s.nextRow >= s.maxRows {
 		return vuscheduler.Assignment{}, vuscheduler.ErrAssignmentExhausted
 	}
+	row := s.nextRow
 	s.nextRow++
 	return vuscheduler.Assignment{
-		UserID:     s.nextRow,
+		UserID:     row + 1,
 		ScenarioID: firstMixedScenarioID(s.request),
-		CSVRow:     s.nextRow - 1,
+		CSVRow:     row,
 	}, nil
 }
 
@@ -180,6 +189,10 @@ func (s *Server) runUnifiedMixedJob(job *Job, req MixedStartRequest) {
 		s.finishUnifiedMixedJob(job, nil, errors.New("csv_content is required for unified mixed execution"))
 		return
 	}
+	if err := validateUnifiedAgentShard(req, plan); err != nil {
+		s.finishUnifiedMixedJob(job, nil, err)
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -211,6 +224,25 @@ func (s *Server) runUnifiedMixedJob(job *Job, req MixedStartRequest) {
 	}, vuscheduler.Options{Tick: 100 * time.Millisecond})
 	s.writeUnifiedMixedSummary(job, req, plan, result)
 	s.finishUnifiedMixedJob(job, &result, nil)
+}
+
+func validateUnifiedAgentShard(req MixedStartRequest, plan loadplan.Plan) error {
+	if req.AgentShard == nil {
+		return nil
+	}
+	start := maxInt(0, req.AgentShard.CSVStartRow)
+	end := req.AgentShard.CSVEndRow
+	if end < start {
+		return fmt.Errorf("Agent CSV shard range is invalid: start=%d end=%d", start, end)
+	}
+	available := end - start + 1
+	if available < plan.PeakConcurrency() {
+		return fmt.Errorf("Agent CSV shard rows %d are insufficient for peak concurrency %d", available, plan.PeakConcurrency())
+	}
+	if countCSVRows(req.CSVContent) < end+1 {
+		return fmt.Errorf("Agent CSV shard end row %d exceeds available CSV rows %d", end, countCSVRows(req.CSVContent))
+	}
+	return nil
 }
 
 type unifiedMixedErrorWorker struct{ err error }

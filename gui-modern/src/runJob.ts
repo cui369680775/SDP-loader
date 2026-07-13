@@ -1,3 +1,5 @@
+import { partitionPlanForAgents, type AgentAllocation, type AgentPlanRequest, type UnifiedLoadPlan } from "./loadModel";
+
 export type ExecutionJob = {
   agentId: string;
   label: string;
@@ -95,6 +97,10 @@ export function splitConcurrency(total: number, weights: number[]): number[] {
   return base.map((item) => Math.max(1, item));
 }
 
+export function buildAgentPlanRequests(plan: UnifiedLoadPlan, agents: AgentAllocation[]): AgentPlanRequest[] {
+  return partitionPlanForAgents(plan, agents);
+}
+
 export function isTerminalJobStatus(status: string): boolean {
   return ["done", "failed", "stopped"].includes(status);
 }
@@ -106,4 +112,23 @@ export function phaseFromJobs(jobs: ExecutionJob[]): RunPhase {
   if (jobs.every((job) => job.status === "done")) return "done";
   if (jobs.some((job) => job.status === "stopping")) return "stopping";
   return "running";
+}
+
+export type LogPollingPolicy = {
+  maxLogBytesPerPoll: number;
+  maxLogBytesPerAgent: number;
+  includeDebugLogs: boolean;
+};
+
+export const DEFAULT_LOG_POLLING_POLICY: LogPollingPolicy = {
+  maxLogBytesPerPoll: 64 * 1024,
+  maxLogBytesPerAgent: 2 * 1024 * 1024,
+  includeDebugLogs: false
+};
+
+export function trimPolledLogs(logs: unknown, policy: Partial<LogPollingPolicy> = {}): string {
+  const effective = { ...DEFAULT_LOG_POLLING_POLICY, ...policy };
+  const text = String(logs || "");
+  if (text.length <= effective.maxLogBytesPerPoll) return text;
+  return text.slice(-effective.maxLogBytesPerPoll);
 }

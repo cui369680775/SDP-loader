@@ -110,3 +110,19 @@ func TestFinishUnifiedMixedJobDoesNotDeadlockOnRunningJob(t *testing.T) {
 		t.Fatalf("status=%q want done", status)
 	}
 }
+
+func TestValidateUnifiedAgentShardRejectsInsufficientRows(t *testing.T) {
+	plan, err := (loadplan.Plan{Model: loadplan.ModelFixed, Stages: []loadplan.Stage{{
+		ID: "fixed", TargetConcurrency: 4, Hold: time.Second,
+	}}}).Validated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := MixedStartRequest{
+		CSVContent: "username,password\nu1,p1\nu2,p2\nu3,p3\n",
+		AgentShard: &AgentShardRequest{CSVStartRow: 0, CSVEndRow: 2},
+	}
+	if err := validateUnifiedAgentShard(req, plan); err == nil {
+		t.Fatal("expected shard capacity error")
+	}
+}
