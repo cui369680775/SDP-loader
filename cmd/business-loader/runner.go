@@ -9,6 +9,13 @@ import (
 )
 
 func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, contexts []UserContext) BusinessRunResult {
+	if cfg.LoadPlan != nil {
+		plan, err := normalizedBusinessPlan(cfg)
+		if err != nil {
+			return BusinessRunResult{WGStatsError: err.Error()}
+		}
+		return runUnifiedBusinessLoad(cfg, plan, scenarioFile, contexts)
+	}
 	stats := &runtimeStats{
 		failureLimit:   cfg.FailureSampleLimit,
 		failureSamples: make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),

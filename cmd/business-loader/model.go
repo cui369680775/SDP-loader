@@ -1,25 +1,30 @@
 package main
 
-import "time"
+import (
+	"time"
+
+	"quic-loader/internal/loadplan"
+)
 
 type BusinessConfig struct {
-	ScenarioFile       string        `json:"scenario_file"`
-	ContextFile        string        `json:"context_file"`
-	OutputDir          string        `json:"output_dir"`
-	Duration           time.Duration `json:"-"`
-	DurationText       string        `json:"duration"`
-	Iterations         int           `json:"iterations"`
-	Concurrency        int           `json:"concurrency"`
-	RPS                float64       `json:"rps"`
-	Timeout            time.Duration `json:"-"`
-	TimeoutText        string        `json:"timeout"`
-	InsecureTLS        bool          `json:"insecure_tls"`
-	KeepAlive          bool          `json:"keep_alive"`
-	FailureSampleLimit int           `json:"failure_sample_limit"`
-	WGInterface        string        `json:"wireguard_interface"`
-	CollectIntervalSec int           `json:"collect_interval_sec"`
-	DebugInterfaceID   string        `json:"debug_interface_id"`
-	DebugScenarioID    string        `json:"debug_scenario_id"`
+	ScenarioFile       string         `json:"scenario_file"`
+	ContextFile        string         `json:"context_file"`
+	OutputDir          string         `json:"output_dir"`
+	Duration           time.Duration  `json:"-"`
+	DurationText       string         `json:"duration"`
+	Iterations         int            `json:"iterations"`
+	Concurrency        int            `json:"concurrency"`
+	RPS                float64        `json:"rps"`
+	Timeout            time.Duration  `json:"-"`
+	TimeoutText        string         `json:"timeout"`
+	InsecureTLS        bool           `json:"insecure_tls"`
+	KeepAlive          bool           `json:"keep_alive"`
+	FailureSampleLimit int            `json:"failure_sample_limit"`
+	WGInterface        string         `json:"wireguard_interface"`
+	CollectIntervalSec int            `json:"collect_interval_sec"`
+	DebugInterfaceID   string         `json:"debug_interface_id"`
+	DebugScenarioID    string         `json:"debug_scenario_id"`
+	LoadPlan           *loadplan.Plan `json:"load_plan,omitempty"`
 }
 
 type BusinessScenarioFile struct {
@@ -132,25 +137,29 @@ type BusinessRunResult struct {
 }
 
 type BusinessSummary struct {
-	Kind                 string                         `json:"kind"`
-	RunStartedAt         time.Time                      `json:"run_started_at"`
-	RunEndedAt           time.Time                      `json:"run_ended_at"`
-	ElapsedSec           float64                        `json:"elapsed_sec"`
-	TotalRequests        int                            `json:"total_requests"`
-	SuccessfulCount      int                            `json:"successful_count"`
-	FailedCount          int                            `json:"failed_count"`
-	SuccessRate          float64                        `json:"success_rate"`
-	BusinessRPS          float64                        `json:"business_rps"`
-	BusinessUploadMbps   float64                        `json:"business_upload_mbps"`
-	BusinessDownloadMbps float64                        `json:"business_download_mbps"`
-	WireGuardTXMbps      float64                        `json:"wireguard_tx_mbps"`
-	WireGuardRXMbps      float64                        `json:"wireguard_rx_mbps"`
-	WireGuardStatsError  string                         `json:"wireguard_stats_error,omitempty"`
-	Capacity             BusinessCapacitySummary        `json:"capacity"`
-	Scenarios            map[string]BusinessMetricGroup `json:"business_scenarios"`
-	Interfaces           map[string]BusinessMetricGroup `json:"business_interfaces"`
-	ErrorCounter         map[string]int                 `json:"error_counter"`
-	FailureSamples       []BusinessFailureSample        `json:"failure_samples,omitempty"`
+	Kind                     string                         `json:"kind"`
+	RunStartedAt             time.Time                      `json:"run_started_at"`
+	RunEndedAt               time.Time                      `json:"run_ended_at"`
+	ElapsedSec               float64                        `json:"elapsed_sec"`
+	TotalRequests            int                            `json:"total_requests"`
+	SuccessfulCount          int                            `json:"successful_count"`
+	FailedCount              int                            `json:"failed_count"`
+	SuccessRate              float64                        `json:"success_rate"`
+	BusinessRPS              float64                        `json:"business_rps"`
+	BusinessUploadMbps       float64                        `json:"business_upload_mbps"`
+	BusinessDownloadMbps     float64                        `json:"business_download_mbps"`
+	WireGuardTXMbps          float64                        `json:"wireguard_tx_mbps"`
+	WireGuardRXMbps          float64                        `json:"wireguard_rx_mbps"`
+	WireGuardStatsError      string                         `json:"wireguard_stats_error,omitempty"`
+	Capacity                 BusinessCapacitySummary        `json:"capacity"`
+	Scenarios                map[string]BusinessMetricGroup `json:"business_scenarios"`
+	Interfaces               map[string]BusinessMetricGroup `json:"business_interfaces"`
+	ErrorCounter             map[string]int                 `json:"error_counter"`
+	FailureSamples           []BusinessFailureSample        `json:"failure_samples,omitempty"`
+	LatencySuccess           LatencyStats                   `json:"latency_success"`
+	LatencyAllTimed          LatencyStats                   `json:"latency_all_timed"`
+	LatencyHistogramSuccess  LatencyHistogram               `json:"latency_histogram_success"`
+	LatencyHistogramAllTimed LatencyHistogram               `json:"latency_histogram_all_timed"`
 }
 
 type BusinessCapacitySummary struct {
@@ -161,19 +170,45 @@ type BusinessCapacitySummary struct {
 	NewBusinessConnectionsPerSec float64 `json:"new_business_connections_per_sec"`
 }
 
+type LatencyStats struct {
+	Basis   string `json:"basis"`
+	Samples int    `json:"samples"`
+	AvgMs   int64  `json:"avg_ms"`
+	P50Ms   int64  `json:"p50_ms"`
+	P90Ms   int64  `json:"p90_ms"`
+	P95Ms   int64  `json:"p95_ms"`
+	P99Ms   int64  `json:"p99_ms"`
+	MaxMs   int64  `json:"max_ms"`
+}
+
+type LatencyHistogram struct {
+	Unit          string          `json:"unit"`
+	Buckets       []LatencyBucket `json:"buckets"`
+	OverflowCount int             `json:"overflow_count"`
+}
+
+type LatencyBucket struct {
+	LE    int `json:"le"`
+	Count int `json:"count"`
+}
+
 type BusinessMetricGroup struct {
-	Count         int     `json:"count"`
-	Success       int     `json:"success"`
-	Fail          int     `json:"fail"`
-	RPS           float64 `json:"rps"`
-	P50Ms         int64   `json:"p50_ms"`
-	AvgMs         int64   `json:"avg_ms"`
-	P95Ms         int64   `json:"p95_ms"`
-	P99Ms         int64   `json:"p99_ms"`
-	SentBytes     int64   `json:"sent_bytes"`
-	ReceivedBytes int64   `json:"received_bytes"`
-	UploadMbps    float64 `json:"upload_mbps"`
-	DownloadMbps  float64 `json:"download_mbps"`
+	Count                    int              `json:"count"`
+	Success                  int              `json:"success"`
+	Fail                     int              `json:"fail"`
+	RPS                      float64          `json:"rps"`
+	P50Ms                    int64            `json:"p50_ms"`
+	AvgMs                    int64            `json:"avg_ms"`
+	P95Ms                    int64            `json:"p95_ms"`
+	P99Ms                    int64            `json:"p99_ms"`
+	SentBytes                int64            `json:"sent_bytes"`
+	ReceivedBytes            int64            `json:"received_bytes"`
+	UploadMbps               float64          `json:"upload_mbps"`
+	DownloadMbps             float64          `json:"download_mbps"`
+	LatencySuccess           LatencyStats     `json:"latency_success"`
+	LatencyAllTimed          LatencyStats     `json:"latency_all_timed"`
+	LatencyHistogramSuccess  LatencyHistogram `json:"latency_histogram_success"`
+	LatencyHistogramAllTimed LatencyHistogram `json:"latency_histogram_all_timed"`
 }
 
 type BusinessFailureSample struct {

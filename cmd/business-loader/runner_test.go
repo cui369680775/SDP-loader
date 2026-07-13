@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"quic-loader/internal/loadplan"
 )
 
 func TestRunBusinessLoadSequenceExtractsAndUsesBusinessVariables(t *testing.T) {
@@ -96,6 +98,9 @@ func TestBuildBusinessSummaryGroupsScenarioAndInterface(t *testing.T) {
 	if summary.Scenarios["S"].Count != 2 || summary.Interfaces["A"].P95Ms != 20 {
 		t.Fatalf("unexpected group summary: %+v %+v", summary.Scenarios["S"], summary.Interfaces["A"])
 	}
+	if summary.Interfaces["A"].LatencySuccess.Samples != 1 || summary.Interfaces["A"].LatencyAllTimed.Samples != 2 {
+		t.Fatalf("unexpected latency bases: %+v", summary.Interfaces["A"])
+	}
 	if summary.ErrorCounter["validation"] != 1 {
 		t.Fatalf("unexpected error counter: %+v", summary.ErrorCounter)
 	}
@@ -127,5 +132,28 @@ func TestRunBusinessLoadIterationsRunsFixedScenarioCount(t *testing.T) {
 	}
 	if hits != 3 {
 		t.Fatalf("http hits = %d, want 3", hits)
+	}
+}
+
+func TestRunBusinessLoadUnifiedPlanRepeatsPinnedContext(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	scenarios := BusinessScenarioFile{
+		Interfaces: []BusinessInterface{{ID: "one", Name: "One", Kind: "api", Method: "GET", URL: server.URL}},
+		Scenarios:  []BusinessScenario{{ID: "s1", Name: "业务链路", Mode: "sequence", Steps: []BusinessScenarioStep{{InterfaceID: "one"}}}},
+	}
+	plan, err := (loadplan.Plan{Model: loadplan.ModelFixed, Stages: []loadplan.Stage{{ID: "fixed", TargetConcurrency: 1, Hold: 80 * time.Millisecond}}}).Validated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := BusinessConfig{LoadPlan: &plan, Timeout: time.Second, KeepAlive: true, FailureSampleLimit: 10}
+	result := runBusinessLoad(cfg, scenarios, []UserContext{{User: "sdp001", CSV: map[string]string{}, Control: map[string]string{}, Business: map[string]string{}}})
+	if len(result.Metrics) < 2 || hits < 2 {
+		t.Fatalf("unified plan should repeat the pinned user, metrics=%d hits=%d", len(result.Metrics), hits)
 	}
 }

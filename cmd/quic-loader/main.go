@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/http3"
+
+	"quic-loader/internal/loadplan"
 )
 
 type Mode string
@@ -68,6 +70,7 @@ type Config struct {
 	NamedScenarios map[string][]scenarioStep
 	ScenarioRef    string
 	Phases         []LoadPhase
+	LoadPlan       *loadplan.Plan
 
 	OutputDir string
 
@@ -109,6 +112,7 @@ type ScenarioFileConfig struct {
 	Steps                  []ScenarioStepDef `json:"steps"`
 	Interfaces             []ScenarioStepDef `json:"interfaces"`
 	Scenarios              []ScenarioDef     `json:"scenarios"`
+	LoadPlan               *loadplan.Plan    `json:"loadPlan"`
 }
 
 type ScenarioPhase struct {
@@ -228,43 +232,73 @@ type userContextWriter struct {
 	enc *json.Encoder
 }
 
+type LatencyStats struct {
+	Basis   string `json:"basis"`
+	Samples int    `json:"samples"`
+	AvgMs   int64  `json:"avg_ms"`
+	P50Ms   int64  `json:"p50_ms"`
+	P90Ms   int64  `json:"p90_ms"`
+	P95Ms   int64  `json:"p95_ms"`
+	P99Ms   int64  `json:"p99_ms"`
+	MaxMs   int64  `json:"max_ms"`
+}
+
+type LatencyHistogram struct {
+	Unit          string          `json:"unit"`
+	Buckets       []LatencyBucket `json:"buckets"`
+	OverflowCount int             `json:"overflow_count"`
+}
+
+type LatencyBucket struct {
+	LE    int `json:"le"`
+	Count int `json:"count"`
+}
+
 type Summary struct {
-	Config            ConfigView                `json:"config"`
-	RunStartedAt      time.Time                 `json:"run_started_at"`
-	RunEndedAt        time.Time                 `json:"run_ended_at"`
-	ElapsedSec        float64                   `json:"elapsed_sec"`
-	TotalSteps        int                       `json:"total_steps"`
-	SuccessfulSteps   int                       `json:"successful_steps"`
-	FailedSteps       int                       `json:"failed_steps"`
-	SuccessRate       float64                   `json:"success_rate"`
-	OverallRPS        float64                   `json:"overall_rps"`
-	OverallP50Ms      int64                     `json:"overall_p50_ms"`
-	OverallAvgMs      int64                     `json:"overall_avg_ms"`
-	OverallP95Ms      int64                     `json:"overall_p95_ms"`
-	OverallP99Ms      int64                     `json:"overall_p99_ms"`
-	Steps             map[string]StepAgg        `json:"steps"`
-	LoadStages        []LoadStageSummary        `json:"load_stages,omitempty"`
-	ErrorTypeCounter  map[string]int            `json:"error_type_counter"`
-	PerStepErrors     map[string]map[string]int `json:"per_step_errors"`
-	ErrorMsgCounter   map[string]int            `json:"error_msg_counter,omitempty"`
-	PerStepErrorMsgs  map[string]map[string]int `json:"per_step_error_msgs,omitempty"`
-	FailureSamples    []FailureSample           `json:"failure_samples,omitempty"`
-	TargetDurationSec int                       `json:"target_duration_sec"`
+	Config                   ConfigView                `json:"config"`
+	RunStartedAt             time.Time                 `json:"run_started_at"`
+	RunEndedAt               time.Time                 `json:"run_ended_at"`
+	ElapsedSec               float64                   `json:"elapsed_sec"`
+	TotalSteps               int                       `json:"total_steps"`
+	SuccessfulSteps          int                       `json:"successful_steps"`
+	FailedSteps              int                       `json:"failed_steps"`
+	SuccessRate              float64                   `json:"success_rate"`
+	OverallRPS               float64                   `json:"overall_rps"`
+	OverallP50Ms             int64                     `json:"overall_p50_ms"`
+	OverallAvgMs             int64                     `json:"overall_avg_ms"`
+	OverallP95Ms             int64                     `json:"overall_p95_ms"`
+	OverallP99Ms             int64                     `json:"overall_p99_ms"`
+	Steps                    map[string]StepAgg        `json:"steps"`
+	LoadStages               []LoadStageSummary        `json:"load_stages,omitempty"`
+	ErrorTypeCounter         map[string]int            `json:"error_type_counter"`
+	PerStepErrors            map[string]map[string]int `json:"per_step_errors"`
+	ErrorMsgCounter          map[string]int            `json:"error_msg_counter,omitempty"`
+	PerStepErrorMsgs         map[string]map[string]int `json:"per_step_error_msgs,omitempty"`
+	FailureSamples           []FailureSample           `json:"failure_samples,omitempty"`
+	LatencySuccess           LatencyStats              `json:"latency_success"`
+	LatencyAllTimed          LatencyStats              `json:"latency_all_timed"`
+	LatencyHistogramSuccess  LatencyHistogram          `json:"latency_histogram_success"`
+	LatencyHistogramAllTimed LatencyHistogram          `json:"latency_histogram_all_timed"`
+	TargetDurationSec        int                       `json:"target_duration_sec"`
 }
 
 type LoadStageSummary struct {
-	Name        string  `json:"name"`
-	DurationSec int     `json:"duration_sec"`
-	Concurrency int     `json:"concurrency"`
-	ScenarioRef string  `json:"scenario_ref,omitempty"`
-	TotalSteps  int     `json:"total_steps"`
-	Success     int     `json:"success"`
-	Fail        int     `json:"fail"`
-	SuccessRate float64 `json:"success_rate"`
-	RPS         float64 `json:"rps"`
-	AvgMs       int64   `json:"avg_ms"`
-	P95Ms       int64   `json:"p95_ms"`
-	P99Ms       int64   `json:"p99_ms"`
+	Name                     string           `json:"name"`
+	DurationSec              int              `json:"duration_sec"`
+	Concurrency              int              `json:"concurrency"`
+	ScenarioRef              string           `json:"scenario_ref,omitempty"`
+	TotalSteps               int              `json:"total_steps"`
+	Success                  int              `json:"success"`
+	Fail                     int              `json:"fail"`
+	SuccessRate              float64          `json:"success_rate"`
+	RPS                      float64          `json:"rps"`
+	AvgMs                    int64            `json:"avg_ms"`
+	P95Ms                    int64            `json:"p95_ms"`
+	P99Ms                    int64            `json:"p99_ms"`
+	LatencySuccess           LatencyStats     `json:"latency_success"`
+	LatencyAllTimed          LatencyStats     `json:"latency_all_timed"`
+	LatencyHistogramSuccess  LatencyHistogram `json:"latency_histogram_success"`
+	LatencyHistogramAllTimed LatencyHistogram `json:"latency_histogram_all_timed"`
 }
 
 type ConfigView struct {
@@ -290,15 +324,19 @@ type ConfigView struct {
 }
 
 type StepAgg struct {
-	Count       int     `json:"count"`
-	Success     int     `json:"success"`
-	Fail        int     `json:"fail"`
-	RPS         float64 `json:"rps"`
-	SuccessRate float64 `json:"success_rate"`
-	P50Ms       int64   `json:"p50_ms"`
-	AvgMs       int64   `json:"avg_ms"`
-	P95Ms       int64   `json:"p95_ms"`
-	P99Ms       int64   `json:"p99_ms"`
+	Count                    int              `json:"count"`
+	Success                  int              `json:"success"`
+	Fail                     int              `json:"fail"`
+	RPS                      float64          `json:"rps"`
+	SuccessRate              float64          `json:"success_rate"`
+	P50Ms                    int64            `json:"p50_ms"`
+	AvgMs                    int64            `json:"avg_ms"`
+	P95Ms                    int64            `json:"p95_ms"`
+	P99Ms                    int64            `json:"p99_ms"`
+	LatencySuccess           LatencyStats     `json:"latency_success"`
+	LatencyAllTimed          LatencyStats     `json:"latency_all_timed"`
+	LatencyHistogramSuccess  LatencyHistogram `json:"latency_histogram_success"`
+	LatencyHistogramAllTimed LatencyHistogram `json:"latency_histogram_all_timed"`
 }
 
 type APIResponse struct {
@@ -511,6 +549,9 @@ func mergeScenarioFile(base Config, path string) (Config, error) {
 	}
 	if strings.TrimSpace(sf.ScenarioRef) != "" {
 		cfg.ScenarioRef = strings.TrimSpace(sf.ScenarioRef)
+	}
+	if sf.LoadPlan != nil {
+		cfg.LoadPlan = sf.LoadPlan
 	}
 	if len(sf.Phases) > 0 {
 		phases, e := buildPhases(sf.Phases, cfg)
@@ -1398,6 +1439,14 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 		if len(filtered) > 0 {
 			users = filtered
 		}
+	}
+	if cfg.LoadPlan != nil {
+		plan, err := normalizedControlPlan(cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid unified load plan: %v\n", err)
+			return nil
+		}
+		return runUnifiedControlLoad(cfg, users, plan, runStartedAt)
 	}
 
 	keyManager := newWireGuardKeyManager(cfg.WireGuardKeyStrategy, cfg.PublicKey, cfg.WireGuardPeerPublicKey)
@@ -2372,6 +2421,45 @@ func newJMeterSessionID() string {
 	return fmt.Sprintf("%x", b)
 }
 
+func metricDurations(metrics []StepMetric, successOnly bool) []time.Duration {
+	values := make([]time.Duration, 0, len(metrics))
+	for _, metric := range metrics {
+		if successOnly && !metric.Success {
+			continue
+		}
+		values = append(values, metric.Duration)
+	}
+	return values
+}
+
+func buildLatencyStats(durations []time.Duration, basis string) LatencyStats {
+	return LatencyStats{Basis: basis, Samples: len(durations), AvgMs: averageDurationMs(durations), P50Ms: percentileMs(durations, 50), P90Ms: percentileMs(durations, 90), P95Ms: percentileMs(durations, 95), P99Ms: percentileMs(durations, 99), MaxMs: percentileMs(durations, 100)}
+}
+
+func buildLatencyHistogram(durations []time.Duration) LatencyHistogram {
+	bounds := []int{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000}
+	counts := make([]int, len(bounds))
+	overflow := 0
+	for _, duration := range durations {
+		ms := duration.Milliseconds()
+		placed := false
+		for i, bound := range bounds {
+			if ms <= int64(bound) {
+				counts[i]++
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			overflow++
+		}
+	}
+	buckets := make([]LatencyBucket, len(bounds))
+	for i, bound := range bounds {
+		buckets[i] = LatencyBucket{LE: bound, Count: counts[i]}
+	}
+	return LatencyHistogram{Unit: "ms", Buckets: buckets, OverflowCount: overflow}
+}
 func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summary {
 	totalSuccess := 0
 	all := make([]time.Duration, 0, len(metrics))
@@ -2445,6 +2533,21 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 		s.AvgMs = averageDurationMs(stepDurations)
 		s.P95Ms = percentileMs(stepDurations, 95)
 		s.P99Ms = percentileMs(stepDurations, 99)
+		successDurations := make([]time.Duration, 0, len(stepDurations))
+		for _, m := range metrics {
+			if m.Step == name && m.Success {
+				successDurations = append(successDurations, m.Duration)
+			}
+		}
+		// Legacy percentiles stay available for existing consumers, but now use the successful-sample basis.
+		s.P50Ms = percentileMs(successDurations, 50)
+		s.AvgMs = averageDurationMs(successDurations)
+		s.P95Ms = percentileMs(successDurations, 95)
+		s.P99Ms = percentileMs(successDurations, 99)
+		s.LatencySuccess = buildLatencyStats(successDurations, "successful_samples")
+		s.LatencyAllTimed = buildLatencyStats(stepDurations, "all_timed_samples")
+		s.LatencyHistogramSuccess = buildLatencyHistogram(successDurations)
+		s.LatencyHistogramAllTimed = buildLatencyHistogram(stepDurations)
 		stepAgg[name] = s
 	}
 
@@ -2452,6 +2555,9 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 	if len(metrics) > 0 {
 		successRate = float64(totalSuccess) / float64(len(metrics))
 	}
+
+	successDurations := metricDurations(metrics, true)
+	allTimedDurations := metricDurations(metrics, false)
 
 	return Summary{
 		Config: ConfigView{
@@ -2475,26 +2581,30 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 			PhaseCount:             len(resolvePhases(cfg)),
 			TargetDurationSec:      effectiveDurationSec(cfg),
 		},
-		RunStartedAt:      start,
-		RunEndedAt:        end,
-		ElapsedSec:        elapsedSec,
-		TotalSteps:        len(metrics),
-		SuccessfulSteps:   totalSuccess,
-		FailedSteps:       len(metrics) - totalSuccess,
-		SuccessRate:       successRate,
-		OverallRPS:        float64(len(metrics)) / elapsedSec,
-		OverallP50Ms:      percentileMs(all, 50),
-		OverallAvgMs:      averageDurationMs(all),
-		OverallP95Ms:      percentileMs(all, 95),
-		OverallP99Ms:      percentileMs(all, 99),
-		Steps:             stepAgg,
-		LoadStages:        buildLoadStageSummaries(cfg, metrics, elapsedSec),
-		ErrorTypeCounter:  errs,
-		PerStepErrors:     perStepErrors,
-		ErrorMsgCounter:   errMsgs,
-		PerStepErrorMsgs:  perStepErrMsgs,
-		FailureSamples:    failureSamples,
-		TargetDurationSec: effectiveDurationSec(cfg),
+		RunStartedAt:             start,
+		RunEndedAt:               end,
+		ElapsedSec:               elapsedSec,
+		TotalSteps:               len(metrics),
+		SuccessfulSteps:          totalSuccess,
+		FailedSteps:              len(metrics) - totalSuccess,
+		SuccessRate:              successRate,
+		OverallRPS:               float64(len(metrics)) / elapsedSec,
+		OverallP50Ms:             percentileMs(successDurations, 50),
+		OverallAvgMs:             averageDurationMs(successDurations),
+		OverallP95Ms:             percentileMs(successDurations, 95),
+		OverallP99Ms:             percentileMs(successDurations, 99),
+		Steps:                    stepAgg,
+		LoadStages:               buildLoadStageSummaries(cfg, metrics, elapsedSec),
+		ErrorTypeCounter:         errs,
+		PerStepErrors:            perStepErrors,
+		ErrorMsgCounter:          errMsgs,
+		PerStepErrorMsgs:         perStepErrMsgs,
+		FailureSamples:           failureSamples,
+		LatencySuccess:           buildLatencyStats(successDurations, "successful_samples"),
+		LatencyAllTimed:          buildLatencyStats(allTimedDurations, "all_timed_samples"),
+		LatencyHistogramSuccess:  buildLatencyHistogram(successDurations),
+		LatencyHistogramAllTimed: buildLatencyHistogram(allTimedDurations),
+		TargetDurationSec:        effectiveDurationSec(cfg),
 	}
 }
 
@@ -2557,32 +2667,6 @@ func averageDurationMs(durations []time.Duration) int64 {
 		total += d.Milliseconds()
 	}
 	return total / int64(len(durations))
-}
-
-func effectiveDurationSec(cfg Config) int {
-	phases := resolvePhases(cfg)
-	var total time.Duration
-	for _, p := range phases {
-		total += p.Duration
-	}
-	if total <= 0 {
-		return int(cfg.Duration.Seconds())
-	}
-	return int(total.Seconds())
-}
-
-func effectivePeakConcurrency(cfg Config) int {
-	phases := resolvePhases(cfg)
-	maxC := 0
-	for _, p := range phases {
-		if p.Concurrency > maxC {
-			maxC = p.Concurrency
-		}
-	}
-	if maxC <= 0 {
-		return cfg.Concurrency
-	}
-	return maxC
 }
 
 func percentileMs(durations []time.Duration, p int) int64 {
