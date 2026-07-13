@@ -154,13 +154,13 @@ export function loadModel(): AppModel {
   }
 }
 
-export function saveModel(model: AppModel): void {
+export function serializePersistedModel(model: AppModel): AppModel {
   const stripLegacyLoadFields = (value: Record<string, any>) => {
     const next = { ...value };
-    ["warmupSec", "steadySec", "cooldownSec", "threeStagePhases", "stepStartConcurrency", "stepMaxConcurrency", "stepSize", "stepDurationSec"].forEach((key) => delete next[key]);
+    ["warmupSec", "steadySec", "cooldownSec", "threeStagePhases", "stepStartConcurrency", "stepMaxConcurrency", "stepSize", "stepDurationSec", "executionLog", "logs", "summary", "result", "failureSamples"].forEach((key) => delete next[key]);
     return next;
   };
-  const persisted = {
+  return {
     ...model,
     run: {
       ...stripLegacyLoadFields(model.run as any),
@@ -180,6 +180,37 @@ export function saveModel(model: AppModel): void {
       ...model.wireguardClientSim,
       unifiedLoadPlan: normalizeUnifiedLoadPlan(model.wireguardClientSim.unifiedLoadPlan || model.wireguardClientSim)
     }
+  } as AppModel;
+}
+
+function compactPersistedModel(model: AppModel): AppModel {
+  const persisted = serializePersistedModel(model);
+  return {
+    ...DEFAULT_MODEL,
+    environment: persisted.environment,
+    templates: persisted.templates,
+    scenarios: persisted.scenarios,
+    activeScenarioId: persisted.activeScenarioId,
+    run: persisted.run,
+    tunnel: persisted.tunnel,
+    business: persisted.business,
+    composite: persisted.composite,
+    realBusiness: persisted.realBusiness,
+    mixedScenario: persisted.mixedScenario,
+    wireguardClientSim: persisted.wireguardClientSim
   };
-  localStorage.setItem(KEY, JSON.stringify(persisted));
+}
+
+export function saveModel(model: AppModel): void {
+  const persisted = serializePersistedModel(model);
+  try {
+    localStorage.setItem(KEY, JSON.stringify(persisted));
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== "QuotaExceededError") return;
+    try {
+      localStorage.setItem(KEY, JSON.stringify(compactPersistedModel(model)));
+    } catch {
+      // Persistence is optional; a full browser storage must not interrupt a run.
+    }
+  }
 }

@@ -6,6 +6,7 @@ export type LayeredResultRow = ResultRow & {
   scenarioId?: string;
   scenarioName?: string;
   parentLabel?: string;
+  children?: LayeredResultRow[];
 };
 
 function matchStepRow(stepAlias: string, templateId: string, rows: ResultRow[]): ResultRow | null {
@@ -70,4 +71,20 @@ export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioMod
   const fallbackOverall = rows.find((row) => row.label === "overall") || rows[0];
   const overall = childRows.length ? aggregateResultRows("overall", "总体汇总", childRows) : fallbackOverall;
   return overall ? [{ ...overall, level: "overall", label: "总体汇总" }, ...out] : out;
+}
+
+export function buildScenarioInterfaceResultTree(rows: ResultRow[], scenarios: ScenarioModel[], scenarioOrder: string[], enabled: Record<string, boolean>): LayeredResultRow[] {
+  const flattened = buildLayeredResultRows(rows, scenarios, scenarioOrder, enabled);
+  const tree: LayeredResultRow[] = [];
+  let current: LayeredResultRow | undefined;
+  for (const row of flattened) {
+    if (row.level === "overall") continue;
+    if (row.level === "scenario") {
+      current = { ...row, children: [] };
+      tree.push(current);
+    } else if (current) {
+      current.children?.push(row);
+    }
+  }
+  return tree;
 }

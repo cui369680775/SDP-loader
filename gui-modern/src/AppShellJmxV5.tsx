@@ -10,7 +10,7 @@ import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, disconnectSSHManagedAgent, ensureLocalAgent, fetchBundleInfo, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, testSSHManagedAgent, updateAgent, upsertManagerHistory, type Agent } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportMeta, type ReportMetricMappingRow, type WireGuardClientsReportData } from "./reportExport";
-import { buildLayeredResultRows, type LayeredResultRow } from "./resultGrouper";
+import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
@@ -1374,24 +1374,17 @@ function buildCsvContentShards(content: string, weights: number[]): CsvShardInfo
 }
 
 function controlLatencyChartOption(points: TrendPoint[]) {
-  const hasFailures = points.some((item) => Number(item.fail || 0) > 0);
-  const legend = hasFailures ? ["平均(ms)"] : ["平均(ms)", "P95(ms)", "P99(ms)"];
-  const series: any[] = [
-    { name: "平均(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 3 } }
-  ];
-  if (!hasFailures) {
-    series.push(
-      { name: "P95(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.p95), lineStyle: { width: 3 } },
-      { name: "P99(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.p99), lineStyle: { width: 3 } }
-    );
-  }
   return {
     tooltip: { trigger: "axis" },
-    legend: { data: legend, bottom: 0 },
-    grid: { left: 44, right: 18, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
-    yAxis: { type: "value", name: "ms" },
-    series
+    legend: { data: ["TPS", "平均(ms)", "P95(ms)"], bottom: 0 },
+    grid: { left: 44, right: 50, top: 24, bottom: 44 },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: true },
+    yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "ms" }],
+    series: [
+      { name: "TPS", type: "bar", data: points.map((item) => item.tps), barMaxWidth: 22 },
+      { name: "平均(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 2 } },
+      { name: "P95(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.p95), lineStyle: { width: 3 } }
+    ]
   };
 }
 
@@ -6826,9 +6819,7 @@ sudo rm -rf /opt/quic-remote`}
     downloadText(`history-compare-${Date.now()}.md`, buildHistoryCompareMarkdown(historyCompareRows, historyBaselineRow), "text/markdown;charset=utf-8");
   };
   const overallRow = useMemo(() => rows.find((row) => row.label === "overall") || rows[0], [rows]);
-  const normalizedControlNodes = useMemo(() => buildResultNodes(summaryRaw, "interface"), [summaryRaw]);
-  const layeredRows = useMemo(() => buildLayeredResultRows(rows, model.scenarios, runOrder, runEnabled), [rows, model.scenarios, runOrder, runEnabled]);
-  const failedResultRows = useMemo(() => rows.filter((row) => row.label !== "overall" && row.fail > 0), [rows]);
+  const layeredRows = useMemo(() => buildScenarioInterfaceResultTree(rows, model.scenarios, runOrder, runEnabled), [rows, model.scenarios, runOrder, runEnabled]);
   const controlTrendPoints = useMemo(() => {
     if (trendPoints.length) return trendPoints;
     const point = buildTrendPoint(rows);
@@ -10910,7 +10901,7 @@ sudo rm -rf /opt/quic-remote`}
                         <Text>任务数: <Text strong>{executionJobs.length}</Text></Text>
                         <Text>已耗时: <Text strong>{elapsedSec}s</Text></Text>
                         {targetDuration > 0 ? <Text>剩余: <Text strong>{Math.max(0, targetDuration - elapsedSec)}s</Text></Text> : null}
-                        <Text>样本数: <Text strong>{rows.length}</Text></Text>
+                        <Text>样本数: <Text strong>{rows.filter((row) => row.label !== "overall").reduce((sum, row) => sum + Number(row.samples || 0), 0)}</Text></Text>
                         <Text>成功样本: <Text strong>{rows.reduce((acc, row) => acc + Number(row.success || 0), 0)}</Text></Text>
                         <Text>失败样本: <Text strong type={rows.some((row) => Number(row.fail || 0) > 0) ? "danger" : undefined}>{rows.reduce((acc, row) => acc + Number(row.fail || 0), 0)}</Text></Text>
                       </Space>
@@ -11548,92 +11539,18 @@ sudo rm -rf /opt/quic-remote`}
                     ) : null}
                   </Card>
 
-                  {normalizedControlNodes.length ? (
-                    <Card size="small" title="统一结果树">
-                      <Table
-                        rowKey="id"
-                        size="small"
-                        pagination={false}
-                        dataSource={normalizedControlNodes}
-                        columns={[
-                          { title: "层级", dataIndex: "level", width: 100 },
-                          { title: "对象", dataIndex: "name", width: 220 },
-                          { title: "样本", dataIndex: "samples", width: 90 },
-                          { title: "成功率", width: 110, render: (_: unknown, row: any) => `${fixedNumber(Number(row.successRate || 0) * 100, 2)}%` },
-                          { title: "TPS", width: 100, render: (_: unknown, row: any) => fixedNumber(row.actualTps) },
-                          { title: "平均(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.avgMs) },
-                          { title: "P95(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.p95Ms) },
-                          { title: "P99(ms)", width: 110, render: (_: unknown, row: any) => fixedNumber(row.latency?.success?.p99Ms) },
-                          { title: "口径", width: 160, render: (_: unknown, row: any) => row.warnings?.length ? "旧摘要口径" : "成功样本" }
-                        ]}
-                        scroll={{ x: 1100 }}
-                      />
-                    </Card>
-                  ) : null}
-
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))", gap: 12 }}>
-                    <Card size="small" title="响应时间趋势">
+                    <Card size="small" title="吞吐量与响应时间趋势">
                       {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlLatencyChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
                     </Card>
-                    <Card size="small" title="并发数与吞吐量趋势">
+                    <Card size="small" title="吞吐量与并发量趋势">
                       {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlThroughputChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
                     </Card>
                   </div>
 
-                  {failedResultRows.length ? (
-                    <Card size="small" title="失败回溯">
-                      <Space direction="vertical" style={{ width: "100%" }} size={8}>
-                        {failedResultRows.map((row) => (
-                          <Space key={row.key} wrap style={{ justifyContent: "space-between", width: "100%" }}>
-                            <Text strong>{row.label}</Text>
-                            <Text type="danger">失败 {row.fail}</Text>
-                            <Space wrap>
-                              <Button size="small" onClick={() => { setResultFocusLabel(row.label); focusTemplateFromResult(row.label); }}>定位到接口模板</Button>
-                              <Button size="small" onClick={() => { setResultFocusLabel(row.label); focusScenarioStepFromResult(row.label); }}>定位到场景步骤</Button>
-                            </Space>
-                          </Space>
-                        ))}
-                      </Space>
-                    </Card>
-                  ) : null}
-
-                  <Card size="small" title="场景与接口分层统计">
-                    <Table rowKey="key" pagination={false} dataSource={layeredRows} columns={layeredResultColumns} scroll={{ x: 1100 }} />
+                  <Card size="small" title="场景 / 接口统计">
+                    <Table rowKey="key" defaultExpandAllRows pagination={false} dataSource={layeredRows} columns={layeredResultColumns} scroll={{ x: 1100 }} />
                   </Card>
-
-                  {rows.length ? (
-                    <Card size="small" title="接口明细">
-                      <Table rowKey="key" size="small" pagination={{ pageSize: 10, showSizeChanger: true }} dataSource={rows} columns={resultColumns} scroll={{ x: 1100 }} />
-                    </Card>
-                  ) : null}
-
-                  {failureDetails.length ? (
-                    <Card size="small" title="失败明细">
-                      <Table
-                        rowKey="key"
-                        size="small"
-                        pagination={false}
-                        dataSource={failureDetails}
-                        columns={[
-                          { title: "失败接口", dataIndex: "label", width: 180 },
-                          { title: "错误类型", dataIndex: "errorType", width: 220 },
-                          { title: "错误信息", dataIndex: "errorMsg" },
-                          { title: "次数", dataIndex: "count", width: 100 },
-                          {
-                            title: "定位",
-                            width: 180,
-                            render: (_: unknown, row: { label: string; errorMsg: string }) => (
-                              <Space>
-                                <Button size="small" onClick={() => showFailureContext(row.label, row.errorMsg)}>上下文</Button>
-                                <Button size="small" onClick={() => { setResultFocusLabel(row.label); focusTemplateFromResult(row.label); }}>接口模板</Button>
-                                <Button size="small" onClick={() => { setResultFocusLabel(row.label); focusScenarioStepFromResult(row.label); }}>场景步骤</Button>
-                              </Space>
-                            )
-                          }
-                        ]}
-                      />
-                    </Card>
-                  ) : null}
 
                   {controlFailureSamples.length ? (
                     <Card size="small" title="控制层失败样本">
