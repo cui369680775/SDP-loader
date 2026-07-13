@@ -25,6 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"quic-loader/internal/loadplan"
 )
 
 type StartRequest struct {
@@ -102,6 +104,7 @@ type MixedStartRequest struct {
 	Duration     string         `json:"duration"`
 	Concurrency  int            `json:"concurrency"`
 	RampUp       string         `json:"ramp_up"`
+	LoadPlan     *loadplan.Plan `json:"load_plan,omitempty"`
 	LogMode      string         `json:"log_mode,omitempty"`
 	CSVContent   string         `json:"csv_content"`
 	CSVName      string         `json:"csv_name"`
@@ -1689,6 +1692,10 @@ func (s *Server) handleMixedRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
+	if req.LoadPlan != nil {
+		s.runUnifiedMixedJob(job, req)
+		return
+	}
 	if stages := buildMixedScenarioStages(req); len(stages) > 0 {
 		s.runMixedScenarioStages(job, req, stages)
 		return
