@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from "react";
 import { Alert, Button, Card, Checkbox, Collapse, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import ReactECharts from "echarts-for-react";
+import { Resizable } from "react-resizable";
+import "react-resizable/css/styles.css";
 import type { AppModel, BusinessInterface, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessScenario, RealBusinessScenarioMetric, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import { loadModel, saveModel } from "./storage";
 import type { JmxImportPreview } from "./jmx_import_v2";
@@ -26,6 +28,15 @@ import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
 
 const { Sider, Content } = Layout;
 const { Title, Text } = Typography;
+
+function ResizableHeaderCell({ width, onResize, ...props }: any) {
+  if (!width) return <th {...props} />;
+  return (
+    <Resizable width={width} height={0} handle={<span className="react-resizable-handle" onClick={(event) => event.stopPropagation()} />} onResize={onResize} draggableOpts={{ enableUserSelectHack: false }}>
+      <th {...props} />
+    </Resizable>
+  );
+}
 
 function HelpTip({ title, children }: { title: ReactNode; children?: ReactNode }) {
   return (
@@ -1685,6 +1696,7 @@ export default function AppShellJmxV5() {
   const [activeHistoryId, setActiveHistoryId] = useState("");
   const [trendPoints, setTrendPoints] = useState<TrendPoint[]>([]);
   const [resultSubView, setResultSubView] = useState<ResultSubView>("scenario");
+  const [controlResultColumnWidths, setControlResultColumnWidths] = useState<Record<string, number>>({ level: 100, label: 260, scenarioName: 180, samples: 100, success: 100, fail: 100, errorRate: 110, tps: 120, avgMs: 120, p95: 140, p99: 140 });
   const [agentBaseUrl, setAgentBaseUrl] = useState("");
   const [agentName, setAgentName] = useState("");
   const [agentToken, setAgentToken] = useState("");
@@ -4417,12 +4429,13 @@ sudo rm -rf /opt/quic-remote`}
       try {
         const file = await proxyAgent(sourceJob.baseUrl, `/api/run/${sourceJob.jobId}/file?name=user_contexts.jsonl`) as RemoteJobFileResponse;
         const content = String(file.content || "").trim();
+        if (file.truncated) {
+          warnings.push(`${sourceJob.label} 的 user_contexts.jsonl 超过读取上限，未写入不完整缓存。请让执行端直接使用任务输出路径，或升级 Agent 后重试。`);
+          continue;
+        }
         if (content) {
           contents.push(content);
           paths.push(file.path || `${sourceJob.label}:${sourceJob.jobId}`);
-        }
-        if (file.truncated) {
-          warnings.push(`${sourceJob.label} 的 user_contexts.jsonl 超过读取上限，仅缓存了前半部分。`);
         }
       } catch (error) {
         warnings.push(`${sourceJob.label} 读取失败: ${(error as Error).message}`);
@@ -6820,6 +6833,21 @@ sudo rm -rf /opt/quic-remote`}
   };
   const overallRow = useMemo(() => rows.find((row) => row.label === "overall") || rows[0], [rows]);
   const layeredRows = useMemo(() => buildScenarioInterfaceResultTree(rows, model.scenarios, runOrder, runEnabled), [rows, model.scenarios, runOrder, runEnabled]);
+  const controlStageRows = useMemo(() => (
+    (Array.isArray(summaryRaw?.load_stages) ? summaryRaw.load_stages : []).map((stage: any, index: number) => ({
+      key: String(stage.id || stage.name || index),
+      name: String(stage.name || `阶段 ${index + 1}`),
+      concurrency: Number(stage.concurrency || 0),
+      durationSec: Number(stage.duration_sec || 0),
+      samples: Number(stage.total_steps || 0),
+      success: Number(stage.success || 0),
+      fail: Number(stage.fail || 0),
+      rps: Number(stage.rps || 0),
+      avgMs: Number(stage.avg_ms || 0),
+      p95: Number(stage.p95_ms || 0),
+      p99: Number(stage.p99_ms || 0)
+    }))
+  ), [summaryRaw]);
   const controlTrendPoints = useMemo(() => {
     if (trendPoints.length) return trendPoints;
     const point = buildTrendPoint(rows);
@@ -8349,20 +8377,19 @@ sudo rm -rf /opt/quic-remote`}
     { title: "平均(ms)", dataIndex: "avgMs", width: 120 },
     { title: "P95(ms)", dataIndex: "p95", width: 140, render: (value: number, row: LayeredResultRow) => latencyPercentileText(row, value) },
     { title: "P99(ms)", dataIndex: "p99", width: 140, render: (value: number, row: LayeredResultRow) => latencyPercentileText(row, value) },
-    {
-      title: "定位",
-      width: 180,
-      render: (_: unknown, row: LayeredResultRow) => {
-        if (row.level !== "interface") return <Text type="secondary">-</Text>;
-        return (
-          <Space>
-            <Button size="small" onClick={() => { setResultFocusLabel(row.label); focusTemplateFromResult(row.label); }}>接口</Button>
-            <Button size="small" onClick={() => { setResultFocusLabel(row.label); focusScenarioStepFromResult(row.label); }}>步骤</Button>
-          </Space>
-        );
-      }
-    }
-  ]), [resultFocusLabel, model]);
+  ]), []);
+  const resizableLayeredResultColumns = useMemo(() => layeredResultColumns.map((column: any, index: number) => {
+    const key = String(column.dataIndex || `column-${index}`);
+    const width = controlResultColumnWidths[key] || Number(column.width || 180);
+    return {
+      ...column,
+      width,
+      onHeaderCell: () => ({
+        width,
+        onResize: (_event: unknown, data: { size: { width: number } }) => setControlResultColumnWidths((current) => ({ ...current, [key]: Math.max(80, Math.round(data.size.width)) }))
+      })
+    };
+  }), [controlResultColumnWidths, layeredResultColumns]);
 
   const resultNavKeyBySubView: Record<ResultSubView, NavKey> = {
     scenario: "resultScenario",
@@ -10406,6 +10433,7 @@ sudo rm -rf /opt/quic-remote`}
                   <Checkbox checked={model.run.insecure} onChange={(e) => patchModel({ ...model, run: { ...model.run, insecure: e.target.checked } })}>跳过 TLS 校验</Checkbox>
                   <Checkbox checked={model.run.precheckEnabled} onChange={(e) => patchModel({ ...model, run: { ...model.run, precheckEnabled: e.target.checked } })}>启用 Precheck</Checkbox>
                 </Space>
+                <Card size="small" title="控制层执行场景">
                 <Table
                   rowKey="id"
                   size="small"
@@ -10429,6 +10457,7 @@ sudo rm -rf /opt/quic-remote`}
                     }
                   ]}
                 />
+                </Card>
                 <Space wrap style={{ marginTop: 12 }}>
                   <Button onClick={() => setControlWorkStep("scenarios")}>返回场景编排</Button>
                   <Button type="primary" onClick={() => setControlWorkStep("status")}>下一步：执行状态</Button>
@@ -10471,6 +10500,13 @@ sudo rm -rf /opt/quic-remote`}
                       {businessWorkStep === "execution" && (
                         <>
                       <LoadPlanEditor value={businessLoadPlan} onChange={patchBusinessLoadPlan} title="业务访问统一压测模型" />
+                      <Card size="small" title="业务执行场景">
+                        <Checkbox.Group
+                          value={businessSelectedScenarioIds}
+                          options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
+                          onChange={(ids) => patchBusinessRunScenarioSelection(ids as string[])}
+                        />
+                      </Card>
                       <Space wrap>
                         <InputNumber addonBefore="业务并发" value={model.business.concurrency} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, business: { ...model.business, concurrency: Number(v) || 1 } })} />
                         <InputNumber addonBefore="业务时长(s)" value={model.business.durationSec} style={{ width: 190, display: "none" }} onChange={(v) => patchModel({ ...model, business: { ...model.business, durationSec: Number(v) || 1 } })} />
@@ -11548,8 +11584,32 @@ sudo rm -rf /opt/quic-remote`}
                     </Card>
                   </div>
 
+                  {controlStageRows.length ? (
+                    <Card size="small" title="阶段统计">
+                      <Table
+                        rowKey="key"
+                        size="small"
+                        pagination={false}
+                        dataSource={controlStageRows}
+                        scroll={{ x: 1050 }}
+                        columns={[
+                          { title: "阶段", dataIndex: "name", width: 180 },
+                          { title: "并发", dataIndex: "concurrency", width: 90 },
+                          { title: "时长(s)", dataIndex: "durationSec", width: 100 },
+                          { title: "样本数", dataIndex: "samples", width: 100 },
+                          { title: "成功", dataIndex: "success", width: 100 },
+                          { title: "失败", dataIndex: "fail", width: 100, render: (value: number) => <Text type={value > 0 ? "danger" : undefined}>{value}</Text> },
+                          { title: "TPS(RPS)", dataIndex: "rps", width: 110, render: (value: number) => fixedNumber(value) },
+                          { title: "平均(ms)", dataIndex: "avgMs", width: 110 },
+                          { title: "P95(ms)", dataIndex: "p95", width: 110 },
+                          { title: "P99(ms)", dataIndex: "p99", width: 110 }
+                        ]}
+                      />
+                    </Card>
+                  ) : null}
+
                   <Card size="small" title="场景 / 接口统计">
-                    <Table rowKey="key" defaultExpandAllRows pagination={false} dataSource={layeredRows} columns={layeredResultColumns} scroll={{ x: 1100 }} />
+                    <Table rowKey="key" defaultExpandAllRows pagination={false} dataSource={layeredRows} columns={resizableLayeredResultColumns} components={{ header: { cell: ResizableHeaderCell } }} scroll={{ x: 1100 }} />
                   </Card>
 
                   {controlFailureSamples.length ? (

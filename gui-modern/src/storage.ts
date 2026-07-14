@@ -157,7 +157,7 @@ export function loadModel(): AppModel {
 export function serializePersistedModel(model: AppModel): AppModel {
   const stripLegacyLoadFields = (value: Record<string, any>) => {
     const next = { ...value };
-    ["warmupSec", "steadySec", "cooldownSec", "threeStagePhases", "stepStartConcurrency", "stepMaxConcurrency", "stepSize", "stepDurationSec", "executionLog", "logs", "summary", "result", "failureSamples"].forEach((key) => delete next[key]);
+    ["warmupSec", "steadySec", "cooldownSec", "threeStagePhases", "stepStartConcurrency", "stepMaxConcurrency", "stepSize", "stepDurationSec", "executionLog", "logs", "summary", "result", "failureSamples", "contextContent"].forEach((key) => delete next[key]);
     return next;
   };
   return {

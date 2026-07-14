@@ -1416,7 +1416,7 @@ func writeJobOutputFile(w http.ResponseWriter, r *http.Request, job *Job) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid file path"})
 		return
 	}
-	const maxBytes = 16 * 1024 * 1024
+	const maxBytes = 64 * 1024 * 1024
 	b, truncated, err := readFileLimited(target, maxBytes)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
