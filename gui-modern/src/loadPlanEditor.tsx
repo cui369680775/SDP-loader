@@ -1,4 +1,5 @@
 import { Button, Card, InputNumber, Select, Space, Table, Tag, Typography } from "antd";
+import type { ReactNode } from "react";
 import type { UnifiedLoadPlan, UnifiedLoadStage } from "./loadModel";
 import { planDurationSec, planPeakConcurrency } from "./loadModel";
 
@@ -6,6 +7,7 @@ type Props = {
   value: UnifiedLoadPlan;
   onChange: (plan: UnifiedLoadPlan) => void;
   title?: string;
+  extra?: ReactNode;
 };
 
 const fixedPlan = (value: UnifiedLoadPlan): Extract<UnifiedLoadPlan, { model: "fixed" }> => value.model === "fixed"
@@ -20,7 +22,7 @@ const staircasePlan = (value: UnifiedLoadPlan): Extract<UnifiedLoadPlan, { model
     { id: "stage-3", name: "阶段 3", targetConcurrency: value.targetConcurrency, transitionSec: 30, holdSec: Math.max(1, value.holdSec - Math.max(1, Math.round(value.holdSec / 3)) * 2) }
   ] };
 
-export function LoadPlanEditor({ value, onChange, title = "压测模型" }: Props) {
+export function LoadPlanEditor({ value, onChange, title = "压测模型", extra }: Props) {
   const updateFixed = (patch: Partial<Extract<UnifiedLoadPlan, { model: "fixed" }>>) => onChange({ ...fixedPlan(value), ...patch });
   const updateStages = (stages: UnifiedLoadStage[]) => onChange({ model: "staircase", stages });
   const currentStages = staircasePlan(value).stages;
@@ -28,7 +30,7 @@ export function LoadPlanEditor({ value, onChange, title = "压测模型" }: Prop
   const peak = planPeakConcurrency(value);
 
   return (
-    <Card size="small" title={title}>
+    <Card size="small" title={title} extra={extra}>
       <Space direction="vertical" style={{ width: "100%" }} size={10}>
         <Space wrap>
           <Select

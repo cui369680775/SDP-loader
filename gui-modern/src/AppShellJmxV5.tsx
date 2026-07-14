@@ -9500,6 +9500,26 @@ sudo rm -rf /opt/quic-remote`}
                       )}
                       {compositeWorkStep === "load" && (
                         <Space direction="vertical" style={{ width: "100%" }} size={12}>
+                          <Card size="small" title="执行场景">
+                            <Checkbox.Group
+                              value={realBusinessAssignmentRows.filter((item) => item.enabled).map((item) => item.scenarioId)}
+                              options={model.realBusiness.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
+                              onChange={(values) => {
+                                const selectedIds = values as string[];
+                                const allocations = splitConcurrency(Math.max(1, planPeakConcurrency(realBusinessUnifiedLoadPlan)), selectedIds.map(() => 1));
+                                const assignments = model.realBusiness.scenarios.map((scenario) => {
+                                  const index = selectedIds.indexOf(scenario.id);
+                                  const current = model.realBusiness.assignments.find((item) => item.scenarioId === scenario.id);
+                                  return { ...current, scenarioId: scenario.id, enabled: index >= 0, concurrency: index >= 0 ? allocations[index] : 0, weight: index >= 0 ? Math.round(100 / Math.max(1, selectedIds.length)) : 0 };
+                                });
+                                const stages = (model.realBusiness.stages || []).map((stage) => ({
+                                  ...stage,
+                                  assignments: assignments.map((assignment) => ({ ...assignment, concurrency: assignment.enabled ? splitConcurrency(Math.max(1, stage.concurrency || 1), selectedIds.map(() => 1))[selectedIds.indexOf(assignment.scenarioId)] || 0 : 0 }))
+                                }));
+                                patchRealBusiness({ assignments, stages });
+                              }}
+                            />
+                          </Card>
                           <LoadPlanEditor value={realBusinessUnifiedLoadPlan} onChange={patchRealBusinessUnifiedLoadPlan} title="真实业务场景统一压测模型" />
                           <Card size="small" title="压测模型" style={{ display: "none" }}>
                             <Space direction="vertical" style={{ width: "100%" }} size={10}>
@@ -10499,7 +10519,12 @@ sudo rm -rf /opt/quic-remote`}
                       ) : null}
                       {businessWorkStep === "execution" && (
                         <>
-                      <LoadPlanEditor value={businessLoadPlan} onChange={patchBusinessLoadPlan} title="业务访问统一压测模型" />
+                      <LoadPlanEditor
+                        value={businessLoadPlan}
+                        onChange={patchBusinessLoadPlan}
+                        title="业务访问统一压测模型"
+                        extra={<Checkbox checked={model.business.insecureTLS} onChange={(e) => patchModel({ ...model, business: { ...model.business, insecureTLS: e.target.checked } })}>跳过业务 TLS 校验</Checkbox>}
+                      />
                       <Card size="small" title="业务执行场景">
                         <Checkbox.Group
                           value={businessSelectedScenarioIds}
@@ -10507,20 +10532,7 @@ sudo rm -rf /opt/quic-remote`}
                           onChange={(ids) => patchBusinessRunScenarioSelection(ids as string[])}
                         />
                       </Card>
-                      <Space wrap>
-                        <InputNumber addonBefore="业务并发" value={model.business.concurrency} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, business: { ...model.business, concurrency: Number(v) || 1 } })} />
-                        <InputNumber addonBefore="业务时长(s)" value={model.business.durationSec} style={{ width: 190, display: "none" }} onChange={(v) => patchModel({ ...model, business: { ...model.business, durationSec: Number(v) || 1 } })} />
-                        <InputNumber addonBefore="业务RPS" value={model.business.rps} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, rps: Number(v) || 0 } })} />
-                        <InputNumber addonBefore="超时(s)" value={model.business.timeoutSec} style={{ width: 170 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, timeoutSec: Number(v) || 1 } })} />
-                        <Input addonBefore="WG接口" value={model.business.wireguardInterface} style={{ width: 190 }} placeholder="wg0" onChange={(e) => patchModel({ ...model, business: { ...model.business, wireguardInterface: e.target.value } })} />
-                      </Space>
                       {renderAgentAssignmentCard("业务访问 Agent 压测分配")}
-                      <Space wrap>
-                        <Checkbox checked={model.business.insecureTLS} onChange={(e) => patchModel({ ...model, business: { ...model.business, insecureTLS: e.target.checked } })}>跳过业务 TLS 校验</Checkbox>
-                        <Checkbox checked={model.business.keepAlive} onChange={(e) => patchModel({ ...model, business: { ...model.business, keepAlive: e.target.checked } })}>复用业务连接</Checkbox>
-                        <Checkbox checked={Boolean(model.business.autoStartAfterControl)} onChange={(e) => patchModel({ ...model, business: { ...model.business, autoStartAfterControl: e.target.checked, enabled: e.target.checked ? true : model.business.enabled } })}>控制层完成后自动执行业务层</Checkbox>
-                        <InputNumber addonBefore="失败样本" value={model.business.failureSampleLimit} style={{ width: 190 }} onChange={(v) => patchModel({ ...model, business: { ...model.business, failureSampleLimit: Number(v) || 50 } })} />
-                      </Space>
                       <Space wrap>
                         <Button onClick={() => setBusinessWorkStep("scenarios")}>返回场景编排</Button>
                         <Button type="primary" onClick={() => setBusinessWorkStep("status")}>下一步：执行状态</Button>
