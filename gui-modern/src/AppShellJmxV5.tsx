@@ -1575,7 +1575,9 @@ function buildBusinessLoadPhases(business: AppModel["business"]): BusinessLoadPh
   return plan.stages.map((stage, index) => phase(
     stage.name || `阶段 ${index + 1}`,
     stage.transitionSec + stage.holdSec,
-    stage.targetConcurrency
+    stage.targetConcurrency,
+    business.rps,
+    stage.scenarioIds?.length ? stage.scenarioIds : defaultScenarioIds
   ));
 }
 
@@ -1727,6 +1729,7 @@ export default function AppShellJmxV5() {
   const wireGuardClientsJobsRef = useRef<WireGuardClientsExecutionJob[]>([]);
   const compositeRunningRef = useRef(false);
   const businessStopRequestedRef = useRef(false);
+  const controlStopRequestedRef = useRef(false);
   const businessAutoStoppedRef = useRef(false);
   const businessTrendPointsRef = useRef<BusinessTrendPoint[]>([]);
   const tunnelServerJobsRef = useRef<TunnelExecutionJob[]>([]);
@@ -2878,6 +2881,7 @@ sudo rm -rf /opt/quic-remote`}
       elapsedSec: elapsedSecValue,
       plannedSec: plannedSecValue,
       remainingSec: Math.max(0, plannedSecValue - elapsedSecValue),
+      currentStage: String(sourceSummary.runtime?.stage_id || sourceSummary.current_stage_id || stageRows.find((item: any) => elapsedSecValue <= Number(item.durationSec || item.duration_sec || 0))?.name || ""),
       stageRows,
       jobRows: jobs.map((job) => ({
         key: job.jobId || job.label,
@@ -3823,7 +3827,7 @@ sudo rm -rf /opt/quic-remote`}
     }
   };
 
-  const createRunPayload = (scenarioContent: string, concurrency: number, overrides: Partial<{ durationSec: number; timeoutSec: number; csvPath: string; targetBaseUrl: string }> = {}) => {
+  const createRunPayload = (scenarioContent: string, concurrency: number, overrides: Partial<{ durationSec: number; timeoutSec: number; csvPath: string; targetBaseUrl: string; loadPlan: unknown }> = {}) => {
     const effectiveCsv = getEffectiveCsvInput(overrides.csvPath);
     return {
       host: activeEnvironment.controllerHost || model.run.host,
@@ -3848,7 +3852,7 @@ sudo rm -rf /opt/quic-remote`}
       scenario_content: scenarioContent,
       scenario_name: "scenario.generated.json",
       user_context_output: "user_contexts.jsonl",
-      load_plan: model.run.loadPlan
+      load_plan: overrides.loadPlan ?? model.run.loadPlan
     };
   };
 
@@ -6155,6 +6159,7 @@ sudo rm -rf /opt/quic-remote`}
     }
     setRunPhase("starting");
     setRunning(true);
+    controlStopRequestedRef.current = false;
     setRows([]);
     setSummaryRaw(null);
     setResultSource("");
@@ -6170,6 +6175,38 @@ sudo rm -rf /opt/quic-remote`}
       const targets = await resolveExecutionTargets();
       if (model.run.remoteEnabled && (targets.some((target) => target.weight <= 0) || targets.reduce((acc, item) => acc + item.weight, 0) !== 100)) {
         throw new Error("远程 Agent 分压比例必须合计 100%，且每个已选 Agent 比例需要大于 0");
+      }
+      if (controlLoadPlan.model === "staircase") {
+        const allJobs: ExecutionJob[] = [];
+        setExecLog([`开始阶段压测 ${new Date().toLocaleString()}`]);
+        for (const stage of controlLoadPlan.stages) {
+          const stageScenarioIds = stage.scenarioIds?.length ? stage.scenarioIds : selectedScenarioIds;
+          if (!stageScenarioIds.length) throw new Error(`${stage.name} 未选择控制层场景`);
+          const stageEnabled = Object.fromEntries(model.scenarios.map((scenario) => [scenario.id, stageScenarioIds.includes(scenario.id)]));
+          const scenarioContent = buildScenarioContent(model, runOrder, stageEnabled);
+          const allocations = splitConcurrency(stage.targetConcurrency, targets.map((target) => target.weight));
+          const stageJobs: ExecutionJob[] = [];
+          for (let i = 0; i < targets.length; i += 1) {
+            const target = targets[i];
+            const payload = createRunPayload(scenarioContent, allocations[i] || 1, { durationSec: stage.transitionSec + stage.holdSec, targetBaseUrl: target.baseUrl, loadPlan: { model: "fixed", targetConcurrency: allocations[i] || 1, rampUpSec: stage.transitionSec, holdSec: stage.holdSec } });
+            const data = await proxyAgent(target.baseUrl, "/api/run/start", "POST", payload) as RemoteStartResponse;
+            if (!data.job_id) throw new Error(`${target.label} ${stage.name} 启动失败：执行端未返回任务ID`);
+            stageJobs.push({ agentId: target.id, label: `${target.label}/${stage.name}`, baseUrl: target.baseUrl, jobId: data.job_id, status: data.status || "running", command: data.command, concurrency: allocations[i] || 1, durationSec: stage.transitionSec + stage.holdSec, phaseName: stage.name, phaseId: stage.id });
+          }
+          allJobs.push(...stageJobs);
+          executionJobsRef.current = allJobs;
+          setExecutionJobs(allJobs);
+          setExecLog((prev) => [...prev, `阶段 ${stage.name}: 并发=${stage.targetConcurrency}，场景=${stageScenarioIds.map((id) => model.scenarios.find((scenario) => scenario.id === id)?.name || id).join("、")}`, ...stageJobs.map((job) => `${job.label}: ${job.jobId}`)].slice(-300));
+          while (!controlStopRequestedRef.current) {
+            await sleep(Math.max(1, model.run.remotePullSec) * 1000);
+            await pollExecutionJobs(allJobs, `control-phase-${stage.id}`);
+            const jobsById = new Map(executionJobsRef.current.map((job) => [job.jobId, job]));
+            if (stageJobs.every((job) => isTerminalJobStatus(jobsById.get(job.jobId)?.status || job.status))) break;
+          }
+          if (controlStopRequestedRef.current) break;
+        }
+        await pollExecutionJobs(executionJobsRef.current, "control-final");
+        return;
       }
       const allocations = splitConcurrency(model.run.concurrency, targets.map((target) => target.weight));
       const jobs: ExecutionJob[] = [];
@@ -6253,6 +6290,7 @@ sudo rm -rf /opt/quic-remote`}
 
   const stopRunMature = async () => {
     if (!running || !executionJobs.length) return;
+    controlStopRequestedRef.current = true;
     setRunPhase("stopping");
     try {
       const quicStopJobs = executionJobsRef.current.length ? executionJobsRef.current : executionJobs;
@@ -10420,7 +10458,7 @@ sudo rm -rf /opt/quic-remote`}
                 )}
                 {assetMode === "none" && controlWorkStep === "execution" && (
                   <>
-                <LoadPlanEditor value={controlLoadPlan} onChange={patchControlLoadPlan} title="控制层统一压测模型" />
+                <LoadPlanEditor value={controlLoadPlan} onChange={patchControlLoadPlan} title="控制层统一压测模型" renderStageDetails={(stage) => <Checkbox.Group value={stage.scenarioIds || runOrder.filter((id) => runEnabled[id])} options={runRows.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchControlLoadPlan({ ...controlLoadPlan, model: "staircase", stages: controlLoadPlan.model === "staircase" ? controlLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: ids as string[] } : item) : [] })} />} />
                 <Space wrap style={{ width: "100%" }}>
                   <InputNumber addonBefore="并发" value={model.run.concurrency} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, concurrency: Number(v) || 1 } })} />
                   <InputNumber addonBefore="时长(s)" value={model.run.durationSec} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, durationSec: Number(v) || 1 } })} />
@@ -10535,6 +10573,7 @@ sudo rm -rf /opt/quic-remote`}
                         onChange={patchBusinessLoadPlan}
                         title="业务访问统一压测模型"
                         extra={<Checkbox checked={model.business.insecureTLS} onChange={(e) => patchModel({ ...model, business: { ...model.business, insecureTLS: e.target.checked } })}>跳过业务 TLS 校验</Checkbox>}
+                        renderStageDetails={(stage) => <Checkbox.Group value={stage.scenarioIds || businessSelectedScenarioIds} options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchBusinessLoadPlan({ ...businessLoadPlan, model: "staircase", stages: businessLoadPlan.model === "staircase" ? businessLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: ids as string[] } : item) : [] })} />}
                       />
                       <Card size="small" title="业务执行场景">
                         <Checkbox.Group
@@ -10958,6 +10997,7 @@ sudo rm -rf /opt/quic-remote`}
                     <Space direction="vertical" style={{ width: "100%" }} size={8}>
                       <Space wrap size={20}>
                         <Text>任务数: <Text strong>{executionJobs.length}</Text></Text>
+                        {controlLiveObservation?.currentStage ? <Text>当前阶段: <Text strong>{controlLiveObservation.currentStage}</Text></Text> : null}
                         <Text>已耗时: <Text strong>{elapsedSec}s</Text></Text>
                         {targetDuration > 0 ? <Text>剩余: <Text strong>{Math.max(0, targetDuration - elapsedSec)}s</Text></Text> : null}
                         <Text>样本数: <Text strong>{rows.filter((row) => row.label !== "overall").reduce((sum, row) => sum + Number(row.samples || 0), 0)}</Text></Text>
@@ -10965,6 +11005,7 @@ sudo rm -rf /opt/quic-remote`}
                         <Text>失败样本: <Text strong type={rows.some((row) => Number(row.fail || 0) > 0) ? "danger" : undefined}>{rows.reduce((acc, row) => acc + Number(row.fail || 0), 0)}</Text></Text>
                       </Space>
                       {targetDuration > 0 ? <Progress percent={Math.min(100, Number((elapsedSec / targetDuration * 100).toFixed(1)))} status={runPhase === "failed" ? "exception" : running ? "active" : "normal"} /> : null}
+                      {controlLiveObservation?.stageRows?.length ? <Table rowKey="key" size="small" pagination={false} dataSource={controlLiveObservation.stageRows} columns={[{ title: "阶段", dataIndex: "name" }, { title: "并发", dataIndex: "concurrency", width: 90 }, { title: "样本", dataIndex: "total_steps", width: 90 }, { title: "成功", dataIndex: "success", width: 90 }, { title: "失败", dataIndex: "fail", width: 90 }, { title: "RPS", dataIndex: "rps", width: 90, render: (v: number) => fixedNumber(v) }]} /> : null}
                       <Table
                         rowKey="jobId"
                         size="small"

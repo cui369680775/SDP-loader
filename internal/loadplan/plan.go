@@ -23,15 +23,17 @@ type Stage struct {
 	TargetConcurrency int           `json:"target_concurrency"`
 	Transition        time.Duration `json:"-"`
 	Hold              time.Duration `json:"-"`
+	ScenarioIDs       []string      `json:"scenario_ids,omitempty"`
 }
 
 func (s Stage) MarshalJSON() ([]byte, error) {
 	type wireStage struct {
-		ID                string `json:"id"`
-		Name              string `json:"name"`
-		TargetConcurrency int    `json:"target_concurrency"`
-		TransitionSec     int64  `json:"transition_sec"`
-		HoldSec           int64  `json:"hold_sec"`
+		ID                string   `json:"id"`
+		Name              string   `json:"name"`
+		TargetConcurrency int      `json:"target_concurrency"`
+		TransitionSec     int64    `json:"transition_sec"`
+		HoldSec           int64    `json:"hold_sec"`
+		ScenarioIDs       []string `json:"scenario_ids,omitempty"`
 	}
 	return json.Marshal(wireStage{
 		ID:                s.ID,
@@ -39,19 +41,22 @@ func (s Stage) MarshalJSON() ([]byte, error) {
 		TargetConcurrency: s.TargetConcurrency,
 		TransitionSec:     int64(s.Transition / time.Second),
 		HoldSec:           int64(s.Hold / time.Second),
+		ScenarioIDs:       s.ScenarioIDs,
 	})
 }
 
 func (s *Stage) UnmarshalJSON(data []byte) error {
 	type wireStage struct {
-		ID                     string `json:"id"`
-		Name                   string `json:"name"`
-		TargetConcurrency      int    `json:"target_concurrency"`
-		TargetConcurrencyCamel *int   `json:"targetConcurrency"`
-		TransitionSec          int64  `json:"transition_sec"`
-		TransitionSecCamel     *int64 `json:"transitionSec"`
-		HoldSec                int64  `json:"hold_sec"`
-		HoldSecCamel           *int64 `json:"holdSec"`
+		ID                     string   `json:"id"`
+		Name                   string   `json:"name"`
+		TargetConcurrency      int      `json:"target_concurrency"`
+		TargetConcurrencyCamel *int     `json:"targetConcurrency"`
+		TransitionSec          int64    `json:"transition_sec"`
+		TransitionSecCamel     *int64   `json:"transitionSec"`
+		HoldSec                int64    `json:"hold_sec"`
+		HoldSecCamel           *int64   `json:"holdSec"`
+		ScenarioIDs            []string `json:"scenario_ids"`
+		ScenarioIDsCamel       []string `json:"scenarioIds"`
 	}
 	var raw wireStage
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -73,6 +78,10 @@ func (s *Stage) UnmarshalJSON(data []byte) error {
 	}
 	s.Transition = time.Duration(transitionSec) * time.Second
 	s.Hold = time.Duration(holdSec) * time.Second
+	s.ScenarioIDs = raw.ScenarioIDs
+	if len(raw.ScenarioIDsCamel) > 0 {
+		s.ScenarioIDs = raw.ScenarioIDsCamel
+	}
 	return nil
 }
 

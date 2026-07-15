@@ -10,6 +10,8 @@ export type ExecutionJob = {
   startedAt?: string;
   finishedAt?: string;
   durationSec?: number;
+  phaseName?: string;
+  phaseId?: string;
   outputDir?: string;
   command?: string;
   error?: string;

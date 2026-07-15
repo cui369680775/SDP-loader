@@ -1,7 +1,7 @@
 import { partitionPlanForAgents as partitionRuntime } from "./loadPlanCore.mjs";
 
 export type LoadModel = "fixed" | "staircase";
-export type UnifiedLoadStage = { id: string; name: string; targetConcurrency: number; transitionSec: number; holdSec: number };
+export type UnifiedLoadStage = { id: string; name: string; targetConcurrency: number; transitionSec: number; holdSec: number; scenarioIds?: string[] };
 export type UnifiedLoadPlan =
   | { model: "fixed"; targetConcurrency: number; rampUpSec: number; holdSec: number }
   | { model: "staircase"; stages: UnifiedLoadStage[] };
