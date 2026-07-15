@@ -4362,6 +4362,15 @@ sudo rm -rf /opt/quic-remote`}
   const applyMergedSummary = (jobs: ExecutionJob[], source: string): boolean => {
     const merged = mergeSummaries(jobs.map((job) => job.summary));
     if (!merged) return false;
+    const phaseGroups = new Map<string, any[]>();
+    jobs.filter((job) => job.phaseName && job.summary).forEach((job) => {
+      const group = phaseGroups.get(job.phaseName!) || [];
+      group.push(job.summary);
+      phaseGroups.set(job.phaseName!, group);
+    });
+    if (phaseGroups.size) {
+      (merged as any).phase_summaries = [...phaseGroups.entries()].map(([name, summaries]) => ({ name, summary: mergeSummaries(summaries) }));
+    }
     const parsedRows = parseSummaryObject(merged);
     setSummaryRaw(merged);
     setRows(parsedRows);
@@ -4755,9 +4764,10 @@ sudo rm -rf /opt/quic-remote`}
       const mergedPhase = mergeBusinessSummaries(summaries, "parallel");
       return phaseName && mergedPhase ? { ...mergedPhase, phase_name: phaseName } : mergedPhase;
     }).filter(Boolean);
-    const merged = businessPhaseSummaries.length > 1 ? mergeBusinessSummaries(businessPhaseSummaries, "sequential") : (businessPhaseSummaries[0] || null);
-    if (merged) {
-      setBusinessSummaryRaw(merged);
+      const merged = businessPhaseSummaries.length > 1 ? mergeBusinessSummaries(businessPhaseSummaries, "sequential") : (businessPhaseSummaries[0] || null);
+      if (merged) {
+        if (businessPhaseSummaries.length) (merged as any).phase_summaries = businessPhaseSummaries;
+        setBusinessSummaryRaw(merged);
       const nextBusinessTrend = appendBusinessTrendPoint(businessTrendPointsRef.current, buildBusinessTrendPoint(merged));
       businessTrendPointsRef.current = nextBusinessTrend;
       setBusinessTrendPoints(nextBusinessTrend);
