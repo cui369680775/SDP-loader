@@ -2665,7 +2665,7 @@ sudo rm -rf /opt/quic-remote`}
     patchModel({ ...model, business: { ...model.business, loadPlan, loadProfile: loadPlan.model, concurrency: planPeakConcurrency(loadPlan), durationSec: planDurationSec(loadPlan) } });
   };
   const patchRealBusinessUnifiedLoadPlan = (unifiedLoadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
-    const stages = unifiedLoadPlan.model === "staircase" ? unifiedLoadPlan.stages.map((stage) => ({ id: stage.id, name: stage.name, durationSec: stage.transitionSec + stage.holdSec, concurrency: stage.targetConcurrency, assignments: [] })) : model.realBusiness.stages;
+    const stages = unifiedLoadPlan.model === "staircase" ? unifiedLoadPlan.stages.map((stage) => ({ id: stage.id, name: stage.name, durationSec: stage.transitionSec + stage.holdSec, concurrency: stage.targetConcurrency, assignments: model.realBusiness.stages.find((item) => item.id === stage.id)?.assignments || [] })) : model.realBusiness.stages;
     patchRealBusiness({ unifiedLoadPlan, loadMode: unifiedLoadPlan.model, totalConcurrency: planPeakConcurrency(unifiedLoadPlan), rampUpSec: unifiedLoadPlan.model === "fixed" ? unifiedLoadPlan.rampUpSec : 0, steadySec: unifiedLoadPlan.model === "fixed" ? unifiedLoadPlan.holdSec : planDurationSec(unifiedLoadPlan), stages });
   };
   const patchClientUnifiedLoadPlan = (unifiedLoadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
@@ -9500,27 +9500,38 @@ sudo rm -rf /opt/quic-remote`}
                       )}
                       {compositeWorkStep === "load" && (
                         <Space direction="vertical" style={{ width: "100%" }} size={12}>
-                          <Card size="small" title="执行场景">
-                            <Checkbox.Group
-                              value={realBusinessAssignmentRows.filter((item) => item.enabled).map((item) => item.scenarioId)}
-                              options={model.realBusiness.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
-                              onChange={(values) => {
-                                const selectedIds = values as string[];
-                                const allocations = splitConcurrency(Math.max(1, planPeakConcurrency(realBusinessUnifiedLoadPlan)), selectedIds.map(() => 1));
-                                const assignments = model.realBusiness.scenarios.map((scenario) => {
-                                  const index = selectedIds.indexOf(scenario.id);
-                                  const current = model.realBusiness.assignments.find((item) => item.scenarioId === scenario.id);
-                                  return { ...current, scenarioId: scenario.id, enabled: index >= 0, concurrency: index >= 0 ? allocations[index] : 0, weight: index >= 0 ? Math.round(100 / Math.max(1, selectedIds.length)) : 0 };
+                          <LoadPlanEditor
+                            value={realBusinessUnifiedLoadPlan}
+                            onChange={patchRealBusinessUnifiedLoadPlan}
+                            title="真实业务场景统一压测模型"
+                            renderStageDetails={(stage) => {
+                              const sourceStage = model.realBusiness.stages.find((item) => item.id === stage.id);
+                              const assignments = sourceStage?.assignments || [];
+                              const selectedIds = assignments.filter((item) => item.enabled).map((item) => item.scenarioId);
+                              const setStageScenarios = (ids: string[]) => {
+                                const weights = splitConcurrency(100, ids.map(() => 1));
+                                const concurrency = splitConcurrency(Math.max(1, stage.targetConcurrency), ids.map(() => 1));
+                                patchRealBusiness({
+                                  stages: model.realBusiness.stages.map((item) => item.id !== stage.id ? item : {
+                                    ...item,
+                                    assignments: model.realBusiness.scenarios.map((scenario) => {
+                                      const index = ids.indexOf(scenario.id);
+                                      return { scenarioId: scenario.id, enabled: index >= 0, concurrency: index >= 0 ? concurrency[index] : 0, weight: index >= 0 ? weights[index] : 0 };
+                                    })
+                                  })
                                 });
-                                const stages = (model.realBusiness.stages || []).map((stage) => ({
-                                  ...stage,
-                                  assignments: assignments.map((assignment) => ({ ...assignment, concurrency: assignment.enabled ? splitConcurrency(Math.max(1, stage.concurrency || 1), selectedIds.map(() => 1))[selectedIds.indexOf(assignment.scenarioId)] || 0 : 0 }))
-                                }));
-                                patchRealBusiness({ assignments, stages });
-                              }}
-                            />
-                          </Card>
-                          <LoadPlanEditor value={realBusinessUnifiedLoadPlan} onChange={patchRealBusinessUnifiedLoadPlan} title="真实业务场景统一压测模型" />
+                              };
+                              return (
+                                <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                                  <Checkbox.Group value={selectedIds} options={model.realBusiness.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => setStageScenarios(ids as string[])} />
+                                  {assignments.filter((item) => item.enabled).map((assignment) => {
+                                    const scenario = model.realBusiness.scenarios.find((item) => item.id === assignment.scenarioId);
+                                    return <Space key={assignment.scenarioId} size={4}><Text type="secondary">{scenario?.name || assignment.scenarioId}</Text><InputNumber addonBefore="权重" addonAfter="%" min={0} max={100} value={assignment.weight} onChange={(value) => patchRealBusiness({ stages: model.realBusiness.stages.map((item) => item.id !== stage.id ? item : { ...item, assignments: item.assignments.map((current) => current.scenarioId === assignment.scenarioId ? { ...current, weight: Number(value) || 0 } : current) }) })} /></Space>;
+                                  })}
+                                </Space>
+                              );
+                            }}
+                          />
                           <Card size="small" title="压测模型" style={{ display: "none" }}>
                             <Space direction="vertical" style={{ width: "100%" }} size={10}>
                               <Space wrap>

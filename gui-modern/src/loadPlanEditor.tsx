@@ -8,6 +8,7 @@ type Props = {
   onChange: (plan: UnifiedLoadPlan) => void;
   title?: string;
   extra?: ReactNode;
+  renderStageDetails?: (stage: UnifiedLoadStage) => ReactNode;
 };
 
 const fixedPlan = (value: UnifiedLoadPlan): Extract<UnifiedLoadPlan, { model: "fixed" }> => value.model === "fixed"
@@ -22,7 +23,7 @@ const staircasePlan = (value: UnifiedLoadPlan): Extract<UnifiedLoadPlan, { model
     { id: "stage-3", name: "阶段 3", targetConcurrency: value.targetConcurrency, transitionSec: 30, holdSec: Math.max(1, value.holdSec - Math.max(1, Math.round(value.holdSec / 3)) * 2) }
   ] };
 
-export function LoadPlanEditor({ value, onChange, title = "压测模型", extra }: Props) {
+export function LoadPlanEditor({ value, onChange, title = "压测模型", extra, renderStageDetails }: Props) {
   const updateFixed = (patch: Partial<Extract<UnifiedLoadPlan, { model: "fixed" }>>) => onChange({ ...fixedPlan(value), ...patch });
   const updateStages = (stages: UnifiedLoadStage[]) => onChange({ model: "staircase", stages });
   const currentStages = staircasePlan(value).stages;
@@ -63,6 +64,7 @@ export function LoadPlanEditor({ value, onChange, title = "压测模型", extra 
                 { title: "目标并发", render: (_, row) => <InputNumber min={1} value={row.targetConcurrency} onChange={(next) => updateStages(currentStages.map((item) => item.id === row.id ? { ...item, targetConcurrency: Math.max(1, Number(next) || 1) } : item))} /> },
                 { title: "变更时长(s)", render: (_, row) => <InputNumber min={0} value={row.transitionSec} onChange={(next) => updateStages(currentStages.map((item) => item.id === row.id ? { ...item, transitionSec: Math.max(0, Number(next) || 0) } : item))} /> },
                 { title: "保持时长(s)", render: (_, row) => <InputNumber min={1} value={row.holdSec} onChange={(next) => updateStages(currentStages.map((item) => item.id === row.id ? { ...item, holdSec: Math.max(1, Number(next) || 1) } : item))} /> },
+                ...(renderStageDetails ? [{ title: "场景分配", width: 360, render: (_: unknown, row: UnifiedLoadStage) => renderStageDetails(row) }] : []),
                 { title: "操作", render: (_, row) => <Button danger size="small" disabled={currentStages.length <= 1} onClick={() => updateStages(currentStages.filter((item) => item.id !== row.id))}>删除</Button> }
               ]}
             />
