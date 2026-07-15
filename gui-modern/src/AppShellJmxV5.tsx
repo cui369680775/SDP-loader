@@ -10502,7 +10502,7 @@ sudo rm -rf /opt/quic-remote`}
                   <Checkbox checked={model.run.insecure} onChange={(e) => patchModel({ ...model, run: { ...model.run, insecure: e.target.checked } })}>跳过 TLS 校验</Checkbox>
                   <Checkbox checked={model.run.precheckEnabled} onChange={(e) => patchModel({ ...model, run: { ...model.run, precheckEnabled: e.target.checked } })}>启用 Precheck</Checkbox>
                 </Space>
-                <Card size="small" title="控制层执行场景">
+                {controlLoadPlan.model !== "staircase" ? <Card size="small" title="控制层执行场景">
                 <Table
                   rowKey="id"
                   size="small"
@@ -10526,7 +10526,7 @@ sudo rm -rf /opt/quic-remote`}
                     }
                   ]}
                 />
-                </Card>
+                </Card> : null}
                 <Space wrap style={{ marginTop: 12 }}>
                   <Button onClick={() => setControlWorkStep("scenarios")}>返回场景编排</Button>
                   <Button type="primary" onClick={() => setControlWorkStep("status")}>下一步：执行状态</Button>
@@ -10575,13 +10575,13 @@ sudo rm -rf /opt/quic-remote`}
                         extra={<Checkbox checked={model.business.insecureTLS} onChange={(e) => patchModel({ ...model, business: { ...model.business, insecureTLS: e.target.checked } })}>跳过业务 TLS 校验</Checkbox>}
                         renderStageDetails={(stage) => <Checkbox.Group value={stage.scenarioIds || businessSelectedScenarioIds} options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchBusinessLoadPlan({ ...businessLoadPlan, model: "staircase", stages: businessLoadPlan.model === "staircase" ? businessLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: ids as string[] } : item) : [] })} />}
                       />
-                      <Card size="small" title="业务执行场景">
+                      {businessLoadPlan.model !== "staircase" ? <Card size="small" title="业务执行场景">
                         <Checkbox.Group
                           value={businessSelectedScenarioIds}
                           options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
                           onChange={(ids) => patchBusinessRunScenarioSelection(ids as string[])}
                         />
-                      </Card>
+                      </Card> : null}
                       {renderAgentAssignmentCard("业务访问 Agent 压测分配")}
                       <Space wrap>
                         <Button onClick={() => setBusinessWorkStep("scenarios")}>返回场景编排</Button>
