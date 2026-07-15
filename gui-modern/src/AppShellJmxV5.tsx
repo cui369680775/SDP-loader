@@ -9552,6 +9552,7 @@ sudo rm -rf /opt/quic-remote`}
                             value={realBusinessUnifiedLoadPlan}
                             onChange={patchRealBusinessUnifiedLoadPlan}
                             title="真实业务场景统一压测模型"
+                            renderFixedDetails={() => <Checkbox.Group value={realBusinessAssignmentRows.filter((item) => item.enabled).map((item) => item.scenarioId)} options={model.realBusiness.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(values) => { const ids = values as string[]; const allocations = splitConcurrency(Math.max(1, model.realBusiness.totalConcurrency), ids.map(() => 1)); patchRealBusiness({ assignments: model.realBusiness.scenarios.map((scenario) => { const index = ids.indexOf(scenario.id); return { scenarioId: scenario.id, enabled: index >= 0, concurrency: index >= 0 ? allocations[index] : 0, weight: index >= 0 ? Math.round(100 / Math.max(1, ids.length)) : 0 }; }) }); }} />}
                             renderStageDetails={(stage) => {
                               const sourceStage = model.realBusiness.stages.find((item) => item.id === stage.id);
                               const assignments = sourceStage?.assignments || [];
@@ -10468,7 +10469,7 @@ sudo rm -rf /opt/quic-remote`}
                 )}
                 {assetMode === "none" && controlWorkStep === "execution" && (
                   <>
-                <LoadPlanEditor value={controlLoadPlan} onChange={patchControlLoadPlan} title="控制层统一压测模型" renderStageDetails={(stage) => <Checkbox.Group value={stage.scenarioIds || runOrder.filter((id) => runEnabled[id])} options={runRows.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchControlLoadPlan({ ...controlLoadPlan, model: "staircase", stages: controlLoadPlan.model === "staircase" ? controlLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: ids as string[] } : item) : [] })} />} />
+                <LoadPlanEditor value={controlLoadPlan} onChange={patchControlLoadPlan} title="控制层统一压测模型" renderFixedDetails={() => <Checkbox.Group value={runOrder.filter((id) => runEnabled[id])} options={runRows.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => setRunEnabled(Object.fromEntries(runRows.map((scenario) => [scenario.id, (ids as string[]).includes(scenario.id)])))} />} renderStageDetails={(stage) => <Checkbox.Group value={stage.scenarioIds || runOrder.filter((id) => runEnabled[id])} options={runRows.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchControlLoadPlan({ ...controlLoadPlan, model: "staircase", stages: controlLoadPlan.model === "staircase" ? controlLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: ids as string[] } : item) : [] })} />} />
                 <Space wrap style={{ width: "100%" }}>
                   <InputNumber addonBefore="并发" value={model.run.concurrency} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, concurrency: Number(v) || 1 } })} />
                   <InputNumber addonBefore="时长(s)" value={model.run.durationSec} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, durationSec: Number(v) || 1 } })} />
@@ -10512,7 +10513,7 @@ sudo rm -rf /opt/quic-remote`}
                   <Checkbox checked={model.run.insecure} onChange={(e) => patchModel({ ...model, run: { ...model.run, insecure: e.target.checked } })}>跳过 TLS 校验</Checkbox>
                   <Checkbox checked={model.run.precheckEnabled} onChange={(e) => patchModel({ ...model, run: { ...model.run, precheckEnabled: e.target.checked } })}>启用 Precheck</Checkbox>
                 </Space>
-                {controlLoadPlan.model !== "staircase" ? <Card size="small" title="控制层执行场景">
+                {false ? <Card size="small" title="控制层执行场景">
                 <Table
                   rowKey="id"
                   size="small"
@@ -10583,9 +10584,10 @@ sudo rm -rf /opt/quic-remote`}
                         onChange={patchBusinessLoadPlan}
                         title="业务访问统一压测模型"
                         extra={<Checkbox checked={model.business.insecureTLS} onChange={(e) => patchModel({ ...model, business: { ...model.business, insecureTLS: e.target.checked } })}>跳过业务 TLS 校验</Checkbox>}
+                        renderFixedDetails={() => <Checkbox.Group value={businessSelectedScenarioIds} options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchBusinessRunScenarioSelection(ids as string[])} />}
                         renderStageDetails={(stage) => <Checkbox.Group value={stage.scenarioIds || businessSelectedScenarioIds} options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchBusinessLoadPlan({ ...businessLoadPlan, model: "staircase", stages: businessLoadPlan.model === "staircase" ? businessLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: ids as string[] } : item) : [] })} />}
                       />
-                      {businessLoadPlan.model !== "staircase" ? <Card size="small" title="业务执行场景">
+                      {false ? <Card size="small" title="业务执行场景">
                         <Checkbox.Group
                           value={businessSelectedScenarioIds}
                           options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}

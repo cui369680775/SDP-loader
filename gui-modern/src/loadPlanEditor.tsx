@@ -8,6 +8,7 @@ type Props = {
   onChange: (plan: UnifiedLoadPlan) => void;
   title?: string;
   extra?: ReactNode;
+  renderFixedDetails?: () => ReactNode;
   renderStageDetails?: (stage: UnifiedLoadStage) => ReactNode;
 };
 
@@ -23,7 +24,7 @@ const staircasePlan = (value: UnifiedLoadPlan): Extract<UnifiedLoadPlan, { model
     { id: "stage-3", name: "阶段 3", targetConcurrency: value.targetConcurrency, transitionSec: 30, holdSec: Math.max(1, value.holdSec - Math.max(1, Math.round(value.holdSec / 3)) * 2) }
   ] };
 
-export function LoadPlanEditor({ value, onChange, title = "压测模型", extra, renderStageDetails }: Props) {
+export function LoadPlanEditor({ value, onChange, title = "压测模型", extra, renderFixedDetails, renderStageDetails }: Props) {
   const updateFixed = (patch: Partial<Extract<UnifiedLoadPlan, { model: "fixed" }>>) => onChange({ ...fixedPlan(value), ...patch });
   const updateStages = (stages: UnifiedLoadStage[]) => onChange({ model: "staircase", stages });
   const currentStages = staircasePlan(value).stages;
@@ -44,11 +45,14 @@ export function LoadPlanEditor({ value, onChange, title = "压测模型", extra,
           <Tag color="cyan">峰值并发 {peak}</Tag>
         </Space>
         {value.model === "fixed" ? (
+          <>
           <Space wrap>
             <InputNumber addonBefore="目标并发" min={1} value={value.targetConcurrency} onChange={(next) => updateFixed({ targetConcurrency: Math.max(1, Number(next) || 1) })} />
             <InputNumber addonBefore="启动爬坡" addonAfter="秒" min={0} value={value.rampUpSec} onChange={(next) => updateFixed({ rampUpSec: Math.max(0, Number(next) || 0) })} />
             <InputNumber addonBefore="稳定保持" addonAfter="秒" min={1} value={value.holdSec} onChange={(next) => updateFixed({ holdSec: Math.max(1, Number(next) || 1) })} />
           </Space>
+          {renderFixedDetails ? <div>{renderFixedDetails()}</div> : null}
+          </>
         ) : (
           <>
             <Space wrap>
