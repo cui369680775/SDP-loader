@@ -5840,14 +5840,23 @@ sudo rm -rf /opt/quic-remote`}
   const convertRealBusinessStepsToFlow = () => {
     if (!activeRealBusinessScenario) return;
     const id = activeRealBusinessScenario.id;
+    const flowID = `${id}-flow`;
     patchRealBusinessScenario(id, {
       flow: {
-        id: `${id}-flow`, name: "业务流程", kind: "sequence", enabled: true, scope: "user",
+        id: flowID, name: "业务流程", kind: "sequence", enabled: true, scope: "user",
         children: activeRealBusinessScenario.steps.filter((step) => step.enabled).map((step) => ({
           id: `node-${step.id}`, name: step.name, kind: "action", enabled: true, scope: "user", action: { ...step }
         }))
       }
     });
+    setSelectedRealBusinessFlowNode(flowID);
+  };
+
+  const createEmptyRealBusinessFlow = () => {
+    if (!activeRealBusinessScenario) return;
+    const flowID = `${activeRealBusinessScenario.id}-flow`;
+    patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: { id: flowID, name: "新流程", kind: "sequence", enabled: true, scope: "user", children: [] } });
+    setSelectedRealBusinessFlowNode(flowID);
   };
 
   const clearRealBusinessFlow = () => {
@@ -9820,8 +9829,10 @@ sudo rm -rf /opt/quic-remote`}
                               参与压测
                             </Checkbox>
                           </Space>
+                          <Card size="small" title="流程树编排">
                           {activeRealBusinessScenario?.flow ? (
-                            <Card size="small" title={`流程树：${activeRealBusinessScenario.flow.name}`}>
+                            <>
+                              <Text type="secondary">当前流程：{activeRealBusinessScenario.flow.name}</Text>
                               <Space wrap style={{ marginBottom: 10 }}>
                                 <Button size="small" onClick={() => addRealBusinessFlowNode("action")}>添加动作</Button>
                                 <Button size="small" onClick={() => addRealBusinessFlowNode("loop")}>添加循环</Button>
@@ -9852,8 +9863,17 @@ sudo rm -rf /opt/quic-remote`}
                                 defaultValue={JSON.stringify(activeRealBusinessScenario.flow, null, 2)}
                                 onBlur={(event) => updateRealBusinessFlowJSON(event.target.value)}
                               />
-                            </Card>
-                          ) : null}
+                            </>
+                          ) : (
+                            <Space direction="vertical" style={{ width: "100%" }} size={8}>
+                              <Text type="secondary">流程树可组合动作、循环、随机分支、条件、等待和清理节点。</Text>
+                              <Space wrap>
+                                <Button type="primary" onClick={createEmptyRealBusinessFlow} disabled={!activeRealBusinessScenario}>新建流程树</Button>
+                                <Button onClick={convertRealBusinessStepsToFlow} disabled={!activeRealBusinessScenario}>从现有动作生成</Button>
+                              </Space>
+                            </Space>
+                          )}
+                          </Card>
                           <Table
                             size="small"
                             rowKey="id"
