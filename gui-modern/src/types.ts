@@ -21,6 +21,7 @@ export interface ScenarioModel {
   id: string;
   name: string;
   steps: ScenarioStep[];
+  flow?: RealBusinessFlowNode;
 }
 
 export type WireGuardKeyStrategy = "static" | "per_user" | "per_worker";
@@ -189,7 +190,7 @@ export interface BusinessScenario {
   think_ms?: number;
   disabled?: boolean;
   steps: BusinessScenarioStep[];
-  flow?: Record<string, unknown>;
+  flow?: RealBusinessFlowNode;
 }
 
 export interface BusinessTestConfig {
@@ -356,7 +357,8 @@ export interface RealBusinessFlowNode {
   kind: RealBusinessFlowNodeKind;
   enabled: boolean;
   scope?: RealBusinessFlowScope;
-  action?: RealBusinessScenarioStep;
+  // Real-business nodes store a journey action; controller/business nodes reference an interface ID.
+  action?: RealBusinessScenarioStep | { interface_id: string };
   loop?: RealBusinessFlowLoop;
   children?: RealBusinessFlowNode[];
   branches?: RealBusinessFlowBranch[];

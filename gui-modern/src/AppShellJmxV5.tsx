@@ -91,6 +91,79 @@ function moveFlowNode(root: RealBusinessFlowNode, id: string, offset: number): R
   return { ...root, children: reorder(root.children), elseChildren: reorder(root.elseChildren), branches: root.branches?.map((branch) => ({ ...branch, children: reorder(branch.children) || [] })) };
 }
 
+function FlowConfigEditor({
+  scenario,
+  actionOptions,
+  onChange
+}: {
+  scenario: { id: string; name: string; flow?: RealBusinessFlowNode };
+  actionOptions: Array<{ label: string; value: string }>;
+  onChange: (flow: RealBusinessFlowNode | undefined) => void;
+}) {
+  const [selectedID, setSelectedID] = useState("");
+  const flow = scenario.flow;
+  const createFlow = () => {
+    const id = `${scenario.id}-flow`;
+    onChange({ id, name: `${scenario.name}流程`, kind: "sequence", enabled: true, scope: "user", children: [] });
+    setSelectedID(id);
+  };
+  const createFromActions = () => {
+    const id = `${scenario.id}-flow`;
+    onChange({
+      id, name: `${scenario.name}流程`, kind: "sequence", enabled: true, scope: "user",
+      children: actionOptions.map((action, index) => ({
+        id: `${id}-action-${index + 1}`, name: action.label, kind: "action", enabled: true, scope: "user",
+        action: { interface_id: action.value }
+      }))
+    });
+    setSelectedID(id);
+  };
+  const addNode = (kind: RealBusinessFlowNode["kind"]) => {
+    if (!flow) return;
+    const id = `node-${Date.now()}`;
+    const node: RealBusinessFlowNode = {
+      id, name: kind === "action" ? "新动作" : `新${FLOW_NODE_KIND_LABELS[kind]}`, kind, enabled: true, scope: "user",
+      ...(kind === "action" ? { action: { interface_id: actionOptions[0]?.value || "" } } : {}),
+      ...(kind === "loop" ? { loop: { count: 1 } } : {}),
+      ...(kind === "random" ? { branches: [{ id: `${id}-a`, weight: 1, children: [] }] } : {}),
+      ...(kind === "condition" ? { condition: "变量名 == 值" } : {})
+    };
+    const parentID = selectedID || flow.id;
+    onChange(updateFlowNode(flow, parentID, (parent) => ({ ...parent, children: [...(parent.children || []), node] })));
+    setSelectedID(id);
+  };
+  if (!flow) return <Space direction="vertical" size={8} style={{ width: "100%" }}>
+    <Text type="secondary">流程树会替代步骤表的顺序或随机执行，动作节点引用本场景已选接口。</Text>
+    <Space wrap><Button type="primary" onClick={createFlow}>新建流程树</Button><Button onClick={createFromActions} disabled={!actionOptions.length}>从现有接口生成</Button></Space>
+  </Space>;
+  const selected = findFlowNode(flow, selectedID || flow.id);
+  const patchSelected = (patch: Partial<RealBusinessFlowNode>) => {
+    const id = selectedID || flow.id;
+    onChange(updateFlowNode(flow, id, (node) => ({ ...node, ...patch })));
+  };
+  return <Space direction="vertical" size={10} style={{ width: "100%" }}>
+    <Space wrap>
+      <Button size="small" onClick={() => addNode("action")}>添加动作</Button><Button size="small" onClick={() => addNode("loop")}>添加循环</Button><Button size="small" onClick={() => addNode("random")}>添加随机分支</Button><Button size="small" onClick={() => addNode("condition")}>添加条件</Button><Button size="small" onClick={() => addNode("wait")}>添加等待</Button>
+      <Button size="small" disabled={!selectedID || selectedID === flow.id} onClick={() => onChange(moveFlowNode(flow, selectedID, -1))}>上移</Button><Button size="small" disabled={!selectedID || selectedID === flow.id} onClick={() => onChange(moveFlowNode(flow, selectedID, 1))}>下移</Button>
+      <Button size="small" danger disabled={!selectedID || selectedID === flow.id} onClick={() => { onChange(removeFlowNode(flow, selectedID)); setSelectedID(flow.id); }}>删除节点</Button>
+      <Button size="small" onClick={() => onChange(undefined)}>恢复步骤表执行</Button>
+    </Space>
+    <div className="flow-editor-layout">
+      <section className="flow-editor-tree" aria-label="流程树"><Text strong>流程结构</Text><Tree defaultExpandAll blockNode selectedKeys={[selectedID || flow.id]} onSelect={(keys) => setSelectedID(String(keys[0] || flow.id))} treeData={flowTreeData(flow)} /></section>
+      <section className="flow-editor-properties" aria-label="节点属性"><Text strong>节点属性</Text>{selected ? <Space direction="vertical" size={8} style={{ width: "100%" }}>
+        <Input addonBefore="名称" value={selected.name} onChange={(event) => patchSelected({ name: event.target.value })} />
+        <Select value={selected.kind} options={FLOW_NODE_KIND_OPTIONS} onChange={(kind) => patchSelected({ kind: kind as RealBusinessFlowNode["kind"] })} />
+        <Switch checked={selected.enabled} checkedChildren="启用" unCheckedChildren="禁用" onChange={(enabled) => patchSelected({ enabled })} />
+        {selected.kind === "action" ? <Select value={String((selected.action as { interface_id?: string } | undefined)?.interface_id || "")} options={actionOptions} placeholder="选择接口动作" onChange={(interface_id) => patchSelected({ action: { interface_id } })} /> : null}
+        {selected.kind === "condition" ? <Input addonBefore="条件" value={selected.condition || ""} onChange={(event) => patchSelected({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
+        {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelected({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
+        {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelected({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
+      </Space> : <Text type="secondary">请选择流程节点。</Text>}</section>
+    </div>
+    <Collapse className="flow-json-collapse" size="small" items={[{ key: "json", label: "高级配置（JSON）", children: <Input.TextArea key={flow.id} autoSize={{ minRows: 12, maxRows: 28 }} defaultValue={JSON.stringify(flow, null, 2)} onBlur={(event) => { try { onChange(JSON.parse(event.target.value)); message.success("流程树已更新"); } catch { message.error("流程 JSON 格式错误"); } }} /> }]} />
+  </Space>;
+}
+
 function ResizableHeaderCell({ width, onResize, ...props }: any) {
   if (!width) return <th {...props} />;
   return (
@@ -1778,6 +1851,8 @@ export default function AppShellJmxV5() {
   const [tunnelWorkStep, setTunnelWorkStep] = useState<TunnelWorkStep>("topology");
   const [compositeWorkStep, setCompositeWorkStep] = useState<CompositeWorkStep>("scenario");
   const [assetMode, setAssetMode] = useState<AssetMode>("none");
+  const [editingControlFlowScenarioId, setEditingControlFlowScenarioId] = useState("");
+  const [editingBusinessFlowScenarioId, setEditingBusinessFlowScenarioId] = useState("");
   const [newScenarioName, setNewScenarioName] = useState("");
   const [newStepTemplateId, setNewStepTemplateId] = useState("");
   const [runOrder, setRunOrder] = useState<string[]>(model.scenarios.map((s) => s.id));
@@ -9038,14 +9113,14 @@ sudo rm -rf /opt/quic-remote`}
       </Card>
 
       <Card className="steps-card" bordered={false}>
-        <Steps current={{ environment: 0, seed: 1, agents: 2, interfaces: 3, scenario: 3, run: runDomain === "env" ? 2 : 4, result: 5, history: 6, report: 7 }[view]} items={[{ title: "测试环境" }, { title: "铺底数据" }, { title: "压测环境" }, { title: "配置资产" }, { title: "性能测试" }, { title: "结果展示" }, { title: "历史任务" }, { title: "导出报告" }]} />
+        <Steps current={{ environment: 0, seed: 1, agents: 2, interfaces: 3, scenario: 3, run: runDomain === "env" ? 2 : 4, result: 5, history: 6, report: 7 }[view]} items={[{ title: "测试环境" }, { title: "铺底数据" }, { title: "压测环境" }, { title: "配置资产" }, { title: "性能测试" }, { title: "测试结果" }, { title: "历史结果" }, { title: "导出报告" }]} />
       </Card>
 
       <Layout className="tree-layout">
         <Sider width={220} className="tree-sider">
           <Menu
             mode="inline"
-            defaultOpenKeys={["prepare", "assets", "performance", "outputs", "result"]}
+            defaultOpenKeys={["prepare", "assets", "performance", "outputs"]}
             selectedKeys={[selectedNavKey]}
             items={[
               {
@@ -9080,23 +9155,17 @@ sudo rm -rf /opt/quic-remote`}
               },
               {
                 key: "outputs",
-                label: "结果沉淀",
+                label: "测试结果",
                 children: [
-                  {
-                    key: "result",
-                    label: "结果展示",
-                    children: [
-                      { key: "resultControl", label: "控制层结果" },
-                      { key: "resultBusiness", label: "业务层结果" },
-                      { key: "resultTunnel", label: "隧道链路结果" },
-                      { key: "resultScenario", label: "真实业务场景结果" },
-                      { key: "resultRaw", label: "原始数据" }
-                    ]
-                  },
-                  { key: "history", label: "历史任务" },
-                  { key: "report", label: "导出报告" }
+                  { key: "resultControl", label: "控制层结果" },
+                  { key: "resultBusiness", label: "业务层结果" },
+                  { key: "resultTunnel", label: "隧道链路结果" },
+                  { key: "resultScenario", label: "真实业务场景结果" },
+                  { key: "resultRaw", label: "原始数据" }
                 ]
-              }
+              },
+              { key: "history", label: "历史结果" },
+              { key: "report", label: "导出报告" }
             ]}
             onClick={(e) => {
               startNavigationTransition(() => {
@@ -11151,9 +11220,10 @@ sudo rm -rf /opt/quic-remote`}
                           },
                           {
                             title: "操作",
-                            width: 240,
+                            width: 310,
                             render: (_, row: ScenarioModel) => (
                             <Space>
+                              <Button size="small" onClick={() => setEditingControlFlowScenarioId(row.id)}>流程树</Button>
                               <Button size="small" onClick={() => downloadText(`${row.name || "scenario"}.json`, JSON.stringify(row, null, 2), "application/json")}>导出</Button>
                               <Popconfirm title="删除当前控制层场景？" description="删除后会从执行计划和真实业务场景引用中移除。" okText="删除" cancelText="取消" onConfirm={() => deleteScenarioById(row.id)} disabled={model.scenarios.length <= 1}>
                                 <Button danger size="small" disabled={model.scenarios.length <= 1}>删除</Button>
@@ -11447,8 +11517,8 @@ sudo rm -rf /opt/quic-remote`}
                             },
                             {
                               title: "操作",
-                              width: 90,
-                              render: (_, row) => <Button danger size="small" onClick={() => removeBusinessScenario(row.id)}>删除</Button>
+                              width: 170,
+                              render: (_, row) => <Space><Button size="small" onClick={() => setEditingBusinessFlowScenarioId(row.id)}>流程树</Button><Button danger size="small" onClick={() => removeBusinessScenario(row.id)}>删除</Button></Space>
                             }
                           ]}
                           scroll={{ x: 1050 }}
@@ -13132,6 +13202,46 @@ sudo rm -rf /opt/quic-remote`}
           )}
         </Content>
       </Layout>
+
+      <Modal
+        title="控制层流程树配置"
+        open={Boolean(editingControlFlowScenarioId)}
+        onCancel={() => setEditingControlFlowScenarioId("")}
+        footer={null}
+        width={980}
+      >
+        {(() => {
+          const scenario = model.scenarios.find((item) => item.id === editingControlFlowScenarioId);
+          return scenario ? <FlowConfigEditor
+            scenario={scenario}
+            actionOptions={scenario.steps.map((step) => {
+              const template = model.templates.find((item) => item.id === step.templateId);
+              return { value: step.templateId, label: `${template?.name || step.templateId} (${step.templateId})` };
+            })}
+            onChange={(flow) => patchScenario({ ...scenario, flow })}
+          /> : null;
+        })()}
+      </Modal>
+
+      <Modal
+        title="业务层流程树配置"
+        open={Boolean(editingBusinessFlowScenarioId)}
+        onCancel={() => setEditingBusinessFlowScenarioId("")}
+        footer={null}
+        width={980}
+      >
+        {(() => {
+          const scenario = model.business.scenarios.find((item) => item.id === editingBusinessFlowScenarioId);
+          return scenario ? <FlowConfigEditor
+            scenario={scenario}
+            actionOptions={scenario.steps.filter((step) => step.enabled !== false).map((step) => {
+              const iface = model.business.interfaces.find((item) => item.id === step.interface_id);
+              return { value: step.interface_id, label: `${iface?.name || step.interface_id} (${step.interface_id})` };
+            })}
+            onChange={(flow) => patchBusinessScenario(scenario.id, { flow })}
+          /> : null;
+        })()}
+      </Modal>
 
       <Modal
         title="HTML 报告预览"

@@ -67,6 +67,7 @@ export function buildScenarioContent(model: AppModel, runOrder: string[], runEna
   }));
   const scenarios = allScenarios.map((sc) => ({
     name: sc.id,
+    ...(sc.flow ? { flow: sc.flow } : {}),
     steps: sc.steps.map((s) => ({
       interface: s.templateId,
       alias: s.alias,
