@@ -189,6 +189,7 @@ export interface BusinessScenario {
   think_ms?: number;
   disabled?: boolean;
   steps: BusinessScenarioStep[];
+  flow?: Record<string, unknown>;
 }
 
 export interface BusinessTestConfig {
@@ -333,6 +334,37 @@ export interface RealBusinessScenarioStep {
   };
 }
 
+export type RealBusinessFlowNodeKind = "sequence" | "action" | "once" | "loop" | "random" | "condition" | "wait" | "cleanup";
+export type RealBusinessFlowScope = "user" | "client" | "job";
+
+export interface RealBusinessFlowLoop {
+  count?: number;
+  durationSec?: number;
+  stopWhen?: "stage_end" | "journey_end" | "user_failed" | "manual";
+  maxIterations?: number;
+}
+
+export interface RealBusinessFlowBranch {
+  id: string;
+  weight: number;
+  children: RealBusinessFlowNode[];
+}
+
+export interface RealBusinessFlowNode {
+  id: string;
+  name: string;
+  kind: RealBusinessFlowNodeKind;
+  enabled: boolean;
+  scope?: RealBusinessFlowScope;
+  action?: RealBusinessScenarioStep;
+  loop?: RealBusinessFlowLoop;
+  children?: RealBusinessFlowNode[];
+  branches?: RealBusinessFlowBranch[];
+  elseChildren?: RealBusinessFlowNode[];
+  condition?: string;
+  waitSec?: number;
+}
+
 export interface RealBusinessScenario {
   id: string;
   name: string;
@@ -340,6 +372,7 @@ export interface RealBusinessScenario {
   enabled: boolean;
   mode?: RealBusinessJourneyMode;
   steps: RealBusinessScenarioStep[];
+  flow?: RealBusinessFlowNode;
 }
 
 export interface RealBusinessLoadAssignment {
@@ -484,12 +517,26 @@ export interface WireGuardClientSimConfig {
   mode: "existing_tunnel" | "bind_ip_pool" | "namespace_validation" | "managed_namespace";
   clientCount: number;
   executionClientCount: number;
+  businessExecutionMode?: "continuous" | "interval";
+  businessIntervalSec?: number;
+  businessDurationSec?: number;
+  tokenRefreshSec?: number;
+	capacityEnabled?: boolean;
+	capacityInitialClients?: number;
+	capacityStepClients?: number;
+	capacityHoldSec?: number;
+	capacityMinReadyRate?: number;
+	capacityMaxFailureRate?: number;
   namespacePrefix: string;
   sourceIpPool: string;
   wireguardInterfacePrefix: string;
   businessProbeUrl: string;
   cleanupPolicy: "always" | "on_success" | "manual";
   notes: string;
+  selectedAgentIds?: string[];
+  agentWeights?: Record<string, number>;
+  businessScenarioIds?: string[];
+  /** Legacy persisted field. Client lifecycle execution no longer reads a load plan. */
   unifiedLoadPlan?: UnifiedLoadPlan;
 }
 

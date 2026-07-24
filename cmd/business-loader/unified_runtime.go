@@ -32,7 +32,7 @@ func (s *businessAssignmentSource) Retire(vuscheduler.Assignment) {}
 type businessUnifiedWorker struct {
 	cfg        BusinessConfig
 	context    UserContext
-	scenario   BusinessScenario
+	scenarios  []BusinessScenario
 	interfaces map[string]BusinessInterface
 	client     *businessHTTPClient
 	metrics    chan<- BusinessMetric
@@ -52,7 +52,7 @@ func (w *businessUnifiedWorker) Iterate(context.Context) error {
 	updateMax(&w.stats.maxUsers, active)
 	defer atomic.AddInt64(&w.stats.activeUsers, -1)
 	deadline := time.Now().Add(24 * time.Hour)
-	runScenarioOnce(w.client, cloneUserContext(w.context), w.scenario, w.interfaces, w.metrics, deadline, w.rng)
+	runScenarioOnce(w.client, cloneUserContext(w.context), pickScenario(w.scenarios, w.rng), w.interfaces, w.metrics, deadline, w.rng)
 	return nil
 }
 
@@ -93,12 +93,11 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 	}
 	client := newBusinessHTTPClient(cfg, stats)
 	source := &businessAssignmentSource{contexts: contexts}
-	selected := scenarios[0]
 	factory := func(assignment vuscheduler.Assignment, _ vuscheduler.Reporter) vuscheduler.Worker {
 		return &businessUnifiedWorker{
 			cfg:        cfg,
 			context:    contexts[assignment.CSVRow],
-			scenario:   selected,
+			scenarios:  scenarios,
 			interfaces: ifaces,
 			client:     client,
 			metrics:    metricsCh,

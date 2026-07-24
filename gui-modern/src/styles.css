@@ -279,3 +279,29 @@ body,
   font-weight: 700;
   color: #0f172a;
 }
+
+.load-plan-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.load-plan-scenario-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 32px;
+}
+
+.load-plan-scenario-picker .ant-checkbox-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.load-plan-scenario-picker .ant-checkbox-wrapper {
+  margin-inline-start: 0 !important;
+  margin-inline-end: 0;
+}

@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from "react";
-import { Alert, Button, Card, Checkbox, Collapse, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
+import { Alert, Button, Card, Checkbox, Collapse, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Tree, Typography, message } from "antd";
 import ReactECharts from "echarts-for-react";
 import { Resizable } from "react-resizable";
 import "react-resizable/css/styles.css";
-import type { AppModel, BusinessInterface, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessScenario, RealBusinessScenarioMetric, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
+import type { AppModel, BusinessInterface, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessScenario, RealBusinessScenarioMetric, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import { loadModel, saveModel } from "./storage";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
@@ -16,18 +16,67 @@ import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resul
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
-import { clampPercent, isTerminalJobStatus, phaseFromJobs, splitConcurrency, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
+import { clampPercent, isTerminalJobStatus, phaseFromJobs, splitConcurrency, splitConcurrencyExactly, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
 import { buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { normalizeTunnelSummary, parseIperf3ClientLogSamples, type TunnelSummary } from "./tunnelResult";
 import { LoadPlanEditor } from "./loadPlanEditor";
-import { defaultUnifiedLoadPlan, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents } from "./loadModel";
+import { defaultUnifiedLoadPlan, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadStage } from "./loadModel";
 import { buildProjectTemplate, parseProjectTemplate } from "./projectTemplate";
 import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, businessFailureRows, businessGroupRows, businessOverview, mergeBusinessSummaries, type BusinessTrendPoint } from "./businessResult";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
 
 const { Sider, Content } = Layout;
 const { Title, Text } = Typography;
+
+function flowTreeData(node: any): any[] {
+  if (!node) return [];
+  const children = [
+    ...(node.children || []),
+    ...((node.branches || []).flatMap((branch: any) => (branch.children || []).map((child: any) => ({ ...child, name: `${branch.weight}% ${child.name || child.id}` })))),
+    ...(node.elseChildren || [])
+  ];
+  return [{ key: node.id, title: `${node.name || node.id} (${node.kind})`, children: children.length ? children.flatMap(flowTreeData) : undefined }];
+}
+
+function updateFlowNode(root: RealBusinessFlowNode, id: string, update: (node: RealBusinessFlowNode) => RealBusinessFlowNode): RealBusinessFlowNode {
+  if (root.id === id) return update(root);
+  return {
+    ...root,
+    children: root.children?.map((child) => updateFlowNode(child, id, update)),
+    elseChildren: root.elseChildren?.map((child) => updateFlowNode(child, id, update)),
+    branches: root.branches?.map((branch) => ({ ...branch, children: branch.children.map((child) => updateFlowNode(child, id, update)) }))
+  };
+}
+
+function removeFlowNode(root: RealBusinessFlowNode, id: string): RealBusinessFlowNode {
+  return {
+    ...root,
+    children: root.children?.filter((child) => child.id !== id).map((child) => removeFlowNode(child, id)),
+    elseChildren: root.elseChildren?.filter((child) => child.id !== id).map((child) => removeFlowNode(child, id)),
+    branches: root.branches?.map((branch) => ({ ...branch, children: branch.children.filter((child) => child.id !== id).map((child) => removeFlowNode(child, id)) }))
+  };
+}
+
+function findFlowNode(root: RealBusinessFlowNode, id: string): RealBusinessFlowNode | undefined {
+  if (root.id === id) return root;
+  for (const child of root.children || []) { const found = findFlowNode(child, id); if (found) return found; }
+  for (const child of root.elseChildren || []) { const found = findFlowNode(child, id); if (found) return found; }
+  for (const branch of root.branches || []) for (const child of branch.children) { const found = findFlowNode(child, id); if (found) return found; }
+  return undefined;
+}
+
+function moveFlowNode(root: RealBusinessFlowNode, id: string, offset: number): RealBusinessFlowNode {
+  const reorder = (children: RealBusinessFlowNode[] | undefined) => {
+    if (!children) return children;
+    const index = children.findIndex((child) => child.id === id);
+    if (index < 0 || index + offset < 0 || index + offset >= children.length) return children.map((child) => moveFlowNode(child, id, offset));
+    const next = [...children];
+    [next[index], next[index + offset]] = [next[index + offset], next[index]];
+    return next;
+  };
+  return { ...root, children: reorder(root.children), elseChildren: reorder(root.elseChildren), branches: root.branches?.map((branch) => ({ ...branch, children: reorder(branch.children) || [] })) };
+}
 
 function ResizableHeaderCell({ width, onResize, ...props }: any) {
   if (!width) return <th {...props} />;
@@ -164,7 +213,7 @@ const DEFAULT_USERS_CSV_PATH = "samples/users_base_info.csv";
 const DEFAULT_PUBLIC_KEY = "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=";
 const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
 const DEFAULT_SEED_ADMIN_BASE_URL = "https://192.168.91.249:65443";
-const EXPECTED_AGENT_VERSION = "0.4.41";
+const EXPECTED_AGENT_VERSION = "0.4.48";
 
 type BuildInfo = {
   generated_at?: string;
@@ -262,6 +311,7 @@ type BusinessLoadPhase = {
   concurrency: number;
   rps: number;
   scenarioIds: string[];
+  scenarioAssignments: ScenarioAssignment[];
 };
 
 type ReadinessRow = {
@@ -533,8 +583,8 @@ function valueWithDelta(value: unknown, baseline?: unknown, unit = "", digits = 
 
 function latencyPercentileText(row?: { fail?: number; latencyPercentilesHidden?: boolean }, value?: unknown): ReactNode {
   if (!row) return "-";
-  if (row.latencyPercentilesHidden) {
-    return <Text type="secondary">-（有失败）</Text>;
+  if (row.latencyPercentilesHidden && Number(value || 0) <= 0) {
+    return <Text type="secondary">-（成功样本不足）</Text>;
   }
   const n = Number(value || 0);
   return n > 0 ? fixedNumber(n) : "-";
@@ -899,10 +949,35 @@ function analyzeRealBusinessScenarioDependencies(scenario: RealBusinessScenario,
   return issues;
 }
 
+function agentVersionAtLeast(version: string, expected: string) {
+  const parse = (value: string) => value.trim().replace(/^v/i, "").split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const actualParts = parse(version);
+  const expectedParts = parse(expected);
+  const size = Math.max(actualParts.length, expectedParts.length);
+  for (let index = 0; index < size; index += 1) {
+    const actual = actualParts[index] || 0;
+    const required = expectedParts[index] || 0;
+    if (actual !== required) return actual > required;
+  }
+  return true;
+}
+
 function agentVersionState(version?: string) {
-  if (version === EXPECTED_AGENT_VERSION) return { status: "latest", label: "已最新", color: "green" };
   if (!version) return { status: "unknown", label: "版本未知", color: "orange" };
+  if (agentVersionAtLeast(version, EXPECTED_AGENT_VERSION)) return { status: "latest", label: "已最新", color: "green" };
   return { status: "updatable", label: "可更新", color: "blue" };
+}
+
+function agentUpdateState(agent: Pick<Agent, "version" | "update_available">) {
+  if (agent.update_available) return { status: "updatable", label: "需更新", color: "gold" };
+  return agentVersionState(agent.version);
+}
+
+function agentBuildRevisionLabel(agent: Pick<Agent, "bundle_revision" | "bundle_built_at">) {
+  const revision = String(agent.bundle_revision || "").trim();
+  if (!revision) return "构建修订未知";
+  const builtAt = String(agent.bundle_built_at || "").trim();
+  return `构建 ${revision.slice(0, 8)}${builtAt ? ` | ${builtAt}` : ""}`;
 }
 
 function hasRealBusinessAgentCapability(agent: Pick<Agent, "version" | "mixed_journey" | "real_business">) {
@@ -960,6 +1035,43 @@ function splitWireGuardAllowedIps(value: any): string[] {
 
 function splitWireGuardContextLines(content: string): string[] {
   return content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+
+function mergeWireGuardContextContents(contents: string[]) {
+  const lines: string[] = [];
+  const seenPrivateKeys = new Set<string>();
+  const seenPublicKeys = new Set<string>();
+  let duplicatePrivateKeys = 0;
+  let duplicatePublicKeys = 0;
+  let skippedRows = 0;
+  for (const content of contents) {
+    for (const line of splitWireGuardContextLines(content)) {
+      try {
+        const item = JSON.parse(line);
+        const privateKey = String(wireGuardValue(item, ["private_key", "wireguard_private_key"])).trim();
+        const publicKey = String(wireGuardValue(item, ["public_key", "wireguard_public_key"])).trim();
+        const duplicatePrivate = Boolean(privateKey && seenPrivateKeys.has(privateKey));
+        const duplicatePublic = Boolean(publicKey && seenPublicKeys.has(publicKey));
+        if (duplicatePrivate || duplicatePublic) {
+          skippedRows += 1;
+          if (duplicatePrivate) duplicatePrivateKeys += 1;
+          if (duplicatePublic) duplicatePublicKeys += 1;
+          continue;
+        }
+        if (privateKey) seenPrivateKeys.add(privateKey);
+        if (publicKey) seenPublicKeys.add(publicKey);
+      } catch {
+        // Keep malformed records so the existing validation can identify the source line.
+      }
+      lines.push(line);
+    }
+  }
+  return {
+    content: lines.length ? `${lines.join("\n")}\n` : "",
+    skippedRows,
+    duplicatePrivateKeys,
+    duplicatePublicKeys
+  };
 }
 
 function sliceWireGuardContextContent(content: string, start: number, count: number): string {
@@ -1258,6 +1370,10 @@ function parseControlTimelineCsv(content: string, bucketSec = 5, summary?: any):
   if (atIndex < 0 || successIndex < 0 || latencyIndex < 0) return [];
   const bucketMs = Math.max(1, bucketSec) * 1000;
   const stages = Array.isArray(summary?.load_stages) ? summary.load_stages.map((row: any) => ({ name: String(row?.name || row?.phase || "").trim(), durationSec: Math.max(0, Number(row?.duration_sec ?? row?.durationSec ?? 0)), concurrency: Math.max(0, Number(row?.concurrency ?? 0)) })).filter((row: any) => row.concurrency > 0) : [];
+  const runtimeTimeline = Array.isArray(summary?.runtime_timeline) ? summary.runtime_timeline
+    .map((item: any) => ({ at: new Date(item?.at || item?.At || 0).getTime(), target: Number(item?.target ?? item?.Target ?? 0) }))
+    .filter((item: any) => Number.isFinite(item.at) && item.target >= 0)
+    .sort((a: any, b: any) => a.at - b.at) : [];
   const buckets = new Map<number, { samples: number; success: number; fail: number; latencies: number[] }>();
   for (const line of lines.slice(1)) {
     const cols = parseCsvLine(line);
@@ -1270,7 +1386,7 @@ function parseControlTimelineCsv(content: string, bucketSec = 5, summary?: any):
     item.samples += 1;
     if (ok) item.success += 1;
     else item.fail += 1;
-    if (Number.isFinite(latency) && latency >= 0) item.latencies.push(latency);
+    if (ok && Number.isFinite(latency) && latency >= 0) item.latencies.push(latency);
     buckets.set(bucket, item);
   }
   const sortedBuckets = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
@@ -1280,10 +1396,11 @@ function parseControlTimelineCsv(content: string, bucketSec = 5, summary?: any):
     const elapsedSec = Math.max(0, (bucket - firstBucket) / 1000);
     let cursorSec = 0;
     const stage = stages.find((row: any) => { const duration = Math.max(0, Number(row.durationSec || 0)); const matched = duration === 0 || elapsedSec < cursorSec + duration; cursorSec += duration; return matched; }) || stages[stages.length - 1];
+    const runtimePoint = runtimeTimeline.reduce((current: any, point: any) => point.at <= bucket ? point : current, null);
     return {
       at: new Date(bucket).toISOString(),
       phase: stage?.name || undefined,
-      concurrency: stage?.concurrency || undefined,
+      concurrency: runtimePoint ? runtimePoint.target : stage?.concurrency || undefined,
       samples: item.samples,
       success: item.success,
       fail: item.fail,
@@ -1291,7 +1408,7 @@ function parseControlTimelineCsv(content: string, bucketSec = 5, summary?: any):
       avgMs: Number(avgMs.toFixed(2)),
       p95: percentileValue(item.latencies, 95),
       p99: percentileValue(item.latencies, 99),
-      latencyPercentilesHidden: item.fail > 0
+      latencyPercentilesHidden: item.success < 20
     };
   });
 }
@@ -1309,7 +1426,7 @@ function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
       item.avgWeighted += Number(point.avgMs || 0) * Number(point.samples || 0);
       item.p95 = Math.max(item.p95, Number(point.p95 || 0));
       item.p99 = Math.max(item.p99, Number(point.p99 || 0));
-      item.hidden = Boolean(item.hidden || point.latencyPercentilesHidden || Number(point.fail || 0) > 0);
+      item.hidden = Boolean(item.hidden || point.latencyPercentilesHidden);
       buckets.set(point.at, item);
     }
   }
@@ -1554,7 +1671,7 @@ function realBusinessScenarioAttributionChartOption(rows: Array<{ name: string; 
 function buildBusinessLoadPhases(business: AppModel["business"]): BusinessLoadPhase[] {
   const selectedIds = (business.selectedScenarioIds || []).filter(Boolean);
   const defaultScenarioIds = selectedIds.length ? selectedIds : (business.scenarios[0]?.id ? [business.scenarios[0].id] : []);
-  const phase = (name: string, durationSec: number, concurrency: number, rps = business.rps, scenarioIds = defaultScenarioIds): BusinessLoadPhase => {
+  const phase = (name: string, durationSec: number, concurrency: number, rps = business.rps, scenarioAssignments = defaultScenarioIds.map((scenarioId) => ({ scenarioId, weight: 1 }))): BusinessLoadPhase => {
     const safeDuration = Math.max(1, Math.round(Number(durationSec || 1)));
     return {
       name,
@@ -1562,7 +1679,8 @@ function buildBusinessLoadPhases(business: AppModel["business"]): BusinessLoadPh
       duration: `${safeDuration}s`,
       concurrency: Math.max(1, Math.round(Number(concurrency || 1))),
       rps: Math.max(0, Number(rps || 0)),
-      scenarioIds: scenarioIds.filter(Boolean)
+      scenarioIds: scenarioAssignments.map((item) => item.scenarioId).filter(Boolean),
+      scenarioAssignments
     };
   };
   const plan = normalizeUnifiedLoadPlan(
@@ -1577,8 +1695,38 @@ function buildBusinessLoadPhases(business: AppModel["business"]): BusinessLoadPh
     stage.transitionSec + stage.holdSec,
     stage.targetConcurrency,
     business.rps,
-    stage.scenarioIds?.length ? stage.scenarioIds : defaultScenarioIds
+    stageScenarioAssignments(stage, defaultScenarioIds)
   ));
+}
+
+function agentLoadPlan(value: unknown, fallback: ReturnType<typeof defaultUnifiedLoadPlan>) {
+  const raw = value && typeof value === "object" ? value as Record<string, any> : null;
+  if (raw?.model === "staircase" && Array.isArray(raw.stages)) {
+    return {
+      model: "staircase" as const,
+      stages: raw.stages.map((stage: any, index: number) => ({
+        id: String(stage.id || `stage-${index + 1}`),
+        name: String(stage.name || `阶段 ${index + 1}`),
+        targetConcurrency: Math.max(0, Math.floor(Number(stage.targetConcurrency ?? stage.target_concurrency) || 0)),
+        transitionSec: Math.max(0, Number(stage.transitionSec ?? stage.transition_sec) || 0),
+        holdSec: Math.max(1, Number(stage.holdSec ?? stage.hold_sec) || 1),
+        scenarioIds: Array.isArray(stage.scenarioIds ?? stage.scenario_ids) ? (stage.scenarioIds ?? stage.scenario_ids).filter(Boolean).map(String) : undefined
+      }))
+    };
+  }
+  const plan = normalizeUnifiedLoadPlan(value, fallback);
+  return {
+    model: plan.model,
+    stages: plan.model === "fixed"
+      ? [{ id: "fixed", name: "固定并发", targetConcurrency: plan.targetConcurrency, transitionSec: plan.rampUpSec, holdSec: plan.holdSec }]
+      : plan.stages.map((stage) => ({ id: stage.id, name: stage.name, targetConcurrency: stage.targetConcurrency, transitionSec: stage.transitionSec, holdSec: stage.holdSec, scenarioIds: stage.scenarioIds }))
+  };
+}
+
+function agentLoadPlanDurationSec(plan: ReturnType<typeof agentLoadPlan>): number {
+  return plan.stages.reduce((total, stage) => {
+    return total + Math.max(0, Number(stage.transitionSec) || 0) + Math.max(0, Number(stage.holdSec) || 0);
+  }, 0);
 }
 
 function buildControlLoadPhasesPreview(model: AppModel, scenarioRef: string): ControlLoadPhase[] {
@@ -1621,6 +1769,7 @@ export default function AppShellJmxV5() {
   const [newStepTemplateId, setNewStepTemplateId] = useState("");
   const [runOrder, setRunOrder] = useState<string[]>(model.scenarios.map((s) => s.id));
   const [runEnabled, setRunEnabled] = useState<Record<string, boolean>>(() => Object.fromEntries(model.scenarios.map((s) => [s.id, false])));
+  const [executedControlScenarioIds, setExecutedControlScenarioIds] = useState<string[]>([]);
   const [rows, setRows] = useState<ResultRow[]>([]);
   const [summaryRaw, setSummaryRaw] = useState<any>(null);
   const [mixedLogDetailMode, setMixedLogDetailMode] = useState<boolean>(() => false);
@@ -1678,6 +1827,8 @@ export default function AppShellJmxV5() {
   const [wireGuardClientsPhase, setWireGuardClientsPhase] = useState<RunPhase>("idle");
   const [wireGuardClientsLog, setWireGuardClientsLog] = useState<string[]>([]);
   const [wireGuardContextPath, setWireGuardContextPath] = useState("");
+	const [wireGuardObserveJobs, setWireGuardObserveJobs] = useState<Array<{ agentId: string; label: string; baseUrl: string; jobId: string; status: string; summary?: any }>>([]);
+	const [wireGuardObserveRunning, setWireGuardObserveRunning] = useState(false);
   const [compositeRunning, setCompositeRunning] = useState(false);
   const [compositePhase, setCompositePhase] = useState<RunPhase>("idle");
   const [compositeLog, setCompositeLog] = useState<string[]>([]);
@@ -1686,7 +1837,10 @@ export default function AppShellJmxV5() {
   const [businessDebugTarget, setBusinessDebugTarget] = useState<BusinessInterface | null>(null);
   const [businessDebugResult, setBusinessDebugResult] = useState<BusinessDebugResult>(null);
   const [businessDebugLoading, setBusinessDebugLoading] = useState(false);
+  const [selectedRealBusinessFlowNode, setSelectedRealBusinessFlowNode] = useState("");
   const [businessContextGenerating, setBusinessContextGenerating] = useState(false);
+  const [wireGuardContextTarget, setWireGuardContextTarget] = useState(1);
+  const [wireGuardContextGenerating, setWireGuardContextGenerating] = useState(false);
   const [history, setHistory] = useState<RunHistoryRecord[]>([]);
   const [historySource, setHistorySource] = useState<"manager" | "local">("local");
   const [historyKeyword, setHistoryKeyword] = useState("");
@@ -1739,7 +1893,7 @@ export default function AppShellJmxV5() {
   const lastExecutionStatusKeyRef = useRef("");
   const lastTunnelStatusKeyRef = useRef("");
   const lastTunnelSummaryKeyRef = useRef("");
-  const lastWireGuardClientsLogKeyRef = useRef("");
+  const lastWireGuardClientsLogKeyRef = useRef<Record<string, string>>({});
   const autoBusinessStartedRef = useRef(false);
   const managerBase = (model.run.remoteUrl || "http://127.0.0.1:18081").replace(/\/+$/, "");
   const activeEnvironment = model.environment;
@@ -2660,9 +2814,26 @@ sudo rm -rf /opt/quic-remote`}
   const controlLoadPlan = useMemo(() => normalizeUnifiedLoadPlan(model.run.loadPlan || model.run, defaultUnifiedLoadPlan(model.run.concurrency, model.run.durationSec)), [model.run]);
   const businessLoadPlan = useMemo(() => normalizeUnifiedLoadPlan(model.business.loadPlan || model.business, defaultUnifiedLoadPlan(model.business.concurrency, model.business.durationSec)), [model.business]);
   const realBusinessUnifiedLoadPlan = useMemo(() => model.realBusiness.unifiedLoadPlan || normalizeUnifiedLoadPlan({ ...model.realBusiness, loadProfile: model.realBusiness.loadMode, concurrency: model.realBusiness.totalConcurrency, durationSec: model.realBusiness.steadySec, rampUpSec: model.realBusiness.rampUpSec }, defaultUnifiedLoadPlan(model.realBusiness.totalConcurrency, model.realBusiness.steadySec)), [model.realBusiness]);
-  const clientUnifiedLoadPlan = useMemo(() => model.wireguardClientSim.unifiedLoadPlan || defaultUnifiedLoadPlan(model.wireguardClientSim.clientCount, 60), [model.wireguardClientSim]);
+  const clientExecutionCount = Math.max(1, Math.min(Number(model.wireguardClientSim.executionClientCount || model.wireguardClientSim.clientCount || 1), model.wireguardClientSim.clientCount || 1));
+  const clientBusinessDurationSec = Math.max(1, Number(model.wireguardClientSim.businessDurationSec || 300));
+  const clientBusinessIntervalSec = Math.max(1, Number(model.wireguardClientSim.businessIntervalSec || 20));
+  const clientBusinessExecutionMode = model.wireguardClientSim.businessExecutionMode || "continuous";
   const patchControlLoadPlan = (loadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
     patchModel({ ...model, run: { ...model.run, loadPlan, loadProfile: loadPlan.model, concurrency: planPeakConcurrency(loadPlan), durationSec: planDurationSec(loadPlan) } });
+  };
+  const patchControlRunScenarioSelection = (scenarioIds: string[]) => {
+    const selected = uniqueStrings(scenarioIds);
+    setRunEnabled(Object.fromEntries(runOrder.map((id) => [id, selected.includes(id)])));
+    if (controlLoadPlan.model === "staircase") {
+      patchControlLoadPlan({
+        ...controlLoadPlan,
+        stages: controlLoadPlan.stages.map((stage) => ({
+          ...stage,
+          scenarioIds: selected,
+          scenarioAssignments: equalScenarioAssignments(selected)
+        }))
+      });
+    }
   };
   const patchBusinessLoadPlan = (loadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
     patchModel({ ...model, business: { ...model.business, loadPlan, loadProfile: loadPlan.model, concurrency: planPeakConcurrency(loadPlan), durationSec: planDurationSec(loadPlan) } });
@@ -2671,19 +2842,6 @@ sudo rm -rf /opt/quic-remote`}
     const stages = unifiedLoadPlan.model === "staircase" ? unifiedLoadPlan.stages.map((stage) => ({ id: stage.id, name: stage.name, durationSec: stage.transitionSec + stage.holdSec, concurrency: stage.targetConcurrency, assignments: model.realBusiness.stages.find((item) => item.id === stage.id)?.assignments || [] })) : model.realBusiness.stages;
     patchRealBusiness({ unifiedLoadPlan, loadMode: unifiedLoadPlan.model, totalConcurrency: planPeakConcurrency(unifiedLoadPlan), rampUpSec: unifiedLoadPlan.model === "fixed" ? unifiedLoadPlan.rampUpSec : 0, steadySec: unifiedLoadPlan.model === "fixed" ? unifiedLoadPlan.holdSec : planDurationSec(unifiedLoadPlan), stages });
   };
-  const patchClientUnifiedLoadPlan = (unifiedLoadPlan: Parameters<typeof LoadPlanEditor>[0]["value"]) => {
-    const peak = planPeakConcurrency(unifiedLoadPlan);
-    patchModel({
-      ...model,
-      wireguardClientSim: {
-        ...model.wireguardClientSim,
-        unifiedLoadPlan,
-        executionClientCount: peak,
-        clientCount: Math.max(model.wireguardClientSim.clientCount, peak)
-      }
-    });
-  };
-
   const saveTemplate = (tpl: InterfaceTemplate) => {
     const existing = model.templates.find((t) => t.id === tpl.id);
     if (existing) {
@@ -2724,6 +2882,12 @@ sudo rm -rf /opt/quic-remote`}
     .sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
   const selectedVisibleAgentIds = selectedAgents.map((agent) => agent.id);
   const selectedWeightTotal = selectedVisibleAgentIds.reduce((acc, id) => acc + clampPercent(agentWeights[id] || 0), 0);
+  const wireGuardSelectedAgentIds = model.wireguardClientSim.selectedAgentIds || [];
+  const wireGuardAgentWeights = model.wireguardClientSim.agentWeights || {};
+  const wireGuardSelectedAgents = [...agents]
+    .filter((agent) => wireGuardSelectedAgentIds.includes(agent.id))
+    .sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
+  const wireGuardSelectedWeightTotal = wireGuardSelectedAgents.reduce((acc, agent) => acc + clampPercent(wireGuardAgentWeights[agent.id] || 0), 0);
   const controlCsvRequiredFields = useMemo(() => {
     const selectedIds = runOrder.filter((id) => runEnabled[id]);
     const scenarios = (selectedIds.length ? selectedIds : model.scenarios.map((s) => s.id))
@@ -2843,47 +3007,79 @@ sudo rm -rf /opt/quic-remote`}
   const businessLoadTotalDuration = useMemo(() => businessLoadPhasesPreview.reduce((acc, phase) => acc + phase.durationSec, 0), [businessLoadPhasesPreview]);
   const controlLiveObservation = useMemo(() => {
     const jobs = executionJobs.filter((job) => !String(job.jobId || "").startsWith("mixed-"));
-    const liveSummaries = jobs.map((job) => job.summary).filter(Boolean);
     if (!jobs.length && !summaryRaw) return null;
-    const sourceSummary = summaryRaw || liveSummaries[0] || {};
-    const configuredConcurrency = Number(sourceSummary.configured_concurrency || sourceSummary.worker_count || model.run.concurrency || 0);
-    const elapsedSecValue = Number(sourceSummary.elapsed_sec || elapsedSec || 0);
-    const plannedSecValue = Math.max(1, controlLoadTotalDuration || Number(model.run.durationSec || 0));
-    const sourceStageRows = Array.isArray(sourceSummary.load_stages) ? sourceSummary.load_stages : [];
-    const stageRows = sourceStageRows.length
-      ? sourceStageRows.map((stage: any, index: number) => ({
-        key: stage.name || `stage-${index}`,
-        name: stage.name || `阶段${index + 1}`,
-        duration: `${Number(stage.duration_sec || 0)}s`,
-        concurrency: Number(stage.concurrency || 0),
-        scenarioName: scenarioNames(String(stage.scenario_ref || "").split(",").map((item) => item.trim()).filter(Boolean), "control"),
-        success: Number(stage.success || 0),
-        fail: Number(stage.fail || 0),
-        rps: Number(stage.rps || 0),
-        avg_ms: Number(stage.avg_ms || 0),
-        p95_ms: Number(stage.p95_ms || 0)
+    const configuredStages = controlLoadPlan.model === "staircase"
+      ? controlLoadPlan.stages.map((stage, index) => ({
+        id: stage.id,
+        name: stage.name || `阶段 ${index + 1}`,
+        durationSec: Math.max(1, Number(stage.transitionSec || 0) + Number(stage.holdSec || 0)),
+        concurrency: Math.max(1, Number(stage.targetConcurrency || 0))
       }))
-      : loadPhasesPreview.map((phase) => ({
-        key: phase.key || phase.name,
-        name: phase.name,
-        duration: phase.duration,
-        concurrency: Number(phase.concurrency || 0),
-        scenarioName: phase.scenarioName,
-        success: 0,
-        fail: 0,
-        rps: 0,
-        avg_ms: 0,
-        p95_ms: 0
-      }));
+      : [{ id: "fixed", name: "固定并发", durationSec: Math.max(1, controlLoadTotalDuration || Number(model.run.durationSec || 0)), concurrency: Math.max(1, Number(model.run.concurrency || 0)) }];
+    const continuousStaircase = controlLoadPlan.model === "staircase" && jobs.length > 0 && jobs.every((job) => !job.phaseId);
+    const totalElapsedSec = Math.max(...jobs.map((job) => secondsBetween(job.startedAt, job.finishedAt)), 0) || elapsedSec;
+    let phaseElapsedSec = totalElapsedSec;
+    let scheduledStage = configuredStages[0];
+    const staircaseCompleted = continuousStaircase && jobs.every((job) => job.status === "done");
+    if (staircaseCompleted) {
+      scheduledStage = configuredStages[configuredStages.length - 1] || configuredStages[0];
+      phaseElapsedSec = scheduledStage?.durationSec || 0;
+    } else if (continuousStaircase) {
+      for (const stage of configuredStages) {
+        if (phaseElapsedSec < stage.durationSec) {
+          scheduledStage = stage;
+          break;
+        }
+        phaseElapsedSec -= stage.durationSec;
+        scheduledStage = stage;
+      }
+    }
+    const currentStage = continuousStaircase
+      ? scheduledStage
+      : configuredStages.find((stage) => jobs.some((job) => job.phaseId === stage.id && !isTerminalJobStatus(job.status)))
+        || [...configuredStages].reverse().find((stage) => jobs.some((job) => job.phaseId === stage.id))
+        || configuredStages[0];
+    const currentJobs = continuousStaircase
+      ? jobs
+      : currentStage && controlLoadPlan.model === "staircase"
+      ? jobs.filter((job) => job.phaseId === currentStage.id)
+      : jobs;
+    const currentSummary = mergeSummaries(currentJobs.map((job) => job.summary));
+    const elapsedFromJobs = Math.max(...currentJobs.map((job) => secondsBetween(job.startedAt, job.finishedAt)), 0);
+    const elapsedSecValue = continuousStaircase
+      ? phaseElapsedSec
+      : elapsedFromJobs || Number(currentSummary?.elapsed_sec || 0) || elapsedSec;
+    const plannedSecValue = Math.max(1, Number(currentStage?.durationSec || controlLoadTotalDuration || model.run.durationSec || 0));
+    const continuousSummary = continuousStaircase ? mergeSummaries(jobs.map((job) => job.summary)) : null;
+    const stageRows = configuredStages.map((stage) => {
+      const stageJobs = controlLoadPlan.model === "staircase" ? jobs.filter((job) => job.phaseId === stage.id) : jobs;
+      const stageSummary = mergeSummaries(stageJobs.map((job) => job.summary));
+      const runtimeStage = Array.isArray(continuousSummary?.load_stages)
+        ? continuousSummary.load_stages.find((item: any) => String(item?.name || "") === stage.name)
+        : null;
+      return {
+        key: stage.id,
+        name: stage.name,
+        duration: `${stage.durationSec}s`,
+        concurrency: stage.concurrency,
+        total_steps: Number(runtimeStage?.total_steps ?? stageSummary?.total_steps ?? 0),
+        success: Number(runtimeStage?.success ?? runtimeStage?.successful_steps ?? stageSummary?.successful_steps ?? 0),
+        fail: Number(runtimeStage?.fail ?? runtimeStage?.failed_steps ?? stageSummary?.failed_steps ?? 0),
+        rps: Number(runtimeStage?.rps ?? runtimeStage?.overall_rps ?? stageSummary?.overall_rps ?? 0)
+      };
+    });
     return {
-      configuredConcurrency,
-      activeWorkers: jobs.filter((job) => !isTerminalJobStatus(job.status)).reduce((acc, job) => acc + Number(job.concurrency || 0), 0),
+      configuredConcurrency: Number(currentStage?.concurrency || model.run.concurrency || 0),
+      activeWorkers: continuousStaircase
+        ? Number(currentStage?.concurrency || 0)
+        : currentJobs.filter((job) => !isTerminalJobStatus(job.status)).reduce((acc, job) => acc + Number(job.concurrency || 0), 0),
       elapsedSec: elapsedSecValue,
       plannedSec: plannedSecValue,
       remainingSec: Math.max(0, plannedSecValue - elapsedSecValue),
-      currentStage: String(sourceSummary.runtime?.stage_id || sourceSummary.current_stage_id || stageRows.find((item: any) => elapsedSecValue <= Number(item.durationSec || item.duration_sec || 0))?.name || ""),
+      currentStage: currentStage?.name || "",
+      currentStageId: currentStage?.id || "",
       stageRows,
-      jobRows: jobs.map((job) => ({
+      jobRows: currentJobs.map((job) => ({
         key: job.jobId || job.label,
         agent: job.label || job.agentId || "-",
         jobId: job.jobId || "-",
@@ -2892,7 +3088,7 @@ sudo rm -rf /opt/quic-remote`}
         error: job.error || mixedJobErrorDetail(job)
       }))
     };
-  }, [controlLoadTotalDuration, elapsedSec, executionJobs, loadPhasesPreview, model.run.concurrency, model.run.durationSec, summaryRaw]);
+  }, [controlLoadPlan, controlLoadTotalDuration, elapsedSec, executionJobs, model.run.concurrency, model.run.durationSec, summaryRaw]);
 
   const phaseFromAllJobs = (quicJobs: ExecutionJob[], tunnels: TunnelExecutionJob[]): RunPhase => {
     const statuses = [...quicJobs.map((job) => job.status), ...tunnels.map((job) => job.status)];
@@ -3539,6 +3735,19 @@ sudo rm -rf /opt/quic-remote`}
     patchModel({ ...model, run: { ...model.run, agentWeights: { ...agentWeights, [agentId]: clampPercent(weight) } } });
   };
 
+  const updateWireGuardSelectedAgentIds = (nextIds: string[]) => {
+    const avg = nextIds.length ? Math.floor(100 / nextIds.length) : 0;
+    const nextWeights: Record<string, number> = {};
+    nextIds.forEach((id, index) => {
+      nextWeights[id] = index === nextIds.length - 1 ? 100 - avg * (nextIds.length - 1) : avg;
+    });
+    patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, selectedAgentIds: nextIds, agentWeights: nextWeights } });
+  };
+
+  const patchWireGuardAgentWeight = (agentId: string, weight: number) => {
+    patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, agentWeights: { ...wireGuardAgentWeights, [agentId]: clampPercent(weight) } } });
+  };
+
   const renderAgentAssignmentCard = (title = "Agent 压测分配") => (
     <Card size="small" title={<SectionTitle title={title} help="按权重把本专项压测任务分配到已选择的远程 Agent；权重合计需要为 100%。" />}>
       {model.run.remoteEnabled ? (
@@ -3669,7 +3878,7 @@ sudo rm -rf /opt/quic-remote`}
   };
 
   const updateRemoteAgent = async (agent: Agent) => {
-    const versionInfo = agentVersionState(agent.version);
+    const versionInfo = agentUpdateState(agent);
     if (versionInfo.status === "latest") {
       message.info("当前 Agent 已是最新版本");
       return;
@@ -3678,26 +3887,29 @@ sudo rm -rf /opt/quic-remote`}
       message.loading({ content: `正在更新 ${agentDisplayName(agent)} ...`, key: `agent-update-${agent.id}` });
       const resp = await updateAgent(managerBase, { id: agent.id, base_url: agent.base_url });
       const jobText = resp.job_id ? `任务 ${resp.job_id}` : "更新请求";
-      message.loading({ content: `${jobText} 已下发，等待 ${agentDisplayName(agent)} 重启并上报版本 ...`, key: `agent-update-${agent.id}` });
+      message.loading({ content: `${jobText} 已下发，等待 ${agentDisplayName(agent)} 重启并上报构建修订 ...`, key: `agent-update-${agent.id}` });
       let latestVersion = agent.version || "";
+      let latestBuild = agent.bundle_revision || "";
       let latestAgents: Agent[] = [];
-      for (let i = 0; i < 36; i += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 2500));
+      for (let i = 0; i < 40; i += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
         try {
           await refreshAgents(managerBase);
           latestAgents = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
           setAgents(latestAgents);
           const updated = latestAgents.find((item) => item.id === agent.id || item.base_url === agent.base_url);
           latestVersion = updated?.version || latestVersion;
-          if (updated?.version === EXPECTED_AGENT_VERSION) {
-            message.success({ content: `${agentDisplayName(updated)} 已更新到 ${EXPECTED_AGENT_VERSION}`, key: `agent-update-${agent.id}`, duration: 3 });
+          latestBuild = updated?.bundle_revision || latestBuild;
+          if (updated && agentUpdateState(updated).status === "latest") {
+            message.success({ content: `${agentDisplayName(updated)} 已更新完成：${agentBuildRevisionLabel(updated)}`, key: `agent-update-${agent.id}`, duration: 5 });
             return;
           }
+          message.loading({ content: `${jobText} 已下发，正在确认 ${agentDisplayName(agent)} 重启（${i + 1}/40）...`, key: `agent-update-${agent.id}` });
         } catch {
           // The agent may be restarting. Keep polling until timeout.
         }
       }
-      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 90 秒内上报 ${EXPECTED_AGENT_VERSION}，当前版本 ${latestVersion || "未知"}。请查看 Agent 诊断或重新执行安装命令。`);
+      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 60 秒内上报最新构建，当前功能版本 ${latestVersion || "未知"}，构建修订 ${latestBuild ? latestBuild.slice(0, 8) : "未知"}。请查看 Agent 诊断或重新执行安装命令。`);
     } catch (e) {
       message.error({ content: `更新 Agent 失败: ${(e as Error).message}`, key: `agent-update-${agent.id}` });
       await fetchAgents();
@@ -3829,13 +4041,16 @@ sudo rm -rf /opt/quic-remote`}
 
   const createRunPayload = (scenarioContent: string, concurrency: number, overrides: Partial<{ durationSec: number; timeoutSec: number; csvPath: string; targetBaseUrl: string; loadPlan: unknown }> = {}) => {
     const effectiveCsv = getEffectiveCsvInput(overrides.csvPath);
+    const loadPlan = agentLoadPlan(overrides.loadPlan ?? model.run.loadPlan, defaultUnifiedLoadPlan(model.run.concurrency, model.run.durationSec));
+    const plannedDurationSec = agentLoadPlanDurationSec(loadPlan);
+    const durationSec = overrides.durationSec ?? (plannedDurationSec || model.run.durationSec);
     return {
       host: activeEnvironment.controllerHost || model.run.host,
       port: activeEnvironment.controllerPort || model.run.port,
       public_key: model.run.publicKey?.trim() || DEFAULT_PUBLIC_KEY,
       ...createWireGuardRunFields(model),
       username: "",
-      duration: `${overrides.durationSec ?? model.run.durationSec}s`,
+      duration: `${durationSec}s`,
       concurrency,
       timeout: `${overrides.timeoutSec ?? model.run.timeoutSec}s`,
       mode: model.run.mode,
@@ -3852,7 +4067,7 @@ sudo rm -rf /opt/quic-remote`}
       scenario_content: scenarioContent,
       scenario_name: "scenario.generated.json",
       user_context_output: "user_contexts.jsonl",
-      load_plan: overrides.loadPlan ?? model.run.loadPlan
+      load_plan: loadPlan
     };
   };
 
@@ -3871,7 +4086,7 @@ sudo rm -rf /opt/quic-remote`}
     try {
       const local = await ensureManagedLocalAgent();
       const localBaseUrl = local.base_url || "http://127.0.0.1:18080";
-      const scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true });
+      const scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true }, { includePhases: false });
       const payload = {
         ...createRunPayload(scenarioContent, 1, { targetBaseUrl: localBaseUrl }),
         duration: "1s",
@@ -3922,6 +4137,84 @@ sudo rm -rf /opt/quic-remote`}
     }
   };
 
+  const generateWireGuardContexts = async () => {
+    if (wireGuardContextGenerating) return;
+    const scenario = activeScenario || model.scenarios[0];
+    if (!scenario) {
+      message.error("请先创建控制层登录/策略场景，才能生成客户端上下文");
+      return;
+    }
+    if ((model.run.wireGuardKeyStrategy || "per_user") !== "per_user") {
+      message.error("客户端上下文生成需要使用“按用户/devId生成”公钥策略");
+      return;
+    }
+    const effectiveCsv = getEffectiveCsvInput();
+    if (!effectiveCsv.content.trim()) {
+      message.error("请先上传完整 CSV。客户端上下文生成需要校验每个上下文对应一条 CSV 数据。");
+      return;
+    }
+    const csvRows = Math.max(0, effectiveCsv.content.split(/\r?\n/).filter((line) => line.trim()).length - 1);
+    const target = Math.max(1, Math.floor(Number(wireGuardContextTarget) || 1));
+    if (csvRows < target) {
+      message.error(`CSV 只有 ${csvRows} 条数据，不足以生成 ${target} 个客户端上下文。`);
+      return;
+    }
+    setWireGuardContextGenerating(true);
+    try {
+      const local = await ensureManagedLocalAgent();
+      const localBaseUrl = local.base_url || "http://127.0.0.1:18080";
+      const scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true }, { includePhases: false });
+      const { load_plan: _loadPlan, ...payload } = createRunPayload(scenarioContent, 1, { targetBaseUrl: localBaseUrl });
+      const generationConcurrency = Math.min(20, target);
+      const started = await proxyAgent(localBaseUrl, "/api/run/start", "POST", {
+        ...payload,
+        duration: "1s",
+        iterations: target,
+        concurrency: generationConcurrency,
+        precheck: false,
+        access_policy_rps: 0
+      }) as RemoteStartResponse;
+      if (!started.job_id) throw new Error("执行端未返回上下文生成任务ID");
+
+      let status: RemoteStatusResponse | null = null;
+      while (!status || !isTerminalJobStatus(status.status)) {
+        await sleep(status ? 1000 : 500);
+        status = await proxyAgent(localBaseUrl, `/api/run/${started.job_id}/status?log_tail=120`) as RemoteStatusResponse;
+      }
+      if (status.status !== "done") {
+        throw new Error(status.error || "客户端上下文生成失败，请查看执行日志");
+      }
+      const file = await proxyAgent(localBaseUrl, `/api/run/${started.job_id}/file?name=user_contexts.jsonl`) as RemoteJobFileResponse;
+      if (file.truncated) throw new Error("生成的上下文文件超过读取上限，无法安全同步到客户端专项");
+      const contextContent = String(file.content || "").trim();
+      const contextRows = splitWireGuardContextLines(contextContent).length;
+      if (contextRows < target) {
+        throw new Error(`仅生成 ${contextRows} 条有效上下文，目标为 ${target}。请检查登录/策略链路和任务日志。`);
+      }
+      patchModel({
+        ...model,
+        business: {
+          ...model.business,
+          contextContent: `${contextContent}\n`,
+          contextPath: file.path || "user_contexts.jsonl"
+        }
+      });
+      const stats = summarizeWireGuardContextContent(contextContent);
+      setBusinessLog((prev) => [
+        ...prev,
+        `客户端专项已独立生成 ${contextRows} 条上下文: ${file.path || "user_contexts.jsonl"}`,
+        `上下文生成任务ID: ${started.job_id}`,
+        `生成并发: ${generationConcurrency}（不使用控制层压测模型）`,
+        `上下文摘要: 私钥 ${stats.uniquePrivateKeys} 个，公钥 ${stats.uniquePublicKeys} 个`
+      ].slice(-240));
+      message.success(`已生成 ${contextRows} 条客户端上下文，可继续创建客户端池`);
+    } catch (error) {
+      message.error(`生成客户端上下文失败: ${(error as Error).message}`);
+    } finally {
+      setWireGuardContextGenerating(false);
+    }
+  };
+
   const createTunnelPayload = (serverOverride?: string) => ({
     server: (serverOverride || model.tunnel.server).trim(),
     port: model.tunnel.port,
@@ -3939,6 +4232,8 @@ sudo rm -rf /opt/quic-remote`}
     .filter((item): item is typeof model.business.scenarios[number] => Boolean(item))
     .concat(model.business.scenarios.filter((item) => !businessScenarioOrder.includes(item.id)));
   const selectedBusinessScenarios = orderedBusinessScenarios.filter((item) => businessSelectedScenarioIds.includes(item.id));
+  const wireGuardBusinessScenarioIds = model.wireguardClientSim.businessScenarioIds || [];
+  const wireGuardBusinessScenarios = orderedBusinessScenarios.filter((item) => wireGuardBusinessScenarioIds.includes(item.id));
 
   const createBusinessScenarioContent = (scenarios = model.business.scenarios) => JSON.stringify({
     interfaces: model.business.interfaces,
@@ -4187,11 +4482,12 @@ sudo rm -rf /opt/quic-remote`}
     return model.business.contextPath || "user_contexts.jsonl";
   };
 
-  const createBusinessPayload = (concurrency: number, overrides: Partial<{ durationSec: number; rps: number; contextPath: string; contextContent: string; scenarioIds: string[] }> = {}) => {
+  const createBusinessPayload = (concurrency: number, overrides: Partial<{ durationSec: number; rps: number; contextPath: string; contextContent: string; scenarioIds: string[]; scenarioAssignments: ScenarioAssignment[]; loadPlan: unknown }> = {}) => {
     const contextContent = overrides.contextContent ?? model.business.contextContent ?? "";
     const phaseScenarios = overrides.scenarioIds?.length
       ? model.business.scenarios.filter((scenario) => overrides.scenarioIds?.includes(scenario.id))
       : selectedBusinessScenarios;
+    const weights = new Map((overrides.scenarioAssignments || []).map((item) => [item.scenarioId, Math.max(1, Math.round(Number(item.weight) || 0))]));
     return ({
     duration: `${overrides.durationSec ?? model.business.durationSec}s`,
     concurrency,
@@ -4202,12 +4498,12 @@ sudo rm -rf /opt/quic-remote`}
     failure_sample_limit: model.business.failureSampleLimit,
     wireguard_interface: model.business.wireguardInterface,
     pull_interval_sec: Math.max(1, model.run.remotePullSec),
-    scenario_content: createBusinessScenarioContent(phaseScenarios),
+    scenario_content: createBusinessScenarioContent(phaseScenarios.map((scenario) => ({ ...scenario, weight: weights.get(scenario.id) || scenario.weight }))),
     scenario_name: "business-scenario.generated.json",
     context_content: contextContent,
      context_name: "user_contexts.jsonl",
      context_path: contextContent ? "" : (overrides.contextPath || latestControlContextPath()),
-     load_plan: model.business.loadPlan
+      load_plan: agentLoadPlan(overrides.loadPlan ?? model.business.loadPlan, defaultUnifiedLoadPlan(model.business.concurrency, model.business.durationSec))
   });
   };
 
@@ -4379,14 +4675,16 @@ sudo rm -rf /opt/quic-remote`}
     trendPointsRef.current = nextTrend;
     setTrendPoints(nextTrend);
     if (activeHistoryIdRef.current) {
-      const status = phaseFromJobs(jobs);
+      const phasePoll = source.startsWith("control-phase-");
+      const allTerminal = jobs.every((job) => isTerminalJobStatus(job.status));
+      const status = phasePoll && allTerminal ? "running" : phaseFromJobs(jobs);
       const patch = {
         status,
         jobs,
         summary: merged,
         rows: parsedRows,
         trend: nextTrend,
-        finishedAt: jobs.every((job) => isTerminalJobStatus(job.status)) ? new Date().toISOString() : undefined
+        finishedAt: !phasePoll && allTerminal ? new Date().toISOString() : undefined
       };
       const updated = updateRunHistory(activeHistoryIdRef.current, patch);
       if (updated) {
@@ -4394,7 +4692,7 @@ sudo rm -rf /opt/quic-remote`}
         setHistory(listRunHistory());
       }
     }
-    if (jobs.every((job) => isTerminalJobStatus(job.status))) {
+    if (!source.startsWith("control-phase-") && jobs.every((job) => isTerminalJobStatus(job.status))) {
       hydrateControlTrendFromTimeline(jobs, activeHistoryIdRef.current).catch(() => undefined);
     }
     return true;
@@ -4461,14 +4759,17 @@ sudo rm -rf /opt/quic-remote`}
       ]);
       return;
     }
-    const mergedContent = `${contents.join("\n")}\n`;
+    const mergedContexts = mergeWireGuardContextContents(contents);
+    const mergedContent = mergedContexts.content;
     const stats = summarizeWireGuardContextContent(mergedContent);
     patchModel({
       ...model,
       business: {
         ...model.business,
         contextContent: mergedContent,
-        contextPath: paths.join(" | ") || latestControlContextPath()
+        // The downloaded content is sent to every target Agent. Multiple Agent
+        // output paths are display metadata, not a valid filesystem path.
+        contextPath: paths[0] || latestControlContextPath()
       }
     });
     setBusinessLog((prev) => [
@@ -4484,6 +4785,11 @@ sudo rm -rf /opt/quic-remote`}
     ]);
     if (warnings.length) {
       appendExecLog(warnings.map((item) => `[WARN] ${item}`));
+    }
+    if (mergedContexts.duplicatePrivateKeys || mergedContexts.duplicatePublicKeys) {
+      appendExecLog([
+        `[WARN] 合并多 Agent 上下文时已跳过 ${mergedContexts.skippedRows} 条重复身份记录（private_key: ${mergedContexts.duplicatePrivateKeys}，public_key: ${mergedContexts.duplicatePublicKeys}）。客户端专项将使用去重后的上下文。`
+      ]);
     }
   };
 
@@ -4552,13 +4858,15 @@ sudo rm -rf /opt/quic-remote`}
     executionJobsRef.current = nextJobs;
     setExecutionJobs(nextJobs);
     setRemoteStatus(nextJobs.map((job) => `${job.label}:${job.status}`).join(" | "));
-    const nextPhase = phaseFromJobs(nextJobs);
+    const phasePoll = source.startsWith("control-phase-");
+    const allTerminal = nextJobs.every((job) => isTerminalJobStatus(job.status));
+    const nextPhase = phasePoll && allTerminal ? "running" : phaseFromJobs(nextJobs);
     setRunPhase(nextPhase);
     if (activeHistoryIdRef.current) {
       const updated = updateRunHistory(activeHistoryIdRef.current, {
         status: nextPhase,
         jobs: nextJobs,
-        finishedAt: nextJobs.every((job) => isTerminalJobStatus(job.status)) ? new Date().toISOString() : undefined,
+        finishedAt: !phasePoll && allTerminal ? new Date().toISOString() : undefined,
         error: nextJobs.find((job) => job.error)?.error
       });
       if (updated) upsertManagerHistory(managerBase, updated).catch(() => undefined);
@@ -4574,7 +4882,7 @@ sudo rm -rf /opt/quic-remote`}
     if (summaryApplied && mergedSummary) {
       evaluateControlAutoStop(nextJobs, mergedSummary);
     }
-    if (nextJobs.every((job) => isTerminalJobStatus(job.status))) {
+    if (allTerminal && !phasePoll) {
       setRunning(false);
       if (pollTimerRef.current) {
         window.clearInterval(pollTimerRef.current);
@@ -4751,11 +5059,13 @@ sudo rm -rf /opt/quic-remote`}
     }
     businessJobsRef.current = nextJobs;
     setBusinessJobs(nextJobs);
-    setBusinessPhase(phaseFromJobs(nextJobs));
+    const phasePoll = source.startsWith("business-phase-");
+    const allTerminal = nextJobs.every((job) => isTerminalJobStatus(job.status));
+    setBusinessPhase(phasePoll && allTerminal ? "running" : phaseFromJobs(nextJobs));
     const businessSummaryGroups = new Map<string, any[]>();
     for (const job of nextJobs) {
       if (!job.summary) continue;
-      const phaseName = job.label.includes("/") ? job.label.split("/").slice(1).join("/") : "";
+      const phaseName = job.phaseName || (job.label.includes("/") ? job.label.split("/").slice(1).join("/") : "");
       const summaryWithPhase = phaseName ? { ...job.summary, phase_name: phaseName } : job.summary;
       const key = phaseName || "__parallel__";
       businessSummaryGroups.set(key, [...(businessSummaryGroups.get(key) || []), summaryWithPhase]);
@@ -4775,11 +5085,11 @@ sudo rm -rf /opt/quic-remote`}
       if (activeHistoryIdRef.current) {
         const status = phaseFromJobs(nextJobs);
         const updated = updateRunHistory(activeHistoryIdRef.current, {
-          status,
+          status: phasePoll && allTerminal ? "running" : status,
           businessJobs: nextJobs,
           businessSummary: merged,
           businessTrend: nextBusinessTrend,
-          finishedAt: nextJobs.every((job) => isTerminalJobStatus(job.status)) ? new Date().toISOString() : undefined,
+          finishedAt: !phasePoll && allTerminal ? new Date().toISOString() : undefined,
           error: nextJobs.find((job) => job.error)?.error
         });
         if (updated) {
@@ -4796,7 +5106,7 @@ sudo rm -rf /opt/quic-remote`}
       ...nextJobs.map((job) => `[${job.label}] ${job.status}${job.error ? ` | ${job.error}` : ""}`),
       `结果来源: ${source}${nextJobs.some((job) => job.summary) ? "，已获取业务层 summary" : "，等待业务层 summary"}`
     ].slice(-240));
-    if (nextJobs.every((job) => isTerminalJobStatus(job.status)) && !source.startsWith("business-phase-")) {
+    if (allTerminal && !phasePoll) {
       setBusinessRunning(false);
       if (businessPollTimerRef.current) {
         window.clearInterval(businessPollTimerRef.current);
@@ -4889,7 +5199,13 @@ sudo rm -rf /opt/quic-remote`}
         setBusinessLog((prev) => [...prev, `启动业务阶段 ${phase.name}: 并发=${phase.concurrency}，时长=${phase.duration}，RPS=${phase.rps || "不限速"}，场景=${scenarioNames(phase.scenarioIds, "business")}`].slice(-240));
         for (let i = 0; i < targets.length; i += 1) {
           const target = targets[i];
-          const payload = createBusinessPayload(allocations[i] || 1, { durationSec: phase.durationSec, rps: phase.rps, scenarioIds: phase.scenarioIds });
+          const payload = createBusinessPayload(allocations[i] || 1, {
+            durationSec: phase.durationSec,
+            rps: phase.rps,
+            scenarioIds: phase.scenarioIds,
+            scenarioAssignments: phase.scenarioAssignments,
+            loadPlan: { model: "fixed", targetConcurrency: allocations[i] || 1, rampUpSec: 0, holdSec: phase.durationSec }
+          });
           let data: RemoteStartResponse;
           try {
             data = await proxyAgent(target.baseUrl, "/api/business/start", "POST", payload) as RemoteStartResponse;
@@ -4906,7 +5222,9 @@ sudo rm -rf /opt/quic-remote`}
             status: data.status || "running",
             command: data.command,
             concurrency: allocations[i] || 1,
-            durationSec: phase.durationSec
+            durationSec: phase.durationSec,
+            phaseName: phase.name,
+            phaseId: `${phase.name}-${allJobs.length}`
           });
         }
         allJobs = [...allJobs, ...phaseJobs];
@@ -4965,10 +5283,10 @@ sudo rm -rf /opt/quic-remote`}
     [model.business.contextContent]
   );
   const wireGuardClientAgentPlan = useMemo(() => {
-    const targets = selectedAgents.filter((agent) => agent.status === "online");
+    const targets = wireGuardSelectedAgents.filter((agent) => agent.status === "online");
     const clientTotal = Math.max(1, Number(model.wireguardClientSim.clientCount || 1));
     const activeTargets = targets.slice(0, Math.max(1, clientTotal));
-    const weights = activeTargets.map((target) => clampPercent(agentWeights[target.id] || 0));
+    const weights = activeTargets.map((target) => clampPercent(wireGuardAgentWeights[target.id] || 0));
     const allocations = splitConcurrency(clientTotal, weights.some((item) => item > 0) ? weights : activeTargets.map(() => 1));
     let offset = 0;
     return activeTargets.map((agent, index) => {
@@ -4979,14 +5297,14 @@ sudo rm -rf /opt/quic-remote`}
         key: agent.id,
         agent,
         label: agentDisplayName(agent),
-        weight: clampPercent(agentWeights[agent.id] || 0),
+        weight: clampPercent(wireGuardAgentWeights[agent.id] || 0),
         clientCount: count,
         contextStart: start,
         contextEnd: start + count - 1,
         contextRange: `${start + 1}-${start + count}`
       };
     });
-  }, [agentWeights, model.wireguardClientSim.clientCount, selectedAgents]);
+  }, [model.wireguardClientSim.clientCount, wireGuardAgentWeights, wireGuardSelectedAgents]);
   const currentResultTaskLabel = useMemo(() => {
     const ids = [
       remoteJobId ? `控制层 ${remoteJobId}` : "",
@@ -5013,9 +5331,9 @@ sudo rm -rf /opt/quic-remote`}
           outputDir: data.output_dir || job.outputDir,
           summary: data.summary || job.summary
         });
-        const logKey = `${job.jobId}:${source}:${data.status || ""}:${data.error || ""}:${data.log_lines || 0}:${String(data.logs || "").length}`;
-        if (logKey !== lastWireGuardClientsLogKeyRef.current) {
-          lastWireGuardClientsLogKeyRef.current = logKey;
+        const logKey = `${data.status || ""}:${data.error || ""}:${data.log_lines || 0}:${String(data.logs || "")}`;
+        if (logKey !== lastWireGuardClientsLogKeyRef.current[job.jobId]) {
+          lastWireGuardClientsLogKeyRef.current[job.jobId] = logKey;
           setWireGuardClientsLog((prev) => {
             const lines = [
               ...prev,
@@ -5047,6 +5365,10 @@ sudo rm -rf /opt/quic-remote`}
     }
     if (nextJobs.length && nextJobs.every((job) => isTerminalJobStatus(job.status))) {
       setWireGuardClientsRunning(false);
+      if (wireGuardClientsPollTimerRef.current) {
+        window.clearInterval(wireGuardClientsPollTimerRef.current);
+        wireGuardClientsPollTimerRef.current = null;
+      }
     }
   };
 
@@ -5060,7 +5382,7 @@ sudo rm -rf /opt/quic-remote`}
       message.error("WireGuard 客户端创建需要远程 Linux Agent，请先开启远程模式并选择 Agent");
       return;
     }
-    const targets = selectedAgents.filter((agent) => agent.status === "online");
+    const targets = wireGuardSelectedAgents.filter((agent) => agent.status === "online");
     if (!targets.length) {
       message.error("WireGuard 客户端创建需要至少选择 1 个在线 Linux Agent");
       return;
@@ -5070,8 +5392,8 @@ sudo rm -rf /opt/quic-remote`}
       message.error(`${notReady.map((agent) => agentDisplayName(agent)).join(", ")} 多WG验证未就绪，请先重新安装/更新 Agent 或安装 iproute2/wireguard-tools`);
       return;
     }
-    if (targets.length > 1 && (selectedWeightTotal !== 100 || targets.some((agent) => clampPercent(agentWeights[agent.id] || 0) <= 0))) {
-      message.error("多 Agent 创建客户端池时，请先在压测环境中配置分压比例，要求选中 Agent 权重均大于 0 且合计 100%");
+    if (targets.length > 1 && (wireGuardSelectedWeightTotal !== 100 || targets.some((agent) => clampPercent(wireGuardAgentWeights[agent.id] || 0) <= 0))) {
+      message.error("多 Agent 创建客户端池时，请在客户端池中配置分配比例，要求选中 Agent 权重均大于 0 且合计 100%");
       return;
     }
     const contextPath = wireGuardContextSourcePath();
@@ -5108,7 +5430,7 @@ sudo rm -rf /opt/quic-remote`}
     }
     setWireGuardClientsRunning(true);
     setWireGuardClientsPhase("starting");
-    lastWireGuardClientsLogKeyRef.current = "";
+    lastWireGuardClientsLogKeyRef.current = {};
     setWireGuardClientsLog([
       `===== 客户端专项池创建 ${new Date().toLocaleString()} =====`,
       `目标 Agent: ${plan.map((item) => `${item.label}=${item.clientCount}客户端/上下文${item.contextRange}/权重${item.weight || "均分"}`).join(" | ")}`,
@@ -5130,6 +5452,11 @@ sudo rm -rf /opt/quic-remote`}
           wireguard_interface_prefix: model.wireguardClientSim.wireguardInterfacePrefix,
           cleanup_policy: "manual",
           cleanup_existing: true,
+		  capacity_initial_clients: model.wireguardClientSim.capacityEnabled ? Math.max(1, Number(model.wireguardClientSim.capacityInitialClients || 1)) : 0,
+		  capacity_step_clients: model.wireguardClientSim.capacityEnabled ? Math.max(1, Number(model.wireguardClientSim.capacityStepClients || 1)) : 0,
+		  capacity_hold_sec: model.wireguardClientSim.capacityEnabled ? Math.max(0, Number(model.wireguardClientSim.capacityHoldSec || 0)) : 0,
+		  capacity_min_ready_rate: model.wireguardClientSim.capacityEnabled ? Math.min(1, Math.max(0.01, Number(model.wireguardClientSim.capacityMinReadyRate || 95) / 100)) : 0,
+		  capacity_max_failure_rate: model.wireguardClientSim.capacityEnabled ? Math.min(1, Math.max(0, Number(model.wireguardClientSim.capacityMaxFailureRate || 0) / 100)) : 0,
           context_content: slicedContext || contextContent,
           context_name: `user_contexts-${i + 1}.jsonl`,
           context_path: contextContent ? "" : contextPath
@@ -5229,6 +5556,49 @@ sudo rm -rf /opt/quic-remote`}
     message.success("已发送 WireGuard namespace 清理命令");
   };
 
+  const pollWireGuardObserveJobs = async (jobs = wireGuardObserveJobs) => {
+    const next = await Promise.all(jobs.map(async (job) => {
+      try {
+        const data = await proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/status?log_tail=40`) as RemoteStatusResponse;
+        return { ...job, status: data.status || job.status, summary: data.summary || job.summary };
+      } catch {
+        return job;
+      }
+    }));
+    setWireGuardObserveJobs(next);
+    return next;
+  };
+
+  const startWireGuardObserve = async () => {
+    const clients = wireGuardClientsJobsRef.current.filter((job) => job.status === "done");
+    if (!clients.length || wireGuardObserveRunning) return;
+    setWireGuardObserveRunning(true);
+    try {
+      const jobs = await Promise.all(clients.map(async (clientJob) => {
+        const data = await proxyAgent(clientJob.baseUrl, `/api/wireguard/clients/${clientJob.jobId}/observe/start`, "POST", {
+          client_count: clientJob.plannedClients || 0,
+          duration_sec: Math.max(60, Number(model.wireguardClientSim.businessDurationSec || 300)),
+          refresh_interval_sec: Math.max(5, Number(model.wireguardClientSim.tokenRefreshSec || 20)),
+          health_interval_sec: 30,
+          failure_sample_limit: 50,
+          insecure_tls: Boolean(model.business.insecureTLS)
+        }) as RemoteStartResponse;
+        return { agentId: clientJob.agentId, label: clientJob.label, baseUrl: clientJob.baseUrl, jobId: data.job_id, status: data.status || "running" };
+      }));
+      setWireGuardObserveJobs(jobs);
+      await pollWireGuardObserveJobs(jobs);
+    } catch (error) {
+      message.error(`启动在线观测失败: ${String(error)}`);
+    } finally {
+      setWireGuardObserveRunning(false);
+    }
+  };
+
+  const stopWireGuardObserve = async () => {
+    await Promise.allSettled(wireGuardObserveJobs.map((job) => proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/stop`, "POST")));
+    await pollWireGuardObserveJobs();
+  };
+
   const startWireGuardClientsBusiness = async () => {
     if (businessRunning) return;
     const clientJobs = (wireGuardClientsJobsRef.current.length ? wireGuardClientsJobsRef.current : wireGuardClientsJobs).filter((job) => job.status === "done");
@@ -5236,15 +5606,11 @@ sudo rm -rf /opt/quic-remote`}
       message.error("请先创建完成客户端专项池");
       return;
     }
-    if (!model.business.enabled) {
-      message.warning("请先开启业务层访问测试开关");
+    if (!wireGuardBusinessScenarios.length) {
+      message.error("请先在池内业务执行中勾选业务场景");
       return;
     }
-    if (!selectedBusinessScenarios.length) {
-      message.error("请先在业务层访问测试中勾选业务场景");
-      return;
-    }
-    const scenarioContent = createBusinessScenarioContent(selectedBusinessScenarios);
+    const scenarioContent = createBusinessScenarioContent(wireGuardBusinessScenarios);
     const targetHosts = extractBusinessTargetHosts(scenarioContent);
     const contextStats = model.business.contextContent ? summarizeWireGuardContextContent(model.business.contextContent) : null;
     const allowedHosts = new Set((contextStats?.allowedIps || []).map(normalizeWireGuardAllowedIp).filter(Boolean));
@@ -5274,21 +5640,16 @@ sudo rm -rf /opt/quic-remote`}
       message.error(msg);
       return;
     }
-    const clientPlanPeak = planPeakConcurrency(clientUnifiedLoadPlan);
     const availableClientCount = availableHealthRows.length || model.wireguardClientSim.clientCount || 1;
-    if (clientPlanPeak > availableClientCount) {
-      message.error(`统一压测模型峰值并发 ${clientPlanPeak} 超过客户端池可用数量 ${availableClientCount}，请扩大客户端池或降低峰值并发。`);
+    if (clientExecutionCount > availableClientCount) {
+      message.error(`池内业务活跃客户端 ${clientExecutionCount} 超过客户端池可用数量 ${availableClientCount}，请扩大客户端池或降低活跃客户端数。`);
       return;
     }
     const activeClientJobs = clientJobs;
-    const agentPlans = partitionPlanForAgents(
-      clientUnifiedLoadPlan,
-      activeClientJobs.map((job) => ({ agentId: job.agentId, label: job.label, weight: clampPercent(agentWeights[job.agentId] || 0) }))
-    );
-    const agentPlanById = new Map(agentPlans.map((plan) => [plan.agentId, plan]));
-    const executableClientJobs = activeClientJobs.filter((job) => (agentPlanById.get(job.agentId)?.peakConcurrency || 0) > 0);
+    const clientAllocations = splitConcurrencyExactly(clientExecutionCount, activeClientJobs.map((job) => Math.max(1, Number(job.summary?.created_clients || job.plannedClients || 1))));
+    const executableClientJobs = activeClientJobs.map((job, index) => ({ job, clients: clientAllocations[index] || 0 })).filter((item) => item.clients > 0);
     if (!executableClientJobs.length) {
-      message.error("统一压测模型没有分配到可执行的 Agent");
+      message.error("没有分配到可执行的客户端 Agent");
       return;
     }
     setBusinessPhase("starting");
@@ -5298,22 +5659,20 @@ sudo rm -rf /opt/quic-remote`}
     setBusinessLog([`开始在 WireGuard namespace 客户端池内执行业务场景 ${new Date().toLocaleString()}`]);
     try {
       const jobs: BusinessExecutionJob[] = [];
-      for (const clientJob of executableClientJobs) {
-        const agentPlan = agentPlanById.get(clientJob.agentId);
-        if (!agentPlan || agentPlan.peakConcurrency <= 0) continue;
-        const localPlan = agentPlan.globalPlan.model === "fixed"
-          ? { ...agentPlan.globalPlan, targetConcurrency: agentPlan.peakConcurrency }
-          : { model: "staircase" as const, stages: agentPlan.stages };
+      for (const allocation of executableClientJobs) {
+        const clientJob = allocation.job;
         const payload = {
           ...createBusinessPayload(1, {
-            durationSec: planDurationSec(localPlan),
+            durationSec: clientBusinessDurationSec,
             contextContent: "",
-            contextPath: ""
+            contextPath: "",
+            scenarioIds: wireGuardBusinessScenarioIds
           }),
-          load_plan: localPlan,
-          concurrency: agentPlan.peakConcurrency,
-          client_count: agentPlan.peakConcurrency,
-          token_refresh_sec: Math.max(0, Number(model.composite.tokenRefreshSec) || 0),
+          concurrency: 1,
+          client_count: allocation.clients,
+          rps: clientBusinessExecutionMode === "interval" ? 1 / clientBusinessIntervalSec : 0,
+          load_plan: undefined,
+          token_refresh_sec: Math.max(0, Number(model.wireguardClientSim.tokenRefreshSec || 20)),
           context_content: "",
           context_path: ""
         };
@@ -5327,9 +5686,9 @@ sudo rm -rf /opt/quic-remote`}
           jobId: data.job_id,
           status: data.status || "running",
           command: data.command,
-          concurrency: agentPlan.peakConcurrency,
-          durationSec: planDurationSec(localPlan),
-          scenarioNames: selectedBusinessScenarios.map((item) => item.name),
+          concurrency: allocation.clients,
+          durationSec: clientBusinessDurationSec,
+          scenarioNames: wireGuardBusinessScenarios.map((item) => item.name),
           strategy: "wireguard_namespace"
         });
       }
@@ -5340,7 +5699,7 @@ sudo rm -rf /opt/quic-remote`}
       setBusinessLog((prev) => [
         ...prev,
         ...jobs.map((job) => `${job.label}: ${job.jobId}，客户端数 ${job.concurrency || 1}，场景 ${(job.scenarioNames || []).join(" -> ") || "-"}`),
-        `本次执行客户端数: 峰值 ${clientPlanPeak}/${availableClientCount}，Agent 按统一计划分片 ${executableClientJobs.length} 个`
+        `本次活跃客户端: ${clientExecutionCount}/${availableClientCount}，按客户端池实际分布到 ${executableClientJobs.length} 个 Agent`
       ].filter(Boolean));
       if (businessPollTimerRef.current) window.clearInterval(businessPollTimerRef.current);
       businessPollTimerRef.current = window.setInterval(() => {
@@ -5476,6 +5835,86 @@ sudo rm -rf /opt/quic-remote`}
     patchRealBusinessScenario(activeRealBusinessScenario.id, {
       steps: [...activeRealBusinessScenario.steps, newRealBusinessStep(action, activeRealBusinessScenario.steps.length)]
     });
+  };
+
+  const convertRealBusinessStepsToFlow = () => {
+    if (!activeRealBusinessScenario) return;
+    const id = activeRealBusinessScenario.id;
+    patchRealBusinessScenario(id, {
+      flow: {
+        id: `${id}-flow`, name: "业务流程", kind: "sequence", enabled: true, scope: "user",
+        children: activeRealBusinessScenario.steps.filter((step) => step.enabled).map((step) => ({
+          id: `node-${step.id}`, name: step.name, kind: "action", enabled: true, scope: "user", action: { ...step }
+        }))
+      }
+    });
+  };
+
+  const clearRealBusinessFlow = () => {
+    if (activeRealBusinessScenario) patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: undefined });
+  };
+
+  const addRealBusinessFlowNode = (kind: RealBusinessFlowNode["kind"]) => {
+    if (!activeRealBusinessScenario?.flow) return;
+    const parentID = selectedRealBusinessFlowNode || activeRealBusinessScenario.flow.id;
+    const id = `node-${Date.now()}`;
+    const node: RealBusinessFlowNode = {
+      id, name: kind === "action" ? "新动作" : `新${kind}`, kind, enabled: true, scope: "user",
+      ...(kind === "action" ? { action: { id: `${id}-action`, type: "custom", action: "custom", name: "新动作", enabled: true, failurePolicy: "stop_user", config: {} } } : {}),
+      ...(kind === "loop" ? { loop: { count: 1 } } : {}),
+      ...(kind === "random" ? { branches: [{ id: `${id}-a`, weight: 1, children: [] }] } : {}),
+      ...(kind === "condition" ? { condition: "变量名 == 值" } : {})
+    };
+    patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: updateFlowNode(activeRealBusinessScenario.flow, parentID, (parent) => ({ ...parent, children: [...(parent.children || []), node] })) });
+    setSelectedRealBusinessFlowNode(id);
+  };
+
+  const deleteRealBusinessFlowNode = () => {
+    if (!activeRealBusinessScenario?.flow || !selectedRealBusinessFlowNode || selectedRealBusinessFlowNode === activeRealBusinessScenario.flow.id) return;
+    patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: removeFlowNode(activeRealBusinessScenario.flow, selectedRealBusinessFlowNode) });
+    setSelectedRealBusinessFlowNode(activeRealBusinessScenario.flow.id);
+  };
+
+  const moveRealBusinessFlowNode = (offset: number) => {
+    if (!activeRealBusinessScenario?.flow || !selectedRealBusinessFlowNode) return;
+    patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: moveFlowNode(activeRealBusinessScenario.flow, selectedRealBusinessFlowNode, offset) });
+  };
+
+  const patchSelectedRealBusinessFlowNode = (patch: Partial<RealBusinessFlowNode>) => {
+    if (!activeRealBusinessScenario?.flow || !selectedRealBusinessFlowNode) return;
+    patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: updateFlowNode(activeRealBusinessScenario.flow, selectedRealBusinessFlowNode, (node) => ({ ...node, ...patch })) });
+  };
+
+  const validateRealBusinessFlow = (root: any) => {
+    const ids = new Set<string>();
+    const visit = (node: any, insideLoop = false): void => {
+      if (!node || typeof node !== "object" || !node.id || !node.kind) throw new Error("每个节点都需要 id 和 kind");
+      if (ids.has(node.id)) throw new Error(`节点 ID 重复: ${node.id}`);
+      ids.add(node.id);
+      if (insideLoop && (node.scope === "client" || node.scope === "job" || node.kind === "cleanup")) throw new Error(`循环内不允许节点: ${node.id}`);
+      if (node.scope === "job") throw new Error("job 作用域暂不支持放入虚拟用户流程");
+      if (node.kind === "loop" && !node.loop?.count && !node.loop?.durationSec && !node.loop?.stopWhen) throw new Error(`循环节点缺少终止条件: ${node.id}`);
+      if (node.kind === "condition" && !String(node.condition || "").trim()) throw new Error(`条件节点缺少变量表达式: ${node.id}`);
+      if (node.kind === "random") {
+        if (!Array.isArray(node.branches) || !node.branches.length) throw new Error(`随机节点缺少分支: ${node.id}`);
+        node.branches.forEach((branch: any) => { if (!(Number(branch.weight) > 0)) throw new Error(`随机分支权重无效: ${branch.id || node.id}`); (branch.children || []).forEach((child: any) => visit(child, insideLoop || node.kind === "loop")); });
+      }
+      (node.children || []).forEach((child: any) => visit(child, insideLoop || node.kind === "loop"));
+      (node.elseChildren || []).forEach((child: any) => visit(child, insideLoop || node.kind === "loop"));
+    };
+    visit(root);
+  };
+
+  const updateRealBusinessFlowJSON = (value: string) => {
+    if (!activeRealBusinessScenario) return;
+    try {
+      const flow = JSON.parse(value);
+      validateRealBusinessFlow(flow);
+      patchRealBusinessScenario(activeRealBusinessScenario.id, { flow });
+      message.success("流程树已更新");
+    } catch (error) {
+      message.error(`流程 JSON 无法保存: ${error instanceof Error ? error.message : "格式错误"}`);
+    }
   };
 
   const realBusinessAssignmentRows = useMemo(() => {
@@ -5871,7 +6310,7 @@ sudo rm -rf /opt/quic-remote`}
         action_duration: `${Math.max(1, Number(mixed.timeoutSec || model.run.timeoutSec || 1))}s`,
         timeout: `${Math.max(1, Number(mixed.timeoutSec || model.run.timeoutSec || 1))}s`,
         mode: model.run.mode,
-        scenario_content: buildScenarioContent(model, controlOrder, controlEnabled),
+        scenario_content: buildScenarioContent(model, controlOrder, controlEnabled, { includePhases: false }),
         scenario_name: "control-scenario.generated.json",
         wireguard_key_strategy: model.run.wireGuardKeyStrategy || "per_user",
         wireguard_peer_public_key: model.run.wireGuardPeerPublicKey || DEFAULT_WIREGUARD_PEER_PUBLIC_KEY,
@@ -6163,7 +6602,12 @@ sudo rm -rf /opt/quic-remote`}
       return;
     }
     const selectedScenarioIds = runOrder.filter((id) => runEnabled[id]);
-    if (!selectedScenarioIds.length) {
+    const stagedScenarioIds = controlLoadPlan.model === "staircase"
+      ? uniqueStrings(controlLoadPlan.stages.flatMap((stage) => stageScenarioAssignments(stage, selectedScenarioIds)
+        .filter((item) => !selectedScenarioIds.length || selectedScenarioIds.includes(item.scenarioId))
+        .map((item) => item.scenarioId)))
+      : [];
+    if (!selectedScenarioIds.length && !stagedScenarioIds.length) {
       message.error("请至少启用一个场景");
       return;
     }
@@ -6177,69 +6621,76 @@ sudo rm -rf /opt/quic-remote`}
     trendPointsRef.current = [];
     setExecutionJobs([]);
     executionJobsRef.current = [];
+    setExecutedControlScenarioIds([]);
     lastExecutionStatusKeyRef.current = "";
     autoBusinessStartedRef.current = false;
     clearFinalPullTimers();
     try {
-      const scenarioContent = buildScenarioContent(model, runOrder, runEnabled);
       const targets = await resolveExecutionTargets();
       if (model.run.remoteEnabled && (targets.some((target) => target.weight <= 0) || targets.reduce((acc, item) => acc + item.weight, 0) !== 100)) {
         throw new Error("远程 Agent 分压比例必须合计 100%，且每个已选 Agent 比例需要大于 0");
       }
-      if (controlLoadPlan.model === "staircase") {
-        const allJobs: ExecutionJob[] = [];
-        setExecLog([`开始阶段压测 ${new Date().toLocaleString()}`]);
-        for (const stage of controlLoadPlan.stages) {
-          const stageScenarioIds = stage.scenarioIds?.length ? stage.scenarioIds : selectedScenarioIds;
-          if (!stageScenarioIds.length) throw new Error(`${stage.name} 未选择控制层场景`);
-          const stageEnabled = Object.fromEntries(model.scenarios.map((scenario) => [scenario.id, stageScenarioIds.includes(scenario.id)]));
-          const scenarioContent = buildScenarioContent(model, runOrder, stageEnabled);
-          const allocations = splitConcurrency(stage.targetConcurrency, targets.map((target) => target.weight));
-          const stageJobs: ExecutionJob[] = [];
-          for (let i = 0; i < targets.length; i += 1) {
-            const target = targets[i];
-            const payload = createRunPayload(scenarioContent, allocations[i] || 1, { durationSec: stage.transitionSec + stage.holdSec, targetBaseUrl: target.baseUrl, loadPlan: { model: "fixed", targetConcurrency: allocations[i] || 1, rampUpSec: stage.transitionSec, holdSec: stage.holdSec } });
-            const data = await proxyAgent(target.baseUrl, "/api/run/start", "POST", payload) as RemoteStartResponse;
-            if (!data.job_id) throw new Error(`${target.label} ${stage.name} 启动失败：执行端未返回任务ID`);
-            stageJobs.push({ agentId: target.id, label: `${target.label}/${stage.name}`, baseUrl: target.baseUrl, jobId: data.job_id, status: data.status || "running", command: data.command, concurrency: allocations[i] || 1, durationSec: stage.transitionSec + stage.holdSec, phaseName: stage.name, phaseId: stage.id });
-          }
-          allJobs.push(...stageJobs);
-          executionJobsRef.current = allJobs;
-          setExecutionJobs(allJobs);
-          setExecLog((prev) => [...prev, `阶段 ${stage.name}: 并发=${stage.targetConcurrency}，场景=${stageScenarioIds.map((id) => model.scenarios.find((scenario) => scenario.id === id)?.name || id).join("、")}`, ...stageJobs.map((job) => `${job.label}: ${job.jobId}`)].slice(-300));
-          while (!controlStopRequestedRef.current) {
-            await sleep(Math.max(1, model.run.remotePullSec) * 1000);
-            await pollExecutionJobs(allJobs, `control-phase-${stage.id}`);
-            const jobsById = new Map(executionJobsRef.current.map((job) => [job.jobId, job]));
-            if (stageJobs.every((job) => isTerminalJobStatus(jobsById.get(job.jobId)?.status || job.status))) break;
-          }
-          if (controlStopRequestedRef.current) break;
-        }
-        await pollExecutionJobs(executionJobsRef.current, "control-final");
-        return;
-      }
-      const allocations = splitConcurrency(model.run.concurrency, targets.map((target) => target.weight));
       const jobs: ExecutionJob[] = [];
-      for (let i = 0; i < targets.length; i += 1) {
-        const target = targets[i];
-        const payload = createRunPayload(scenarioContent, allocations[i] || 1, { targetBaseUrl: target.baseUrl });
-        const data = await proxyAgent(target.baseUrl, "/api/run/start", "POST", payload) as RemoteStartResponse;
-        if (!data.job_id) {
-          throw new Error(`${target.label} 启动失败：执行端未返回任务ID`);
+      const executionScenarioIds = controlLoadPlan.model === "staircase"
+        ? stagedScenarioIds
+        : selectedScenarioIds;
+      setExecutedControlScenarioIds(executionScenarioIds);
+      const scenarioPlans = new Map<string, Array<{ id: string; name: string; targetConcurrency: number; transitionSec: number; holdSec: number }>>();
+      if (controlLoadPlan.model === "staircase") {
+        for (const scenarioId of executionScenarioIds) {
+          for (let targetIndex = 0; targetIndex < targets.length; targetIndex += 1) {
+            const stages = controlLoadPlan.stages.map((stage) => {
+              const assignments = stageScenarioAssignments(stage, selectedScenarioIds)
+                .filter((item) => !selectedScenarioIds.length || selectedScenarioIds.includes(item.scenarioId));
+              const scenarioIndex = assignments.findIndex((item) => item.scenarioId === scenarioId);
+              const scenarioConcurrency = scenarioIndex < 0 ? 0 : splitConcurrencyExactly(stage.targetConcurrency, assignments.map((item) => item.weight))[scenarioIndex] || 0;
+              const targetConcurrency = splitConcurrencyExactly(scenarioConcurrency, targets.map((target) => target.weight))[targetIndex] || 0;
+              return { id: stage.id, name: stage.name, targetConcurrency, transitionSec: stage.transitionSec, holdSec: stage.holdSec };
+            });
+            scenarioPlans.set(`${scenarioId}:${targetIndex}`, stages);
+          }
         }
-        jobs.push({
-          agentId: target.id,
-          label: target.label,
-          baseUrl: target.baseUrl,
-          jobId: data.job_id,
-          status: data.status || "running",
-          command: data.command,
-          concurrency: allocations[i] || 1
-        });
       }
+      const scenarioAllocations = controlLoadPlan.model === "staircase"
+        ? executionScenarioIds.map(() => 1)
+        : splitConcurrencyExactly(model.run.concurrency, selectedScenarioIds.map(() => 1));
+      for (let scenarioIndex = 0; scenarioIndex < executionScenarioIds.length; scenarioIndex += 1) {
+        const scenarioId = executionScenarioIds[scenarioIndex];
+        const scenario = model.scenarios.find((item) => item.id === scenarioId);
+        if (!scenario || (scenarioAllocations[scenarioIndex] || 0) <= 0) continue;
+        const enabled = Object.fromEntries(model.scenarios.map((item) => [item.id, item.id === scenarioId]));
+        const content = buildScenarioContent(model, runOrder, enabled, { includePhases: false });
+        for (let i = 0; i < targets.length; i += 1) {
+          const target = targets[i];
+          const continuousStages = scenarioPlans.get(`${scenarioId}:${i}`);
+          const peakConcurrency = continuousStages
+            ? Math.max(...continuousStages.map((stage) => stage.targetConcurrency), 0)
+            : splitConcurrencyExactly(scenarioAllocations[scenarioIndex], targets.map((target) => target.weight))[i] || 0;
+          if (peakConcurrency <= 0) continue;
+          const loadPlan = continuousStages
+            ? { model: "staircase", stages: continuousStages }
+            : { model: "fixed", targetConcurrency: peakConcurrency, rampUpSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.rampUpSec : 0, holdSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.holdSec : model.run.durationSec };
+          const payload = createRunPayload(content, peakConcurrency, { targetBaseUrl: target.baseUrl, loadPlan });
+          const data = await proxyAgent(target.baseUrl, "/api/run/start", "POST", payload) as RemoteStartResponse;
+          if (!data.job_id) {
+            throw new Error(`${target.label} 启动失败：执行端未返回任务ID`);
+          }
+          jobs.push({
+            agentId: target.id,
+            label: `${target.label}/${scenario.name}`,
+            baseUrl: target.baseUrl,
+            jobId: data.job_id,
+            status: data.status || "running",
+            command: data.command,
+            concurrency: peakConcurrency,
+            durationSec: controlLoadPlan.model === "staircase" ? controlLoadTotalDuration : undefined
+          });
+        }
+      }
+      if (!jobs.length) throw new Error("当前并发不足以分配给所选场景，请提高并发或减少场景");
       executionJobsRef.current = jobs;
       setExecutionJobs(jobs);
-      const scenarioNames = selectedScenarioIds.map((id) => model.scenarios.find((scenario) => scenario.id === id)?.name || id);
+      const scenarioNames = executionScenarioIds.map((id) => model.scenarios.find((scenario) => scenario.id === id)?.name || id);
       const historyId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
       const historyRecord: RunHistoryRecord = {
         id: historyId,
@@ -6248,7 +6699,7 @@ sudo rm -rf /opt/quic-remote`}
         startedAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         mode: model.run.remoteEnabled ? "remote" : "local",
-        scenarioIds: selectedScenarioIds,
+        scenarioIds: executionScenarioIds,
         scenarioNames,
         run: { ...model.run },
         jobs,
@@ -6335,6 +6786,16 @@ sudo rm -rf /opt/quic-remote`}
     if (realBusinessLoadIssues.length) {
       message.error(realBusinessLoadIssues[0]);
       return;
+    }
+
+    for (const scenario of enabledRealBusinessScenarios) {
+      if (!scenario.flow) continue;
+      try {
+        validateRealBusinessFlow(scenario.flow);
+      } catch (error) {
+        message.error(`场景“${scenario.name}”流程树无效: ${error instanceof Error ? error.message : "配置错误"}`);
+        return;
+      }
     }
     const blockedReadiness = realBusinessReadinessRows.filter((row) => row.level === "block");
     if (blockedReadiness.length) {
@@ -6726,6 +7187,7 @@ sudo rm -rf /opt/quic-remote`}
     setSummaryRaw(record.summary || null);
     setExecutionJobs(record.jobs || []);
     executionJobsRef.current = record.jobs || [];
+    setExecutedControlScenarioIds(record.scenarioIds || []);
     setBusinessJobs(record.businessJobs || []);
     businessJobsRef.current = record.businessJobs || [];
     setBusinessSummaryRaw(record.businessSummary || null);
@@ -6747,7 +7209,7 @@ sudo rm -rf /opt/quic-remote`}
     setResultSource(`历史任务 ${record.id}`);
     setActiveHistoryId(record.id);
     activeHistoryIdRef.current = record.id;
-    if (!(record.trend || []).length && (record.jobs || []).some((job) => job.jobId && job.baseUrl)) {
+    if ((record.jobs || []).some((job) => job.jobId && job.baseUrl)) {
       hydrateControlTrendFromTimeline(record.jobs || [], record.id).catch(() => undefined);
     }
     if ((record.wireGuardClientsJobs || []).length && !record.rows?.length && !record.businessSummary && !(record.tunnelSamples || []).length && !(record.tunnelSummaries || []).length) {
@@ -6792,6 +7254,34 @@ sudo rm -rf /opt/quic-remote`}
   };
 
   const runRows = runOrder.map((id) => model.scenarios.find((s) => s.id === id)).filter((x): x is ScenarioModel => Boolean(x));
+  const controlSelectedScenarioIds = runOrder.filter((id) => runEnabled[id]);
+  const renderStageScenarioPicker = (
+    stage: UnifiedLoadStage,
+    options: Array<{ label: string; value: string }>,
+    fallbackIds: string[],
+    onChange: (assignments: ScenarioAssignment[]) => void
+  ) => {
+    const assignments = stageScenarioAssignments(stage, fallbackIds);
+    return (
+      <Space direction="vertical" size={6} style={{ width: "100%" }}>
+        <Checkbox.Group
+          value={assignments.map((item) => item.scenarioId)}
+          options={options}
+          onChange={(values) => onChange(equalScenarioAssignments(values as string[]))}
+        />
+        {assignments.length > 1 ? (
+          <Space wrap size={6}>
+            {assignments.map((assignment) => (
+              <Space key={assignment.scenarioId} size={4}>
+                <Text type="secondary">{options.find((option) => option.value === assignment.scenarioId)?.label || assignment.scenarioId}</Text>
+                <InputNumber addonBefore="权重" addonAfter="%" min={0} max={100} value={assignment.weight} onChange={(value) => onChange(assignments.map((item) => item.scenarioId === assignment.scenarioId ? { ...item, weight: Math.max(0, Number(value) || 0) } : item))} />
+              </Space>
+            ))}
+          </Space>
+        ) : null}
+      </Space>
+    );
+  };
   const filteredHistory = useMemo(() => {
     const keyword = historyKeyword.trim().toLowerCase();
     const now = Date.now();
@@ -6880,7 +7370,9 @@ sudo rm -rf /opt/quic-remote`}
     downloadText(`history-compare-${Date.now()}.md`, buildHistoryCompareMarkdown(historyCompareRows, historyBaselineRow), "text/markdown;charset=utf-8");
   };
   const overallRow = useMemo(() => rows.find((row) => row.label === "overall") || rows[0], [rows]);
-  const layeredRows = useMemo(() => buildScenarioInterfaceResultTree(rows, model.scenarios, runOrder, runEnabled), [rows, model.scenarios, runOrder, runEnabled]);
+  const resultScenarioIds = executedControlScenarioIds.length ? executedControlScenarioIds : controlSelectedScenarioIds;
+  const resultScenarioEnabled = useMemo(() => Object.fromEntries(runOrder.map((id) => [id, resultScenarioIds.includes(id)])), [resultScenarioIds, runOrder]);
+  const layeredRows = useMemo(() => buildScenarioInterfaceResultTree(rows, model.scenarios, runOrder, resultScenarioEnabled), [rows, model.scenarios, resultScenarioEnabled, runOrder]);
   const controlStageRows = useMemo(() => (
     (Array.isArray(summaryRaw?.load_stages) ? summaryRaw.load_stages : []).map((stage: any, index: number) => ({
       key: String(stage.id || stage.name || index),
@@ -6978,6 +7470,11 @@ sudo rm -rf /opt/quic-remote`}
   const wireGuardClientReadyCount = useMemo(() => (
     wireGuardClientHealthRows.filter((row) => row.ready).length
   ), [wireGuardClientHealthRows]);
+  const wireGuardClientAgentCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    wireGuardClientHealthRows.forEach((row) => counts.set(row.agent, (counts.get(row.agent) || 0) + 1));
+    return [...counts.entries()].map(([agent, count]) => `${agent}: ${count}`).join(" · ");
+  }, [wireGuardClientHealthRows]);
   const reportCoverageRows = useMemo(() => {
     const controlSamples = layeredRows.find((row) => row.level === "overall")?.samples || 0;
     const businessTotal = Number(businessSummaryRaw?.total_requests || 0);
@@ -7132,8 +7629,12 @@ sudo rm -rf /opt/quic-remote`}
     }
     if (wantsControl) {
       const selectedControl = runOrder.filter((id) => runEnabled[id]);
-      if (!selectedControl.length) add("block", "控制层", "执行场景", "未勾选任何控制层场景。", "在控制层专项测试中至少勾选一个场景。");
-      else add("ok", "控制层", "执行场景", `已选择 ${selectedControl.length} 个控制层场景。`);
+      const stagedControl = controlLoadPlan.model === "staircase"
+        ? uniqueStrings(controlLoadPlan.stages.flatMap((stage) => stageScenarioAssignments(stage, selectedControl).map((item) => item.scenarioId)))
+        : [];
+      const effectiveControl = selectedControl.length ? selectedControl : stagedControl;
+      if (!effectiveControl.length) add("block", "控制层", "执行场景", "未勾选任何控制层场景。", "在控制层专项测试中至少勾选一个场景。");
+      else add("ok", "控制层", "执行场景", `已选择 ${effectiveControl.length} 个控制层场景。`);
       if (!getEffectiveCsvInput().content && !getEffectiveCsvInput().path.trim()) {
         add("block", "控制层", "CSV 数据", "未上传 CSV，且测试环境没有 CSV 路径。", "在测试环境上传 CSV 或填写执行端可读取路径。");
       } else if (csvInspection.mode !== "path" && csvInspection.missing.length) {
@@ -7414,6 +7915,7 @@ sudo rm -rf /opt/quic-remote`}
   const businessOverviewData = useMemo(() => businessOverview(businessSummaryRaw), [businessSummaryRaw]);
   const normalizedBusinessNodes = useMemo(() => buildResultNodes(businessSummaryRaw, "business_app"), [businessSummaryRaw]);
   const businessTimingText = useMemo(() => jobsTimingText(businessJobs), [businessJobs]);
+  const businessCurrentPhase = useMemo(() => businessJobs.find((job) => !isTerminalJobStatus(job.status))?.phaseName || businessJobs[businessJobs.length - 1]?.phaseName || "-", [businessJobs]);
   const wireGuardBusinessJobs = useMemo(() => businessJobs.filter((job) => job.label.includes("WG客户端池")), [businessJobs]);
   const wireGuardBusinessActive = wireGuardBusinessJobs.some((job) => !isTerminalJobStatus(job.status));
   const wireGuardBusinessPhase = wireGuardBusinessJobs.length
@@ -7640,6 +8142,10 @@ sudo rm -rf /opt/quic-remote`}
             key: `${id}-step-${stepKey}`,
             index: Number(step?.index || stepIndex + 1),
             name: step?.step_name || step?.action || "-",
+            flowNodeKind: step?.flow_node_kind || "",
+            flowIteration: Number(step?.flow_iteration || 0),
+            flowPath: step?.flow_path || "",
+            flowBranch: step?.flow_branch || "",
             action: step?.action || "-",
             stage: step?.stage || "-",
             phase: step?.phase || "-",
@@ -8341,18 +8847,50 @@ sudo rm -rf /opt/quic-remote`}
   }, [summaryRaw]);
   const controlFailureSamples = useMemo(() => {
     const samples = Array.isArray(summaryRaw?.failure_samples) ? summaryRaw.failure_samples : [];
-    return samples.map((item: any, index: number) => ({
-      key: `control-failure-${index}`,
-      at: item.at || "",
-      user: item.user || "",
-      step: item.step || "",
-      statusCode: Number(item.status_code || 0),
-      errorType: item.error_type || "",
-      errorMsg: item.error_msg || "",
-      request: item.request || "",
-      response: item.response || ""
-    }));
+    const grouped = new Map<string, {
+      key: string;
+      at: string;
+      user: string;
+      steps: Set<string>;
+      statusCode: number;
+      errorType: string;
+      errorMsg: string;
+      request: string;
+      response: string;
+      sampleCount: number;
+    }>();
+    samples.forEach((item: any, index: number) => {
+      const statusCode = Number(item.status_code || 0);
+      const errorType = String(item.error_type || "-");
+      const errorMsg = String(item.error_msg || "-");
+      const key = `${statusCode}\u0000${errorType}\u0000${errorMsg}`;
+      const step = String(item.step || "-");
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.steps.add(step);
+        existing.sampleCount += 1;
+        return;
+      }
+      grouped.set(key, {
+        key: `control-failure-${index}`,
+        at: item.at || "",
+        user: item.user || "",
+        steps: new Set([step]),
+        statusCode,
+        errorType,
+        errorMsg,
+        request: item.request || "",
+        response: item.response || "",
+        sampleCount: 1
+      });
+    });
+    return [...grouped.values()]
+      .map((item) => ({ ...item, step: [...item.steps].sort().join("、") }))
+      .sort((a, b) => b.sampleCount - a.sampleCount || a.errorType.localeCompare(b.errorType));
   }, [summaryRaw]);
+  const controlFailureTotal = useMemo(() => (
+    failureDetails.reduce((total, item) => total + Number(item.count || 0), 0)
+  ), [failureDetails]);
   const controlResultSuggestions = useMemo(() => {
     const out: string[] = [];
     const fail = Number(overallRow?.fail || 0);
@@ -9103,7 +9641,7 @@ sudo rm -rf /opt/quic-remote`}
                         </Card>
                         <Card size="small" className="metric-card">
                           <Text type="secondary">版本达标</Text>
-                          <div>{agents.filter((agent) => agent.version === EXPECTED_AGENT_VERSION).length}/{agents.length}</div>
+                          <div>{agents.filter((agent) => agentUpdateState(agent).status === "latest").length}/{agents.length}</div>
                         </Card>
                         <Card size="small" className="metric-card">
                           <Text type="secondary">多 WG 能力</Text>
@@ -9161,10 +9699,15 @@ sudo rm -rf /opt/quic-remote`}
                           {
                             title: "版本",
                             dataIndex: "version",
-                            width: 120,
-                            render: (value?: string) => {
-                              const state = agentVersionState(value);
-                              return <Tag color={state.color}>{value || state.label}</Tag>;
+                            width: 210,
+                            render: (_: unknown, agent: Agent) => {
+                              const state = agentUpdateState(agent);
+                              return (
+                                <Space direction="vertical" size={1}>
+                                  <Tag color={state.color}>{state.status === "latest" ? (agent.version || state.label) : `${agent.version || "版本未知"} (${state.label})`}</Tag>
+                                  <Tooltip title={agent.bundle_revision || "远端尚未上报构建清单"}><Text type="secondary" ellipsis style={{ maxWidth: 190 }}>{agentBuildRevisionLabel(agent)}</Text></Tooltip>
+                                </Space>
+                              );
                             }
                           },
                           {
@@ -9212,7 +9755,7 @@ sudo rm -rf /opt/quic-remote`}
                             fixed: "right",
                             render: (_, agent: Agent) => (
                               <Space direction="vertical" size={4}>
-                                <Button size="small" onClick={() => updateRemoteAgent(agent)} disabled={agentVersionState(agent.version).status === "latest"}>更新</Button>
+                                <Button size="small" onClick={() => updateRemoteAgent(agent)} disabled={agentUpdateState(agent).status === "latest"}>更新</Button>
                                 <Button size="small" onClick={() => diagnoseAgent(agent)}>诊断</Button>
                                 <Button size="small" onClick={() => showAgentRuntimeInfo(agent)}>运行信息</Button>
                                 {agent.transport === "ssh_tunnel" ? <Button size="small" onClick={() => disconnectSSHAgent(agent)}>断开隧道</Button> : null}
@@ -9247,6 +9790,8 @@ sudo rm -rf /opt/quic-remote`}
                             <Button size="small" onClick={addRealBusinessScenario}>新增场景</Button>
                             <Button size="small" onClick={duplicateRealBusinessScenario} disabled={!activeRealBusinessScenario}>复制场景</Button>
                             <Button size="small" type="primary" onClick={() => addRealBusinessStep("login")}>添加动作</Button>
+                            <Button size="small" onClick={convertRealBusinessStepsToFlow} disabled={!activeRealBusinessScenario || Boolean(activeRealBusinessScenario.flow)}>生成流程树</Button>
+                            <Button size="small" onClick={clearRealBusinessFlow} disabled={!activeRealBusinessScenario?.flow}>恢复步骤表执行</Button>
                             <Button size="small" danger onClick={() => activeRealBusinessScenario && deleteRealBusinessScenario(activeRealBusinessScenario.id)} disabled={!activeRealBusinessScenario || model.realBusiness.scenarios.length <= 1}>删除场景</Button>
                           </Space>
                           <Space wrap align="start">
@@ -9275,6 +9820,40 @@ sudo rm -rf /opt/quic-remote`}
                               参与压测
                             </Checkbox>
                           </Space>
+                          {activeRealBusinessScenario?.flow ? (
+                            <Card size="small" title={`流程树：${activeRealBusinessScenario.flow.name}`}>
+                              <Space wrap style={{ marginBottom: 10 }}>
+                                <Button size="small" onClick={() => addRealBusinessFlowNode("action")}>添加动作</Button>
+                                <Button size="small" onClick={() => addRealBusinessFlowNode("loop")}>添加循环</Button>
+                                <Button size="small" onClick={() => addRealBusinessFlowNode("random")}>添加随机分支</Button>
+                                <Button size="small" onClick={() => addRealBusinessFlowNode("condition")}>添加条件</Button>
+                                <Button size="small" onClick={() => addRealBusinessFlowNode("wait")}>添加等待</Button>
+                                <Button size="small" disabled={!selectedRealBusinessFlowNode} onClick={() => moveRealBusinessFlowNode(-1)}>上移</Button>
+                                <Button size="small" disabled={!selectedRealBusinessFlowNode} onClick={() => moveRealBusinessFlowNode(1)}>下移</Button>
+                                <Button size="small" danger disabled={!selectedRealBusinessFlowNode || selectedRealBusinessFlowNode === activeRealBusinessScenario.flow.id} onClick={deleteRealBusinessFlowNode}>删除节点</Button>
+                              </Space>
+                              <Tree defaultExpandAll blockNode selectedKeys={selectedRealBusinessFlowNode ? [selectedRealBusinessFlowNode] : []} onSelect={(keys) => setSelectedRealBusinessFlowNode(String(keys[0] || ""))} treeData={flowTreeData(activeRealBusinessScenario.flow)} />
+                              {(() => {
+                                const selected = findFlowNode(activeRealBusinessScenario.flow, selectedRealBusinessFlowNode);
+                                if (!selected) return null;
+                                return <Space direction="vertical" style={{ width: "100%", marginTop: 10 }} size={6}>
+                                  <Text strong>节点属性</Text>
+                                  <Input value={selected.name} onChange={(event) => patchSelectedRealBusinessFlowNode({ name: event.target.value })} placeholder="节点名称" />
+                                  <Select value={selected.kind} style={{ width: 160 }} options={["sequence", "action", "once", "loop", "random", "condition", "wait", "cleanup"].map((value) => ({ value, label: value }))} onChange={(kind) => patchSelectedRealBusinessFlowNode({ kind: kind as RealBusinessFlowNode["kind"] })} />
+                                  <Switch checked={selected.enabled} checkedChildren="启用" unCheckedChildren="禁用" onChange={(enabled) => patchSelectedRealBusinessFlowNode({ enabled })} />
+                                  {selected.kind === "condition" ? <Input value={selected.condition || ""} onChange={(event) => patchSelectedRealBusinessFlowNode({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
+                                  {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelectedRealBusinessFlowNode({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
+                                  {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelectedRealBusinessFlowNode({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
+                                </Space>;
+                              })()}
+                              <Input.TextArea
+                                key={activeRealBusinessScenario.flow.id}
+                                autoSize={{ minRows: 12, maxRows: 28 }}
+                                defaultValue={JSON.stringify(activeRealBusinessScenario.flow, null, 2)}
+                                onBlur={(event) => updateRealBusinessFlowJSON(event.target.value)}
+                              />
+                            </Card>
+                          ) : null}
                           <Table
                             size="small"
                             rowKey="id"
@@ -9996,23 +10575,67 @@ sudo rm -rf /opt/quic-remote`}
                           { key: "business", label: <RunDomainLabel title="池内业务" desc="场景/客户端数" /> }
                         ]}
                       />
-                      <LoadPlanEditor
-                        value={clientUnifiedLoadPlan}
-                        onChange={patchClientUnifiedLoadPlan}
-                        title="客户端专项统一压测模型"
-                      />
+                      {clientWorkStep === "business" ? <>
+                      <Card size="small" title="池内客户端执行配置">
+                        <Space direction="vertical" style={{ width: "100%" }} size={10}>
+                          <Space wrap>
+                            <InputNumber addonBefore="活跃客户端数" value={clientExecutionCount} min={1} max={model.wireguardClientSim.clientCount} style={{ width: 190 }} onChange={(value) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, executionClientCount: Number(value) || 1 } })} />
+                            <Select value={clientBusinessExecutionMode} style={{ width: 160 }} options={[{ value: "continuous", label: "持续访问" }, { value: "interval", label: "间隔轮询" }]} onChange={(value) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, businessExecutionMode: value } })} />
+                            {clientBusinessExecutionMode === "interval" ? <InputNumber addonBefore="间隔(秒)" value={clientBusinessIntervalSec} min={1} style={{ width: 160 }} onChange={(value) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, businessIntervalSec: Number(value) || 1 } })} /> : null}
+                            <InputNumber addonBefore="执行时长(秒)" value={clientBusinessDurationSec} min={1} style={{ width: 170 }} onChange={(value) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, businessDurationSec: Number(value) || 1 } })} />
+                            <InputNumber addonBefore="refresh(秒)" value={Number(model.wireguardClientSim.tokenRefreshSec || 20)} min={0} style={{ width: 160 }} onChange={(value) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, tokenRefreshSec: Math.max(0, Number(value) || 0) } })} />
+                          </Space>
+                          <Checkbox.Group value={wireGuardBusinessScenarioIds} options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, businessScenarioIds: ids as string[] } })} />
+                        </Space>
+                      </Card>
                       <Alert
-                        type={planPeakConcurrency(clientUnifiedLoadPlan) <= model.wireguardClientSim.clientCount ? "info" : "warning"}
+                        type={clientExecutionCount <= model.wireguardClientSim.clientCount ? "info" : "warning"}
                         showIcon
-                        message={`模型峰值并发 ${planPeakConcurrency(clientUnifiedLoadPlan)}；客户端池容量 ${model.wireguardClientSim.clientCount}`}
-                        description="客户端池是执行资源，统一压测模型决定每个阶段实际启动多少个客户端。客户端池容量必须覆盖模型峰值，模型阶段不会重复创建已经在线的客户端。"
+                        message={`池内活跃客户端 ${clientExecutionCount}；Ready 客户端池容量 ${model.wireguardClientSim.clientCount}`}
+                        description="每个活跃客户端在自己的 namespace 内持续或按间隔访问业务场景；refresh 用于维持客户端登录状态。"
                       />
+                      </> : null}
                       <Space wrap style={{ display: clientWorkStep === "pool" ? undefined : "none" }}>
                         <InputNumber addonBefore="客户端数" value={model.wireguardClientSim.clientCount} style={{ width: 180 }} min={1} onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, clientCount: Number(v) || 1 } })} />
-                        <InputNumber addonBefore="池内执行客户端" value={model.wireguardClientSim.executionClientCount || 1} style={{ width: 210 }} min={1} max={model.wireguardClientSim.clientCount || 1} onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, executionClientCount: Number(v) || 1 } })} />
                         <Input addonBefore="Namespace前缀" value={model.wireguardClientSim.namespacePrefix} style={{ width: 260 }} onChange={(e) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, namespacePrefix: e.target.value } })} />
                         <Input addonBefore="WG接口前缀" value={model.wireguardClientSim.wireguardInterfacePrefix} style={{ width: 240 }} onChange={(e) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, wireguardInterfacePrefix: e.target.value } })} />
                       </Space>
+					  <Space wrap style={{ display: clientWorkStep === "pool" ? undefined : "none", marginTop: 8 }}>
+						<Checkbox checked={Boolean(model.wireguardClientSim.capacityEnabled)} onChange={(event) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, capacityEnabled: event.target.checked } })}>阶梯创建容量</Checkbox>
+						{model.wireguardClientSim.capacityEnabled ? <>
+						  <InputNumber addonBefore="首阶客户端" min={1} max={model.wireguardClientSim.clientCount} value={model.wireguardClientSim.capacityInitialClients} onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, capacityInitialClients: Number(v) || 1 } })} />
+						  <InputNumber addonBefore="每阶增加" min={1} value={model.wireguardClientSim.capacityStepClients} onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, capacityStepClients: Number(v) || 1 } })} />
+						  <InputNumber addonBefore="观察秒" min={0} value={model.wireguardClientSim.capacityHoldSec} onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, capacityHoldSec: Number(v) || 0 } })} />
+						  <InputNumber addonBefore="最低Ready%" min={1} max={100} value={model.wireguardClientSim.capacityMinReadyRate} onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, capacityMinReadyRate: Number(v) || 95 } })} />
+						  <InputNumber addonBefore="最大失败%" min={0} max={100} value={model.wireguardClientSim.capacityMaxFailureRate} onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, capacityMaxFailureRate: Number(v) || 0 } })} />
+						</> : null}
+					  </Space>
+                      <Card
+                        size="small"
+                        title="客户端在线观测"
+                        style={{ display: clientWorkStep === "business" ? undefined : "none" }}
+                      >
+                        <Space direction="vertical" style={{ width: "100%" }} size={8}>
+                          <Space wrap>
+                            <Button type="primary" onClick={startWireGuardObserve} loading={wireGuardObserveRunning} disabled={!wireGuardClientsJobs.some((job) => job.status === "done")}>启动在线观测</Button>
+                            <Button onClick={stopWireGuardObserve} disabled={!wireGuardObserveJobs.some((job) => !isTerminalJobStatus(job.status))}>停止观测</Button>
+                            <Button onClick={() => pollWireGuardObserveJobs()} disabled={!wireGuardObserveJobs.length}>刷新结果</Button>
+                          </Space>
+                          {wireGuardObserveJobs.length ? <Table
+                            size="small"
+                            pagination={false}
+                            rowKey="jobId"
+                            dataSource={wireGuardObserveJobs}
+                            columns={[
+                              { title: "Agent", dataIndex: "label" },
+                              { title: "状态", dataIndex: "status" },
+                              { title: "隧道 Ready", render: (_, row: any) => `${Number(row.summary?.ready || 0)}/${Number(row.summary?.clients || 0)}` },
+                              { title: "Refresh", render: (_, row: any) => `${Number(row.summary?.token_keepalive?.succeeded || 0)}/${Number(row.summary?.token_keepalive?.attempts || 0)}` },
+                              { title: "失败样本", render: (_, row: any) => Number(row.summary?.failure_samples?.length || 0) }
+                            ]}
+                          /> : null}
+                        </Space>
+                      </Card>
                       <Card
                         size="small"
                         title={<SectionTitle title="Agent 任务分配" help="客户端专项会按这里的权重把客户端数量和 user_contexts.jsonl 行分片分配给不同 Agent，避免多 Agent 重复使用同一批用户身份。" />}
@@ -10022,32 +10645,50 @@ sudo rm -rf /opt/quic-remote`}
                           rowKey="key"
                           size="small"
                           pagination={false}
-                          dataSource={wireGuardClientAgentPlan}
-                          locale={{ emptyText: "请先在压测环境选择在线 Agent。" }}
+                          dataSource={agents}
+                          locale={{ emptyText: "暂无 Agent，请先在压测环境注册或刷新 Agent。" }}
                           columns={[
-                            { title: "Agent", dataIndex: "label", width: 180 },
+                            {
+                              title: "选择",
+                              width: 80,
+                              render: (_, agent: Agent) => <Checkbox checked={wireGuardSelectedAgentIds.includes(agent.id)} onChange={(event) => updateWireGuardSelectedAgentIds(event.target.checked ? [...wireGuardSelectedAgentIds, agent.id] : wireGuardSelectedAgentIds.filter((id) => id !== agent.id))} />
+                            },
+                            { title: "Agent", width: 180, render: (_, agent: Agent) => agentDisplayName(agent) },
+                            { title: "在线", width: 90, render: (_, agent: Agent) => agent.status === "online" ? <Tag color="green">在线</Tag> : <Tag color="orange">{agent.status || "未知"}</Tag> },
                             {
                               title: "权重",
-                              dataIndex: "weight",
                               width: 150,
-                              render: (_value: number, row: (typeof wireGuardClientAgentPlan)[number]) => (
+                              render: (_, agent: Agent) => (
                                 <InputNumber
                                   min={0}
                                   max={100}
                                   addonAfter="%"
-                                  value={clampPercent(agentWeights[row.agent.id] || 0)}
-                                  onChange={(v) => patchAgentWeight(row.agent.id, Number(v) || 0)}
+                                  disabled={!wireGuardSelectedAgentIds.includes(agent.id)}
+                                  value={clampPercent(wireGuardAgentWeights[agent.id] || 0)}
+                                  onChange={(v) => patchWireGuardAgentWeight(agent.id, Number(v) || 0)}
                                 />
                               )
                             },
-                            { title: "分配客户端", dataIndex: "clientCount", width: 130 },
-                            { title: "上下文行", dataIndex: "contextRange", width: 150 },
-                            { title: "状态", width: 120, render: (_, row: (typeof wireGuardClientAgentPlan)[number]) => row.agent.namespace_mode ? <Tag color="green">可创建</Tag> : <Tag color="orange">未就绪</Tag> }
+                            { title: "Namespace", width: 120, render: (_, agent: Agent) => agent.namespace_mode ? <Tag color="green">可创建</Tag> : <Tag color="orange">未就绪</Tag> }
                           ]}
                         />
-                        <Text type={selectedWeightTotal === 100 ? "secondary" : "danger"}>
-                          Agent 分压总和: {selectedWeightTotal}%{selectedWeightTotal < 100 ? `，剩余 ${100 - selectedWeightTotal}%` : selectedWeightTotal > 100 ? `，超出 ${selectedWeightTotal - 100}%` : ""}
+                        <Text type={wireGuardSelectedAgents.length === 1 || wireGuardSelectedWeightTotal === 100 ? "secondary" : "danger"}>
+                          已选 Agent: {wireGuardSelectedAgents.length}；分配比例: {wireGuardSelectedWeightTotal}%{wireGuardSelectedAgents.length > 1 && wireGuardSelectedWeightTotal < 100 ? `，剩余 ${100 - wireGuardSelectedWeightTotal}%` : wireGuardSelectedAgents.length > 1 && wireGuardSelectedWeightTotal > 100 ? `，超出 ${wireGuardSelectedWeightTotal - 100}%` : ""}
                         </Text>
+                        <Table
+                          rowKey="key"
+                          size="small"
+                          pagination={false}
+                          dataSource={wireGuardClientAgentPlan}
+                          style={{ marginTop: 8 }}
+                          locale={{ emptyText: "选择在线 Agent 后显示客户端与上下文分片。" }}
+                          columns={[
+                            { title: "分配 Agent", dataIndex: "label", width: 180 },
+                            { title: "客户端", dataIndex: "clientCount", width: 120 },
+                            { title: "上下文行", dataIndex: "contextRange", width: 140 },
+                            { title: "权重", dataIndex: "weight", width: 100, render: (value: number) => `${value}%` }
+                          ]}
+                        />
                       </Card>
                       <Space wrap style={{ display: clientWorkStep === "context" ? undefined : "none" }}>
                         <Input
@@ -10078,9 +10719,19 @@ sudo rm -rf /opt/quic-remote`}
                               <Text type="secondary">allowIps样例: {wireGuardContextStats.allowedIps.slice(0, 20).join(", ") || "-"}</Text>
                             </>
                           ) : (
-                            <Text type="secondary">当前未缓存上下文内容。远程创建客户端池前，请先跑控制层专项测试刷新 user_contexts.jsonl。</Text>
+                            <Text type="secondary">当前未缓存上下文内容。可在下方按 CSV 独立生成，不需要先运行控制层专项压测。</Text>
                           )}
                           <Space wrap>
+                            <InputNumber
+                              addonBefore="生成上下文数"
+                              min={1}
+                              value={wireGuardContextTarget}
+                              style={{ width: 210 }}
+                              onChange={(value) => setWireGuardContextTarget(Math.max(1, Number(value) || 1))}
+                            />
+                            <Button type="primary" loading={wireGuardContextGenerating} onClick={generateWireGuardContexts}>
+                              按 CSV 生成上下文
+                            </Button>
                             <Button type="primary" onClick={() => setClientWorkStep("pool")}>下一步：配置客户端池</Button>
                             <Button onClick={() => { setRunDomain("control"); setControlWorkStep("execution"); }}>去控制层刷新上下文</Button>
                           </Space>
@@ -10152,6 +10803,7 @@ sudo rm -rf /opt/quic-remote`}
                               { title: "任务ID", dataIndex: "jobId", width: 260 },
                               { title: "状态", dataIndex: "status", width: 110, render: (value: string) => <Tag color={value === "done" ? "green" : value === "failed" ? "red" : value === "running" ? "blue" : "orange"}>{value}</Tag> },
                               { title: "客户端", dataIndex: "plannedClients", width: 90, render: (value: number) => value || "-" },
+                              { title: "创建进度", width: 130, render: (_: unknown, job: WireGuardClientsExecutionJob) => `${Number(job.summary?.created_clients || 0)}/${Number(job.summary?.planned_clients || job.plannedClients || 0)}` },
                               { title: "上下文行", width: 120, render: (_, job: WireGuardClientsExecutionJob) => job.contextStart ? `${job.contextStart}-${job.contextEnd}` : "-" },
                               { title: "输出目录", dataIndex: "outputDir" },
                               { title: "错误", dataIndex: "error", render: (value: string) => value || "-" }
@@ -10160,7 +10812,7 @@ sudo rm -rf /opt/quic-remote`}
                           <Card
                             size="small"
                             title="客户端列表"
-                            extra={<Text type="secondary">Ready {wireGuardClientReadyCount}/{wireGuardClientHealthRows.length || 0}</Text>}
+                            extra={<Text type="secondary">总数 {wireGuardClientHealthRows.length} · {wireGuardClientAgentCounts || "按 Agent 汇总中"} · Ready {wireGuardClientReadyCount}/{wireGuardClientHealthRows.length || 0}</Text>}
                           >
                             <Space direction="vertical" style={{ width: "100%" }} size={8}>
                               <Alert
@@ -10213,6 +10865,23 @@ sudo rm -rf /opt/quic-remote`}
                               />
                             </Space>
                           </Card>
+                          {wireGuardClientsJobs.some((job) => Array.isArray(job.summary?.capacity_steps) && job.summary.capacity_steps.length) ? <Table
+                            size="small"
+                            title={() => "客户端阶梯容量结果"}
+                            pagination={false}
+                            rowKey={(row: any, index) => `${row.agent}-${index}`}
+                            dataSource={wireGuardClientsJobs.flatMap((job) => (Array.isArray(job.summary?.capacity_steps) ? job.summary.capacity_steps : []).map((step: any) => ({ ...step, agent: job.label })))}
+                            columns={[
+                              { title: "Agent", dataIndex: "agent" },
+                              { title: "计划", dataIndex: "planned_clients" },
+                              { title: "创建", dataIndex: "created_clients" },
+                              { title: "Ready", dataIndex: "ready_clients" },
+                              { title: "Ready率", render: (_, row: any) => `${(Number(row.ready_rate || 0) * 100).toFixed(1)}%` },
+                              { title: "失败率", render: (_, row: any) => `${(Number(row.failure_rate || 0) * 100).toFixed(1)}%` },
+                              { title: "FD", render: (_, row: any) => row.agent_resources?.open_fds ?? "-" },
+                              { title: "RSS", render: (_, row: any) => row.agent_resources?.VmRSS ?? "-" }
+                            ]}
+                          /> : null}
                           <Input.TextArea rows={8} value={wireGuardClientsLog.join("\n")} readOnly />
                         </Space>
                       </Card>
@@ -10235,7 +10904,7 @@ sudo rm -rf /opt/quic-remote`}
                             >
                               在客户端池内执行业务场景
                             </Button>
-                            <Button onClick={() => setRunDomain("business")}>配置业务访问专项</Button>
+                            <Button onClick={() => { setView("interfaces"); setAssetMode("businessScenarios"); }}>管理共享业务场景</Button>
                           </Space>
                           <Alert
                             type={wireGuardBusinessPhase === "failed" ? "error" : wireGuardBusinessActive ? "warning" : wireGuardBusinessJobs.length ? "success" : "info"}
@@ -10243,8 +10912,8 @@ sudo rm -rf /opt/quic-remote`}
                             message={
                               <Space wrap>
                                 <Text strong>状态: {wireGuardBusinessPhase}</Text>
-                                <Text>客户端数: {Math.max(1, Math.min(Number(model.wireguardClientSim.executionClientCount || 1), model.wireguardClientSim.clientCount || 1))}</Text>
-                                <Text>业务场景: {selectedBusinessScenarios.map((item) => item.name).join(" -> ") || "未选择"}</Text>
+                                <Text>活跃客户端: {clientExecutionCount}</Text>
+                                <Text>业务场景: {wireGuardBusinessScenarios.map((item) => item.name).join(" -> ") || "未选择"}</Text>
                                 <Text>计时: {wireGuardBusinessJobs.length ? wireGuardBusinessTimingText : "未启动"}</Text>
                                 <Text>结果请求数: {wireGuardBusinessOverviewData.total || 0}</Text>
                                 <Text>RPS: {fixedNumber(wireGuardBusinessOverviewData.rps)}</Text>
@@ -10469,7 +11138,12 @@ sudo rm -rf /opt/quic-remote`}
                 )}
                 {assetMode === "none" && controlWorkStep === "execution" && (
                   <>
-                <LoadPlanEditor value={controlLoadPlan} onChange={patchControlLoadPlan} title="控制层统一压测模型" renderFixedDetails={() => <Checkbox.Group value={runOrder.filter((id) => runEnabled[id])} options={runRows.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => setRunEnabled(Object.fromEntries(runRows.map((scenario) => [scenario.id, (ids as string[]).includes(scenario.id)])))} />} renderStageDetails={(stage) => <Checkbox.Group value={stage.scenarioIds || runOrder.filter((id) => runEnabled[id])} options={runRows.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchControlLoadPlan({ ...controlLoadPlan, model: "staircase", stages: controlLoadPlan.model === "staircase" ? controlLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: ids as string[] } : item) : [] })} />} />
+                <LoadPlanEditor
+                  value={controlLoadPlan}
+                  onChange={patchControlLoadPlan}
+                  title="控制层统一压测模型"
+                  renderFixedDetails={() => <Checkbox.Group value={controlSelectedScenarioIds} options={runRows.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchControlRunScenarioSelection(ids as string[])} />}
+                />
                 <Space wrap style={{ width: "100%" }}>
                   <InputNumber addonBefore="并发" value={model.run.concurrency} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, concurrency: Number(v) || 1 } })} />
                   <InputNumber addonBefore="时长(s)" value={model.run.durationSec} style={{ width: 180, display: "none" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, durationSec: Number(v) || 1 } })} />
@@ -10513,31 +11187,6 @@ sudo rm -rf /opt/quic-remote`}
                   <Checkbox checked={model.run.insecure} onChange={(e) => patchModel({ ...model, run: { ...model.run, insecure: e.target.checked } })}>跳过 TLS 校验</Checkbox>
                   <Checkbox checked={model.run.precheckEnabled} onChange={(e) => patchModel({ ...model, run: { ...model.run, precheckEnabled: e.target.checked } })}>启用 Precheck</Checkbox>
                 </Space>
-                {false ? <Card size="small" title="控制层执行场景">
-                <Table
-                  rowKey="id"
-                  size="small"
-                  pagination={false}
-                  dataSource={runRows}
-                  columns={[
-                    { title: "启用", width: 80, render: (_, s: ScenarioModel) => <Checkbox checked={!!runEnabled[s.id]} onChange={(e) => setRunEnabled({ ...runEnabled, [s.id]: e.target.checked })} /> },
-                    { title: "场景", dataIndex: "name" },
-                    {
-                      title: "顺序",
-                      width: 140,
-                      render: (_, s: ScenarioModel) => {
-                        const idx = runOrder.indexOf(s.id);
-                        return (
-                          <Space>
-                            <Button size="small" onClick={() => idx > 0 && setRunOrder((prev) => move(prev, idx, idx - 1))}>上移</Button>
-                            <Button size="small" onClick={() => idx < runOrder.length - 1 && setRunOrder((prev) => move(prev, idx, idx + 1))}>下移</Button>
-                          </Space>
-                        );
-                      }
-                    }
-                  ]}
-                />
-                </Card> : null}
                 <Space wrap style={{ marginTop: 12 }}>
                   <Button onClick={() => setControlWorkStep("scenarios")}>返回场景编排</Button>
                   <Button type="primary" onClick={() => setControlWorkStep("status")}>下一步：执行状态</Button>
@@ -10585,15 +11234,8 @@ sudo rm -rf /opt/quic-remote`}
                         title="业务访问统一压测模型"
                         extra={<Checkbox checked={model.business.insecureTLS} onChange={(e) => patchModel({ ...model, business: { ...model.business, insecureTLS: e.target.checked } })}>跳过业务 TLS 校验</Checkbox>}
                         renderFixedDetails={() => <Checkbox.Group value={businessSelectedScenarioIds} options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchBusinessRunScenarioSelection(ids as string[])} />}
-                        renderStageDetails={(stage) => <Checkbox.Group value={stage.scenarioIds || businessSelectedScenarioIds} options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchBusinessLoadPlan({ ...businessLoadPlan, model: "staircase", stages: businessLoadPlan.model === "staircase" ? businessLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: ids as string[] } : item) : [] })} />}
+                        renderStageDetails={(stage) => renderStageScenarioPicker(stage, orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id })), businessSelectedScenarioIds, (scenarioAssignments) => patchBusinessLoadPlan({ ...businessLoadPlan, model: "staircase", stages: businessLoadPlan.model === "staircase" ? businessLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: scenarioAssignments.map((assignment) => assignment.scenarioId), scenarioAssignments } : item) : [] }))}
                       />
-                      {false ? <Card size="small" title="业务执行场景">
-                        <Checkbox.Group
-                          value={businessSelectedScenarioIds}
-                          options={orderedBusinessScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
-                          onChange={(ids) => patchBusinessRunScenarioSelection(ids as string[])}
-                        />
-                      </Card> : null}
                       {renderAgentAssignmentCard("业务访问 Agent 压测分配")}
                       <Space wrap>
                         <Button onClick={() => setBusinessWorkStep("scenarios")}>返回场景编排</Button>
@@ -10800,6 +11442,7 @@ sudo rm -rf /opt/quic-remote`}
                           <Space direction="vertical" style={{ width: "100%" }} size={8}>
                             <Space wrap size={20}>
                               <Text>任务数: <Text strong>{businessJobs.length}</Text></Text>
+                              <Text>当前阶段: <Text strong>{businessCurrentPhase}</Text></Text>
                               <Text>计时: <Text strong>{businessJobs.length ? businessTimingText : "未启动"}</Text></Text>
                               <Text>请求数: <Text strong>{businessOverviewData.total || 0}</Text></Text>
                               <Text>成功率: <Text strong>{fixedNumber((businessOverviewData.successRate || 0) * 100)}%</Text></Text>
@@ -10818,11 +11461,11 @@ sudo rm -rf /opt/quic-remote`}
                                 { title: "任务ID", dataIndex: "jobId", width: 260 },
                                 { title: "状态", dataIndex: "status", width: 100, render: (value: string) => <Tag color={value === "done" ? "green" : value === "failed" ? "red" : value === "running" ? "blue" : "orange"}>{value}</Tag> },
                                 { title: "场景", dataIndex: "scenarioNames", width: 240, render: (value?: string[]) => (value || []).join(" -> ") || "-" },
-                                { title: "并发", dataIndex: "concurrency", width: 90 },
-                                { title: "错误", dataIndex: "error", render: (value: string) => value || "-" }
+                                { title: "并发", dataIndex: "concurrency", width: 90 }
                               ]}
                               scroll={{ x: 980 }}
                             />
+                            {businessPhaseRows.length ? <Table rowKey="key" size="small" pagination={false} dataSource={businessPhaseRows} columns={[{ title: "阶段", dataIndex: "name" }, { title: "样本", dataIndex: "total", width: 90 }, { title: "成功", dataIndex: "success", width: 90 }, { title: "失败", dataIndex: "fail", width: 90 }, { title: "RPS", dataIndex: "rps", width: 90, render: (value: number) => fixedNumber(value) }]} /> : null}
                           </Space>
                         </Card>
                       ) : null}
@@ -11008,28 +11651,27 @@ sudo rm -rf /opt/quic-remote`}
                   <Card size="small" title="运行时观测">
                     <Space direction="vertical" style={{ width: "100%" }} size={8}>
                       <Space wrap size={20}>
-                        <Text>任务数: <Text strong>{executionJobs.length}</Text></Text>
+                        <Text>当前阶段任务数: <Text strong>{controlLiveObservation?.jobRows.length || 0}</Text></Text>
                         {controlLiveObservation?.currentStage ? <Text>当前阶段: <Text strong>{controlLiveObservation.currentStage}</Text></Text> : null}
-                        <Text>已耗时: <Text strong>{elapsedSec}s</Text></Text>
-                        {targetDuration > 0 ? <Text>剩余: <Text strong>{Math.max(0, targetDuration - elapsedSec)}s</Text></Text> : null}
-                        <Text>样本数: <Text strong>{rows.filter((row) => row.label !== "overall").reduce((sum, row) => sum + Number(row.samples || 0), 0)}</Text></Text>
-                        <Text>成功样本: <Text strong>{rows.reduce((acc, row) => acc + Number(row.success || 0), 0)}</Text></Text>
-                        <Text>失败样本: <Text strong type={rows.some((row) => Number(row.fail || 0) > 0) ? "danger" : undefined}>{rows.reduce((acc, row) => acc + Number(row.fail || 0), 0)}</Text></Text>
+                        <Text>阶段已耗时: <Text strong>{controlLiveObservation?.elapsedSec || 0}s</Text></Text>
+                        <Text>阶段剩余: <Text strong>{controlLiveObservation?.remainingSec || 0}s</Text></Text>
+                        <Text>样本数: <Text strong>{controlLiveObservation?.stageRows.find((row) => row.key === controlLiveObservation.currentStageId)?.total_steps || 0}</Text></Text>
+                        <Text>成功样本: <Text strong>{controlLiveObservation?.stageRows.find((row) => row.key === controlLiveObservation.currentStageId)?.success || 0}</Text></Text>
+                        <Text>失败样本: <Text strong type={Number(controlLiveObservation?.stageRows.find((row) => row.key === controlLiveObservation.currentStageId)?.fail || 0) > 0 ? "danger" : undefined}>{controlLiveObservation?.stageRows.find((row) => row.key === controlLiveObservation.currentStageId)?.fail || 0}</Text></Text>
                       </Space>
-                      {targetDuration > 0 ? <Progress percent={Math.min(100, Number((elapsedSec / targetDuration * 100).toFixed(1)))} status={runPhase === "failed" ? "exception" : running ? "active" : "normal"} /> : null}
+                      {(controlLiveObservation?.plannedSec || 0) > 0 ? <Progress percent={Math.min(100, Number(((Number(controlLiveObservation?.elapsedSec || 0) / Number(controlLiveObservation?.plannedSec || 1) * 100).toFixed(1))))} status={runPhase === "failed" ? "exception" : running ? "active" : "normal"} /> : null}
                       {controlLiveObservation?.stageRows?.length ? <Table rowKey="key" size="small" pagination={false} dataSource={controlLiveObservation.stageRows} columns={[{ title: "阶段", dataIndex: "name" }, { title: "并发", dataIndex: "concurrency", width: 90 }, { title: "样本", dataIndex: "total_steps", width: 90 }, { title: "成功", dataIndex: "success", width: 90 }, { title: "失败", dataIndex: "fail", width: 90 }, { title: "RPS", dataIndex: "rps", width: 90, render: (v: number) => fixedNumber(v) }]} /> : null}
                       <Table
                         rowKey="jobId"
                         size="small"
                         pagination={false}
-                        dataSource={executionJobs}
-                        locale={{ emptyText: "启动控制层压测后显示执行端任务状态。" }}
+                        dataSource={controlLiveObservation?.jobRows || []}
+                        locale={{ emptyText: "当前阶段尚未启动执行端任务。" }}
                         columns={[
-                          { title: "任务", dataIndex: "label", width: 180 },
+                          { title: "任务", dataIndex: "agent", width: 180 },
                           { title: "任务ID", dataIndex: "jobId", width: 260 },
                           { title: "状态", dataIndex: "status", width: 100, render: (value: string) => <Tag color={value === "done" ? "green" : value === "failed" ? "red" : value === "running" ? "blue" : "orange"}>{value}</Tag> },
-                          { title: "并发", dataIndex: "concurrency", width: 90 },
-                          { title: "错误", dataIndex: "error", render: (value: string) => value || "-" }
+                          { title: "并发", dataIndex: "concurrency", width: 90 }
                         ]}
                         scroll={{ x: 900 }}
                       />
@@ -11058,7 +11700,6 @@ sudo rm -rf /opt/quic-remote`}
                     }
                   />
                 )}
-                <Input.TextArea rows={2} value={cmdLine} readOnly />
                 <Input.TextArea rows={10} value={execLog.join("\n")} readOnly />
                   </Card>
                 )}
@@ -11076,7 +11717,7 @@ sudo rm -rf /opt/quic-remote`}
                   </Card>
                   <Card size="small" className="metric-card">
                     <Text type="secondary">版本达标</Text>
-                    <div>{agents.filter((agent) => agent.version === EXPECTED_AGENT_VERSION).length}/{agents.length}</div>
+                    <div>{agents.filter((agent) => agentUpdateState(agent).status === "latest").length}/{agents.length}</div>
                   </Card>
                   <Card size="small" className="metric-card">
                     <Text type="secondary">多 WG 能力</Text>
@@ -11126,10 +11767,15 @@ sudo rm -rf /opt/quic-remote`}
                   {
                     title: "版本",
                     dataIndex: "version",
-                    width: 120,
-                    render: (value?: string) => {
-                      const state = agentVersionState(value);
-                      return <Tag color={state.color}>{value || state.label}</Tag>;
+                    width: 210,
+                    render: (_: unknown, agent: Agent) => {
+                      const state = agentUpdateState(agent);
+                      return (
+                        <Space direction="vertical" size={1}>
+                          <Tag color={state.color}>{state.status === "latest" ? (agent.version || state.label) : `${agent.version || "版本未知"} (${state.label})`}</Tag>
+                          <Tooltip title={agent.bundle_revision || "远端尚未上报构建清单"}><Text type="secondary" ellipsis style={{ maxWidth: 190 }}>{agentBuildRevisionLabel(agent)}</Text></Tooltip>
+                        </Space>
+                      );
                     }
                   },
                   {
@@ -11177,7 +11823,7 @@ sudo rm -rf /opt/quic-remote`}
                     fixed: "right",
                     render: (_, agent: Agent) => (
                       <Space direction="vertical" size={4}>
-                        <Button size="small" onClick={() => updateRemoteAgent(agent)} disabled={agentVersionState(agent.version).status === "latest"}>更新</Button>
+                        <Button size="small" onClick={() => updateRemoteAgent(agent)} disabled={agentUpdateState(agent).status === "latest"}>更新</Button>
                         <Button size="small" onClick={() => diagnoseAgent(agent)}>诊断</Button>
                         <Button size="small" onClick={() => showAgentRuntimeInfo(agent)}>运行信息</Button>
                         {agent.transport === "ssh_tunnel" ? <Button size="small" onClick={() => disconnectSSHAgent(agent)}>断开隧道</Button> : null}
@@ -11468,6 +12114,10 @@ sudo rm -rf /opt/quic-remote`}
                                     columns={[
                                       { title: "序号", dataIndex: "index", width: 70 },
                                       { title: "动作节点", dataIndex: "name", width: 160 },
+                                      { title: "流程节点", dataIndex: "flowNodeKind", width: 100, render: (v: string) => v || "步骤" },
+                                      { title: "循环", dataIndex: "flowIteration", width: 80, render: (v: number) => v > 0 ? `第${v}轮` : "-" },
+                                      { title: "节点路径", dataIndex: "flowPath", width: 240, ellipsis: true, render: (v: string) => v || "-" },
+                                      { title: "随机分支", dataIndex: "flowBranch", width: 120, render: (v: string) => v || "-" },
                                       { title: "生命周期", dataIndex: "phase", width: 110, render: (v: string) => REAL_BUSINESS_PHASE_OPTIONS.find((item) => item.value === v)?.label || v || "-" },
                                       { title: "执行策略", dataIndex: "runMode", width: 110, render: (v: string) => REAL_BUSINESS_RUN_MODE_OPTIONS.find((item) => item.value === v)?.label || v || "-" },
                                       { title: "底层阶段", dataIndex: "stage", width: 110 },
@@ -11688,32 +12338,57 @@ sudo rm -rf /opt/quic-remote`}
                     <Table rowKey="key" defaultExpandAllRows pagination={false} dataSource={layeredRows} columns={resizableLayeredResultColumns} components={{ header: { cell: ResizableHeaderCell } }} scroll={{ x: 1100 }} />
                   </Card>
 
-                  {controlFailureSamples.length ? (
-                    <Card size="small" title="控制层失败样本">
-                      <Table
-                        rowKey="key"
-                        size="small"
-                        pagination={{ pageSize: 5 }}
-                        dataSource={controlFailureSamples}
-                        expandable={{
-                          expandedRowRender: (row: (typeof controlFailureSamples)[number]) => (
-                            <Space direction="vertical" style={{ width: "100%" }}>
-                              <Text strong>请求报文</Text>
-                              <Input.TextArea rows={5} value={row.request || "无"} readOnly />
-                              <Text strong>响应报文</Text>
-                              <Input.TextArea rows={5} value={row.response || "无响应体"} readOnly />
-                            </Space>
-                          )
-                        }}
-                        columns={[
-                          { title: "时间", dataIndex: "at", width: 180, render: (v: string) => v ? new Date(v).toLocaleString() : "-" },
-                          { title: "用户", dataIndex: "user", width: 130 },
-                          { title: "接口", dataIndex: "step", width: 150 },
-                          { title: "HTTP", dataIndex: "statusCode", width: 90 },
-                          { title: "错误类型", dataIndex: "errorType", width: 180 },
-                          { title: "错误信息", dataIndex: "errorMsg" }
-                        ]}
-                      />
+                  {controlFailureTotal > 0 || controlFailureSamples.length ? (
+                    <Card
+                      size="small"
+                      title="控制层失败统计与样本"
+                      extra={<Text type="secondary">全量失败 {controlFailureTotal} · 不同错误 {controlFailureSamples.length} / 采样 {Number(summaryRaw?.failure_samples?.length || 0)}</Text>}
+                    >
+                      {failureDetails.length ? (
+                        <Table
+                          rowKey="key"
+                          size="small"
+                          pagination={false}
+                          dataSource={failureDetails}
+                          style={{ marginBottom: 12 }}
+                          columns={[
+                            { title: "接口", dataIndex: "label", width: 220 },
+                            { title: "错误类型", dataIndex: "errorType", width: 180 },
+                            { title: "错误信息（代表）", dataIndex: "errorMsg" },
+                            { title: "失败次数", dataIndex: "count", width: 100, render: (value: number) => <Text type="danger">{value}</Text> }
+                          ]}
+                        />
+                      ) : null}
+                      {controlFailureSamples.length ? (
+                        <>
+                          <Text type="secondary">失败请求样本（相同 HTTP 状态、错误类型和错误信息已去重；仅展示采样记录，不代表失败总数）</Text>
+                          <Table
+                            rowKey="key"
+                            size="small"
+                            pagination={{ pageSize: 5 }}
+                            dataSource={controlFailureSamples}
+                            expandable={{
+                              expandedRowRender: (row: (typeof controlFailureSamples)[number]) => (
+                                <Space direction="vertical" style={{ width: "100%" }}>
+                                  <Text strong>请求报文</Text>
+                                  <Input.TextArea rows={5} value={row.request || "无"} readOnly />
+                                  <Text strong>响应报文</Text>
+                                  <Input.TextArea rows={5} value={row.response || "无响应体"} readOnly />
+                                </Space>
+                              )
+                            }}
+                            columns={[
+                              { title: "时间", dataIndex: "at", width: 180, render: (v: string) => v ? new Date(v).toLocaleString() : "-" },
+                              { title: "用户", dataIndex: "user", width: 130 },
+                              { title: "接口", dataIndex: "step", width: 150 },
+                              { title: "HTTP", dataIndex: "statusCode", width: 90 },
+                              { title: "错误类型", dataIndex: "errorType", width: 180 },
+                              { title: "样本命中", dataIndex: "sampleCount", width: 100 },
+                              { title: "错误信息", dataIndex: "errorMsg" }
+                            ]}
+                          />
+                        </>
+                      ) : null}
                     </Card>
                   ) : null}
 
@@ -11726,7 +12401,7 @@ sudo rm -rf /opt/quic-remote`}
                           <Text>当前TPS: <Text strong>{trendOverview.last.tps}</Text></Text>
                           <Text>峰值TPS: <Text strong>{trendOverview.maxTps}</Text></Text>
                           <Text>当前平均: <Text strong>{trendOverview.last.avgMs}</Text></Text>
-                          <Text>峰值P95: <Text strong>{Number(trendOverview.maxFail || 0) > 0 ? "已隐藏" : trendOverview.maxP95}</Text></Text>
+                          <Text>峰值P95: <Text strong>{trendOverview.maxP95}</Text></Text>
                         </Space>
                       ) : null}
                       {controlTrendPoints.length > trendDisplayRows.length ? (

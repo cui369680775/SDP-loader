@@ -162,8 +162,8 @@ func (p Plan) Validated() (Plan, error) {
 			return Plan{}, fmt.Errorf("duplicate load stage id %q", stage.ID)
 		}
 		seenIDs[stage.ID] = struct{}{}
-		if stage.TargetConcurrency <= 0 {
-			return Plan{}, fmt.Errorf("stage %q target concurrency must be greater than zero", stage.ID)
+		if stage.TargetConcurrency < 0 || (p.Model == ModelFixed && stage.TargetConcurrency == 0) {
+			return Plan{}, fmt.Errorf("stage %q target concurrency must be greater than zero for fixed plans and cannot be negative", stage.ID)
 		}
 		if stage.Transition < 0 || stage.Hold < 0 {
 			return Plan{}, fmt.Errorf("stage %q transition and hold durations cannot be negative", stage.ID)
@@ -174,6 +174,9 @@ func (p Plan) Validated() (Plan, error) {
 	}
 	if p.PlannedDuration() <= 0 {
 		return Plan{}, fmt.Errorf("load plan duration must be greater than zero")
+	}
+	if p.PeakConcurrency() <= 0 {
+		return Plan{}, fmt.Errorf("load plan must contain at least one positive concurrency stage")
 	}
 	return p, nil
 }

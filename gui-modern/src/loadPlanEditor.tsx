@@ -34,16 +34,19 @@ export function LoadPlanEditor({ value, onChange, title = "压测模型", extra,
   return (
     <Card size="small" title={title} extra={extra}>
       <Space direction="vertical" style={{ width: "100%" }} size={10}>
-        <Space wrap>
-          <Select
-            value={value.model}
-            style={{ width: 180 }}
-            options={[{ label: "固定并发", value: "fixed" }, { label: "阶梯压测", value: "staircase" }]}
-            onChange={(model: "fixed" | "staircase") => onChange(model === "fixed" ? fixedPlan(value) : { model: "staircase", stages: currentStages })}
-          />
-          <Tag color="blue">计划时长 {duration}s</Tag>
-          <Tag color="cyan">峰值并发 {peak}</Tag>
-        </Space>
+        <div className="load-plan-summary">
+          <Space wrap>
+            <Select
+              value={value.model}
+              style={{ width: 180 }}
+              options={[{ label: "固定并发", value: "fixed" }, { label: "阶梯压测", value: "staircase" }]}
+              onChange={(model: "fixed" | "staircase") => onChange(model === "fixed" ? fixedPlan(value) : { model: "staircase", stages: currentStages })}
+            />
+            <Tag color="blue">计划时长 {duration}s</Tag>
+            <Tag color="cyan">峰值并发 {peak}</Tag>
+          </Space>
+          {renderFixedDetails ? <div className="load-plan-scenario-picker"><Typography.Text strong>执行场景（必填）</Typography.Text>{renderFixedDetails()}</div> : null}
+        </div>
         {value.model === "fixed" ? (
           <>
           <Space wrap>
@@ -51,7 +54,6 @@ export function LoadPlanEditor({ value, onChange, title = "压测模型", extra,
             <InputNumber addonBefore="启动爬坡" addonAfter="秒" min={0} value={value.rampUpSec} onChange={(next) => updateFixed({ rampUpSec: Math.max(0, Number(next) || 0) })} />
             <InputNumber addonBefore="稳定保持" addonAfter="秒" min={1} value={value.holdSec} onChange={(next) => updateFixed({ holdSec: Math.max(1, Number(next) || 1) })} />
           </Space>
-          {renderFixedDetails ? <div>{renderFixedDetails()}</div> : null}
           </>
         ) : (
           <>

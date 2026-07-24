@@ -84,8 +84,36 @@ function normalizeRealBusinessScenarios(scenarios: any[] | undefined): AppModel[
         retryPolicy: step.retryPolicy || step.retry_policy || defaults.retryPolicy,
         config: step.config || {}
       };
-    })
+    }),
+    flow: normalizeRealBusinessFlow(scenario.flow)
   }));
+}
+
+function normalizeRealBusinessFlow(node: any): any | undefined {
+  if (!node || typeof node !== "object") return undefined;
+  const kind = ["sequence", "action", "once", "loop", "random", "wait", "cleanup"].includes(String(node.kind)) ? node.kind : "action";
+  const children = Array.isArray(node.children) ? node.children.map(normalizeRealBusinessFlow).filter(Boolean) : undefined;
+  const branches = Array.isArray(node.branches) ? node.branches.map((branch: any, index: number) => ({
+    id: String(branch?.id || `branch-${index + 1}`),
+    weight: Math.max(1, Number(branch?.weight) || 1),
+    children: Array.isArray(branch?.children) ? branch.children.map(normalizeRealBusinessFlow).filter(Boolean) : []
+  })) : undefined;
+  const action = node.action && typeof node.action === "object"
+    ? { ...realBusinessStepDefaults(node.action.action || "login", node.action.type), ...node.action, enabled: node.action.enabled !== false }
+    : undefined;
+  return {
+    ...node,
+    id: String(node.id || `flow-${Date.now()}`),
+    name: String(node.name || kind),
+    kind,
+    enabled: node.enabled !== false,
+    scope: ["user", "client", "job"].includes(String(node.scope)) ? node.scope : "user",
+    action,
+    loop: node.loop && typeof node.loop === "object" ? { ...node.loop } : undefined,
+    children,
+    branches,
+    waitSec: Math.max(0, Number(node.waitSec) || 0)
+  };
 }
 
 export function loadModel(): AppModel {

@@ -102,7 +102,6 @@ function Write-FrontendBuildInfo {
     $gitCommit = ""
   }
 
-  $generatedAt = (Get-Date).ToUniversalTime().ToString("o")
   $sourceHash = Get-DirectoryInputHash -BaseDir $GuiDir -RelativeInputs @(
     "index.html",
     "package.json",
@@ -113,13 +112,26 @@ function Write-FrontendBuildInfo {
     "src"
   )
   $shortHash = $sourceHash.Substring(0, 8)
+  $buildInfoPath = Join-Path $publicDir "build-info.json"
+  $previous = $null
+  if (Test-Path $buildInfoPath) {
+    try {
+      $previous = Get-Content -Raw -LiteralPath $buildInfoPath | ConvertFrom-Json
+    } catch {
+      # A malformed generated file is replaced below.
+    }
+  }
+  if ($previous -and $previous.source_hash -eq $sourceHash -and $previous.git_commit -eq $gitCommit) {
+    Write-Host "[OK] Frontend build info is up to date."
+    return
+  }
   $buildInfo = [ordered]@{
-    generated_at = $generatedAt
+    generated_at = (Get-Date).ToUniversalTime().ToString("o")
     git_commit = $gitCommit
     source_hash = $sourceHash
     build_id = $shortHash
   }
-  $buildInfo | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $publicDir "build-info.json") -Encoding UTF8
+  $buildInfo | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $buildInfoPath -Encoding UTF8
 }
 
 function Get-FrontendInputHash {

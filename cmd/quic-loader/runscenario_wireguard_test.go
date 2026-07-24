@@ -8,10 +8,12 @@ import (
 )
 
 type captureTransport struct {
-	body string
+	body  string
+	calls int
 }
 
 func (t *captureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.calls++
 	if req.Body != nil {
 		bs, err := io.ReadAll(req.Body)
 		if err != nil {
@@ -25,6 +27,25 @@ func (t *captureTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{}}`)),
 		Request:    req,
 	}, nil
+}
+
+func TestRunScenarioExecutesSelectedFlowLoop(t *testing.T) {
+	transport := &captureTransport{}
+	metrics := make(chan StepMetric, 3)
+	cfg := Config{
+		Host: "example.test", Port: 443, WireGuardKeyStrategy: WireGuardKeyStrategyStatic,
+		ScenarioRef: "flow-case",
+		NamedFlows: map[string]map[string]any{"flow-case": {
+			"id": "root", "kind": "loop", "enabled": true,
+			"loop":     map[string]any{"count": 3},
+			"children": []any{map[string]any{"id": "request", "kind": "action", "enabled": true, "action": map[string]any{"step": "request"}}},
+		}},
+	}
+	step := scenarioStep{name: "request", method: http.MethodPost, path: "/test", body: func(User, Config, map[string]string) any { return map[string]string{} }}
+	ok, _ := runScenario(cfg, User{Username: "alice"}, &http.Client{Transport: transport}, []scenarioStep{step}, "test", nil, nil, nil, metrics, false)
+	if !ok || transport.calls != 3 || len(metrics) != 3 {
+		t.Fatalf("flow loop result ok=%v calls=%d metrics=%d", ok, transport.calls, len(metrics))
+	}
 }
 
 func wireGuardRenderStep() scenarioStep {

@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $gui = Join-Path $root "gui-modern"
-$expectedAgentVersion = "0.4.8"
+$expectedAgentVersion = "0.4.48"
 $goCache = Join-Path $root ".gocache"
 [void](New-Item -ItemType Directory -Path $goCache -Force)
 $env:GOCACHE = $goCache
@@ -43,7 +43,7 @@ function Assert-FrontendEntry {
     'type ViewKey = "seed" | "environment"',
     'const [view, setView] = useState<ViewKey>("environment")',
     "创建客户端池",
-    "WireGuard 客户端池业务场景",
+    "客户端池内业务执行",
     "agent-summary-grid",
     "agent-table",
     "环境自检",

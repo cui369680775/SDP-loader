@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuildWireGuardClientInstancesFromContexts(t *testing.T) {
@@ -187,8 +188,38 @@ func TestValidateWireGuardClientsRequestSanitizesInterfacePrefix(t *testing.T) {
 	if req.NamespacePrefix != "bad-name" {
 		t.Fatalf("unexpected namespace prefix: %q", req.NamespacePrefix)
 	}
-	if len(req.WireGuardInterfacePrefix) > 11 {
+	if len(req.WireGuardInterfacePrefix) > 14 {
 		t.Fatalf("interface prefix too long: %q", req.WireGuardInterfacePrefix)
+	}
+}
+
+func TestValidateWireGuardClientsRequestSupportsTenThousandClients(t *testing.T) {
+	req := WireGuardClientsStartRequest{ClientCount: 10000, NamespacePrefix: "sdp-client", WireGuardInterfacePrefix: "wireguard-prefix", CleanupPolicy: "manual"}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.WireGuardInterfacePrefix) != 10 {
+		t.Fatalf("prefix=%q len=%d, want 10 chars for a five-digit interface suffix", req.WireGuardInterfacePrefix, len(req.WireGuardInterfacePrefix))
+	}
+}
+
+func TestValidateWireGuardClientsRequestNormalizesCapacityPlan(t *testing.T) {
+	req := WireGuardClientsStartRequest{ClientCount: 1000, NamespacePrefix: "sdp", WireGuardInterfacePrefix: "wg", CleanupPolicy: "manual", CapacityInitialClients: 100, CapacityStepClients: 200}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		t.Fatal(err)
+	}
+	if req.CapacityMinReadyRate != 0.95 {
+		t.Fatalf("min ready rate=%v, want 0.95", req.CapacityMinReadyRate)
+	}
+	if req.CapacityMaxFailureRate != 0 {
+		t.Fatalf("max failure rate=%v, want 0", req.CapacityMaxFailureRate)
+	}
+}
+
+func TestValidateWireGuardClientsRequestRejectsInvalidCapacityRate(t *testing.T) {
+	req := WireGuardClientsStartRequest{ClientCount: 100, NamespacePrefix: "sdp", WireGuardInterfacePrefix: "wg", CleanupPolicy: "manual", CapacityStepClients: 10, CapacityMinReadyRate: 1.1}
+	if err := validateWireGuardClientsRequest(&req); err == nil {
+		t.Fatal("expected invalid capacity rate error")
 	}
 }
 
@@ -241,6 +272,76 @@ func TestValidateWireGuardClientsBusinessStartDoesNotRequireContextInput(t *test
 	}
 	if err := validateWireGuardClientsBusinessStart(&req); err != nil {
 		t.Fatalf("expected namespace business validation to use parent contexts, got %v", err)
+	}
+}
+
+func TestWireGuardTokenKeepaliveWorkersAreBounded(t *testing.T) {
+	cases := []struct {
+		clients int
+		want    int
+	}{
+		{clients: 0, want: 0},
+		{clients: 1, want: 8},
+		{clients: 1000, want: 8},
+		{clients: 3000, want: 15},
+		{clients: 10000, want: 50},
+		{clients: 50000, want: 64},
+	}
+	for _, tc := range cases {
+		if got := wireGuardTokenKeepaliveWorkers(tc.clients); got != tc.want {
+			t.Errorf("workers(%d)=%d, want %d", tc.clients, got, tc.want)
+		}
+	}
+}
+
+func TestNamespaceBusinessWorkerPoolIsBounded(t *testing.T) {
+	cases := []struct{ clients, want int }{
+		{0, 0}, {1, 4}, {999, 4}, {1000, 5}, {10000, 50}, {50000, 64},
+	}
+	for _, tc := range cases {
+		if got := namespaceBusinessWorkerCount(tc.clients); got != tc.want {
+			t.Errorf("workers(%d)=%d, want %d", tc.clients, got, tc.want)
+		}
+	}
+}
+
+func TestNamespaceBusinessRenderValidationAndExtractors(t *testing.T) {
+	ctx := namespaceBusinessContext{User: "alice", Control: map[string]string{"token": "secret"}, Business: map[string]string{}}
+	rendered, missing := renderNamespaceBusiness("https://app/${token}/${missing}", ctx)
+	if rendered != "https://app/secret/${missing}" || len(missing) != 1 || missing[0] != "missing" {
+		t.Fatalf("unexpected render: %q %#v", rendered, missing)
+	}
+	if err := validateNamespaceBusinessResponse(200, []byte(`{"data":{"id":"42"},"ok":true}`), namespaceBusinessValidation{JSONEquals: map[string]string{"data.id": "42"}, Contains: []string{"ok"}}); err != nil {
+		t.Fatal(err)
+	}
+	applyNamespaceBusinessExtractors(&ctx, []namespaceBusinessExtractor{{Name: "id", Path: "data.id"}, {Name: "trace", From: "header", Path: "X-Trace"}}, map[string][]string{"X-Trace": {"abc"}}, []byte(`{"data":{"id":"42"}}`))
+	if ctx.Business["id"] != "42" || ctx.Business["trace"] != "abc" {
+		t.Fatalf("extractors did not update private context: %#v", ctx.Business)
+	}
+}
+
+func TestWireGuardObserveSummaryIsAggregateAndTokenFree(t *testing.T) {
+	started := time.Now().Add(-time.Minute)
+	keepalive := &wireGuardTokenKeepaliveStats{Clients: 2, Workers: 8, Interval: 20 * time.Second, StartedAt: started, Attempts: 3, Succeeded: 2, Failed: 1}
+	summary := wireGuardObserveSummary(started, []WireGuardClientInstance{{Index: 1}, {Index: 2}}, []WireGuardClientHealth{
+		{Index: 1, Namespace: "sdp-client-001", Username: "alice", Ready: true},
+		{Index: 2, Namespace: "sdp-client-002", Username: "bob", Ready: false, Error: "handshake stale"},
+	}, 10, keepalive)
+	if got := intFromAny(summary["ready"]); got != 1 {
+		t.Fatalf("ready=%d, want 1", got)
+	}
+	if got := intFromAny(summary["not_ready"]); got != 1 {
+		t.Fatalf("not_ready=%d, want 1", got)
+	}
+	if got := len(summary["failure_samples"].([]map[string]any)); got != 1 {
+		t.Fatalf("failure samples=%d, want 1", got)
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "access_token") || strings.Contains(string(encoded), `"token":"`) {
+		t.Fatalf("observe summary must not expose tokens: %s", encoded)
 	}
 }
 

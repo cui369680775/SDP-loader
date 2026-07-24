@@ -154,7 +154,7 @@ export function buildTrendPoint(rows: ResultRow[]): TrendPoint | null {
     avgMs: overall.avgMs,
     p95: overall.p95,
     p99: overall.p99,
-    latencyPercentilesHidden: Boolean(overall.latencyPercentilesHidden || overall.fail > 0)
+    latencyPercentilesHidden: Boolean(overall.latencyPercentilesHidden)
   };
 }
 

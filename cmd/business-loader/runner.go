@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"math/rand"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"quic-loader/internal/flow"
 )
 
 func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, contexts []UserContext) BusinessRunResult {
@@ -161,6 +164,19 @@ func writeLiveBusinessSummary(cfg BusinessConfig, base BusinessRunResult, metric
 }
 
 func runScenarioOnce(client *businessHTTPClient, ctx UserContext, scenario BusinessScenario, ifaces map[string]BusinessInterface, out chan<- BusinessMetric, deadline time.Time, rng *rand.Rand) {
+	if len(scenario.Flow) > 0 {
+		root, hasFlow, err := flow.FromScenario(map[string]any{"flow": scenario.Flow})
+		if hasFlow && err == nil {
+			_ = (&flow.Executor{Rand: rng, Action: func(_ context.Context, node flow.Node, _ int) error {
+				interfaceID, _ := node.Action["interface_id"].(string)
+				if iface, ok := ifaces[interfaceID]; ok && time.Now().Before(deadline) {
+					out <- client.doStep(ctx, scenario, iface)
+				}
+				return nil
+			}}).Execute(context.Background(), root)
+			return
+		}
+	}
 	if scenario.Mode == "weighted_random" {
 		step := pickStep(scenario.Steps, rng)
 		iface, ok := ifaces[step.InterfaceID]

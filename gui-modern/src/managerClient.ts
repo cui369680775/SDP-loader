@@ -10,6 +10,9 @@ export interface Agent {
   last_seen: string;
   last_error?: string;
   version?: string;
+  bundle_revision?: string;
+  bundle_built_at?: string;
+  update_available?: boolean;
   auth_token?: string;
   iperf3_available?: boolean;
   iperf3_version?: string;
@@ -182,20 +185,32 @@ export async function renameAgent(managerBase: string, agent: Pick<Agent, "id" |
 }
 
 export async function updateAgent(managerBase: string, agent: Pick<Agent, "id" | "base_url">): Promise<AgentUpdateResponse> {
-  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/update`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: agent.id, base_url: agent.base_url })
-  });
-  const text = await resp.text();
-  let parsed: AgentUpdateResponse = {};
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 12_000);
   try {
-    parsed = JSON.parse(text);
-  } catch {
-    parsed = { status: text };
+    const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: agent.id, base_url: agent.base_url }),
+      signal: controller.signal
+    });
+    const text = await resp.text();
+    let parsed: AgentUpdateResponse = {};
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { status: text };
+    }
+    if (!resp.ok) throw new Error(`Agent 更新失败: HTTP ${resp.status} | ${text}`);
+    return parsed;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error("Agent 更新请求在 12 秒内未被 Manager 确认，请检查 Agent 诊断或重新执行更新。");
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeout);
   }
-  if (!resp.ok) throw new Error(`Agent 更新失败: HTTP ${resp.status} | ${text}`);
-  return parsed;
 }
 
 export async function testSSHManagedAgent(managerBase: string, req: SSHManagedAgentRequest): Promise<{ ok?: boolean; output?: string }> {

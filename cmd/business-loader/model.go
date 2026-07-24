@@ -78,6 +78,7 @@ type BusinessScenario struct {
 	Mode     string                 `json:"mode"`
 	Weight   int                    `json:"weight"`
 	Steps    []BusinessScenarioStep `json:"steps"`
+	Flow     map[string]any         `json:"flow,omitempty"`
 	ThinkMs  int                    `json:"think_ms"`
 	Disabled bool                   `json:"disabled"`
 }

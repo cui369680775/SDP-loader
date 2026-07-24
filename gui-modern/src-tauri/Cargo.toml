@@ -15,3 +15,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+# Desktop builds embed the frontend bundle, so incremental artifacts make repeated
+# release builds substantially faster without changing runtime optimization settings.
+incremental = true

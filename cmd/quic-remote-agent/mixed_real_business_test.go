@@ -18,6 +18,53 @@ func TestMixedObservationModeDefaultsToFormal(t *testing.T) {
 	}
 }
 
+func TestRealBusinessFlowScenarioIsParsedBeforeExecution(t *testing.T) {
+	job := &Job{ID: "flow", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
+	req := MixedStartRequest{
+		Concurrency: 1,
+		Journey:     map[string]any{},
+		Business:    map[string]any{},
+		Thresholds:  map[string]any{},
+		RealBusiness: map[string]any{
+			"enabled": true,
+			"scenarios": []any{map[string]any{
+				"id": "flow-scenario",
+				"flow": map[string]any{
+					"id": "root", "name": "根流程", "kind": "sequence", "enabled": true,
+					"children": []any{map[string]any{"id": "pause", "name": "等待", "kind": "wait", "enabled": true, "waitSec": 0}},
+				},
+			}},
+		},
+	}
+	(&Server{}).runMixedJourneyStepChain(job, req)
+	data, err := os.ReadFile(filepath.Join(job.OutputDir, "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(data, &summary); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(job.LogLines, "\n"), "real business flow start root=root") {
+		t.Fatalf("flow executor was not selected: %+v", job.LogLines)
+	}
+	if stringFromAny(summary["implementation"]) != "real_business_step_chain_v1" {
+		t.Fatalf("unexpected flow summary: %+v", summary)
+	}
+}
+
+func TestEvaluateRealBusinessFlowCondition(t *testing.T) {
+	vars := map[string]bool{"tunnelReady": true}
+	matched, err := evaluateRealBusinessFlowCondition(vars, "tunnelReady == true")
+	if err != nil || !matched {
+		t.Fatalf("expected matching condition, got matched=%v err=%v", matched, err)
+	}
+	matched, err = evaluateRealBusinessFlowCondition(vars, "tunnelReady != true")
+	if err != nil || matched {
+		t.Fatalf("expected non-matching condition, got matched=%v err=%v", matched, err)
+	}
+}
+
 func TestMixedObservationModeReadsRealBusinessConfig(t *testing.T) {
 	req := MixedStartRequest{RealBusiness: map[string]any{"observation_mode": "sampled"}}
 	mode := mixedObservationMode(req)

@@ -30,6 +30,8 @@ func TestInstallScriptIncludesNetworkDependencyInstall(t *testing.T) {
 		"install_bundled_wireguard_rpm()",
 		"/api/bundle/linux-rpms/$rpm_name",
 		"wireguard-tools-1.0.20210914-1.el8.x86_64.rpm",
+		"/api/bundle/manifest",
+		"/opt/quic-remote/manifest.json",
 		"No supported package manager found",
 		"ExecStart=/opt/quic-remote/quic-remote-agent",
 		"-business-loader-bin /opt/quic-remote/business-loader",
@@ -41,6 +43,26 @@ func TestInstallScriptIncludesNetworkDependencyInstall(t *testing.T) {
 	}
 	if strings.Contains(script, "%!") {
 		t.Fatalf("install script contains fmt formatting error: %s", script)
+	}
+}
+
+func TestBundleRevisionMarksOlderAgentForUpdate(t *testing.T) {
+	bundleDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), []byte(`{"bundle_revision":"new-build"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{bundleDir: bundleDir}
+
+	older := Agent{BundleRevision: "old-build"}
+	server.applyBundleUpdateState(&older)
+	if !older.UpdateAvailable {
+		t.Fatal("expected older bundle revision to require an update")
+	}
+
+	current := Agent{BundleRevision: "new-build"}
+	server.applyBundleUpdateState(&current)
+	if current.UpdateAvailable {
+		t.Fatal("expected matching bundle revision to be current")
 	}
 }
 

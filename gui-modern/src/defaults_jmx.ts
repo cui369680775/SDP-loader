@@ -589,13 +589,25 @@ export const DEFAULT_MODEL: AppModel = {
     mode: "managed_namespace",
     clientCount: 10,
     executionClientCount: 1,
+    businessExecutionMode: "continuous",
+    businessIntervalSec: 20,
+    businessDurationSec: 300,
+    tokenRefreshSec: 20,
+	capacityEnabled: false,
+	capacityInitialClients: 100,
+	capacityStepClients: 100,
+	capacityHoldSec: 30,
+	capacityMinReadyRate: 95,
+	capacityMaxFailureRate: 0,
     namespacePrefix: "sdp-client",
     sourceIpPool: "",
     wireguardInterfacePrefix: "wg-sdp",
+    selectedAgentIds: [],
+    agentWeights: {},
+    businessScenarioIds: [],
     businessProbeUrl: "https://10.0.0.10/",
     cleanupPolicy: "manual",
-    notes: "启用后在 Linux Agent 上创建多 namespace WireGuard 客户端池，客户端隧道地址和路由来自控制层返回的 vip4、allowIps、l4gwVip 和 MTU。",
-    unifiedLoadPlan: { model: "fixed", targetConcurrency: 10, rampUpSec: 0, holdSec: 60 }
+    notes: "启用后在 Linux Agent 上创建多 namespace WireGuard 客户端池，客户端隧道地址和路由来自控制层返回的 vip4、allowIps、l4gwVip 和 MTU。"
   }
 };
 

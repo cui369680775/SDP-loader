@@ -70,6 +70,7 @@ try {
 
   $builtAt = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss zzz")
   $manifest = [ordered]@{
+    bundle_revision = [guid]::NewGuid().ToString("N")
     built_at = $builtAt
     goos = $GoOS
     goarch = $GoArch

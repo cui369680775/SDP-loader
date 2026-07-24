@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/csv"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/quic-go/quic-go/http3"
 
+	"quic-loader/internal/flow"
 	"quic-loader/internal/loadplan"
 )
 
@@ -68,6 +70,7 @@ type Config struct {
 	ScenarioFile   string
 	CustomSteps    []scenarioStep
 	NamedScenarios map[string][]scenarioStep
+	NamedFlows     map[string]map[string]any
 	ScenarioRef    string
 	Phases         []LoadPhase
 	LoadPlan       *loadplan.Plan
@@ -124,8 +127,9 @@ type ScenarioPhase struct {
 }
 
 type ScenarioDef struct {
-	Name  string `json:"name"`
-	Steps []any  `json:"steps"`
+	Name  string         `json:"name"`
+	Steps []any          `json:"steps"`
+	Flow  map[string]any `json:"flow,omitempty"`
 }
 
 type scenarioStepBinding struct {
@@ -566,6 +570,12 @@ func mergeScenarioFile(base Config, path string) (Config, error) {
 			return base, e
 		}
 		cfg.NamedScenarios = scMap
+		cfg.NamedFlows = make(map[string]map[string]any, len(sf.Scenarios))
+		for _, scenario := range sf.Scenarios {
+			if len(scenario.Flow) > 0 {
+				cfg.NamedFlows[scenario.Name] = scenario.Flow
+			}
+		}
 		if cfg.ScenarioRef == "" {
 			if len(cfg.Phases) > 0 {
 				for _, p := range cfg.Phases {
@@ -1126,6 +1136,11 @@ func validateConfig(cfg Config) error {
 			}
 		}
 	}
+	for name, raw := range cfg.NamedFlows {
+		if _, _, err := flow.FromScenario(map[string]any{"flow": raw}); err != nil {
+			return fmt.Errorf("scenario %s flow invalid: %w", name, err)
+		}
+	}
 	if cfg.AccessPolicyRPS > 0 {
 		hasRateLimited := false
 		for _, step := range scenarioStepsForRun(cfg, "") {
@@ -1503,38 +1518,46 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 
 	if cfg.Iterations > 0 {
 		steps := scenarioStepsForRun(cfg, "")
-		var workerPair *wireGuardKeyPair
-		if cfg.WireGuardKeyStrategy == WireGuardKeyStrategyPerWorker {
-			pair, err := generateWireGuardKeyPair()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "generate wireguard worker key failed: %v\n", err)
-				close(metricsCh)
-				collectorDone.Wait()
-				close(stopLive)
-				if sharedTransport != nil {
-					_ = sharedTransport.Close()
+		workers := cfg.Concurrency
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > cfg.Iterations {
+			workers = cfg.Iterations
+		}
+		var fixedWorkers sync.WaitGroup
+		for workerIndex := 0; workerIndex < workers; workerIndex++ {
+			fixedWorkers.Add(1)
+			go func(start int) {
+				defer fixedWorkers.Done()
+				var workerPair *wireGuardKeyPair
+				if cfg.WireGuardKeyStrategy == WireGuardKeyStrategyPerWorker {
+					pair, err := generateWireGuardKeyPair()
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "generate wireguard worker key failed: %v\n", err)
+						return
+					}
+					workerPair = &pair
 				}
-				return allMetrics
-			}
-			workerPair = &pair
+				for i := start; i < cfg.Iterations; i += workers {
+					user := users[i%len(users)]
+					client := sharedClient
+					var transportToClose *http3.Transport
+					if cfg.Mode == ModeNewConnection {
+						transportToClose = newHTTP3Transport(cfg)
+						client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
+					}
+					_, ctx := runScenario(cfg, user, client, steps, "固定负载", keyManager, workerPair, nil, metricsCh, true)
+					if hasUsableWireGuardContext(ctx) {
+						writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
+					}
+					if transportToClose != nil {
+						_ = transportToClose.Close()
+					}
+				}
+			}(workerIndex)
 		}
-		for i := 0; i < cfg.Iterations; i++ {
-			n := atomic.AddUint64(&cursor, 1)
-			user := users[(n-1)%uint64(len(users))]
-			client := sharedClient
-			var transportToClose *http3.Transport
-			if cfg.Mode == ModeNewConnection {
-				transportToClose = newHTTP3Transport(cfg)
-				client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
-			}
-			_, ctx := runScenario(cfg, user, client, steps, "固定负载", keyManager, workerPair, nil, metricsCh, true)
-			if hasUsableWireGuardContext(ctx) {
-				writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
-			}
-			if transportToClose != nil {
-				_ = transportToClose.Close()
-			}
-		}
+		fixedWorkers.Wait()
 		close(metricsCh)
 		collectorDone.Wait()
 		close(stopLive)
@@ -1548,6 +1571,10 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 	for _, phase := range phases {
 		deadline := time.Now().Add(phase.Duration)
 		phaseSteps := scenarioStepsForRun(cfg, phase.ScenarioRef)
+		phaseCfg := cfg
+		if strings.TrimSpace(phase.ScenarioRef) != "" {
+			phaseCfg.ScenarioRef = phase.ScenarioRef
+		}
 		var accessPolicyLimiter <-chan time.Time
 		var accessPolicyTicker *time.Ticker
 		if phase.AccessPolicyRPS > 0 {
@@ -1584,7 +1611,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 						client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 					}
 
-					_, ctx := runScenario(cfg, user, client, phaseSteps, phase.Name, keyManager, workerPair, accessPolicyLimiter, metricsCh, false)
+					_, ctx := runScenario(phaseCfg, user, client, phaseSteps, phase.Name, keyManager, workerPair, accessPolicyLimiter, metricsCh, false)
 					if hasUsableWireGuardContext(ctx) {
 						writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
 					}
@@ -1707,6 +1734,25 @@ func newHTTP3Transport(cfg Config) *http3.Transport {
 }
 
 func runScenario(cfg Config, user User, client *http.Client, steps []scenarioStep, phaseName string, keyManager *wireGuardKeyManager, workerPair *wireGuardKeyPair, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool) (bool, map[string]string) {
+	return runScenarioWithFlow(cfg, user, client, steps, phaseName, keyManager, workerPair, accessPolicyLimiter, metricsCh, debugOnce, selectedControlFlow(cfg))
+}
+
+func selectedControlFlow(cfg Config) map[string]any {
+	if len(cfg.NamedFlows) == 0 {
+		return nil
+	}
+	if raw := cfg.NamedFlows[strings.TrimSpace(cfg.ScenarioRef)]; len(raw) > 0 {
+		return raw
+	}
+	if len(cfg.NamedFlows) == 1 {
+		for _, raw := range cfg.NamedFlows {
+			return raw
+		}
+	}
+	return nil
+}
+
+func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []scenarioStep, phaseName string, keyManager *wireGuardKeyManager, workerPair *wireGuardKeyPair, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool, rawFlow map[string]any) (bool, map[string]string) {
 	sessionID := newJMeterSessionID()
 	ctx := map[string]string{
 		"token":          user.Token,
@@ -1728,7 +1774,7 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 		fmt.Printf("[debug] start user=%s steps=%d\n", user.Username, len(steps))
 	}
 
-	for _, step := range steps {
+	runStep := func(step scenarioStep) error {
 		if step.rateLimited && accessPolicyLimiter != nil {
 			<-accessPolicyLimiter
 		}
@@ -1782,9 +1828,9 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 			}
 			metricsCh <- m
 			if !step.continueOnFailure {
-				return false, ctx
+				return fmt.Errorf("step %s failed: %w", step.name, err)
 			}
-			continue
+			return nil
 		}
 		before := map[string]string{}
 		if debugOnce {
@@ -1826,8 +1872,76 @@ func runScenario(cfg Config, user User, client *http.Client, steps []scenarioSte
 			}
 		}
 		metricsCh <- m
+		return nil
+	}
+	if len(rawFlow) > 0 {
+		root, _, err := flow.FromScenario(map[string]any{"flow": rawFlow})
+		if err != nil {
+			return false, ctx
+		}
+		executor := &flow.Executor{Condition: func(expression string) (bool, error) {
+			return evaluateFlowCondition(ctx, expression)
+		}, Action: func(_ context.Context, node flow.Node, _ int) error {
+			step, err := controlStepForFlowAction(node.Action, steps)
+			if err != nil {
+				return err
+			}
+			return runStep(step)
+		}}
+		if err := executor.Execute(context.Background(), root); err != nil {
+			return false, ctx
+		}
+		return true, ctx
+	}
+	for _, step := range steps {
+		if err := runStep(step); err != nil {
+			return false, ctx
+		}
 	}
 	return true, ctx
+}
+
+// evaluateFlowCondition supports the intentionally small expression grammar used
+// by the editor: variable presence, "name == value", and "name != value".
+func evaluateFlowCondition(vars map[string]string, expression string) (bool, error) {
+	expression = strings.TrimSpace(expression)
+	for _, operator := range []string{"!=", "=="} {
+		if parts := strings.SplitN(expression, operator, 2); len(parts) == 2 {
+			key := strings.TrimSpace(parts[0])
+			want := strings.Trim(strings.TrimSpace(parts[1]), "\"'")
+			if key == "" {
+				return false, errors.New("condition variable is empty")
+			}
+			matched := vars[key] == want
+			if operator == "!=" {
+				matched = !matched
+			}
+			return matched, nil
+		}
+	}
+	if expression == "" {
+		return false, errors.New("condition is empty")
+	}
+	return strings.TrimSpace(vars[expression]) != "", nil
+}
+
+func controlStepForFlowAction(action map[string]any, steps []scenarioStep) (scenarioStep, error) {
+	ref := ""
+	for _, key := range []string{"step", "interface", "interface_id", "interfaceId", "name", "action"} {
+		if value, ok := action[key].(string); ok && strings.TrimSpace(value) != "" {
+			ref = strings.TrimSpace(value)
+			break
+		}
+	}
+	for _, step := range steps {
+		if step.name == ref {
+			return step, nil
+		}
+	}
+	if ref == "" {
+		return scenarioStep{}, errors.New("control flow action requires step or interface reference")
+	}
+	return scenarioStep{}, fmt.Errorf("control flow references unknown step %q", ref)
 }
 
 type scenarioStep struct {
@@ -2603,7 +2717,7 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 		OverallP95Ms:             overallSuccessLatency.P95Ms,
 		OverallP99Ms:             overallSuccessLatency.P99Ms,
 		Steps:                    stepAgg,
-		LoadStages:               buildLoadStageSummaries(cfg, metrics, elapsedSec),
+		LoadStages:               buildLoadStageSummaries(cfg, metrics, start, elapsedSec),
 		ErrorTypeCounter:         errs,
 		PerStepErrors:            perStepErrors,
 		ErrorMsgCounter:          errMsgs,
@@ -2617,22 +2731,48 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 	}
 }
 
-func buildLoadStageSummaries(cfg Config, metrics []StepMetric, elapsedSec float64) []LoadStageSummary {
-	phases := resolvePhases(cfg)
-	if len(phases) == 0 {
+func buildLoadStageSummaries(cfg Config, metrics []StepMetric, started time.Time, elapsedSec float64) []LoadStageSummary {
+	type stageDefinition struct {
+		key         string
+		name        string
+		durationSec int
+		concurrency int
+		scenarioRef string
+	}
+	stages := []stageDefinition{}
+	metricsByStage := make(map[string][]StepMetric)
+	if cfg.LoadPlan != nil {
+		for _, stage := range cfg.LoadPlan.Stages {
+			stages = append(stages, stageDefinition{
+				key: stage.ID, name: stage.Name, durationSec: int((stage.Transition + stage.Hold).Seconds()), concurrency: stage.TargetConcurrency,
+			})
+		}
+		for _, metric := range metrics {
+			stage, ok := cfg.LoadPlan.StageAt(metric.At.Sub(started))
+			if ok {
+				metricsByStage[stage.ID] = append(metricsByStage[stage.ID], metric)
+			}
+		}
+	} else {
+		for _, phase := range resolvePhases(cfg) {
+			stages = append(stages, stageDefinition{
+				key: phase.Name, name: phase.Name, durationSec: int(phase.Duration.Seconds()), concurrency: phase.Concurrency, scenarioRef: phase.ScenarioRef,
+			})
+		}
+		for _, metric := range metrics {
+			name := strings.TrimSpace(metric.Phase)
+			if name == "" {
+				name = "固定负载"
+			}
+			metricsByStage[name] = append(metricsByStage[name], metric)
+		}
+	}
+	if len(stages) == 0 {
 		return nil
 	}
-	metricsByPhase := make(map[string][]StepMetric)
-	for _, m := range metrics {
-		name := strings.TrimSpace(m.Phase)
-		if name == "" {
-			name = "固定负载"
-		}
-		metricsByPhase[name] = append(metricsByPhase[name], m)
-	}
-	out := make([]LoadStageSummary, 0, len(phases))
-	for _, phase := range phases {
-		items := metricsByPhase[phase.Name]
+	out := make([]LoadStageSummary, 0, len(stages))
+	for _, stage := range stages {
+		items := metricsByStage[stage.key]
 		success := 0
 		durations := make([]time.Duration, 0, len(items))
 		for _, m := range items {
@@ -2641,7 +2781,7 @@ func buildLoadStageSummaries(cfg Config, metrics []StepMetric, elapsedSec float6
 				success++
 			}
 		}
-		stageElapsed := phase.Duration.Seconds()
+		stageElapsed := float64(stage.durationSec)
 		if stageElapsed <= 0 {
 			stageElapsed = elapsedSec
 		}
@@ -2657,10 +2797,10 @@ func buildLoadStageSummaries(cfg Config, metrics []StepMetric, elapsedSec float6
 		}
 		successLatency := hideInsufficientPercentiles(buildLatencyStats(successDurations, "successful_samples"))
 		out = append(out, LoadStageSummary{
-			Name:        phase.Name,
-			DurationSec: int(phase.Duration.Seconds()),
-			Concurrency: phase.Concurrency,
-			ScenarioRef: phase.ScenarioRef,
+			Name:        stage.name,
+			DurationSec: stage.durationSec,
+			Concurrency: stage.concurrency,
+			ScenarioRef: stage.scenarioRef,
 			TotalSteps:  len(items),
 			Success:     success,
 			Fail:        len(items) - success,

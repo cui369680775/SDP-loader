@@ -51,6 +51,22 @@ func TestValidateRejectsInvalidPlans(t *testing.T) {
 	}
 }
 
+func TestStaircaseAllowsZeroTargetForScenarioTransitions(t *testing.T) {
+	plan, err := Compile(StaircaseInput{Stages: []StageInput{
+		{ID: "idle", TargetConcurrency: 0, Hold: time.Second},
+		{ID: "active", TargetConcurrency: 10, Hold: time.Second},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := plan.TargetAt(500*time.Millisecond), 0; got != want {
+		t.Fatalf("idle target=%d want %d", got, want)
+	}
+	if got, want := plan.TargetAt(1500*time.Millisecond), 10; got != want {
+		t.Fatalf("active target=%d want %d", got, want)
+	}
+}
+
 func TestPlanUnmarshalAcceptsGuiCamelCaseStages(t *testing.T) {
 	var plan Plan
 	if err := json.Unmarshal([]byte(`{"model":"staircase","stages":[{"id":"s1","name":"第一阶","targetConcurrency":12,"transitionSec":3,"holdSec":9}]}`), &plan); err != nil {

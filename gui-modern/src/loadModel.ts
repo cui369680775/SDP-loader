@@ -1,10 +1,23 @@
 import { partitionPlanForAgents as partitionRuntime } from "./loadPlanCore.mjs";
 
 export type LoadModel = "fixed" | "staircase";
-export type UnifiedLoadStage = { id: string; name: string; targetConcurrency: number; transitionSec: number; holdSec: number; scenarioIds?: string[] };
+export type ScenarioAssignment = { scenarioId: string; weight: number };
+export type UnifiedLoadStage = { id: string; name: string; targetConcurrency: number; transitionSec: number; holdSec: number; scenarioIds?: string[]; scenarioAssignments?: ScenarioAssignment[] };
 export type UnifiedLoadPlan =
   | { model: "fixed"; targetConcurrency: number; rampUpSec: number; holdSec: number }
   | { model: "staircase"; stages: UnifiedLoadStage[] };
+
+export function equalScenarioAssignments(ids: string[]): ScenarioAssignment[] {
+  const scenarioIds = Array.from(new Set(ids.filter(Boolean)));
+  if (!scenarioIds.length) return [];
+  const base = Math.floor(100 / scenarioIds.length);
+  let remaining = 100;
+  return scenarioIds.map((scenarioId, index) => {
+    const weight = index === scenarioIds.length - 1 ? remaining : base;
+    remaining -= weight;
+    return { scenarioId, weight };
+  });
+}
 export type AgentPlanRequest = {
   agentId: string;
   label: string;
@@ -32,6 +45,25 @@ export function defaultUnifiedLoadPlan(targetConcurrency = 1, holdSec = 60): Uni
   return { model: "fixed", targetConcurrency: Math.max(1, Math.floor(Number(targetConcurrency) || 1)), rampUpSec: 0, holdSec: Math.max(1, Math.floor(Number(holdSec) || 1)) };
 }
 
+export function stageScenarioAssignments(stage: Pick<UnifiedLoadStage, "scenarioIds" | "scenarioAssignments">, fallbackIds: string[] = []): ScenarioAssignment[] {
+  const seen = new Set<string>();
+  const configured = (stage.scenarioAssignments || [])
+    .filter((item) => item?.scenarioId && !seen.has(item.scenarioId))
+    .map((item) => {
+      seen.add(item.scenarioId);
+      return { scenarioId: item.scenarioId, weight: Math.max(0, Number(item.weight) || 0) };
+    });
+  // Versions before percentage weights stored the default as 1. Treat that
+  // legacy default as an even 100% allocation instead of displaying 1%.
+  if (configured.length) {
+    return configured.every((item) => item.weight === 1)
+      ? equalScenarioAssignments(configured.map((item) => item.scenarioId))
+      : configured;
+  }
+  const ids = (stage.scenarioIds?.length ? stage.scenarioIds : fallbackIds).filter((id) => id && !seen.has(id));
+  return equalScenarioAssignments(ids);
+}
+
 export function normalizeUnifiedLoadPlan(raw: unknown, fallback?: UnifiedLoadPlan): UnifiedLoadPlan {
   const value = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
   if (value.model === "fixed") {
@@ -52,7 +84,11 @@ export function normalizeUnifiedLoadPlan(raw: unknown, fallback?: UnifiedLoadPla
           name: String(stage.name || `阶段 ${index + 1}`),
           targetConcurrency: Math.max(1, Math.floor(Number(stage.targetConcurrency ?? stage.concurrency ?? stage.target?.target) || 1)),
           transitionSec: Math.max(0, Number(stage.transitionSec ?? stage.transition_sec ?? stage.rampUpSec) || 0),
-          holdSec: Math.max(1, Number(stage.holdSec ?? stage.hold_sec ?? stage.durationSec ?? stage.duration_sec) || 1)
+          holdSec: Math.max(1, Number(stage.holdSec ?? stage.hold_sec ?? stage.durationSec ?? stage.duration_sec) || 1),
+          scenarioIds: Array.isArray(stage.scenarioIds ?? stage.scenario_ids) ? (stage.scenarioIds ?? stage.scenario_ids).filter(Boolean).map(String) : undefined,
+          scenarioAssignments: Array.isArray(stage.scenarioAssignments ?? stage.scenario_assignments)
+            ? (stage.scenarioAssignments ?? stage.scenario_assignments).filter((item: any) => item?.scenarioId ?? item?.scenario_id).map((item: any) => ({ scenarioId: String(item.scenarioId ?? item.scenario_id), weight: Math.max(0, Number(item.weight) || 0) }))
+            : undefined
         }))
       };
     }

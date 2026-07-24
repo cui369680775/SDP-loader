@@ -17,11 +17,17 @@ import (
 )
 
 type controlAssignmentSource struct {
-	users []User
-	next  int
+	users   []User
+	next    int
+	retired []vuscheduler.Assignment
 }
 
 func (s *controlAssignmentSource) Next() (vuscheduler.Assignment, error) {
+	if len(s.retired) > 0 {
+		assignment := s.retired[0]
+		s.retired = s.retired[1:]
+		return assignment, nil
+	}
 	if s.next >= len(s.users) {
 		return vuscheduler.Assignment{}, vuscheduler.ErrAssignmentExhausted
 	}
@@ -30,7 +36,9 @@ func (s *controlAssignmentSource) Next() (vuscheduler.Assignment, error) {
 	return assignment, nil
 }
 
-func (s *controlAssignmentSource) Retire(vuscheduler.Assignment) {}
+func (s *controlAssignmentSource) Retire(assignment vuscheduler.Assignment) {
+	s.retired = append(s.retired, assignment)
+}
 
 type controlUnifiedWorker struct {
 	cfg           Config
@@ -100,6 +108,28 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 		}
 	}()
 
+	stopLive := make(chan struct{})
+	var liveWriter sync.WaitGroup
+	if cfg.LiveSummaryInterval > 0 && strings.TrimSpace(cfg.OutputDir) != "" {
+		liveWriter.Add(1)
+		go func() {
+			defer liveWriter.Done()
+			ticker := time.NewTicker(cfg.LiveSummaryInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopLive:
+					return
+				case now := <-ticker.C:
+					metricsMu.Lock()
+					snapshot := append([]StepMetric(nil), metrics...)
+					metricsMu.Unlock()
+					_ = writeLiveSummary(cfg.OutputDir, buildSummary(cfg, runStartedAt, now, snapshot))
+				}
+			}
+		}()
+	}
+
 	contextWriter, err := newUserContextWriter(cfg.UserContextOutput)
 	if err != nil {
 		close(metricsCh)
@@ -146,6 +176,8 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 		}
 	}
 	runUnifiedMixedPlan(context.Background(), plan, source, runUnifiedControl, vuscheduler.Options{Tick: 10 * time.Millisecond, Snapshot: writeRuntime})
+	close(stopLive)
+	liveWriter.Wait()
 	close(metricsCh)
 	collector.Wait()
 	if sharedTransport != nil {

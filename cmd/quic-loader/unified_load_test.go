@@ -45,6 +45,43 @@ func TestUnifiedControlPlanRejectsEmptyUsersBeforeRun(t *testing.T) {
 	}
 }
 
+func TestControlAssignmentSourceReusesRetiredUsers(t *testing.T) {
+	source := &controlAssignmentSource{users: []User{{Username: "u1"}, {Username: "u2"}}}
+	first, err := source.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Next(); err != nil {
+		t.Fatal(err)
+	}
+	source.Retire(first)
+	reused, err := source.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused != first {
+		t.Fatalf("reused assignment=%+v want %+v", reused, first)
+	}
+}
+
+func TestUnifiedLoadStageSummaryBucketsMetricsByStageTime(t *testing.T) {
+	plan, err := (loadplan.Plan{Model: loadplan.ModelStaircase, Stages: []loadplan.Stage{
+		{ID: "stage-1", Name: "Stage 1", TargetConcurrency: 1, Hold: time.Second},
+		{ID: "stage-2", Name: "Stage 2", TargetConcurrency: 2, Hold: time.Second},
+	}}).Validated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	rows := buildLoadStageSummaries(Config{LoadPlan: &plan}, []StepMetric{
+		{Step: "login", Success: true, At: started.Add(500 * time.Millisecond), Duration: 10 * time.Millisecond},
+		{Step: "login", Success: true, At: started.Add(1500 * time.Millisecond), Duration: 10 * time.Millisecond},
+	}, started, 2)
+	if len(rows) != 2 || rows[0].TotalSteps != 1 || rows[1].TotalSteps != 1 {
+		t.Fatalf("unexpected stage buckets: %+v", rows)
+	}
+}
+
 func TestUnifiedControlWorkerRetainsUserAfterScenarioFailure(t *testing.T) {
 	metrics := make(chan StepMetric, 1)
 	worker := &controlUnifiedWorker{

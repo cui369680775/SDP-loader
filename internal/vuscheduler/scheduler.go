@@ -93,6 +93,7 @@ type runtime struct {
 	users     map[int]*runningUser
 	result    Result
 	snapshots []Snapshot
+	workers   sync.WaitGroup
 }
 
 type reporter struct {
@@ -213,7 +214,9 @@ func startUser(ctx context.Context, rt *runtime, assignment Assignment, factory 
 	rt.result.StartedUsers++
 	rt.mu.Unlock()
 
+	rt.workers.Add(1)
 	go func() {
+		defer rt.workers.Done()
 		defer func() {
 			cancel()
 			rt.mu.Lock()
@@ -266,19 +269,9 @@ func stopUsers(rt *runtime) {
 		user.cancel()
 	}
 	rt.mu.Unlock()
-	for _, user := range users {
-		_ = user
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		rt.mu.Lock()
-		remaining := len(rt.users)
-		rt.mu.Unlock()
-		if remaining == 0 {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
+	// A worker can be inside a request when cancellation is requested. Do not
+	// let callers tear down shared result channels until every worker has exited.
+	rt.workers.Wait()
 }
 
 func setUserState(rt *runtime, userID int, state UserState) {

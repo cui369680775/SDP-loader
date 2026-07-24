@@ -51,10 +51,10 @@ export function buildDebugScenarioContent(model: AppModel, steps: ScenarioStep[]
   return JSON.stringify(payload, null, 2);
 }
 
-export function buildScenarioContent(model: AppModel, runOrder: string[], runEnabled: Record<string, boolean>): string {
+export function buildScenarioContent(model: AppModel, runOrder: string[], runEnabled: Record<string, boolean>, options: { includePhases?: boolean } = {}): string {
   const selectedIds = runOrder.filter((id) => runEnabled[id]);
   const selectedScenarios = selectedIds.map((id) => model.scenarios.find((s) => s.id === id)).filter((x): x is ScenarioModel => Boolean(x));
-  const controlPhases = buildControlLoadPhases(model, selectedScenarios[0]?.id || "");
+  const controlPhases = options.includePhases === false ? [] : buildControlLoadPhases(model, selectedScenarios[0]?.id || "");
   const phaseScenarioIds = controlPhases.flatMap((phase) => String(phase.scenarioRef || "").split(",").map((item) => item.trim()).filter(Boolean));
   const allScenarioIds = [...new Set([...selectedIds, ...phaseScenarioIds])];
   const allScenarios = allScenarioIds.map((id) => model.scenarios.find((s) => s.id === id)).filter((x): x is ScenarioModel => Boolean(x));

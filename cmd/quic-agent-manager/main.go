@@ -36,6 +36,9 @@ type Agent struct {
 	LastSeen           time.Time `json:"last_seen"`
 	LastError          string    `json:"last_error,omitempty"`
 	Version            string    `json:"version,omitempty"`
+	BundleRevision     string    `json:"bundle_revision,omitempty"`
+	BundleBuiltAt      string    `json:"bundle_built_at,omitempty"`
+	UpdateAvailable    bool      `json:"update_available"`
 	AuthToken          string    `json:"auth_token,omitempty"`
 	DiskUsage          string    `json:"disk_usage"`
 	Iperf3Available    bool      `json:"iperf3_available"`
@@ -118,7 +121,7 @@ type Server struct {
 	sshTunnels             map[string]*SSHTunnel
 }
 
-const expectedLocalAgentVersion = "0.4.41"
+const expectedLocalAgentVersion = "0.4.48"
 
 func main() {
 	port := flag.Int("port", 18081, "manager listen port")
@@ -195,6 +198,7 @@ func main() {
 	http.HandleFunc("/api/agent/proxy/", s.handleAgentProxy)
 	http.HandleFunc("/api/bundle/install.sh", s.handleInstallScript)
 	http.HandleFunc("/api/bundle/info", s.handleBundleInfo)
+	http.HandleFunc("/api/bundle/manifest", s.handleBundleManifest)
 	http.HandleFunc("/api/bundle/quic-remote-agent", s.handleBundleAgentBinary)
 	http.HandleFunc("/api/bundle/quic-loader", s.handleBundleLoaderBinary)
 	http.HandleFunc("/api/bundle/business-loader", s.handleBundleBusinessLoaderBinary)
@@ -603,6 +607,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	s.dedupeAgentsLocked()
 	list := make([]Agent, 0, len(s.agents))
 	for _, a := range s.agents {
+		s.applyBundleUpdateState(&a)
 		list = append(list, sanitizeAgentForResponse(a))
 	}
 	s.mu.Unlock()
@@ -1037,6 +1042,7 @@ install_network_tools
 
 curl -fL http://%s/api/bundle/quic-remote-agent -o "$tmp_dir/quic-remote-agent"
 chmod +x "$tmp_dir/quic-remote-agent"
+	curl -fL http://%s/api/bundle/manifest -o "$tmp_dir/manifest.json"
 	curl -fL http://%s/api/bundle/quic-loader -o "$tmp_dir/quic-loader"
 chmod +x "$tmp_dir/quic-loader"
 curl -fL http://%s/api/bundle/business-loader -o "$tmp_dir/business-loader"
@@ -1062,6 +1068,7 @@ fi
 # when overwriting the same inode that systemd is executing.
 systemctl stop quic-remote-agent 2>/dev/null || true
 mv -f "$tmp_dir/quic-remote-agent" /opt/quic-remote/quic-remote-agent
+mv -f "$tmp_dir/manifest.json" /opt/quic-remote/manifest.json
 mv -f "$tmp_dir/quic-loader" /opt/quic-remote/quic-loader
 mv -f "$tmp_dir/business-loader" /opt/quic-remote/business-loader
 mv -f "$tmp_dir/seed-loader" /opt/quic-remote/seed-loader
@@ -1110,7 +1117,7 @@ if [ -n "$AGENT_HOST" ]; then
   curl -fsS "http://%s/api/agent/refresh" >/dev/null 2>&1 || true
 fi
 echo "Install complete."
-	`, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP)
+	`, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP)
 	w.Header().Set("Content-Type", "text/x-shellscript")
 	_, _ = w.Write([]byte(script))
 }
@@ -1157,6 +1164,30 @@ func (s *Server) bundleManifest() map[string]any {
 	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 	_ = json.Unmarshal(b, &out)
 	return out
+}
+
+func (s *Server) handleBundleManifest(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	manifestPath, ok := s.findBundleFile("manifest.json")
+	if !ok {
+		http.Error(w, "bundle manifest not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	http.ServeFile(w, r, manifestPath)
+}
+
+func (s *Server) expectedBundleRevision() string {
+	return healthString(s.bundleManifest()["bundle_revision"])
+}
+
+func (s *Server) applyBundleUpdateState(agent *Agent) {
+	expected := s.expectedBundleRevision()
+	if expected == "" {
+		agent.UpdateAvailable = false
+		return
+	}
+	agent.UpdateAvailable = agent.BundleRevision != expected
 }
 
 func managerPublicHost(requestHost string) string {
@@ -1885,7 +1916,7 @@ fi
 	}
 	installCmd := fmt.Sprintf(`set -e
 systemctl stop quic-remote-agent 2>/dev/null || true
-for f in quic-remote-agent quic-loader business-loader seed-loader wg-loader iperf3; do
+for f in manifest.json quic-remote-agent quic-loader business-loader seed-loader wg-loader iperf3; do
   if [ -f %[1]s/$f ]; then
     mv -f %[1]s/$f %[2]s/$f
     chmod +x %[2]s/$f || true
@@ -1913,6 +1944,7 @@ type remoteBundleFile struct {
 
 func (s *Server) remoteBundleFiles() ([]remoteBundleFile, error) {
 	specs := []remoteBundleFile{
+		{RemoteName: "manifest.json", Mode: 0o644, Required: true},
 		{RemoteName: "quic-remote-agent", Mode: 0o755, Required: true},
 		{RemoteName: "quic-loader", Mode: 0o755, Required: true},
 		{RemoteName: "business-loader", Mode: 0o755, Required: true},
@@ -2272,6 +2304,8 @@ func (s *Server) probeAgentHealth(a Agent) Agent {
 		if version := strings.TrimSpace(fmt.Sprintf("%v", health["version"])); version != "" && version != "<nil>" {
 			a.Version = version
 		}
+		a.BundleRevision = healthString(health["bundle_revision"])
+		a.BundleBuiltAt = healthString(health["bundle_built_at"])
 		if service := strings.TrimSpace(fmt.Sprintf("%v", health["service"])); service != "" && service != "<nil>" && a.Label == "" {
 			a.Label = service
 		}
@@ -2302,6 +2336,7 @@ func (s *Server) probeAgentHealth(a Agent) Agent {
 		a.WGCmdPath = healthString(health["wg_cmd_path"])
 		a.WGCmdError = healthString(health["wg_cmd_error"])
 	}
+	s.applyBundleUpdateState(&a)
 	a.Status = status
 	return a
 }

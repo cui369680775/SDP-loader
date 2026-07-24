@@ -51,6 +51,8 @@ export type BusinessExecutionJob = {
   startedAt?: string;
   finishedAt?: string;
   durationSec?: number;
+  phaseName?: string;
+  phaseId?: string;
   outputDir?: string;
   command?: string;
   error?: string;
@@ -97,6 +99,25 @@ export function splitConcurrency(total: number, weights: number[]): number[] {
       }
     });
   return base.map((item) => Math.max(1, item));
+}
+
+export function splitConcurrencyExactly(total: number, weights: number[]): number[] {
+  if (!weights.length) return [];
+  const safeTotal = Math.max(0, Math.floor(Number(total) || 0));
+  const safeWeights = weights.map((weight) => Math.max(0, Number(weight) || 0));
+  const sum = safeWeights.reduce((acc, weight) => acc + weight, 0) || safeWeights.length;
+  const raw = safeWeights.map((weight) => safeTotal * (sum === safeWeights.length && !safeWeights.some(Boolean) ? 1 : weight) / sum);
+  const base = raw.map((value) => Math.floor(value));
+  let remaining = safeTotal - base.reduce((acc, value) => acc + value, 0);
+  raw.map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+    .sort((a, b) => b.fraction - a.fraction)
+    .forEach(({ index }) => {
+      if (remaining > 0) {
+        base[index] += 1;
+        remaining -= 1;
+      }
+    });
+  return base;
 }
 
 export function buildAgentPlanRequests(plan: UnifiedLoadPlan, agents: AgentAllocation[]): AgentPlanRequest[] {
