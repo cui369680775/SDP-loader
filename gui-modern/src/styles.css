@@ -305,3 +305,44 @@ body,
   margin-inline-start: 0 !important;
   margin-inline-end: 0;
 }
+
+.flow-editor-layout {
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) minmax(300px, 1fr);
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.flow-editor-tree,
+.flow-editor-properties {
+  min-height: 240px;
+  padding: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #fafcff;
+}
+
+.flow-editor-tree > .ant-typography,
+.flow-editor-properties > .ant-typography {
+  display: block;
+  margin-bottom: 10px;
+}
+
+.flow-editor-tree .ant-tree {
+  background: transparent;
+}
+
+.flow-editor-properties .ant-select,
+.flow-editor-properties .ant-input-number {
+  width: 100%;
+}
+
+.flow-json-collapse {
+  margin-top: 12px;
+}
+
+@media (max-width: 860px) {
+  .flow-editor-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

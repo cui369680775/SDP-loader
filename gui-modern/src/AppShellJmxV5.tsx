@@ -29,6 +29,19 @@ import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
 const { Sider, Content } = Layout;
 const { Title, Text } = Typography;
 
+const FLOW_NODE_KIND_LABELS: Record<RealBusinessFlowNode["kind"], string> = {
+  sequence: "顺序执行",
+  action: "动作",
+  once: "仅执行一次",
+  loop: "循环",
+  random: "随机分支",
+  condition: "条件分支",
+  wait: "等待",
+  cleanup: "清理"
+};
+
+const FLOW_NODE_KIND_OPTIONS = Object.entries(FLOW_NODE_KIND_LABELS).map(([value, label]) => ({ value, label }));
+
 function flowTreeData(node: any): any[] {
   if (!node) return [];
   const children = [
@@ -36,7 +49,7 @@ function flowTreeData(node: any): any[] {
     ...((node.branches || []).flatMap((branch: any) => (branch.children || []).map((child: any) => ({ ...child, name: `${branch.weight}% ${child.name || child.id}` })))),
     ...(node.elseChildren || [])
   ];
-  return [{ key: node.id, title: `${node.name || node.id} (${node.kind})`, children: children.length ? children.flatMap(flowTreeData) : undefined }];
+  return [{ key: node.id, title: `${node.name || node.id}（${FLOW_NODE_KIND_LABELS[node.kind as RealBusinessFlowNode["kind"]] || node.kind}）`, children: children.length ? children.flatMap(flowTreeData) : undefined }];
 }
 
 function updateFlowNode(root: RealBusinessFlowNode, id: string, update: (node: RealBusinessFlowNode) => RealBusinessFlowNode): RealBusinessFlowNode {
@@ -9843,25 +9856,30 @@ sudo rm -rf /opt/quic-remote`}
                                 <Button size="small" disabled={!selectedRealBusinessFlowNode} onClick={() => moveRealBusinessFlowNode(1)}>下移</Button>
                                 <Button size="small" danger disabled={!selectedRealBusinessFlowNode || selectedRealBusinessFlowNode === activeRealBusinessScenario.flow.id} onClick={deleteRealBusinessFlowNode}>删除节点</Button>
                               </Space>
-                              <Tree defaultExpandAll blockNode selectedKeys={selectedRealBusinessFlowNode ? [selectedRealBusinessFlowNode] : []} onSelect={(keys) => setSelectedRealBusinessFlowNode(String(keys[0] || ""))} treeData={flowTreeData(activeRealBusinessScenario.flow)} />
-                              {(() => {
-                                const selected = findFlowNode(activeRealBusinessScenario.flow, selectedRealBusinessFlowNode);
-                                if (!selected) return null;
-                                return <Space direction="vertical" style={{ width: "100%", marginTop: 10 }} size={6}>
-                                  <Text strong>节点属性</Text>
-                                  <Input value={selected.name} onChange={(event) => patchSelectedRealBusinessFlowNode({ name: event.target.value })} placeholder="节点名称" />
-                                  <Select value={selected.kind} style={{ width: 160 }} options={["sequence", "action", "once", "loop", "random", "condition", "wait", "cleanup"].map((value) => ({ value, label: value }))} onChange={(kind) => patchSelectedRealBusinessFlowNode({ kind: kind as RealBusinessFlowNode["kind"] })} />
-                                  <Switch checked={selected.enabled} checkedChildren="启用" unCheckedChildren="禁用" onChange={(enabled) => patchSelectedRealBusinessFlowNode({ enabled })} />
-                                  {selected.kind === "condition" ? <Input value={selected.condition || ""} onChange={(event) => patchSelectedRealBusinessFlowNode({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
-                                  {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelectedRealBusinessFlowNode({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
-                                  {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelectedRealBusinessFlowNode({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
-                                </Space>;
-                              })()}
-                              <Input.TextArea
-                                key={activeRealBusinessScenario.flow.id}
-                                autoSize={{ minRows: 12, maxRows: 28 }}
-                                defaultValue={JSON.stringify(activeRealBusinessScenario.flow, null, 2)}
-                                onBlur={(event) => updateRealBusinessFlowJSON(event.target.value)}
+                              <div className="flow-editor-layout">
+                                <section className="flow-editor-tree" aria-label="流程树">
+                                  <Text strong>流程结构</Text>
+                                  <Tree defaultExpandAll blockNode selectedKeys={selectedRealBusinessFlowNode ? [selectedRealBusinessFlowNode] : []} onSelect={(keys) => setSelectedRealBusinessFlowNode(String(keys[0] || ""))} treeData={flowTreeData(activeRealBusinessScenario.flow)} />
+                                </section>
+                                {(() => {
+                                  const selected = findFlowNode(activeRealBusinessScenario.flow, selectedRealBusinessFlowNode);
+                                  return <section className="flow-editor-properties" aria-label="节点属性">
+                                    <Text strong>节点属性</Text>
+                                    {selected ? <Space direction="vertical" style={{ width: "100%" }} size={8}>
+                                      <Input addonBefore="名称" value={selected.name} onChange={(event) => patchSelectedRealBusinessFlowNode({ name: event.target.value })} placeholder="节点名称" />
+                                      <Select value={selected.kind} options={FLOW_NODE_KIND_OPTIONS} onChange={(kind) => patchSelectedRealBusinessFlowNode({ kind: kind as RealBusinessFlowNode["kind"] })} />
+                                      <Switch checked={selected.enabled} checkedChildren="启用" unCheckedChildren="禁用" onChange={(enabled) => patchSelectedRealBusinessFlowNode({ enabled })} />
+                                      {selected.kind === "condition" ? <Input addonBefore="条件" value={selected.condition || ""} onChange={(event) => patchSelectedRealBusinessFlowNode({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
+                                      {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelectedRealBusinessFlowNode({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
+                                      {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelectedRealBusinessFlowNode({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
+                                    </Space> : <Text type="secondary">从左侧选择一个节点以编辑属性。</Text>}
+                                  </section>;
+                                })()}
+                              </div>
+                              <Collapse
+                                className="flow-json-collapse"
+                                size="small"
+                                items={[{ key: "json", label: "高级配置（JSON）", children: <Input.TextArea key={activeRealBusinessScenario.flow.id} autoSize={{ minRows: 12, maxRows: 28 }} defaultValue={JSON.stringify(activeRealBusinessScenario.flow, null, 2)} onBlur={(event) => updateRealBusinessFlowJSON(event.target.value)} /> }]}
                               />
                             </>
                           ) : (
