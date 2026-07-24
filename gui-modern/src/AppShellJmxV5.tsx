@@ -122,7 +122,7 @@ function FlowConfigEditor({
     if (!flow) return;
     const id = `node-${Date.now()}`;
     const node: RealBusinessFlowNode = {
-      id, name: kind === "action" ? "新动作" : `新${FLOW_NODE_KIND_LABELS[kind]}`, kind, enabled: true, scope: "user",
+      id, name: kind === "action" ? actionOptions[0]?.label || "未选择接口" : `新${FLOW_NODE_KIND_LABELS[kind]}`, kind, enabled: true, scope: "user",
       ...(kind === "action" ? { action: { interface_id: actionOptions[0]?.value || "" } } : {}),
       ...(kind === "loop" ? { loop: { count: 1 } } : {}),
       ...(kind === "random" ? { branches: [{ id: `${id}-a`, weight: 1, children: [] }] } : {}),
@@ -146,15 +146,14 @@ function FlowConfigEditor({
       <Button size="small" onClick={() => addNode("action")}>添加动作</Button><Button size="small" onClick={() => addNode("loop")}>添加循环</Button><Button size="small" onClick={() => addNode("random")}>添加随机分支</Button><Button size="small" onClick={() => addNode("condition")}>添加条件</Button><Button size="small" onClick={() => addNode("wait")}>添加等待</Button>
       <Button size="small" disabled={!selectedID || selectedID === flow.id} onClick={() => onChange(moveFlowNode(flow, selectedID, -1))}>上移</Button><Button size="small" disabled={!selectedID || selectedID === flow.id} onClick={() => onChange(moveFlowNode(flow, selectedID, 1))}>下移</Button>
       <Button size="small" danger disabled={!selectedID || selectedID === flow.id} onClick={() => { onChange(removeFlowNode(flow, selectedID)); setSelectedID(flow.id); }}>删除节点</Button>
-      <Button size="small" onClick={() => onChange(undefined)}>恢复步骤表执行</Button>
     </Space>
     <div className="flow-editor-layout">
       <section className="flow-editor-tree" aria-label="流程树"><Text strong>流程结构</Text><Tree defaultExpandAll blockNode selectedKeys={[selectedID || flow.id]} onSelect={(keys) => setSelectedID(String(keys[0] || flow.id))} treeData={flowTreeData(flow)} /></section>
       <section className="flow-editor-properties" aria-label="节点属性"><Text strong>节点属性</Text>{selected ? <Space direction="vertical" size={8} style={{ width: "100%" }}>
-        <Input addonBefore="名称" value={selected.name} onChange={(event) => patchSelected({ name: event.target.value })} />
+        {selected.kind !== "action" ? <Input addonBefore="名称" value={selected.name} onChange={(event) => patchSelected({ name: event.target.value })} /> : null}
         <Select value={selected.kind} options={FLOW_NODE_KIND_OPTIONS} onChange={(kind) => patchSelected({ kind: kind as RealBusinessFlowNode["kind"] })} />
         <Switch checked={selected.enabled} checkedChildren="启用" unCheckedChildren="禁用" onChange={(enabled) => patchSelected({ enabled })} />
-        {selected.kind === "action" ? <Select value={String((selected.action as { interface_id?: string } | undefined)?.interface_id || "")} options={actionOptions} placeholder="选择接口动作" onChange={(interface_id) => patchSelected({ action: { interface_id } })} /> : null}
+        {selected.kind === "action" ? <Select value={String((selected.action as { interface_id?: string } | undefined)?.interface_id || "")} options={actionOptions} placeholder="选择接口动作" onChange={(interface_id) => patchSelected({ name: actionOptions.find((item) => item.value === interface_id)?.label || String(interface_id), action: { interface_id } })} /> : null}
         {selected.kind === "condition" ? <Input addonBefore="条件" value={selected.condition || ""} onChange={(event) => patchSelected({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
         {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelected({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
         {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelected({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
@@ -766,6 +765,8 @@ const REAL_BUSINESS_ACTION_LABELS: Record<RealBusinessScenarioStep["action"], st
   cleanup_client: "清理客户端",
   custom: "自定义动作"
 };
+
+const REAL_BUSINESS_ACTION_OPTIONS = Object.entries(REAL_BUSINESS_ACTION_LABELS).map(([value, label]) => ({ value, label }));
 
 const REAL_BUSINESS_STEP_TYPE_OPTIONS = [
   { label: "控制动作", value: "control" },
@@ -5956,8 +5957,8 @@ sudo rm -rf /opt/quic-remote`}
     const parentID = selectedRealBusinessFlowNode || activeRealBusinessScenario.flow.id;
     const id = `node-${Date.now()}`;
     const node: RealBusinessFlowNode = {
-      id, name: kind === "action" ? "新动作" : `新${kind}`, kind, enabled: true, scope: "user",
-      ...(kind === "action" ? { action: { id: `${id}-action`, type: "custom", action: "custom", name: "新动作", enabled: true, failurePolicy: "stop_user", config: {} } } : {}),
+      id, name: kind === "action" ? REAL_BUSINESS_ACTION_LABELS.login : `新${FLOW_NODE_KIND_LABELS[kind]}`, kind, enabled: true, scope: "user",
+      ...(kind === "action" ? { action: newRealBusinessStep("login", activeRealBusinessScenario.steps.length) } : {}),
       ...(kind === "loop" ? { loop: { count: 1 } } : {}),
       ...(kind === "random" ? { branches: [{ id: `${id}-a`, weight: 1, children: [] }] } : {}),
       ...(kind === "condition" ? { condition: "变量名 == 值" } : {})
@@ -9880,9 +9881,6 @@ sudo rm -rf /opt/quic-remote`}
                           <Space wrap align="center">
                             <Button size="small" onClick={addRealBusinessScenario}>新增场景</Button>
                             <Button size="small" onClick={duplicateRealBusinessScenario} disabled={!activeRealBusinessScenario}>复制场景</Button>
-                            <Button size="small" type="primary" onClick={() => addRealBusinessStep("login")}>添加动作</Button>
-                            <Button size="small" onClick={convertRealBusinessStepsToFlow} disabled={!activeRealBusinessScenario || Boolean(activeRealBusinessScenario.flow)}>生成流程树</Button>
-                            <Button size="small" onClick={clearRealBusinessFlow} disabled={!activeRealBusinessScenario?.flow}>恢复步骤表执行</Button>
                             <Button size="small" danger onClick={() => activeRealBusinessScenario && deleteRealBusinessScenario(activeRealBusinessScenario.id)} disabled={!activeRealBusinessScenario || model.realBusiness.scenarios.length <= 1}>删除场景</Button>
                           </Space>
                           <Space wrap align="start">
@@ -9935,9 +9933,18 @@ sudo rm -rf /opt/quic-remote`}
                                   return <section className="flow-editor-properties" aria-label="节点属性">
                                     <Text strong>节点属性</Text>
                                     {selected ? <Space direction="vertical" style={{ width: "100%" }} size={8}>
-                                      <Input addonBefore="名称" value={selected.name} onChange={(event) => patchSelectedRealBusinessFlowNode({ name: event.target.value })} placeholder="节点名称" />
+                                      {selected.kind !== "action" ? <Input addonBefore="名称" value={selected.name} onChange={(event) => patchSelectedRealBusinessFlowNode({ name: event.target.value })} placeholder="节点名称" /> : null}
                                       <Select value={selected.kind} options={FLOW_NODE_KIND_OPTIONS} onChange={(kind) => patchSelectedRealBusinessFlowNode({ kind: kind as RealBusinessFlowNode["kind"] })} />
                                       <Switch checked={selected.enabled} checkedChildren="启用" unCheckedChildren="禁用" onChange={(enabled) => patchSelectedRealBusinessFlowNode({ enabled })} />
+                                      {selected.kind === "action" ? <Select
+                                        value={(selected.action as RealBusinessScenarioStep | undefined)?.action}
+                                        options={REAL_BUSINESS_ACTION_OPTIONS}
+                                        placeholder="选择动作类型"
+                                        onChange={(action) => {
+                                          const nextAction = newRealBusinessStep(action as RealBusinessScenarioStep["action"], 0);
+                                          patchSelectedRealBusinessFlowNode({ name: nextAction.name, action: nextAction });
+                                        }}
+                                      /> : null}
                                       {selected.kind === "condition" ? <Input addonBefore="条件" value={selected.condition || ""} onChange={(event) => patchSelectedRealBusinessFlowNode({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
                                       {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelectedRealBusinessFlowNode({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
                                       {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelectedRealBusinessFlowNode({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
@@ -9953,283 +9960,13 @@ sudo rm -rf /opt/quic-remote`}
                             </>
                           ) : (
                             <Space direction="vertical" style={{ width: "100%" }} size={8}>
-                              <Text type="secondary">流程树可组合动作、循环、随机分支、条件、等待和清理节点。</Text>
+                              <Text type="secondary">流程树是唯一的业务编排入口，可组合动作、循环、随机分支、条件、等待和清理节点。</Text>
                               <Space wrap>
                                 <Button type="primary" onClick={createEmptyRealBusinessFlow} disabled={!activeRealBusinessScenario}>新建流程树</Button>
-                                <Button onClick={convertRealBusinessStepsToFlow} disabled={!activeRealBusinessScenario}>从现有动作生成</Button>
                               </Space>
                             </Space>
                           )}
                           </Card>
-                          <Table
-                            size="small"
-                            rowKey="id"
-                            pagination={false}
-                            dataSource={activeRealBusinessScenario?.steps || []}
-                            columns={[
-                              {
-                                title: "启用",
-                                width: 72,
-                                render: (_, step: RealBusinessScenarioStep) => (
-                                  <Switch size="small" checked={step.enabled} onChange={(v) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, { enabled: v })} />
-                                )
-                              },
-                              {
-                                title: "动作项",
-                                width: 170,
-                                render: (_, step: RealBusinessScenarioStep, index) => (
-                                  <Select
-                                    style={{ width: 150 }}
-                                    value={step.type}
-                                    options={REAL_BUSINESS_STEP_TYPE_OPTIONS}
-                                    onChange={(v) => activeRealBusinessScenario && changeRealBusinessStepType(activeRealBusinessScenario.id, step, v as RealBusinessScenarioStep["type"], index)}
-                                  />
-                                )
-                              },
-                              {
-                                title: "动作阶段",
-                                width: 140,
-                                render: (_, step: RealBusinessScenarioStep) => (
-                                  <Select
-                                    style={{ width: 120 }}
-                                    value={step.phase || "init"}
-                                    options={realBusinessPhaseOptionsForStep(step)}
-                                    onChange={(v) => {
-                                      if (!activeRealBusinessScenario) return;
-                                      const nextPhase = v as RealBusinessScenarioStep["phase"];
-                                      const nextAction =
-                                        nextPhase === "business" ? "business_access" :
-                                        nextPhase === "cleanup" ? (step.type === "client" ? "cleanup_client" : "logout") :
-                                        step.action;
-                                      patchRealBusinessStep(activeRealBusinessScenario.id, step.id, {
-                                        phase: nextPhase,
-                                        action: nextAction,
-                                        name: step.name || REAL_BUSINESS_ACTION_LABELS[nextAction]
-                                      });
-                                    }}
-                                  />
-                                )
-                              },
-                              {
-                                title: "执行策略",
-                                width: 150,
-                                render: (_, step: RealBusinessScenarioStep) => (
-                                  <Select
-                                    style={{ width: 130 }}
-                                    value={step.runMode || "once"}
-                                    options={REAL_BUSINESS_RUN_MODE_OPTIONS}
-                                    onChange={(v) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, { runMode: v as RealBusinessScenarioStep["runMode"] })}
-                                  />
-                                )
-                              },
-                              {
-                                title: "名称",
-                                width: 220,
-                                render: (_, step: RealBusinessScenarioStep) => (
-                                  <Input value={step.name} placeholder="动作名称" onChange={(e) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, { name: e.target.value })} />
-                                )
-                              },
-                              {
-                                title: "引用资产",
-                                render: (_, step: RealBusinessScenarioStep) => {
-                                  if (step.type === "control") {
-                                    const kind = step.config.controlRefKind || (step.assetRef?.kind === "control_interface" ? "interface" : "scenario");
-                                    return (
-                                      <Space wrap>
-                                        <Select
-                                          style={{ width: 120 }}
-                                          value={kind}
-                                          options={[{ label: "接口库", value: "interface" }, { label: "场景库", value: "scenario" }]}
-                                          onChange={(v) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, {
-                                            assetRef: { kind: v === "interface" ? "control_interface" : "control_scenario", id: "", name: "" },
-                                            config: { controlRefKind: v as "interface" | "scenario", controlInterfaceId: "", controlScenarioId: "" }
-                                          })}
-                                        />
-                                        <Select
-                                          showSearch
-                                          style={{ width: 320 }}
-                                          placeholder={kind === "interface" ? "选择控制层接口" : "选择控制层场景"}
-                                          value={kind === "interface" ? step.config.controlInterfaceId || step.assetRef?.id : step.config.controlScenarioId || step.assetRef?.id}
-                                          options={kind === "interface" ? model.templates.map((item) => ({ label: `${item.name} ${item.method} ${item.path}`, value: item.id })) : controlScenarioOptions}
-                                          onChange={(id) => {
-                                            if (!activeRealBusinessScenario) return;
-                                            const name = kind === "interface" ? model.templates.find((item) => item.id === id)?.name || id : model.scenarios.find((item) => item.id === id)?.name || id;
-                                            const action = inferControlActionFromAsset(id, name);
-                                            patchRealBusinessStep(activeRealBusinessScenario.id, step.id, {
-                                              action,
-                                              name: step.name && step.name !== REAL_BUSINESS_ACTION_LABELS[step.action] ? step.name : REAL_BUSINESS_ACTION_LABELS[action],
-                                              inputVars: REAL_BUSINESS_DEFAULT_INPUTS[action] || step.inputVars,
-                                              outputVars: REAL_BUSINESS_DEFAULT_OUTPUTS[action] || step.outputVars,
-                                              assetRef: {
-                                                kind: kind === "interface" ? "control_interface" : "control_scenario",
-                                                id,
-                                                name
-                                              },
-                                              config: kind === "interface" ? { controlRefKind: "interface", controlInterfaceId: id } : { controlRefKind: "scenario", controlScenarioId: id }
-                                            });
-                                          }}
-                                        />
-                                      </Space>
-                                    );
-                                  }
-                                  if (step.type === "business") {
-                                    const kind = step.config.businessRefKind || (step.assetRef?.kind === "business_interface" ? "interface" : "scenario");
-                                    return (
-                                      <Space wrap>
-                                        <Select
-                                          style={{ width: 120 }}
-                                          value={kind}
-                                          options={[{ label: "业务接口", value: "interface" }, { label: "业务场景", value: "scenario" }]}
-                                          onChange={(v) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, {
-                                            assetRef: { kind: v === "interface" ? "business_interface" : "business_scenario", id: "", name: "" },
-                                            config: { businessRefKind: v as "interface" | "scenario", businessInterfaceIds: [], businessScenarioIds: [] }
-                                          })}
-                                        />
-                                        <Select
-                                          mode="multiple"
-                                          showSearch
-                                          style={{ width: 360 }}
-                                          placeholder={kind === "interface" ? "选择业务接口" : "选择业务场景"}
-                                          value={kind === "interface" ? step.config.businessInterfaceIds || [] : step.config.businessScenarioIds || []}
-                                          options={kind === "interface" ? model.business.interfaces.map((item) => ({ label: item.name, value: item.id })) : businessScenarioOptions}
-                                          onChange={(ids) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, {
-                                            assetRef: {
-                                              kind: kind === "interface" ? "business_interface" : "business_scenario",
-                                              id: ids[0] || "",
-                                              name: kind === "interface" ? model.business.interfaces.find((item) => item.id === ids[0])?.name || ids[0] : model.business.scenarios.find((item) => item.id === ids[0])?.name || ids[0]
-                                            },
-                                            config: kind === "interface" ? { businessRefKind: "interface", businessInterfaceIds: ids } : { businessRefKind: "scenario", businessScenarioIds: ids }
-                                          })}
-                                        />
-                                      </Space>
-                                    );
-                                  }
-                                  if (step.type === "client") {
-                                    return (
-                                      <Space direction="vertical" size={4} style={{ width: "100%" }}>
-                                        <Select
-                                          style={{ width: 280 }}
-                                          value={step.config.clientActionId || step.assetRef?.id || "create_namespace_client"}
-                                          options={CLIENT_ACTION_OPTIONS}
-                                          onChange={(id) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, {
-                                            action: id === "wait_ready" ? "wait_ready" : id === "cleanup_client" ? "cleanup_client" : "create_client",
-                                            phase: id === "cleanup_client" ? "cleanup" : "init",
-                                            runMode: id === "wait_ready" ? "wait_until" : id === "cleanup_client" ? "on_exit" : "once",
-                                            schedule: id === "wait_ready" ? { waitTimeoutSec: 30 } : {},
-                                            assetRef: { kind: "client_action", id, name: CLIENT_ACTION_OPTIONS.find((item) => item.value === id)?.label || id },
-                                            config: { clientActionId: id }
-                                          })}
-                                        />
-                                        <Text type="secondary">客户端动作可创建、等待握手或退出清理</Text>
-                                      </Space>
-                                    );
-                                  }
-                                  return <Text type="secondary">按动作类型自动执行</Text>;
-                                }
-                              },
-                              {
-                                title: "调度",
-                                width: 250,
-                                render: (_, step: RealBusinessScenarioStep) => {
-                                  const schedule = step.schedule || {};
-                                  const mode = step.runMode || "once";
-                                  const patchSchedule = (next: Partial<NonNullable<RealBusinessScenarioStep["schedule"]>>, configPatch: Partial<RealBusinessScenarioStep["config"]> = {}) => {
-                                    if (!activeRealBusinessScenario) return;
-                                    patchRealBusinessStep(activeRealBusinessScenario.id, step.id, {
-                                      schedule: { ...schedule, ...next },
-                                      config: configPatch
-                                    });
-                                  };
-                                  if (mode === "interval") {
-                                    return (
-                                      <Space wrap size={4}>
-                                        <InputNumber addonBefore="间隔" addonAfter="秒" min={1} value={schedule.intervalSec ?? step.config.intervalSec ?? 15} style={{ width: 150 }} onChange={(v) => patchSchedule({ intervalSec: Number(v) || 1 }, { intervalSec: Number(v) || 1 })} />
-                                        <InputNumber addonBefore="次数" min={0} placeholder="不限" value={schedule.maxTimes} style={{ width: 95 }} onChange={(v) => patchSchedule({ maxTimes: Number(v) || undefined })} />
-                                      </Space>
-                                    );
-                                  }
-                                  if (mode === "continuous") {
-                                    return <InputNumber addonBefore="持续" addonAfter="秒" min={0} placeholder="随阶段结束" value={schedule.durationSec ?? step.config.durationSec} style={{ width: 180 }} onChange={(v) => patchSchedule({ durationSec: Number(v) || undefined }, { durationSec: Number(v) || 0 })} />;
-                                  }
-                                  if (mode === "wait_until") {
-                                    return <InputNumber addonBefore="超时" addonAfter="秒" min={1} value={schedule.waitTimeoutSec ?? step.config.waitSec ?? 30} style={{ width: 170 }} onChange={(v) => patchSchedule({ waitTimeoutSec: Number(v) || 1 }, { waitSec: Number(v) || 1 })} />;
-                                  }
-                                  if (mode === "delay") {
-                                    return <InputNumber addonBefore="延迟" addonAfter="秒" min={0} value={schedule.delaySec ?? step.config.waitSec ?? 0} style={{ width: 170 }} onChange={(v) => patchSchedule({ delaySec: Number(v) || 0 }, { waitSec: Number(v) || 0 })} />;
-                                  }
-                                  if (mode === "on_exit") return <Tag color="red">退出阶段自动执行</Tag>;
-                                  return <Tag>执行一次</Tag>;
-                                }
-                              },
-                              {
-                                title: "变量流",
-                                width: 300,
-                                render: (_, step: RealBusinessScenarioStep) => (
-                                  <Space direction="vertical" style={{ width: "100%" }} size={4}>
-                                    <Select mode="tags" size="small" style={{ width: "100%" }} placeholder="输入变量" value={step.inputVars || []} onChange={(vars) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, { inputVars: vars })} />
-                                    <Select mode="tags" size="small" style={{ width: "100%" }} placeholder="输出变量" value={step.outputVars || []} options={realBusinessStepOutputOptions(step)} onChange={(vars) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, { outputVars: vars })} />
-                                  </Space>
-                                )
-                              },
-                              {
-                                title: "失败策略",
-                                width: 250,
-                                render: (_, step: RealBusinessScenarioStep) => (
-                                  <Space wrap size={4}>
-                                    <Select
-                                      style={{ width: 130 }}
-                                      value={step.failurePolicy || "continue"}
-                                      options={REAL_BUSINESS_FAILURE_POLICY_OPTIONS}
-                                      onChange={(v) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, { failurePolicy: v as RealBusinessScenarioStep["failurePolicy"] })}
-                                    />
-                                    <InputNumber
-                                      addonBefore="重试"
-                                      min={0}
-                                      value={step.retryPolicy?.maxRetries ?? 0}
-                                      style={{ width: 96 }}
-                                      onChange={(v) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, { retryPolicy: { ...(step.retryPolicy || { backoff: "fixed", intervalSec: 1 }), maxRetries: Number(v) || 0 } })}
-                                    />
-                                    <Select
-                                      style={{ width: 100 }}
-                                      value={step.retryPolicy?.backoff || "fixed"}
-                                      options={REAL_BUSINESS_RETRY_BACKOFF_OPTIONS}
-                                      onChange={(v) => activeRealBusinessScenario && patchRealBusinessStep(activeRealBusinessScenario.id, step.id, { retryPolicy: { ...(step.retryPolicy || { maxRetries: 0, intervalSec: 1 }), backoff: v as NonNullable<RealBusinessScenarioStep["retryPolicy"]>["backoff"] } })}
-                                    />
-                                  </Space>
-                                )
-                              },
-                              {
-                                title: "操作",
-                                width: 150,
-                                render: (_, step: RealBusinessScenarioStep, index) => (
-                                  <Space>
-                                    <Button size="small" onClick={() => activeRealBusinessScenario && index > 0 && patchRealBusinessScenario(activeRealBusinessScenario.id, { steps: move(activeRealBusinessScenario.steps, index, index - 1) })}>上移</Button>
-                                    <Button size="small" danger onClick={() => activeRealBusinessScenario && patchRealBusinessScenario(activeRealBusinessScenario.id, { steps: activeRealBusinessScenario.steps.filter((item) => item.id !== step.id) })}>删除</Button>
-                                  </Space>
-                                )
-                              }
-                            ]}
-                            scroll={{ x: 2050 }}
-                          />
-                          {(() => {
-                            const issues = realBusinessDependencyIssues.filter((issue) => issue.scenarioId === activeRealBusinessScenario?.id);
-                            return issues.length ? (
-                              <Card size="small" title="变量依赖检查">
-                                <Table
-                                  rowKey={(row: any) => `${row.stepId}-${row.index}`}
-                                  size="small"
-                                  pagination={false}
-                                  dataSource={issues}
-                                  columns={[
-                                    { title: "步骤", width: 90, render: (_: unknown, row: any) => `第${row.index}步` },
-                                    { title: "动作", dataIndex: "stepName", width: 180 },
-                                    { title: "缺少变量", render: (_: unknown, row: any) => <Text type="danger">{row.missing.join(", ")}</Text> },
-                                    { title: "处理建议", width: 260, render: () => "调整动作顺序，或补齐上游输出变量" }
-                                  ]}
-                                />
-                              </Card>
-                            ) : <Alert type="success" showIcon message="当前场景变量依赖检查通过" description="动作链会按配置顺序执行，下游动作可以拿到上游动作声明的输出变量。" />;
-                          })()}
                         </Space>
                       )}
                       {compositeWorkStep === "load" && (
