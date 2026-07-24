@@ -91,6 +91,31 @@ function moveFlowNode(root: RealBusinessFlowNode, id: string, offset: number): R
   return { ...root, children: reorder(root.children), elseChildren: reorder(root.elseChildren), branches: root.branches?.map((branch) => ({ ...branch, children: reorder(branch.children) || [] })) };
 }
 
+function relocateFlowNode(root: RealBusinessFlowNode, sourceID: string, targetID: string, asChild: boolean, after = false): RealBusinessFlowNode {
+  if (sourceID === root.id || sourceID === targetID) return root;
+  const source = findFlowNode(root, sourceID);
+  if (!source || findFlowNode(source, targetID)) return root;
+  const withoutSource = removeFlowNode(root, sourceID);
+  const insert = (node: RealBusinessFlowNode): RealBusinessFlowNode => {
+    if (asChild && node.id === targetID) return { ...node, children: [...(node.children || []), source] };
+    const insertInto = (children: RealBusinessFlowNode[] | undefined) => {
+      if (!children) return children;
+      const index = children.findIndex((item) => item.id === targetID);
+      if (index < 0 || asChild) return children.map(insert);
+      const next = [...children];
+      next.splice(index + (after ? 1 : 0), 0, source);
+      return next;
+    };
+    return {
+      ...node,
+      children: insertInto(node.children),
+      elseChildren: insertInto(node.elseChildren),
+      branches: node.branches?.map((branch) => ({ ...branch, children: insertInto(branch.children) || [] }))
+    };
+  };
+  return insert(withoutSource);
+}
+
 function FlowConfigEditor({
   scenario,
   actionOptions,
@@ -118,12 +143,12 @@ function FlowConfigEditor({
     });
     setSelectedID(id);
   };
-  const addNode = (kind: RealBusinessFlowNode["kind"]) => {
+  const addNode = (kind: RealBusinessFlowNode["kind"], actionID = actionOptions[0]?.value || "") => {
     if (!flow) return;
     const id = `node-${Date.now()}`;
     const node: RealBusinessFlowNode = {
-      id, name: kind === "action" ? actionOptions[0]?.label || "未选择接口" : `新${FLOW_NODE_KIND_LABELS[kind]}`, kind, enabled: true, scope: "user",
-      ...(kind === "action" ? { action: { interface_id: actionOptions[0]?.value || "" } } : {}),
+      id, name: kind === "action" ? actionOptions.find((item) => item.value === actionID)?.label || "未选择接口" : `新${FLOW_NODE_KIND_LABELS[kind]}`, kind, enabled: true, scope: "user",
+      ...(kind === "action" ? { action: { interface_id: actionID } } : {}),
       ...(kind === "loop" ? { loop: { count: 1 } } : {}),
       ...(kind === "random" ? { branches: [{ id: `${id}-a`, weight: 1, children: [] }] } : {}),
       ...(kind === "condition" ? { condition: "变量名 == 值" } : {})
@@ -142,21 +167,22 @@ function FlowConfigEditor({
     onChange(updateFlowNode(flow, id, (node) => ({ ...node, ...patch })));
   };
   return <Space direction="vertical" size={10} style={{ width: "100%" }}>
-    <Space wrap>
-      <Button size="small" onClick={() => addNode("action")}>添加动作</Button><Button size="small" onClick={() => addNode("loop")}>添加循环</Button><Button size="small" onClick={() => addNode("random")}>添加随机分支</Button><Button size="small" onClick={() => addNode("condition")}>添加条件</Button><Button size="small" onClick={() => addNode("wait")}>添加等待</Button>
-      <Button size="small" disabled={!selectedID || selectedID === flow.id} onClick={() => onChange(moveFlowNode(flow, selectedID, -1))}>上移</Button><Button size="small" disabled={!selectedID || selectedID === flow.id} onClick={() => onChange(moveFlowNode(flow, selectedID, 1))}>下移</Button>
-      <Button size="small" danger disabled={!selectedID || selectedID === flow.id} onClick={() => { onChange(removeFlowNode(flow, selectedID)); setSelectedID(flow.id); }}>删除节点</Button>
-    </Space>
     <div className="flow-editor-layout">
-      <section className="flow-editor-tree" aria-label="流程树"><Text strong>流程结构</Text><Tree defaultExpandAll blockNode selectedKeys={[selectedID || flow.id]} onSelect={(keys) => setSelectedID(String(keys[0] || flow.id))} treeData={flowTreeData(flow)} /></section>
+      <section className="flow-editor-palette" aria-label="组件库">
+        <Text strong>组件库</Text><Text type="secondary">拖到流程区，或直接选择后插入当前节点。</Text>
+        <Select placeholder="选择并插入接口动作" options={actionOptions} onChange={(value) => addNode("action", value)} />
+        {(["loop", "random", "condition", "wait"] as RealBusinessFlowNode["kind"][]).map((kind) => <Button key={kind} className="flow-palette-item" draggable onDragStart={(event) => event.dataTransfer.setData("flow-kind", kind)} onClick={() => addNode(kind)}>{FLOW_NODE_KIND_LABELS[kind]}</Button>)}
+      </section>
+      <section className="flow-editor-tree" aria-label="流程树" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { const kind = event.dataTransfer.getData("flow-kind") as RealBusinessFlowNode["kind"]; if (kind) addNode(kind); }}><Text strong>流程结构</Text><Text type="secondary">节点可拖动排序，拖到容器节点可建立嵌套。</Text><Tree defaultExpandAll blockNode draggable selectedKeys={[selectedID || flow.id]} onSelect={(keys) => setSelectedID(String(keys[0] || flow.id))} onDrop={(info: any) => { const dropPos = Number(String(info.node.pos).split("-").pop()); onChange(relocateFlowNode(flow, String(info.dragNode.key), String(info.node.key), !info.dropToGap, info.dropPosition > dropPos)); setSelectedID(String(info.dragNode.key)); }} treeData={flowTreeData(flow)} /></section>
       <section className="flow-editor-properties" aria-label="节点属性"><Text strong>节点属性</Text>{selected ? <Space direction="vertical" size={8} style={{ width: "100%" }}>
         {selected.kind !== "action" ? <Input addonBefore="名称" value={selected.name} onChange={(event) => patchSelected({ name: event.target.value })} /> : null}
-        <Select value={selected.kind} options={FLOW_NODE_KIND_OPTIONS} onChange={(kind) => patchSelected({ kind: kind as RealBusinessFlowNode["kind"] })} />
+        <Text type="secondary">节点类型：{FLOW_NODE_KIND_LABELS[selected.kind]}</Text>
         <Switch checked={selected.enabled} checkedChildren="启用" unCheckedChildren="禁用" onChange={(enabled) => patchSelected({ enabled })} />
         {selected.kind === "action" ? <Select value={String((selected.action as { interface_id?: string } | undefined)?.interface_id || "")} options={actionOptions} placeholder="选择接口动作" onChange={(interface_id) => patchSelected({ name: actionOptions.find((item) => item.value === interface_id)?.label || String(interface_id), action: { interface_id } })} /> : null}
         {selected.kind === "condition" ? <Input addonBefore="条件" value={selected.condition || ""} onChange={(event) => patchSelected({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
         {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelected({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
         {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelected({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
+        {selected.id !== flow.id ? <Button danger onClick={() => { onChange(removeFlowNode(flow, selected.id)); setSelectedID(flow.id); }}>删除当前节点</Button> : null}
       </Space> : <Text type="secondary">请选择流程节点。</Text>}</section>
     </div>
     <Collapse className="flow-json-collapse" size="small" items={[{ key: "json", label: "高级配置（JSON）", children: <Input.TextArea key={flow.id} autoSize={{ minRows: 12, maxRows: 28 }} defaultValue={JSON.stringify(flow, null, 2)} onBlur={(event) => { try { onChange(JSON.parse(event.target.value)); message.success("流程树已更新"); } catch { message.error("流程 JSON 格式错误"); } }} /> }]} />
@@ -5952,13 +5978,13 @@ sudo rm -rf /opt/quic-remote`}
     if (activeRealBusinessScenario) patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: undefined });
   };
 
-  const addRealBusinessFlowNode = (kind: RealBusinessFlowNode["kind"]) => {
+  const addRealBusinessFlowNode = (kind: RealBusinessFlowNode["kind"], actionType: RealBusinessScenarioStep["action"] = "login") => {
     if (!activeRealBusinessScenario?.flow) return;
     const parentID = selectedRealBusinessFlowNode || activeRealBusinessScenario.flow.id;
     const id = `node-${Date.now()}`;
     const node: RealBusinessFlowNode = {
-      id, name: kind === "action" ? REAL_BUSINESS_ACTION_LABELS.login : `新${FLOW_NODE_KIND_LABELS[kind]}`, kind, enabled: true, scope: "user",
-      ...(kind === "action" ? { action: newRealBusinessStep("login", activeRealBusinessScenario.steps.length) } : {}),
+      id, name: kind === "action" ? REAL_BUSINESS_ACTION_LABELS[actionType] : `新${FLOW_NODE_KIND_LABELS[kind]}`, kind, enabled: true, scope: "user",
+      ...(kind === "action" ? { action: newRealBusinessStep(actionType, activeRealBusinessScenario.steps.length) } : {}),
       ...(kind === "loop" ? { loop: { count: 1 } } : {}),
       ...(kind === "random" ? { branches: [{ id: `${id}-a`, weight: 1, children: [] }] } : {}),
       ...(kind === "condition" ? { condition: "变量名 == 值" } : {})
@@ -9913,20 +9939,17 @@ sudo rm -rf /opt/quic-remote`}
                           {activeRealBusinessScenario?.flow ? (
                             <>
                               <Text type="secondary">当前流程：{activeRealBusinessScenario.flow.name}</Text>
-                              <Space wrap style={{ marginBottom: 10 }}>
-                                <Button size="small" onClick={() => addRealBusinessFlowNode("action")}>添加动作</Button>
-                                <Button size="small" onClick={() => addRealBusinessFlowNode("loop")}>添加循环</Button>
-                                <Button size="small" onClick={() => addRealBusinessFlowNode("random")}>添加随机分支</Button>
-                                <Button size="small" onClick={() => addRealBusinessFlowNode("condition")}>添加条件</Button>
-                                <Button size="small" onClick={() => addRealBusinessFlowNode("wait")}>添加等待</Button>
-                                <Button size="small" disabled={!selectedRealBusinessFlowNode} onClick={() => moveRealBusinessFlowNode(-1)}>上移</Button>
-                                <Button size="small" disabled={!selectedRealBusinessFlowNode} onClick={() => moveRealBusinessFlowNode(1)}>下移</Button>
-                                <Button size="small" danger disabled={!selectedRealBusinessFlowNode || selectedRealBusinessFlowNode === activeRealBusinessScenario.flow.id} onClick={deleteRealBusinessFlowNode}>删除节点</Button>
-                              </Space>
                               <div className="flow-editor-layout">
-                                <section className="flow-editor-tree" aria-label="流程树">
+                                <section className="flow-editor-palette" aria-label="组件库">
+                                  <Text strong>组件库</Text>
+                                  <Text type="secondary">直接选择动作插入当前节点，或把组件拖到流程区。</Text>
+                                  <Select placeholder="选择并插入动作" options={REAL_BUSINESS_ACTION_OPTIONS} onChange={(value) => addRealBusinessFlowNode("action", value as RealBusinessScenarioStep["action"])} />
+                                  {(["loop", "random", "condition", "wait"] as RealBusinessFlowNode["kind"][]).map((kind) => <Button key={kind} className="flow-palette-item" draggable onDragStart={(event) => event.dataTransfer.setData("flow-kind", kind)} onClick={() => addRealBusinessFlowNode(kind)}>{FLOW_NODE_KIND_LABELS[kind]}</Button>)}
+                                </section>
+                                <section className="flow-editor-tree" aria-label="流程树" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { const kind = event.dataTransfer.getData("flow-kind") as RealBusinessFlowNode["kind"]; if (kind) addRealBusinessFlowNode(kind); }}>
                                   <Text strong>流程结构</Text>
-                                  <Tree defaultExpandAll blockNode selectedKeys={selectedRealBusinessFlowNode ? [selectedRealBusinessFlowNode] : []} onSelect={(keys) => setSelectedRealBusinessFlowNode(String(keys[0] || ""))} treeData={flowTreeData(activeRealBusinessScenario.flow)} />
+                                  <Text type="secondary">节点可拖动排序，拖到循环、条件等容器可建立嵌套。</Text>
+                                  <Tree defaultExpandAll blockNode draggable selectedKeys={selectedRealBusinessFlowNode ? [selectedRealBusinessFlowNode] : []} onSelect={(keys) => setSelectedRealBusinessFlowNode(String(keys[0] || ""))} onDrop={(info: any) => { const dropPos = Number(String(info.node.pos).split("-").pop()); patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: relocateFlowNode(activeRealBusinessScenario.flow!, String(info.dragNode.key), String(info.node.key), !info.dropToGap, info.dropPosition > dropPos) }); setSelectedRealBusinessFlowNode(String(info.dragNode.key)); }} treeData={flowTreeData(activeRealBusinessScenario.flow)} />
                                 </section>
                                 {(() => {
                                   const selected = findFlowNode(activeRealBusinessScenario.flow, selectedRealBusinessFlowNode);
@@ -9934,7 +9957,7 @@ sudo rm -rf /opt/quic-remote`}
                                     <Text strong>节点属性</Text>
                                     {selected ? <Space direction="vertical" style={{ width: "100%" }} size={8}>
                                       {selected.kind !== "action" ? <Input addonBefore="名称" value={selected.name} onChange={(event) => patchSelectedRealBusinessFlowNode({ name: event.target.value })} placeholder="节点名称" /> : null}
-                                      <Select value={selected.kind} options={FLOW_NODE_KIND_OPTIONS} onChange={(kind) => patchSelectedRealBusinessFlowNode({ kind: kind as RealBusinessFlowNode["kind"] })} />
+                                      <Text type="secondary">节点类型：{FLOW_NODE_KIND_LABELS[selected.kind]}</Text>
                                       <Switch checked={selected.enabled} checkedChildren="启用" unCheckedChildren="禁用" onChange={(enabled) => patchSelectedRealBusinessFlowNode({ enabled })} />
                                       {selected.kind === "action" ? <Select
                                         value={(selected.action as RealBusinessScenarioStep | undefined)?.action}
@@ -9948,6 +9971,7 @@ sudo rm -rf /opt/quic-remote`}
                                       {selected.kind === "condition" ? <Input addonBefore="条件" value={selected.condition || ""} onChange={(event) => patchSelectedRealBusinessFlowNode({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
                                       {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelectedRealBusinessFlowNode({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
                                       {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelectedRealBusinessFlowNode({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
+                                      {selected.id !== activeRealBusinessScenario.flow.id ? <Button danger onClick={deleteRealBusinessFlowNode}>删除当前节点</Button> : null}
                                     </Space> : <Text type="secondary">从左侧选择一个节点以编辑属性。</Text>}
                                   </section>;
                                 })()}
