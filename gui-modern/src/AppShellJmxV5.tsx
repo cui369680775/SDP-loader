@@ -19,6 +19,7 @@ import { appendTrendPoint, buildTrendPoint, deleteRunHistory, listRunHistory, sa
 import { clampPercent, isTerminalJobStatus, phaseFromJobs, splitConcurrency, splitConcurrencyExactly, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
 import { buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
+import { effectiveRealBusinessSteps } from "./flowModel";
 import { normalizeTunnelSummary, parseIperf3ClientLogSamples, type TunnelSummary } from "./tunnelResult";
 import { LoadPlanEditor } from "./loadPlanEditor";
 import { defaultUnifiedLoadPlan, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadStage } from "./loadModel";
@@ -171,7 +172,7 @@ function FlowConfigEditor({
       <section className="flow-editor-palette" aria-label="组件库">
         <Text strong>组件库</Text><Text type="secondary">拖到流程区，或直接选择后插入当前节点。</Text>
         <Select placeholder="选择并插入接口动作" options={actionOptions} onChange={(value) => addNode("action", value)} />
-        {(["loop", "random", "condition", "wait"] as RealBusinessFlowNode["kind"][]).map((kind) => <Button key={kind} className="flow-palette-item" draggable onDragStart={(event) => event.dataTransfer.setData("flow-kind", kind)} onClick={() => addNode(kind)}>{FLOW_NODE_KIND_LABELS[kind]}</Button>)}
+        {(["once", "loop", "random", "condition", "wait", "cleanup"] as RealBusinessFlowNode["kind"][]).map((kind) => <Button key={kind} className="flow-palette-item" draggable onDragStart={(event) => event.dataTransfer.setData("flow-kind", kind)} onClick={() => addNode(kind)}>{FLOW_NODE_KIND_LABELS[kind]}</Button>)}
       </section>
       <section className="flow-editor-tree" aria-label="流程树" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { const kind = event.dataTransfer.getData("flow-kind") as RealBusinessFlowNode["kind"]; if (kind) addNode(kind); }}><Text strong>流程结构</Text><Text type="secondary">节点可拖动排序，拖到容器节点可建立嵌套。</Text><Tree defaultExpandAll blockNode draggable selectedKeys={[selectedID || flow.id]} onSelect={(keys) => setSelectedID(String(keys[0] || flow.id))} onDrop={(info: any) => { const dropPos = Number(String(info.node.pos).split("-").pop()); onChange(relocateFlowNode(flow, String(info.dragNode.key), String(info.node.key), !info.dropToGap, info.dropPosition > dropPos)); setSelectedID(String(info.dragNode.key)); }} treeData={flowTreeData(flow)} /></section>
       <section className="flow-editor-properties" aria-label="节点属性"><Text strong>节点属性</Text>{selected ? <Space direction="vertical" size={8} style={{ width: "100%" }}>
@@ -924,7 +925,7 @@ function newRealBusinessStep(action: RealBusinessScenarioStep["action"], index: 
     outputVars: REAL_BUSINESS_DEFAULT_OUTPUTS[action] || [],
     failurePolicy: "continue",
     retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 },
-    config: action === "business_access" ? { businessRefKind: "scenario", businessScenarioIds: ["business-default"] } : action === "create_client" ? { clientActionId: "create_namespace_client" } : action === "refresh_token" || action === "app_list" ? { controlRefKind: "scenario", controlScenarioId: defaultAssetId, intervalSec: 60 } : action === "cleanup_client" ? {} : { controlRefKind: "scenario", controlScenarioId: defaultAssetId }
+    config: action === "business_access" ? { businessRefKind: "scenario", businessScenarioIds: ["business-default"] } : action === "create_client" ? { clientActionId: "create_namespace_client" } : action === "refresh_token" ? { controlRefKind: "scenario", controlScenarioId: defaultAssetId, intervalSec: 15 } : action === "app_list" ? { controlRefKind: "scenario", controlScenarioId: defaultAssetId, intervalSec: 60 } : action === "cleanup_client" ? {} : { controlRefKind: "scenario", controlScenarioId: defaultAssetId }
   };
 }
 
@@ -1045,7 +1046,7 @@ function effectiveRealBusinessOutputsWithAssets(step: RealBusinessScenarioStep, 
 function analyzeRealBusinessScenarioDependencies(scenario: RealBusinessScenario, model: AppModel): Array<{ scenarioId: string; scenarioName: string; stepId: string; stepName: string; index: number; missing: string[] }> {
   const available = new Set(REAL_BUSINESS_INITIAL_VARS);
   const issues: Array<{ scenarioId: string; scenarioName: string; stepId: string; stepName: string; index: number; missing: string[] }> = [];
-  (scenario.steps || []).filter((step) => step.enabled).forEach((step, index) => {
+  effectiveRealBusinessSteps(scenario).forEach((step, index) => {
     const missing = effectiveRealBusinessInputs(step).filter((name) => !available.has(name));
     if (missing.length) {
       issues.push({
@@ -5974,6 +5975,33 @@ sudo rm -rf /opt/quic-remote`}
     setSelectedRealBusinessFlowNode(flowID);
   };
 
+  const createOnlineCapacityFlow = () => {
+    if (!activeRealBusinessScenario) return;
+    const flowID = `${activeRealBusinessScenario.id}-flow`;
+    const login = newRealBusinessStep("login", 0);
+    const client = newRealBusinessStep("create_client", 1);
+    const ready = newRealBusinessStep("wait_ready", 2);
+    const refresh = newRealBusinessStep("refresh_token", 3);
+    refresh.schedule = { intervalSec: 20, stopWhen: "journey_end" };
+    refresh.config = { ...refresh.config, intervalSec: 20 };
+    const cleanup = newRealBusinessStep("cleanup_client", 4);
+    patchRealBusinessScenario(activeRealBusinessScenario.id, {
+      name: activeRealBusinessScenario.name === "新真实业务场景" ? "在线保持容量" : activeRealBusinessScenario.name,
+      mode: "long_lived",
+      flow: {
+        id: flowID, name: "在线保持容量", kind: "sequence", enabled: true, scope: "user",
+        children: [
+          { id: `${flowID}-login-once`, name: "登录（仅一次）", kind: "once", enabled: true, scope: "user", children: [{ id: `${flowID}-login`, name: login.name, kind: "action", enabled: true, scope: "user", action: login }] },
+          { id: `${flowID}-client`, name: client.name, kind: "action", enabled: true, scope: "user", action: client },
+          { id: `${flowID}-ready`, name: ready.name, kind: "action", enabled: true, scope: "user", action: ready },
+          { id: `${flowID}-refresh`, name: "Token 续期（每20秒）", kind: "action", enabled: true, scope: "user", action: refresh },
+          { id: `${flowID}-cleanup`, name: "清理客户端", kind: "cleanup", enabled: true, scope: "user", children: [{ id: `${flowID}-cleanup-action`, name: cleanup.name, kind: "action", enabled: true, scope: "user", action: cleanup }] }
+        ]
+      }
+    });
+    setSelectedRealBusinessFlowNode(`${flowID}-refresh`);
+  };
+
   const clearRealBusinessFlow = () => {
     if (activeRealBusinessScenario) patchRealBusinessScenario(activeRealBusinessScenario.id, { flow: undefined });
   };
@@ -6155,7 +6183,7 @@ sudo rm -rf /opt/quic-remote`}
       });
     }
     const missingBusiness = realBusinessSelectedScenarios.filter((scenario) =>
-      scenario.steps.some((step) => step.enabled && step.action === "business_access" && !(step.config.businessScenarioIds || []).length && !(step.config.businessInterfaceIds || []).length)
+      effectiveRealBusinessSteps(scenario).some((step) => step.action === "business_access" && !(step.config.businessScenarioIds || []).length && !(step.config.businessInterfaceIds || []).length)
     );
     if (missingBusiness.length) issues.push(`业务访问动作未选择业务接口或业务场景：${missingBusiness.map((item) => item.name).join("、")}`);
     return issues;
@@ -6243,7 +6271,7 @@ sudo rm -rf /opt/quic-remote`}
 
   const syncMixedScenarioFromRealBusiness = (concurrency: number) => {
     const scenario = primaryRealBusinessScenario();
-    const steps = scenario?.steps?.filter((step) => step.enabled) || [];
+    const steps = effectiveRealBusinessSteps(scenario);
     const hasBusiness = steps.some((step) => step.action === "business_access");
     const hasLogout = steps.some((step) => step.action === "logout");
     const hasRefresh = steps.some((step) => step.action === "refresh_token");
@@ -6258,9 +6286,9 @@ sudo rm -rf /opt/quic-remote`}
       steadySec: model.realBusiness.steadySec,
       timeoutSec: model.realBusiness.timeoutSec,
       appListPollEnabled: hasAppList,
-      appListPollIntervalSec: Number(steps.find((step) => step.action === "app_list")?.config.intervalSec || model.mixedScenario.appListPollIntervalSec || 60),
+      appListPollIntervalSec: Number(steps.find((step) => step.action === "app_list")?.schedule?.intervalSec || steps.find((step) => step.action === "app_list")?.config.intervalSec || model.mixedScenario.appListPollIntervalSec || 60),
       refreshTokenEnabled: hasRefresh,
-      refreshTokenIntervalSec: Number(steps.find((step) => step.action === "refresh_token")?.config.intervalSec || model.mixedScenario.refreshTokenIntervalSec || 300),
+      refreshTokenIntervalSec: Number(steps.find((step) => step.action === "refresh_token")?.schedule?.intervalSec || steps.find((step) => step.action === "refresh_token")?.config.intervalSec || model.mixedScenario.refreshTokenIntervalSec || 300),
       businessEnabled: hasBusiness,
       businessScenarioIds: businessStep?.config.businessScenarioIds?.length ? businessStep.config.businessScenarioIds : model.mixedScenario.businessScenarioIds,
       businessDurationSec: Number(model.mixedScenario.businessDurationSec || model.realBusiness.timeoutSec || 10),
@@ -6276,15 +6304,15 @@ sudo rm -rf /opt/quic-remote`}
   const selectedMixedBusinessScenarios = () => {
     const scenarioIds = uniqueStrings(
       enabledRealBusinessScenarios.flatMap((scenario) =>
-        scenario.steps
-          .filter((step) => step.enabled && step.action === "business_access")
+        effectiveRealBusinessSteps(scenario)
+          .filter((step) => step.action === "business_access")
           .flatMap((step) => step.config.businessScenarioIds || (step.assetRef?.kind === "business_scenario" ? [step.assetRef.id] : []))
       )
     );
     const interfaceIds = uniqueStrings(
       enabledRealBusinessScenarios.flatMap((scenario) =>
-        scenario.steps
-          .filter((step) => step.enabled && step.action === "business_access")
+        effectiveRealBusinessSteps(scenario)
+          .filter((step) => step.action === "business_access")
           .flatMap((step) => step.config.businessInterfaceIds || (step.assetRef?.kind === "business_interface" ? [step.assetRef.id] : []))
       )
     );
@@ -6309,8 +6337,8 @@ sudo rm -rf /opt/quic-remote`}
     const effectiveCsv = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath);
     const controlScenarioIds = uniqueStrings(
       enabledRealBusinessScenarios.flatMap((scenario) =>
-        scenario.steps
-          .filter((step) => step.enabled && step.type === "control")
+        effectiveRealBusinessSteps(scenario)
+          .filter((step) => step.type === "control")
           .map((step) => step.config.controlScenarioId || (step.assetRef?.kind === "control_scenario" ? step.assetRef.id : ""))
           .filter(Boolean)
       )
@@ -6325,7 +6353,8 @@ sudo rm -rf /opt/quic-remote`}
       description: scenario.description,
       enabled: scenario.enabled,
       mode: scenario.mode || "transactional",
-      steps: scenario.steps.filter((step) => step.enabled).map((step) => ({
+      ...(scenario.flow ? { flow: scenario.flow } : {}),
+      steps: effectiveRealBusinessSteps(scenario).map((step) => ({
         id: step.id,
         type: step.type,
         action: step.action,
@@ -7887,7 +7916,7 @@ sudo rm -rf /opt/quic-remote`}
     if (realBusinessDependencyIssues.length > 8) {
       add("block", "真实业务场景", "变量依赖", `还有 ${realBusinessDependencyIssues.length - 8} 个变量依赖问题未展示。`, "打开真实业务场景页逐项处理。")
     }
-    const enabledSteps = enabledRealBusinessScenarios.flatMap((scenario) => scenario.steps.filter((step) => step.enabled));
+    const enabledSteps = enabledRealBusinessScenarios.flatMap((scenario) => effectiveRealBusinessSteps(scenario));
     const needsNamespace = enabledSteps.some((step) => step.type === "client" || step.action === "create_client" || step.action === "wait_ready" || step.action === "business_access");
     const needsBusinessLoader = enabledSteps.some((step) => step.action === "business_access");
     if (needsNamespace && model.run.remoteEnabled && !selectedAgents.some((agent) => agent.namespace_mode)) {
@@ -8435,7 +8464,7 @@ sudo rm -rf /opt/quic-remote`}
       p99Ms: Number(item?.p99_ms || item?.p99Ms || 0)
     }));
     const configuredSteps = realBusinessSelectedScenarios.flatMap((scenario) =>
-      (scenario.steps || []).filter((step) => step.enabled).map((step, index) => ({ scenario, step, index }))
+      effectiveRealBusinessSteps(scenario).map((step, index) => ({ scenario, step, index }))
     );
     const summaryStepRows = Array.isArray(sourceSummary.step_results) ? sourceSummary.step_results : [];
     const summaryStepById = new Map<string, any>();
@@ -8724,7 +8753,7 @@ sudo rm -rf /opt/quic-remote`}
       ? `TX ${fixedNumber(businessOverviewData.wgTxMbps)} / RX ${fixedNumber(businessOverviewData.wgRxMbps)}`
       : "-";
     const capacityValue = realBusinessCapacityConclusionRows.find((row) => row.key === "capacity")?.value || (mixedBusinessConclusion ? "未形成稳定容量" : "-");
-    const hasBusinessAccess = enabledRealBusinessScenarios.some((scenario) => (scenario.steps || []).some((step) => step.enabled && step.action === "business_access"));
+    const hasBusinessAccess = enabledRealBusinessScenarios.some((scenario) => effectiveRealBusinessSteps(scenario).some((step) => step.action === "business_access"));
     const onlineInterpretation = hasBusinessAccess
       ? "表示业务场景中同时满足在线有效条件的客户端峰值；若要证明产品最大在线用户数，建议使用不含业务访问的在线保持场景复跑。"
       : "表示在线保持场景中同时满足登录、策略、隧道 Ready 和 refresh 条件的客户端峰值，可作为产品在线承载能力候选值。";
@@ -9944,7 +9973,7 @@ sudo rm -rf /opt/quic-remote`}
                                   <Text strong>组件库</Text>
                                   <Text type="secondary">直接选择动作插入当前节点，或把组件拖到流程区。</Text>
                                   <Select placeholder="选择并插入动作" options={REAL_BUSINESS_ACTION_OPTIONS} onChange={(value) => addRealBusinessFlowNode("action", value as RealBusinessScenarioStep["action"])} />
-                                  {(["loop", "random", "condition", "wait"] as RealBusinessFlowNode["kind"][]).map((kind) => <Button key={kind} className="flow-palette-item" draggable onDragStart={(event) => event.dataTransfer.setData("flow-kind", kind)} onClick={() => addRealBusinessFlowNode(kind)}>{FLOW_NODE_KIND_LABELS[kind]}</Button>)}
+                                  {(["once", "loop", "random", "condition", "wait", "cleanup"] as RealBusinessFlowNode["kind"][]).map((kind) => <Button key={kind} className="flow-palette-item" draggable onDragStart={(event) => event.dataTransfer.setData("flow-kind", kind)} onClick={() => addRealBusinessFlowNode(kind)}>{FLOW_NODE_KIND_LABELS[kind]}</Button>)}
                                 </section>
                                 <section className="flow-editor-tree" aria-label="流程树" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { const kind = event.dataTransfer.getData("flow-kind") as RealBusinessFlowNode["kind"]; if (kind) addRealBusinessFlowNode(kind); }}>
                                   <Text strong>流程结构</Text>
@@ -9968,6 +9997,21 @@ sudo rm -rf /opt/quic-remote`}
                                           patchSelectedRealBusinessFlowNode({ name: nextAction.name, action: nextAction });
                                         }}
                                       /> : null}
+                                      {selected.kind === "action" && (selected.action as RealBusinessScenarioStep | undefined) ? (() => {
+                                        const action = selected.action as RealBusinessScenarioStep;
+                                        const intervalMode = action.runMode === "interval";
+                                        return <>
+                                          <Select
+                                            value={action.runMode || "once"}
+                                            options={[{ label: "仅执行一次", value: "once" }, { label: "按周期执行", value: "interval" }, { label: "持续执行", value: "continuous" }, { label: "退出时执行", value: "on_exit" }]}
+                                            onChange={(runMode) => patchSelectedRealBusinessFlowNode({ action: { ...action, runMode: runMode as RealBusinessScenarioStep["runMode"] } })}
+                                          />
+                                          {intervalMode ? <InputNumber addonBefore="执行间隔" addonAfter="秒" min={1} value={action.schedule?.intervalSec || action.config.intervalSec || 15} onChange={(intervalSec) => patchSelectedRealBusinessFlowNode({ action: { ...action, schedule: { ...action.schedule, intervalSec: Number(intervalSec || 1), stopWhen: action.schedule?.stopWhen || "journey_end" }, config: { ...action.config, intervalSec: Number(intervalSec || 1) } } })} /> : null}
+                                          <Select mode="tags" tokenSeparators={[","]} value={action.inputVars || []} placeholder="输入变量：token、clientReady" onChange={(inputVars) => patchSelectedRealBusinessFlowNode({ action: { ...action, inputVars } })} />
+                                          <Select mode="tags" tokenSeparators={[","]} value={action.outputVars || []} placeholder="输出变量：同名变量会覆盖，其他变量保留" onChange={(outputVars) => patchSelectedRealBusinessFlowNode({ action: { ...action, outputVars } })} />
+                                          <Text type="secondary">变量在同一虚拟用户流程中持续保存；只有动作显式产出同名变量时才会覆盖。</Text>
+                                        </>;
+                                      })() : null}
                                       {selected.kind === "condition" ? <Input addonBefore="条件" value={selected.condition || ""} onChange={(event) => patchSelectedRealBusinessFlowNode({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
                                       {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelectedRealBusinessFlowNode({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
                                       {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelectedRealBusinessFlowNode({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
@@ -9987,6 +10031,7 @@ sudo rm -rf /opt/quic-remote`}
                               <Text type="secondary">流程树是唯一的业务编排入口，可组合动作、循环、随机分支、条件、等待和清理节点。</Text>
                               <Space wrap>
                                 <Button type="primary" onClick={createEmptyRealBusinessFlow} disabled={!activeRealBusinessScenario}>新建流程树</Button>
+                                <Button onClick={createOnlineCapacityFlow} disabled={!activeRealBusinessScenario}>在线保持容量预设</Button>
                               </Space>
                             </Space>
                           )}
@@ -10401,9 +10446,9 @@ sudo rm -rf /opt/quic-remote`}
                             dataSource={enabledRealBusinessScenarios.filter((scenario) => (realBusinessSelectedScenarioRows || []).some((row) => row.scenarioId === scenario.id))}
                             columns={[
                               { title: "场景", dataIndex: "name" },
-                              { title: "动作数", width: 100, render: (_, scenario: RealBusinessScenario) => scenario.steps.filter((step) => step.enabled).length },
-                              { title: "业务访问", width: 120, render: (_, scenario: RealBusinessScenario) => scenario.steps.some((step) => step.enabled && step.action === "business_access") ? <Tag color="green">启用</Tag> : <Tag>无</Tag> },
-                              { title: "退出登录", width: 120, render: (_, scenario: RealBusinessScenario) => scenario.steps.some((step) => step.enabled && step.action === "logout") ? <Tag color="blue">启用</Tag> : <Tag>无</Tag> }
+                              { title: "动作数", width: 100, render: (_, scenario: RealBusinessScenario) => effectiveRealBusinessSteps(scenario).length },
+                              { title: "业务访问", width: 120, render: (_, scenario: RealBusinessScenario) => effectiveRealBusinessSteps(scenario).some((step) => step.action === "business_access") ? <Tag color="green">启用</Tag> : <Tag>无</Tag> },
+                              { title: "退出登录", width: 120, render: (_, scenario: RealBusinessScenario) => effectiveRealBusinessSteps(scenario).some((step) => step.action === "logout") ? <Tag color="blue">启用</Tag> : <Tag>无</Tag> }
                             ]}
                           />
                           <Space>

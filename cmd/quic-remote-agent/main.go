@@ -2084,7 +2084,7 @@ func singleScenarioRealBusiness(raw map[string]any, scenario map[string]any, con
 }
 
 func applyRealBusinessScenarioToMixedRequest(req *MixedStartRequest, scenario map[string]any) {
-	steps := sliceFromAny(scenario["steps"])
+	steps := realBusinessScenarioActions(scenario)
 	hasBusiness := false
 	hasLogout := false
 	hasRefresh := false
@@ -2092,9 +2092,10 @@ func applyRealBusinessScenarioToMixedRequest(req *MixedStartRequest, scenario ma
 	businessDuration := ""
 	businessScenarioIDs := []string{}
 	for _, raw := range steps {
-		step := mapFromAny(raw)
+		step := normalizeFlowAction(raw)
 		action := stringFromAny(step["action"])
 		config := mapFromAny(step["config"])
+		schedule := mapFromAny(step["schedule"])
 		switch action {
 		case "business_access":
 			hasBusiness = true
@@ -2110,13 +2111,13 @@ func applyRealBusinessScenarioToMixedRequest(req *MixedStartRequest, scenario ma
 			hasLogout = true
 		case "refresh_token":
 			hasRefresh = true
-			if intFromAny(config["intervalSec"]) > 0 {
-				req.Journey["refresh_token_interval"] = fmt.Sprintf("%ds", intFromAny(config["intervalSec"]))
+			if interval := firstPositiveInt(intFromAny(schedule["intervalSec"]), intFromAny(schedule["interval_sec"]), intFromAny(config["intervalSec"]), intFromAny(config["interval_sec"])); interval > 0 {
+				req.Journey["refresh_token_interval"] = fmt.Sprintf("%ds", interval)
 			}
 		case "app_list":
 			hasAppList = true
-			if intFromAny(config["intervalSec"]) > 0 {
-				req.Journey["app_list_poll_interval"] = fmt.Sprintf("%ds", intFromAny(config["intervalSec"]))
+			if interval := firstPositiveInt(intFromAny(schedule["intervalSec"]), intFromAny(schedule["interval_sec"]), intFromAny(config["intervalSec"]), intFromAny(config["interval_sec"])); interval > 0 {
+				req.Journey["app_list_poll_interval"] = fmt.Sprintf("%ds", interval)
 			}
 		}
 	}
@@ -2138,6 +2139,44 @@ func applyRealBusinessScenarioToMixedRequest(req *MixedStartRequest, scenario ma
 	req.Journey["logout"] = hasLogout
 	req.Journey["refresh_token"] = hasRefresh
 	req.Journey["app_list_poll"] = hasAppList
+}
+
+// realBusinessScenarioActions makes the flow tree the source of configuration
+// when it exists. The traversal intentionally includes all conditional and
+// random branches so referenced assets and scheduler defaults are available
+// before a virtual user picks its path.
+func realBusinessScenarioActions(scenario map[string]any) []map[string]any {
+	root, hasFlow, err := flow.FromScenario(scenario)
+	if hasFlow && err == nil {
+		out := []map[string]any{}
+		var visit func(flow.Node)
+		visit = func(node flow.Node) {
+			if !node.Enabled {
+				return
+			}
+			if node.Kind == flow.KindAction && len(node.Action) > 0 {
+				out = append(out, cloneAnyMap(node.Action))
+			}
+			for _, child := range node.Children {
+				visit(child)
+			}
+			for _, child := range node.ElseChildren {
+				visit(child)
+			}
+			for _, branch := range node.Branches {
+				for _, child := range branch.Children {
+					visit(child)
+				}
+			}
+		}
+		visit(root)
+		return out
+	}
+	steps := []map[string]any{}
+	for _, raw := range sliceFromAny(scenario["steps"]) {
+		steps = append(steps, mapFromAny(raw))
+	}
+	return steps
 }
 
 type mixedScenarioStage struct {

@@ -53,6 +53,28 @@ func TestRealBusinessFlowScenarioIsParsedBeforeExecution(t *testing.T) {
 	}
 }
 
+func TestApplyRealBusinessScenarioReadsActionsAndIntervalFromFlow(t *testing.T) {
+	req := MixedStartRequest{Journey: map[string]any{}, Business: map[string]any{}}
+	scenario := map[string]any{
+		"flow": map[string]any{
+			"id": "root", "name": "在线保持", "kind": "sequence", "enabled": true,
+			"children": []any{map[string]any{
+				"id": "refresh", "name": "刷新令牌", "kind": "action", "enabled": true,
+				"action": map[string]any{"action": "refresh_token", "schedule": map[string]any{"intervalSec": 20}},
+			}},
+		},
+		// A flow must win over stale compatibility steps.
+		"steps": []any{map[string]any{"action": "logout", "enabled": true}},
+	}
+	applyRealBusinessScenarioToMixedRequest(&req, scenario)
+	if !boolFromAny(req.Journey["refresh_token"]) || stringFromAny(req.Journey["refresh_token_interval"]) != "20s" {
+		t.Fatalf("flow refresh configuration not applied: %+v", req.Journey)
+	}
+	if boolFromAny(req.Journey["logout"]) {
+		t.Fatalf("legacy steps must not override a configured flow: %+v", req.Journey)
+	}
+}
+
 func TestEvaluateRealBusinessFlowCondition(t *testing.T) {
 	vars := map[string]bool{"tunnelReady": true}
 	matched, err := evaluateRealBusinessFlowCondition(vars, "tunnelReady == true")
