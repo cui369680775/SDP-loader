@@ -2,6 +2,7 @@ package vuscheduler
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -68,6 +69,19 @@ type recordingWorker struct {
 	id      int
 }
 
+type cleanupErrorWorker struct{}
+
+func (cleanupErrorWorker) Initialize(context.Context) error { return nil }
+func (cleanupErrorWorker) Iterate(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Millisecond):
+		return nil
+	}
+}
+func (cleanupErrorWorker) Cleanup(context.Context) error { return errors.New("cleanup failed") }
+
 func (w *recordingWorker) Initialize(context.Context) error {
 	w.factory.mu.Lock()
 	w.factory.users[w.id].initializes++
@@ -111,6 +125,18 @@ func sourceFor(count int) *recordingSource {
 		assignments = append(assignments, Assignment{UserID: i + 1, ScenarioID: "scenario-a", CSVRow: i})
 	}
 	return &recordingSource{assignments: assignments}
+}
+
+func TestSchedulerReportsIterationAndCleanupMetrics(t *testing.T) {
+	plan := mustPlan(t, []loadplan.Stage{{ID: "hold", TargetConcurrency: 1, Hold: 8 * time.Millisecond}})
+	result := Run(context.Background(), plan, sourceFor(1), func(Assignment, Reporter) Worker { return cleanupErrorWorker{} }, Options{Tick: time.Millisecond})
+
+	if result.Iterations == 0 || result.IterationTime <= 0 {
+		t.Fatalf("iteration metrics=%d/%s", result.Iterations, result.IterationTime)
+	}
+	if result.CleanupErrors == 0 {
+		t.Fatal("expected cleanup error to be observable")
+	}
 }
 
 func TestSchedulerPreservesUsersAcrossStageGrowth(t *testing.T) {

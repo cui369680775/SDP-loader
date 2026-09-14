@@ -1,0 +1,28 @@
+{
+  "realBusiness": {
+    "loadMode": "fixed",
+    "totalConcurrency": 100,
+    "rampUpSec": 60,
+    "steadySec": 300,
+    "businessRpsMode": "per_user",
+    "businessRps": 1,
+    "assignments": [
+      { "scenarioId": "real-online-idle", "concurrency": 30, "weight": 30, "enabled": true },
+      { "scenarioId": "real-online-business", "concurrency": 50, "weight": 50, "enabled": true },
+      { "scenarioId": "real-login-business-logout", "concurrency": 20, "weight": 20, "enabled": true }
+    ]
+  },
+  "mixedScenario": {
+    "onlineUsers": 100,
+    "activeUsers": 50,
+    "refreshIntervalSec": 20
+  },
+  "wireguardClientSim": {
+    "clientCount": 1000,
+    "executionClientCount": 200,
+    "businessExecutionMode": "interval",
+    "businessIntervalSec": 30,
+    "businessDurationSec": 7200,
+    "tokenRefreshSec": 20
+  }
+}

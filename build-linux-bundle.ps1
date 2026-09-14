@@ -12,6 +12,23 @@ if (-not (Test-Path $GoExe)) {
 }
 
 $root = $PSScriptRoot
+$releaseVersionPath = Join-Path $root "release-version.json"
+if (-not (Test-Path $releaseVersionPath)) {
+  throw "Release version source not found: $releaseVersionPath"
+}
+$agentVersion = [string](([System.IO.File]::ReadAllText($releaseVersionPath) | ConvertFrom-Json).agent_version)
+if ($agentVersion -notmatch '^\d+\.\d+\.\d+$') {
+  throw "release-version.json agent_version must be a semantic version, got: $agentVersion"
+}
+foreach ($binding in @(
+  (Join-Path $root "cmd\quic-remote-agent\version_generated.go"),
+  (Join-Path $root "cmd\quic-agent-manager\version_generated.go"),
+  (Join-Path $root "gui-modern\src\releaseVersion.generated.ts")
+)) {
+  if (-not (Test-Path $binding) -or -not ((Get-Content -Raw -LiteralPath $binding) -match [regex]::Escape($agentVersion))) {
+    throw "Version binding is stale or missing: $binding. Run scripts\build_desktop.ps1 to regenerate release bindings."
+  }
+}
 $bundle = Join-Path $OutDir ("quic-remote-bundle-" + $GoOS + "-" + $GoArch)
 $bundle = Join-Path $root $bundle
 
@@ -25,18 +42,22 @@ $env:GOCACHE = Join-Path $root ".gocache"
 
 Push-Location $root
 try {
-  & $GoExe build -buildvcs=false -o (Join-Path $bundle "quic-loader") .\cmd\quic-loader
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "quic-loader") .\cmd\quic-loader
   if ($LASTEXITCODE -ne 0) { throw "go build quic-loader failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $bundle "business-loader") .\cmd\business-loader
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "business-loader") .\cmd\business-loader
   if ($LASTEXITCODE -ne 0) { throw "go build business-loader failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $bundle "seed-loader") .\cmd\seed-loader
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "seed-loader") .\cmd\seed-loader
   if ($LASTEXITCODE -ne 0) { throw "go build seed-loader failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $bundle "wg-loader") .\cmd\wg-loader
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "wg-loader") .\cmd\wg-loader
   if ($LASTEXITCODE -ne 0) { throw "go build wg-loader failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $bundle "quic-remote-agent") .\cmd\quic-remote-agent
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "quic-remote-agent") .\cmd\quic-remote-agent
   if ($LASTEXITCODE -ne 0) { throw "go build quic-remote-agent failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $bundle "quic-agent-manager") .\cmd\quic-agent-manager
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "quic-agent-manager") .\cmd\quic-agent-manager
   if ($LASTEXITCODE -ne 0) { throw "go build quic-agent-manager failed with exit code $LASTEXITCODE" }
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "agentctl") .\cmd\agentctl
+  if ($LASTEXITCODE -ne 0) { throw "go build agentctl failed with exit code $LASTEXITCODE" }
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "sdp-perf") .\cmd\sdp-perf
+  if ($LASTEXITCODE -ne 0) { throw "go build sdp-perf failed with exit code $LASTEXITCODE" }
 
   $iperfSource = Join-Path $root ("tools\iperf3\" + $GoOS + "-" + $GoArch + "\iperf3")
   $iperfBundled = $false
@@ -45,6 +66,24 @@ try {
     $iperfBundled = $true
   } else {
     Remove-Item -LiteralPath (Join-Path $bundle "iperf3") -Force -ErrorAction SilentlyContinue
+  }
+
+  $categrafBundleDir = Join-Path $bundle "assets"
+  [void](New-Item -ItemType Directory -Path $categrafBundleDir -Force)
+  $categrafAssets = @(
+    @{ Arch = "amd64"; Name = "categraf-v0.5.17-linux-amd64.tar.gz"; SHA256 = "012513eacc702359ab51352c96e2280be87b1fabe97b9a8ddd30f8b97ce0af03" },
+    @{ Arch = "arm64"; Name = "categraf-v0.5.17-linux-arm64.tar.gz"; SHA256 = "3c89456043221020b99e418453e6a287e6e19d507cfa5d9fd84bd741cfb2a08e" }
+  )
+  foreach ($asset in $categrafAssets) {
+    $source = Join-Path $root ("tools\categraf\linux-" + $asset.Arch + "\" + $asset.Name)
+    if (-not (Test-Path $source)) {
+      throw "Offline Categraf asset is required: $source. Release builds never download it from GitHub."
+    }
+    $actual = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $asset.SHA256) {
+      throw "Offline Categraf asset SHA-256 mismatch for $($asset.Name): got $actual, expected $($asset.SHA256)"
+    }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $categrafBundleDir $asset.Name) -Force
   }
 
   $rpmSourceDirs = @(
@@ -70,7 +109,8 @@ try {
 
   $builtAt = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss zzz")
   $manifest = [ordered]@{
-    bundle_revision = [guid]::NewGuid().ToString("N")
+    agent_version = $agentVersion
+    bundle_revision = ""
     built_at = $builtAt
     goos = $GoOS
     goarch = $GoArch
@@ -78,7 +118,8 @@ try {
   }
   $manifest.iperf3_bundled = $iperfBundled
   $manifest.linux_rpms = $rpmBundled
-  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager")
+  Copy-Item -LiteralPath (Join-Path $root "scripts\install-agent.sh") -Destination (Join-Path $bundle "install-agent.sh") -Force
+  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
   if ($iperfBundled) {
     $fileNames += "iperf3"
   }
@@ -94,8 +135,33 @@ try {
       sha256 = $hash
     }
   }
+  $revisionFileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "agentctl", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
+  if ($iperfBundled) {
+    $revisionFileNames += "iperf3"
+  }
+  $fingerprintLines = @("agent_version=$agentVersion", "goos=$GoOS", "goarch=$GoArch")
+  foreach ($name in ($revisionFileNames | Sort-Object)) {
+    $entry = $manifest.files[$name]
+    $fingerprintLines += "$name|$($entry.size)|$($entry.sha256.ToString().ToUpperInvariant())"
+  }
+  $fingerprintBytes = [System.Text.Encoding]::UTF8.GetBytes(($fingerprintLines -join "`n"))
+  $fingerprintSHA = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $fingerprintHash = $fingerprintSHA.ComputeHash($fingerprintBytes)
+    $manifest.bundle_revision = (([BitConverter]::ToString($fingerprintHash) -replace "-", "").ToLowerInvariant()).Substring(0, 32)
+  } finally {
+    $fingerprintSHA.Dispose()
+  }
   $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $bundle "manifest.json") -Encoding UTF8
-  Set-Content -LiteralPath (Join-Path $bundle "VERSION.txt") -Value "built_at=$builtAt`ngoos=$GoOS`ngoarch=$GoArch" -Encoding UTF8
+  $sumLines = @()
+  foreach ($name in ($fileNames | Sort-Object)) {
+    $sum = (Get-FileHash -LiteralPath (Join-Path $bundle $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sumLines += "$sum  $($name.Replace('\', '/'))"
+  }
+  $manifestHash = (Get-FileHash -LiteralPath (Join-Path $bundle "manifest.json") -Algorithm SHA256).Hash.ToLowerInvariant()
+  $sumLines += "$manifestHash  manifest.json"
+  [System.IO.File]::WriteAllText((Join-Path $bundle "SHA256SUMS"), (($sumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+  Set-Content -LiteralPath (Join-Path $bundle "VERSION.txt") -Value "agent_version=$agentVersion`nbundle_revision=$($manifest.bundle_revision)`nbuilt_at=$builtAt`ngoos=$GoOS`ngoarch=$GoArch" -Encoding UTF8
   Set-Content -LiteralPath (Join-Path $bundle "README-AGENT.txt") -Value @"
 QUIC Remote Agent Bundle
 
@@ -105,6 +171,27 @@ Required for QUIC control-layer pressure testing:
 - seed-loader
 - wg-loader
 - quic-remote-agent
+- agentctl
+
+Install without GUI after copying this directory:
+sudo ./install-agent.sh --manager-url https://manager.example.com --mode reverse
+
+The installer creates and enables this systemd service:
+sdp-perf-agent.service
+
+Service status and logs:
+sudo systemctl status sdp-perf-agent --no-pager
+sudo journalctl -u sdp-perf-agent -n 100 --no-pager
+curl -fsS http://127.0.0.1:18080/health
+
+If an interrupted test left old SDP namespaces behind, list them before deletion:
+sudo ip netns list | awk '`$1 ~ /^sdp-client-/ {print `$1}'
+Only after confirming no active client-pool task needs them, delete the listed namespaces:
+sudo ip netns list | awk '`$1 ~ /^sdp-client-/ {print `$1}' | while read -r namespace; do sudo ip netns delete "`$namespace"; done
+
+Change Manager later without reinstalling:
+sudo agentctl manager set https://new-manager.example.com
+sudo agentctl service restart
 
 Required for WireGuard tunnel traffic testing:
 - iperf3 is used by quic-remote-agent.
@@ -117,6 +204,11 @@ Install iperf3 examples:
 
 Optional bundled iperf3 source path on Windows before packaging:
 tools\iperf3\$GoOS-$GoArch\iperf3
+
+Required bundled offline Categraf assets:
+tools\categraf\linux-amd64\categraf-v0.5.17-linux-amd64.tar.gz
+tools\categraf\linux-arm64\categraf-v0.5.17-linux-arm64.tar.gz
+The release build verifies their SHA-256 values and copies them to assets/. Categraf deployment never downloads from GitHub at runtime.
 
 Optional bundled offline RPMs before packaging:
 tools\linux-rpms\*.rpm
@@ -136,11 +228,17 @@ iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 5201 -t 30
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$ROOT/remote-jobs"
-chmod +x "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent"
+chmod +x "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/install-agent.sh"
 if [ -f "$ROOT/iperf3" ]; then
   chmod +x "$ROOT/iperf3"
 fi
-exec "$ROOT/quic-remote-agent" -listen ":18080" -loader-bin "$ROOT/quic-loader" -business-loader-bin "$ROOT/business-loader" -seed-loader-bin "$ROOT/seed-loader" -work-dir "$ROOT/remote-jobs"
+CONFIG="${SDP_AGENT_CONFIG:-$ROOT/agent.yaml}"
+if [ ! -f "$CONFIG" ]; then
+  echo "Agent config not found: $CONFIG" >&2
+  echo "Run: sudo ./install-agent.sh --manager-url <url> --mode reverse" >&2
+  exit 4
+fi
+exec "$ROOT/quic-remote-agent" -config "$CONFIG"
 '@
   Set-Content -LiteralPath (Join-Path $bundle "run-agent.sh") -Value $runSh -Encoding UTF8
 
@@ -149,8 +247,8 @@ exec "$ROOT/quic-remote-agent" -listen ":18080" -loader-bin "$ROOT/quic-loader" 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$ROOT/manager-data"
-chmod +x "$ROOT/quic-agent-manager" "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent"
-exec "$ROOT/quic-agent-manager" -listen ":18081" -bundle-dir "$ROOT" -data-dir "$ROOT/manager-data"
+  chmod +x "$ROOT/quic-agent-manager" "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/sdp-perf"
+  exec "$ROOT/quic-agent-manager" -port 18081 -bundle-dir "$ROOT" -work-dir "$ROOT/manager-data" -store "$ROOT/manager-data/agents.json"
 '@
   Set-Content -LiteralPath (Join-Path $bundle "run-manager.sh") -Value $runMgr -Encoding UTF8
 }

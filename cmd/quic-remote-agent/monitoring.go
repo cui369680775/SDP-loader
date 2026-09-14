@@ -1,0 +1,1694 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/golang/snappy"
+	"github.com/prometheus/prometheus/prompb"
+)
+
+const (
+	monitoringMaxRequestBytes  = 8 << 20
+	monitoringMaxAlerts        = 100
+	monitoringRunRetention     = time.Hour
+	monitoringMaxRetainedRuns  = 128
+	monitoringTimelineMaxBytes = 64 << 20
+	monitoringTimelineBackups  = 3
+	// The writer may need a short drain period after the process is stopped.
+	// The manager must wait for this before archiving the monitor run.
+	categrafStopWaitTimeout = 10 * time.Second
+	// monitoringMaxPointsPerSeries bounds each (node, metric) series. Without a
+	// cap, a long-running monitor run accumulates points indefinitely -- a full
+	// (since-less) snapshot of that series is what GUI polling used to fetch on
+	// every refresh, and that snapshot is proxied through the reverse command
+	// channel, which has its own hard ceiling (reverseMaxResponseBytes = 32 MiB
+	// raw in cmd/quic-remote-agent/reverse_session.go, further inflated by
+	// base64 in the JSON-encoded command result). 17280 covers a 24h run at the
+	// minimum allowed 5s interval (see the IntervalSec validation elsewhere in
+	// this file); beyond that, the oldest points are dropped -- the same
+	// fixed-window
+	// trade-off already used for scheduler runtime timelines elsewhere in this
+	// codebase (e.g. cmd/business-loader/unified_runtime.go's 600-entry cap).
+	monitoringMaxPointsPerSeries = 17280
+	monitoringMaxRemoteCounters  = 4096
+
+	// maxCategrafArchiveBytes must match maxInlineCategrafArchiveBytes in
+	// cmd/quic-agent-manager/monitoring.go.
+	maxCategrafArchiveBytes = 64 << 20
+	// managedCategrafReleasePrefix names the per-release install directory. The
+	// suffix is the first 12 hex chars of the archive SHA-256, which doubles as
+	// the version fingerprint reported back to the manager.
+	managedCategrafReleasePrefix = "package-"
+	// managedCategrafFingerprintLength is how much of the archive SHA-256 hex
+	// digest identifies a release directory.
+	managedCategrafFingerprintLength = 12
+	// categrafStartMaxRequestBytes covers the base64-encoded archive (4/3 of the
+	// raw size) plus the surrounding JSON fields, with headroom.
+	categrafStartMaxRequestBytes = 96 << 20
+)
+
+type MonitoringStartRequest struct {
+	TestRunID    string                     `json:"test_run_id,omitempty"`
+	MonitorRunID string                     `json:"monitor_run_id,omitempty"`
+	Source       string                     `json:"source"`
+	IntervalSec  int                        `json:"interval_sec,omitempty"`
+	BaselineSec  int                        `json:"baseline_sec,omitempty"`
+	TailSec      int                        `json:"tail_sec,omitempty"`
+	Prometheus   MonitoringPrometheusConfig `json:"prometheus,omitempty"`
+	Nodes        []MonitoringNode           `json:"nodes"`
+	ReceiverURL  string                     `json:"receiver_url,omitempty"`
+}
+
+type MonitoringPrometheusConfig struct {
+	URL         string `json:"url"`
+	BearerToken string `json:"bearer_token,omitempty"`
+	InsecureTLS bool   `json:"insecure_tls,omitempty"`
+}
+
+type MonitoringNode struct {
+	NodeID        string `json:"node_id"`
+	DisplayName   string `json:"display_name,omitempty"`
+	Source        string `json:"source,omitempty"`
+	CategrafAgent string `json:"categraf_agent_id,omitempty"`
+	Selector      string `json:"selector,omitempty"`
+	PrometheusURL string `json:"prometheus_url,omitempty"`
+	BearerToken   string `json:"prometheus_bearer_token,omitempty"`
+	InsecureTLS   bool   `json:"prometheus_insecure_tls,omitempty"`
+	LabelName     string `json:"label_name,omitempty"`
+	LabelValue    string `json:"label_value,omitempty"`
+}
+
+type MonitoringPoint struct {
+	At    time.Time `json:"at"`
+	Value *float64  `json:"value"`
+}
+
+type MonitoringSeries struct {
+	NodeID string            `json:"node_id"`
+	Metric string            `json:"metric"`
+	Unit   string            `json:"unit"`
+	Points []MonitoringPoint `json:"points"`
+}
+
+type MonitoringGap struct {
+	NodeID string    `json:"node_id,omitempty"`
+	Metric string    `json:"metric,omitempty"`
+	At     time.Time `json:"at"`
+	Reason string    `json:"reason"`
+}
+
+type MonitoringAlert struct {
+	NodeID    string    `json:"node_id"`
+	Metric    string    `json:"metric"`
+	Threshold float64   `json:"threshold"`
+	Value     float64   `json:"value"`
+	At        time.Time `json:"at"`
+}
+
+type MonitoringCoverage struct {
+	Expected  int `json:"expected"`
+	Reporting int `json:"reporting"`
+}
+
+type MonitoringSnapshot struct {
+	MonitorRunID string             `json:"monitor_run_id"`
+	TestRunID    string             `json:"test_run_id,omitempty"`
+	State        string             `json:"state"`
+	Source       string             `json:"source"`
+	IntervalSec  int                `json:"interval_sec"`
+	StartedAt    time.Time          `json:"started_at"`
+	FinishedAt   *time.Time         `json:"finished_at,omitempty"`
+	LastSampleAt *time.Time         `json:"last_sample_at,omitempty"`
+	Coverage     MonitoringCoverage `json:"coverage"`
+	Nodes        []MonitoringNode   `json:"nodes"`
+	Series       []MonitoringSeries `json:"series"`
+	Gaps         []MonitoringGap    `json:"gaps"`
+	Alerts       []MonitoringAlert  `json:"alerts"`
+	Error        string             `json:"error,omitempty"`
+	Cursor       string             `json:"cursor,omitempty"`
+}
+
+type monitoringRun struct {
+	mu         sync.RWMutex
+	timelineMu sync.Mutex
+
+	req            MonitoringStartRequest
+	id             string
+	outputDir      string
+	state          string
+	startedAt      time.Time
+	finishedAt     *time.Time
+	lastSample     *time.Time
+	errText        string
+	writeToken     string
+	series         map[string]*MonitoringSeries
+	gaps           []MonitoringGap
+	alerts         []MonitoringAlert
+	remoteCounters map[string]remoteCounter
+	promClients    map[string]*http.Client
+	cancel         context.CancelFunc
+	done           chan struct{}
+}
+
+type remoteCounter struct {
+	at    time.Time
+	value float64
+}
+
+type monitoringManager struct {
+	workDir string
+	mu      sync.RWMutex
+	runs    map[string]*monitoringRun
+}
+
+type ManagedCategrafRequest struct {
+	MonitorRunID  string `json:"monitor_run_id"`
+	NodeID        string `json:"node_id"`
+	ReceiverURL   string `json:"receiver_url"`
+	ConfigTOML    string `json:"config_toml"`
+	BinaryPath    string `json:"binary_path,omitempty"`
+	InstallDir    string `json:"install_dir,omitempty"`
+	ArchiveBase64 string `json:"archive_base64,omitempty"`
+	ArchiveSHA256 string `json:"archive_sha256,omitempty"`
+}
+
+type managedCategraf struct {
+	ID           string    `json:"id"`
+	MonitorRunID string    `json:"monitor_run_id"`
+	NodeID       string    `json:"node_id"`
+	RemoteDir    string    `json:"remote_dir"`
+	BinaryPath   string    `json:"binary_path"`
+	PID          int       `json:"pid"`
+	Status       string    `json:"status"`
+	StartedAt    time.Time `json:"started_at"`
+	Error        string    `json:"error,omitempty"`
+	LogTail      string    `json:"log_tail,omitempty"`
+	Command      *exec.Cmd `json:"-"`
+	done         chan struct{}
+}
+
+func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req ManagedCategrafRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, categrafStartMaxRequestBytes)).Decode(&req); err != nil {
+		if _, ok := err.(*http.MaxBytesError); ok {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "Categraf request exceeds the maximum size"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.MonitorRunID) == "" || strings.TrimSpace(req.ConfigTOML) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "monitor_run_id and config_toml are required"})
+		return
+	}
+	// binary_path comes from the manager's cached health snapshot and can be
+	// stale, so every candidate is stat-checked before use and the archive stays
+	// the last resort. Trusting the reported path blindly would turn a stale
+	// snapshot into a hard failure even when a usable binary is available.
+	binaryPath := ""
+	for _, candidate := range []string{strings.TrimSpace(req.BinaryPath), firstNonEmptyCategrafPath(s.resolveCategraf())} {
+		if candidate == "" {
+			continue
+		}
+		if _, err := os.Stat(candidate); err == nil {
+			binaryPath = candidate
+			break
+		}
+	}
+	if binaryPath == "" && strings.TrimSpace(req.ArchiveBase64) != "" {
+		installed, installErr := installManagedCategrafArchive(s.workDir, req.InstallDir, req.ArchiveBase64, req.ArchiveSHA256)
+		if installErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": installErr.Error()})
+			return
+		}
+		binaryPath = installed
+		s.categrafBin = installed
+	}
+	if binaryPath == "" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Categraf binary is not installed on this Agent; redeploy with the bundled archive"})
+		return
+	}
+	id := fmt.Sprintf("categraf-%s-%d", safeMonitoringFileName(req.MonitorRunID), time.Now().UnixNano())
+	dir := filepath.Join(s.workDir, "categraf", id)
+	if err := os.MkdirAll(filepath.Join(dir, "conf"), 0o750); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := copyManagedCategrafConfig(binaryPath, filepath.Join(dir, "conf")); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	configPath := filepath.Join(dir, "conf", "config.toml")
+	if err := os.WriteFile(configPath, []byte(req.ConfigTOML), 0o600); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	command := exec.Command(binaryPath, "-configs", filepath.Join(dir, "conf"))
+	applyHiddenProcess(command)
+	logFile, err := os.OpenFile(filepath.Join(dir, "categraf.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	command.Stdout, command.Stderr = logFile, logFile
+	if err := command.Start(); err != nil {
+		_ = logFile.Close()
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = logFile.Close()
+	if err := os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(command.Process.Pid)+"\n"), 0o600); err != nil {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("write Categraf pid file: %v", err)})
+		return
+	}
+	item := &managedCategraf{ID: id, MonitorRunID: req.MonitorRunID, NodeID: req.NodeID, RemoteDir: dir, BinaryPath: binaryPath, PID: command.Process.Pid, Status: "running", StartedAt: time.Now(), Command: command, done: make(chan struct{})}
+	s.mu.Lock()
+	if s.categrafJobs == nil {
+		s.categrafJobs = map[string]*managedCategraf{}
+	}
+	s.categrafJobs[id] = item
+	s.mu.Unlock()
+	go func() {
+		err := command.Wait()
+		s.mu.Lock()
+		if current := s.categrafJobs[id]; current != nil {
+			if err != nil && current.Status == "running" {
+				current.Status, current.Error = "failed", err.Error()
+				current.LogTail = readCategrafLogTail(current.RemoteDir)
+			} else if current.Status == "running" {
+				current.Status = "stopped"
+			}
+			close(current.done)
+		}
+		s.mu.Unlock()
+		_ = os.Remove(filepath.Join(item.RemoteDir, "pid"))
+	}()
+	writeJSON(w, http.StatusOK, item)
+}
+
+func copyManagedCategrafConfig(binaryPath, targetDir string) error {
+	binaryPath = filepath.Clean(strings.TrimSpace(binaryPath))
+	targetDir = filepath.Clean(strings.TrimSpace(targetDir))
+	if binaryPath == "." || targetDir == "." {
+		return fmt.Errorf("Categraf binary and config directory are required")
+	}
+	candidates := []string{
+		filepath.Join(filepath.Dir(binaryPath), "conf"),
+		filepath.Join(filepath.Dir(filepath.Dir(binaryPath)), "conf"),
+		filepath.Join(string(filepath.Separator), "etc", "categraf"),
+	}
+	var sourceDir string
+	for _, candidate := range candidates {
+		info, err := os.Stat(candidate)
+		if err == nil && info.IsDir() {
+			sourceDir = candidate
+			break
+		}
+	}
+	if sourceDir == "" {
+		return fmt.Errorf("Categraf config directory not found next to %s", binaryPath)
+	}
+	return filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(sourceDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return os.MkdirAll(targetDir, 0o750)
+		}
+		if filepath.Clean(rel) == "config.toml" {
+			return nil
+		}
+		destination := filepath.Join(targetDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(destination, info.Mode().Perm())
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(destination), 0o750); err != nil {
+			return err
+		}
+		mode := info.Mode().Perm()
+		if mode == 0 {
+			mode = 0o600
+		}
+		return os.WriteFile(destination, contents, mode)
+	})
+}
+
+func installManagedCategrafArchive(workDir, installDir, encodedArchive, expectedSHA256 string) (string, error) {
+	archiveData, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encodedArchive))
+	if err != nil {
+		return "", fmt.Errorf("decode Categraf archive: %w", err)
+	}
+	if len(archiveData) == 0 || len(archiveData) > maxCategrafArchiveBytes {
+		return "", fmt.Errorf("Categraf archive must be between 1 byte and %d MiB", maxCategrafArchiveBytes>>20)
+	}
+	digest := sha256.Sum256(archiveData)
+	actualSHA256 := hex.EncodeToString(digest[:])
+	expectedSHA256 = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(expectedSHA256)), "sha256:")
+	if expectedSHA256 == "" || actualSHA256 != expectedSHA256 {
+		return "", fmt.Errorf("Categraf archive SHA-256 mismatch")
+	}
+
+	baseDir, err := managedCategrafInstallDir(workDir, installDir)
+	if err != nil {
+		return "", err
+	}
+	releaseDir := filepath.Join(baseDir, managedCategrafReleasePrefix+actualSHA256[:managedCategrafFingerprintLength])
+	if existing := findManagedCategrafBinary(releaseDir); existing != "" {
+		return existing, nil
+	}
+	if err := os.MkdirAll(releaseDir, 0o750); err != nil {
+		return "", fmt.Errorf("create Categraf install directory: %w", err)
+	}
+
+	gzipReader, err := gzip.NewReader(bytes.NewReader(archiveData))
+	if err != nil {
+		return "", fmt.Errorf("open Categraf archive: %w", err)
+	}
+	defer gzipReader.Close()
+	tarReader := tar.NewReader(gzipReader)
+	var extractedBytes int64
+	var binaryPath string
+	for {
+		header, nextErr := tarReader.Next()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			return "", fmt.Errorf("read Categraf archive: %w", nextErr)
+		}
+		cleanName := filepath.Clean(filepath.FromSlash(header.Name))
+		if cleanName == "." || filepath.IsAbs(cleanName) || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("unsafe Categraf archive path %q", header.Name)
+		}
+		targetPath := filepath.Join(releaseDir, cleanName)
+		switch header.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(targetPath, 0o750); err != nil {
+				return "", err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			extractedBytes += header.Size
+			if header.Size < 0 || extractedBytes > 256<<20 {
+				return "", fmt.Errorf("Categraf archive expands beyond 256 MiB")
+			}
+			if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
+				return "", err
+			}
+			file, openErr := os.OpenFile(targetPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+			if openErr != nil {
+				return "", openErr
+			}
+			_, copyErr := io.CopyN(file, tarReader, header.Size)
+			closeErr := file.Close()
+			if copyErr != nil {
+				return "", copyErr
+			}
+			if closeErr != nil {
+				return "", closeErr
+			}
+			if filepath.Base(targetPath) == "categraf" {
+				binaryPath = targetPath
+			}
+		}
+	}
+	if binaryPath == "" {
+		return "", fmt.Errorf("Categraf archive does not contain the categraf executable")
+	}
+	if err := os.Chmod(binaryPath, 0o750); err != nil {
+		return "", err
+	}
+	return binaryPath, nil
+}
+
+func managedCategrafInstallDir(workDir, configured string) (string, error) {
+	configured = strings.TrimSpace(configured)
+	if configured == "" {
+		return filepath.Join(workDir, "categraf-managed"), nil
+	}
+	if configured == "~" || strings.HasPrefix(configured, "~/") || strings.HasPrefix(configured, `~\`) {
+		homeDir, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		if configured == "~" {
+			return homeDir, nil
+		}
+		return filepath.Join(homeDir, configured[2:]), nil
+	}
+	if filepath.IsAbs(configured) {
+		return filepath.Clean(configured), nil
+	}
+	return filepath.Join(workDir, configured), nil
+}
+
+func findManagedCategrafBinary(root string) string {
+	var found string
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && info.Name() == "categraf" {
+			found = path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// firstNonEmptyCategrafPath discards the resolve error so a lookup miss simply
+// contributes no candidate to the probe order.
+func firstNonEmptyCategrafPath(path string, _ error) string {
+	return strings.TrimSpace(path)
+}
+
+// managedCategrafFingerprint reports the archive fingerprint of the Categraf
+// release already installed under the managed directory, derived from the
+// "package-<sha256[:12]>" release directory written by
+// installManagedCategrafArchive. The empty string means no managed release was
+// found, so the manager must ship the archive.
+//
+// This is what lets a restarted Agent recognise an existing install instead of
+// forcing the manager to resend the whole archive.
+func (s *Server) managedCategrafFingerprint() (binaryPath string, fingerprint string) {
+	baseDir, err := managedCategrafInstallDir(s.workDir, "")
+	if err != nil {
+		return "", ""
+	}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return "", ""
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), managedCategrafReleasePrefix) {
+			continue
+		}
+		releaseDir := filepath.Join(baseDir, entry.Name())
+		binary := findManagedCategrafBinary(releaseDir)
+		if binary == "" {
+			continue
+		}
+		return binary, strings.TrimPrefix(entry.Name(), managedCategrafReleasePrefix)
+	}
+	return "", ""
+}
+
+func (s *Server) handleCategrafStop(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Cleanup bool   `json:"cleanup"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.mu.Lock()
+	item := s.categrafJobs[strings.TrimSpace(req.ID)]
+	if item != nil && item.Status == "running" {
+		item.Status = "stopping"
+	}
+	s.mu.Unlock()
+	if item == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Categraf job not found"})
+		return
+	}
+	if item.Command != nil && item.Command.Process != nil && item.Status == "stopping" {
+		// Let Categraf handle its normal interrupt path first so the writer can
+		// flush the final batch. Kill is only the bounded fallback below.
+		if err := item.Command.Process.Signal(os.Interrupt); err != nil {
+			_ = item.Command.Process.Kill()
+		}
+	}
+	if item.done != nil {
+		select {
+		case <-item.done:
+		case <-time.After(categrafStopWaitTimeout):
+			if item.Command != nil && item.Command.Process != nil {
+				_ = item.Command.Process.Kill()
+			}
+			s.mu.Lock()
+			if current := s.categrafJobs[item.ID]; current != nil {
+				current.Status = "failed"
+				current.Error = fmt.Sprintf("Categraf did not exit within %s after stop", categrafStopWaitTimeout)
+				current.LogTail = readCategrafLogTail(current.RemoteDir)
+				item = current
+			}
+			s.mu.Unlock()
+		}
+	}
+	s.mu.Lock()
+	if current := s.categrafJobs[item.ID]; current != nil {
+		item = current
+		if item.Status == "stopping" {
+			item.Status = "stopped"
+		}
+		item.LogTail = readCategrafLogTail(item.RemoteDir)
+	}
+	s.mu.Unlock()
+	if req.Cleanup {
+		if item.Status == "stopped" || item.Status == "failed" {
+			_ = os.RemoveAll(item.RemoteDir)
+		}
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleCategrafStatus(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	s.mu.Lock()
+	item := s.categrafJobs[id]
+	s.mu.Unlock()
+	if item == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Categraf job not found"})
+		return
+	}
+	item.LogTail = readCategrafLogTail(item.RemoteDir)
+	writeJSON(w, http.StatusOK, item)
+}
+
+func readCategrafLogTail(remoteDir string) string {
+	data, err := os.ReadFile(filepath.Join(remoteDir, "categraf.log"))
+	if err != nil {
+		return ""
+	}
+	const maxBytes = 16 << 10
+	if len(data) > maxBytes {
+		data = data[len(data)-maxBytes:]
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func newMonitoringManager(workDir string) *monitoringManager {
+	return &monitoringManager{workDir: workDir, runs: map[string]*monitoringRun{}}
+}
+
+func monitoringHasSource(nodes []MonitoringNode, source string) bool {
+	for _, node := range nodes {
+		if node.Source == source {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *monitoringManager) start(req MonitoringStartRequest) (*monitoringRun, error) {
+	req.Source = strings.ToLower(strings.TrimSpace(req.Source))
+	if req.Source != "prometheus" && req.Source != "categraf" && req.Source != "mixed" {
+		return nil, fmt.Errorf("source must be prometheus, categraf, or mixed")
+	}
+	if len(req.Nodes) == 0 {
+		return nil, fmt.Errorf("at least one monitoring node is required")
+	}
+	if req.IntervalSec <= 0 {
+		req.IntervalSec = 10
+	}
+	if req.IntervalSec < 5 || req.IntervalSec > 120 {
+		return nil, fmt.Errorf("interval_sec must be between 5 and 120")
+	}
+	if req.BaselineSec < 0 || req.TailSec < 0 {
+		return nil, fmt.Errorf("baseline_sec and tail_sec cannot be negative")
+	}
+	hasPrometheus := false
+	hasCategraf := false
+	for i := range req.Nodes {
+		node := &req.Nodes[i]
+		node.NodeID = strings.TrimSpace(node.NodeID)
+		if node.NodeID == "" {
+			return nil, fmt.Errorf("node_id is required")
+		}
+		if node.DisplayName == "" {
+			node.DisplayName = node.NodeID
+		}
+		if node.LabelName == "" {
+			node.LabelName = "instance"
+		}
+		node.Source = strings.ToLower(strings.TrimSpace(node.Source))
+		if node.Source == "" {
+			node.Source = req.Source
+			if node.Source == "mixed" {
+				node.Source = "prometheus"
+			}
+		}
+		if node.Source != "prometheus" && node.Source != "categraf" {
+			return nil, fmt.Errorf("node %s source must be prometheus or categraf", node.NodeID)
+		}
+		if node.Source == "prometheus" {
+			hasPrometheus = true
+		} else {
+			hasCategraf = true
+		}
+	}
+	if hasPrometheus && strings.TrimSpace(req.Prometheus.URL) == "" {
+		for _, node := range req.Nodes {
+			if node.Source == "prometheus" && strings.TrimSpace(node.PrometheusURL) == "" {
+				return nil, fmt.Errorf("prometheus.url is required for Prometheus node %s", node.NodeID)
+			}
+		}
+	}
+	if hasPrometheus && hasCategraf {
+		req.Source = "mixed"
+	} else if hasCategraf {
+		req.Source = "categraf"
+	} else {
+		req.Source = "prometheus"
+	}
+	if req.MonitorRunID == "" {
+		req.MonitorRunID = newMonitoringID()
+	}
+	if !safeMonitoringID(req.MonitorRunID) {
+		return nil, fmt.Errorf("invalid monitor_run_id")
+	}
+	outputDir := filepath.Join(m.workDir, req.MonitorRunID, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &monitoringRun{
+		req:            req,
+		id:             req.MonitorRunID,
+		outputDir:      outputDir,
+		state:          "ready",
+		startedAt:      time.Now(),
+		writeToken:     newMonitoringToken(),
+		series:         map[string]*MonitoringSeries{},
+		remoteCounters: map[string]remoteCounter{},
+		promClients:    map[string]*http.Client{},
+		cancel:         cancel,
+		done:           make(chan struct{}),
+	}
+	m.mu.Lock()
+	m.pruneRunsLocked(time.Now())
+	if m.runs[run.id] != nil {
+		m.mu.Unlock()
+		cancel()
+		return nil, fmt.Errorf("monitor run already exists")
+	}
+	m.runs[run.id] = run
+	m.mu.Unlock()
+	writeMonitoringJSON(filepath.Join(outputDir, "resource_metadata.json"), monitoringMetadata(run))
+	if hasPrometheus {
+		run.state = "collecting"
+		go m.collectPrometheus(ctx, run)
+	} else {
+		run.state = "collecting"
+		go func() {
+			<-ctx.Done()
+			close(run.done)
+		}()
+	}
+	return run, nil
+}
+
+func (m *monitoringManager) stop(id string) (*monitoringRun, error) {
+	run, err := m.get(id)
+	if err != nil {
+		return nil, err
+	}
+	run.mu.Lock()
+	if isMonitoringTerminal(run.state) {
+		run.mu.Unlock()
+		return run, nil
+	}
+	run.state = "finalizing"
+	cancel := run.cancel
+	tail := run.req.TailSec
+	run.mu.Unlock()
+	if tail > 0 && monitoringHasSource(run.req.Nodes, "prometheus") {
+		time.Sleep(time.Duration(tail) * time.Second)
+	}
+	cancel()
+	<-run.done
+	run.mu.Lock()
+	if run.state == "finalizing" || run.state == "collecting" || run.state == "ready" {
+		run.state = monitoringFinalState(run)
+	}
+	now := time.Now()
+	run.finishedAt = &now
+	run.mu.Unlock()
+	m.persist(run)
+	return run, nil
+}
+
+func (m *monitoringManager) get(id string) (*monitoringRun, error) {
+	m.mu.RLock()
+	run := m.runs[strings.TrimSpace(id)]
+	m.mu.RUnlock()
+	if run == nil {
+		return nil, fmt.Errorf("monitor run not found")
+	}
+	return run, nil
+}
+
+// list returns run-level summaries for recovery and operational inspection.
+// Full series stay behind the per-run snapshot endpoint so listing tasks does
+// not pull all retained samples through the Manager proxy.
+func (m *monitoringManager) list() []MonitoringSnapshot {
+	m.mu.RLock()
+	runs := make([]*monitoringRun, 0, len(m.runs))
+	for _, run := range m.runs {
+		runs = append(runs, run)
+	}
+	m.mu.RUnlock()
+
+	result := make([]MonitoringSnapshot, 0, len(runs))
+	for _, run := range runs {
+		run.mu.RLock()
+		reporting := map[string]struct{}{}
+		for _, series := range run.series {
+			if len(series.Points) > 0 {
+				reporting[series.NodeID] = struct{}{}
+			}
+		}
+		result = append(result, MonitoringSnapshot{
+			MonitorRunID: run.id,
+			TestRunID:    run.req.TestRunID,
+			State:        run.state,
+			Source:       run.req.Source,
+			IntervalSec:  run.req.IntervalSec,
+			StartedAt:    run.startedAt,
+			FinishedAt:   run.finishedAt,
+			LastSampleAt: run.lastSample,
+			Coverage:     MonitoringCoverage{Expected: len(run.req.Nodes), Reporting: len(reporting)},
+			Nodes:        publicMonitoringNodes(run.req.Nodes),
+			Error:        run.errText,
+		})
+		run.mu.RUnlock()
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].StartedAt.After(result[j].StartedAt) })
+	return result
+}
+
+func (m *monitoringManager) pruneRunsLocked(now time.Time) {
+	type terminalRun struct {
+		id       string
+		finished time.Time
+	}
+	terminal := make([]terminalRun, 0, len(m.runs))
+	for id, run := range m.runs {
+		run.mu.RLock()
+		state := run.state
+		finishedAt := run.finishedAt
+		run.mu.RUnlock()
+		if !isMonitoringTerminal(state) || finishedAt == nil {
+			continue
+		}
+		if now.Sub(*finishedAt) >= monitoringRunRetention {
+			delete(m.runs, id)
+			continue
+		}
+		terminal = append(terminal, terminalRun{id: id, finished: *finishedAt})
+	}
+	if len(m.runs) < monitoringMaxRetainedRuns {
+		return
+	}
+	sort.Slice(terminal, func(i, j int) bool { return terminal[i].finished.Before(terminal[j].finished) })
+	for _, item := range terminal {
+		if len(m.runs) < monitoringMaxRetainedRuns {
+			break
+		}
+		delete(m.runs, item.id)
+	}
+}
+
+func (m *monitoringManager) collectPrometheus(ctx context.Context, run *monitoringRun) {
+	defer close(run.done)
+	collect := func() { m.collectPrometheusOnce(ctx, run) }
+	collect()
+	ticker := time.NewTicker(time.Duration(run.req.IntervalSec) * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			collect()
+		}
+	}
+}
+
+func (m *monitoringManager) collectPrometheusOnce(ctx context.Context, run *monitoringRun) {
+	now := time.Now()
+	for _, node := range run.req.Nodes {
+		if node.Source != "prometheus" {
+			continue
+		}
+		cfg := run.req.Prometheus
+		if strings.TrimSpace(node.PrometheusURL) != "" {
+			cfg.URL = node.PrometheusURL
+		}
+		if strings.TrimSpace(node.BearerToken) != "" {
+			cfg.BearerToken = node.BearerToken
+		}
+		cfg.InsecureTLS = node.InsecureTLS || cfg.InsecureTLS
+		client := run.promClients[node.NodeID]
+		if client == nil {
+			client = newPrometheusHTTPClient(cfg)
+			run.promClients[node.NodeID] = client
+		}
+		for _, metric := range monitoringMetricDefinitions {
+			query := metric.query(node.Selector)
+			points, err := queryPrometheusInstant(ctx, client, cfg, node, query, now)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				m.recordGap(run, MonitoringGap{NodeID: node.NodeID, Metric: metric.name, At: now, Reason: err.Error()})
+				continue
+			}
+			if len(points) == 0 {
+				m.recordGap(run, MonitoringGap{NodeID: node.NodeID, Metric: metric.name, At: now, Reason: "Prometheus returned no matching samples"})
+				continue
+			}
+			for _, point := range points {
+				m.addPoint(run, node.NodeID, metric.name, metric.unit, point)
+			}
+		}
+	}
+}
+
+type monitoringMetricDefinition struct {
+	name  string
+	unit  string
+	query func(string) string
+}
+
+func promMatcher(selector string) string {
+	selector = strings.TrimSpace(strings.Trim(selector, "{}"))
+	if selector == "" {
+		return ""
+	}
+	return "," + selector
+}
+
+var monitoringMetricDefinitions = []monitoringMetricDefinition{
+	{"cpu_usage_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`100 * (1 - avg(irate(node_cpu_seconds_total{mode="idle"%s}[3m])))`, promMatcher(s))
+	}},
+	{"cpu_user_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`100 * avg(irate(node_cpu_seconds_total{mode="user"%s}[3m]))`, promMatcher(s))
+	}},
+	{"cpu_system_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`100 * avg(irate(node_cpu_seconds_total{mode="system"%s}[3m]))`, promMatcher(s))
+	}},
+	{"cpu_iowait_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`100 * avg(irate(node_cpu_seconds_total{mode="iowait"%s}[3m]))`, promMatcher(s))
+	}},
+	{"load_1", "count", func(s string) string {
+		return fmt.Sprintf(`max(node_load1{%s})`, strings.TrimPrefix(promMatcher(s), ","))
+	}},
+	{"load_5", "count", func(s string) string {
+		return fmt.Sprintf(`max(node_load5{%s})`, strings.TrimPrefix(promMatcher(s), ","))
+	}},
+	{"cpu_cores", "count", func(s string) string {
+		return fmt.Sprintf(`count(count by (cpu) (node_cpu_seconds_total{mode="idle"%s}))`, promMatcher(s))
+	}},
+	{"memory_used_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`100 * (1 - (node_memory_MemAvailable_bytes{%s} / node_memory_MemTotal_bytes{%s}))`, strings.TrimPrefix(promMatcher(s), ","), strings.TrimPrefix(promMatcher(s), ","))
+	}},
+	{"memory_available_bytes", "bytes", func(s string) string {
+		return fmt.Sprintf(`max(node_memory_MemAvailable_bytes{%s})`, strings.TrimPrefix(promMatcher(s), ","))
+	}},
+	{"memory_swap_used_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`100 * (1 - (node_memory_SwapFree_bytes{%s} / clamp_min(node_memory_SwapTotal_bytes{%s}, 1)))`, strings.TrimPrefix(promMatcher(s), ","), strings.TrimPrefix(promMatcher(s), ","))
+	}},
+	{"filesystem_used_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`max(100 * (1 - (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"%s} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"%s})))`, promMatcher(s), promMatcher(s))
+	}},
+	{"disk_io_util_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`max(irate(node_disk_io_time_seconds_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m])) * 100`, promMatcher(s))
+	}},
+	{"disk_io_queue_depth", "count", func(s string) string {
+		return fmt.Sprintf(`max(node_disk_io_now{device!~"^(loop|ram|fd|sr|dm-).*"%s})`, promMatcher(s))
+	}},
+	{"disk_read_latency_ms", "ms", func(s string) string {
+		return fmt.Sprintf(`1000 * max(irate(node_disk_read_time_seconds_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m]) / clamp_min(irate(node_disk_reads_completed_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m]), 0.001))`, promMatcher(s), promMatcher(s))
+	}},
+	{"disk_write_latency_ms", "ms", func(s string) string {
+		return fmt.Sprintf(`1000 * max(irate(node_disk_write_time_seconds_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m]) / clamp_min(irate(node_disk_writes_completed_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m]), 0.001))`, promMatcher(s), promMatcher(s))
+	}},
+	{"disk_read_MBps", "MBps", func(s string) string {
+		return fmt.Sprintf(`sum(irate(node_disk_read_bytes_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m])) / 1024 / 1024`, promMatcher(s))
+	}},
+	{"disk_write_MBps", "MBps", func(s string) string {
+		return fmt.Sprintf(`sum(irate(node_disk_written_bytes_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m])) / 1024 / 1024`, promMatcher(s))
+	}},
+	{"disk_read_iops", "iops", func(s string) string {
+		return fmt.Sprintf(`sum(irate(node_disk_reads_completed_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m]))`, promMatcher(s))
+	}},
+	{"disk_write_iops", "iops", func(s string) string {
+		return fmt.Sprintf(`sum(irate(node_disk_writes_completed_total{device!~"^(loop|ram|fd|sr|dm-).*"%s}[3m]))`, promMatcher(s))
+	}},
+	{"network_rx_bps", "bps", func(s string) string {
+		return fmt.Sprintf(`sum(irate(node_network_receive_bytes_total{device!~"lo"%s}[3m])) * 8`, promMatcher(s))
+	}},
+	{"network_tx_bps", "bps", func(s string) string {
+		return fmt.Sprintf(`sum(irate(node_network_transmit_bytes_total{device!~"lo"%s}[3m])) * 8`, promMatcher(s))
+	}},
+	{"tcp_established", "count", func(s string) string {
+		return fmt.Sprintf(`sum(node_netstat_Tcp_CurrEstab{%s})`, strings.TrimPrefix(promMatcher(s), ","))
+	}},
+}
+
+type prometheusQueryResponse struct {
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+	Data   struct {
+		ResultType string `json:"resultType"`
+		Result     []struct {
+			Values [][]any `json:"values"`
+			Value  []any   `json:"value"`
+		} `json:"result"`
+	} `json:"data"`
+}
+
+func newPrometheusHTTPClient(cfg MonitoringPrometheusConfig) *http.Client {
+	return &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.InsecureTLS}}} // #nosec G402: explicit per-run user setting
+}
+
+func queryPrometheusInstant(ctx context.Context, client *http.Client, cfg MonitoringPrometheusConfig, node MonitoringNode, query string, at time.Time) ([]MonitoringPoint, error) {
+	base := strings.TrimRight(firstNonEmptyString(node.PrometheusURL, cfg.URL), "/")
+	u, err := url.Parse(base + "/api/v1/query")
+	if err != nil {
+		return nil, fmt.Errorf("invalid prometheus url: %w", err)
+	}
+	q := u.Query()
+	q.Set("query", query)
+	q.Set("time", strconv.FormatFloat(float64(at.UnixMilli())/1000, 'f', 3, 64))
+	u.RawQuery = q.Encode()
+	if client == nil {
+		client = newPrometheusHTTPClient(cfg)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if token := strings.TrimSpace(cfg.BearerToken); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("Prometheus query failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, monitoringMaxRequestBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Prometheus query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed prometheusQueryResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode Prometheus response: %w", err)
+	}
+	if parsed.Status != "success" {
+		return nil, fmt.Errorf("Prometheus query error: %s", firstNonEmptyString(parsed.Error, parsed.Status))
+	}
+	seen := map[int64]float64{}
+	for _, result := range parsed.Data.Result {
+		values := result.Values
+		if len(result.Value) == 2 {
+			values = [][]any{result.Value}
+		}
+		for _, value := range values {
+			if len(value) != 2 {
+				continue
+			}
+			ts, ok := floatFromAny(value[0])
+			if !ok {
+				continue
+			}
+			metricValue, ok := floatFromAny(value[1])
+			if !ok || math.IsNaN(metricValue) || math.IsInf(metricValue, 0) {
+				continue
+			}
+			seen[int64(ts*1000)] = metricValue
+		}
+	}
+	points := make([]MonitoringPoint, 0, len(seen))
+	for millis, value := range seen {
+		v := value
+		points = append(points, MonitoringPoint{At: time.UnixMilli(millis), Value: &v})
+	}
+	sort.Slice(points, func(i, j int) bool { return points[i].At.Before(points[j].At) })
+	return points, nil
+}
+
+func floatFromAny(v any) (float64, bool) {
+	switch value := v.(type) {
+	case float64:
+		return value, true
+	case string:
+		n, err := strconv.ParseFloat(value, 64)
+		return n, err == nil
+	case json.Number:
+		n, err := value.Float64()
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func (m *monitoringManager) addPoint(run *monitoringRun, nodeID, metric, unit string, point MonitoringPoint) {
+	run.mu.Lock()
+	key := nodeID + "\x00" + metric
+	series := run.series[key]
+	if series == nil {
+		series = &MonitoringSeries{NodeID: nodeID, Metric: metric, Unit: unit}
+		run.series[key] = series
+	}
+	for _, existing := range series.Points {
+		if existing.At.Equal(point.At) {
+			run.mu.Unlock()
+			return
+		}
+	}
+	series.Points = append(series.Points, point)
+	sort.Slice(series.Points, func(i, j int) bool { return series.Points[i].At.Before(series.Points[j].At) })
+	if len(series.Points) > monitoringMaxPointsPerSeries {
+		series.Points = series.Points[len(series.Points)-monitoringMaxPointsPerSeries:]
+	}
+	now := time.Now()
+	run.lastSample = &now
+	if point.Value != nil {
+		if threshold, ok := monitoringThresholds[metric]; ok && *point.Value >= threshold && len(run.alerts) < monitoringMaxAlerts {
+			run.alerts = append(run.alerts, MonitoringAlert{NodeID: nodeID, Metric: metric, Threshold: threshold, Value: *point.Value, At: point.At})
+		}
+	}
+	run.mu.Unlock()
+	m.appendTimeline(run, nodeID, metric, unit, point)
+}
+
+var monitoringThresholds = map[string]float64{"cpu_usage_pct": 85, "memory_used_pct": 85, "filesystem_used_pct": 85, "disk_io_util_pct": 85}
+
+func (m *monitoringManager) recordGap(run *monitoringRun, gap MonitoringGap) {
+	run.mu.Lock()
+	if len(run.gaps) < monitoringMaxAlerts {
+		run.gaps = append(run.gaps, gap)
+	}
+	run.mu.Unlock()
+}
+
+func (m *monitoringManager) appendTimeline(run *monitoringRun, nodeID, metric, unit string, point MonitoringPoint) {
+	run.timelineMu.Lock()
+	defer run.timelineMu.Unlock()
+	_ = appendRotatingJSONLine(
+		filepath.Join(run.outputDir, "resource_timeline.jsonl"),
+		map[string]any{"node_id": nodeID, "metric": metric, "unit": unit, "at": point.At, "value": point.Value},
+		monitoringTimelineMaxBytes,
+		monitoringTimelineBackups,
+	)
+}
+
+func appendRotatingJSONLine(filePath string, value any, maxBytes int64, backups int) error {
+	line, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	if info, statErr := os.Stat(filePath); statErr == nil && maxBytes > 0 && info.Size()+int64(len(line)) > maxBytes {
+		if err := rotateFileBackups(filePath, backups); err != nil {
+			return err
+		}
+	}
+	file, err := os.OpenFile(filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.Write(line)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
+}
+
+func rotateFileBackups(filePath string, backups int) error {
+	if backups <= 0 {
+		return os.Remove(filePath)
+	}
+	_ = os.Remove(fmt.Sprintf("%s.%d", filePath, backups))
+	for index := backups - 1; index >= 1; index-- {
+		from := fmt.Sprintf("%s.%d", filePath, index)
+		to := fmt.Sprintf("%s.%d", filePath, index+1)
+		if err := os.Rename(from, to); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := os.Rename(filePath, filePath+".1"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (m *monitoringManager) snapshot(run *monitoringRun, since time.Time) MonitoringSnapshot {
+	run.mu.RLock()
+	defer run.mu.RUnlock()
+	series := make([]MonitoringSeries, 0, len(run.series))
+	// reportingEver counts every node that has EVER produced a point in this
+	// run, independent of the since filter below. Coverage is meant to answer
+	// "how many of the expected nodes are reporting at all" -- if it were
+	// computed only from the since-filtered points, an incremental poll (small
+	// or empty window) would make Coverage.Reporting collapse toward zero even
+	// though every node is healthy and simply had no new sample in that window.
+	// verifyMonitoringConfiguration in the GUI polls exactly this field to
+	// decide whether every configured node has been observed at least once.
+	reportingEver := map[string]bool{}
+	// cursorAt tracks the latest point timestamp actually returned in this
+	// response (not time.Now()). See the Cursor field comment below for why.
+	var cursorAt time.Time
+	for _, item := range run.series {
+		if len(item.Points) > 0 {
+			reportingEver[item.NodeID] = true
+		}
+		clone := MonitoringSeries{NodeID: item.NodeID, Metric: item.Metric, Unit: item.Unit}
+		for _, point := range item.Points {
+			if since.IsZero() || point.At.After(since) {
+				clone.Points = append(clone.Points, point)
+				if point.At.After(cursorAt) {
+					cursorAt = point.At
+				}
+			}
+		}
+		if len(clone.Points) > 0 {
+			series = append(series, clone)
+		}
+	}
+	sort.Slice(series, func(i, j int) bool { return series[i].NodeID+series[i].Metric < series[j].NodeID+series[j].Metric })
+	gaps := append([]MonitoringGap(nil), run.gaps...)
+	alerts := append([]MonitoringAlert(nil), run.alerts...)
+	// Cursor used to be strconv.FormatInt(time.Now().UnixMilli(), 10) -- the
+	// Manager/Agent's own wall clock. A caller that passes the returned Cursor
+	// back as the next request's `since` is filtering by point.At (the
+	// collector-reported sample timestamp, see collectPrometheusOnce and the
+	// categraf remote-write path), which can run on a different, and possibly
+	// skewed or lagging, clock. If the sample source's clock is behind this
+	// process's clock, every sample between the two clocks' readings would be
+	// silently and permanently filtered out by `point.At.After(since)` above on
+	// the very next poll. Using the max point.At actually returned keeps the
+	// cursor on the same clock as the data it is a cursor over.
+	cursor := ""
+	if !cursorAt.IsZero() {
+		cursor = strconv.FormatInt(cursorAt.UnixMilli(), 10)
+	} else if !since.IsZero() {
+		// No new points this round; hold the cursor steady rather than resetting
+		// it to empty (which would make the next poll ask for a full/from-zero
+		// snapshot again).
+		cursor = strconv.FormatInt(since.UnixMilli(), 10)
+	}
+	return MonitoringSnapshot{MonitorRunID: run.id, TestRunID: run.req.TestRunID, State: run.state, Source: run.req.Source, IntervalSec: run.req.IntervalSec, StartedAt: run.startedAt, FinishedAt: run.finishedAt, LastSampleAt: run.lastSample, Coverage: MonitoringCoverage{Expected: len(run.req.Nodes), Reporting: len(reportingEver)}, Nodes: publicMonitoringNodes(run.req.Nodes), Series: series, Gaps: gaps, Alerts: alerts, Error: run.errText, Cursor: cursor}
+}
+
+func (m *monitoringManager) persist(run *monitoringRun) {
+	snapshot := m.snapshot(run, time.Time{})
+	writeMonitoringJSON(filepath.Join(run.outputDir, "resource_summary.json"), snapshot)
+	writeMonitoringJSON(filepath.Join(run.outputDir, "resource_metadata.json"), monitoringMetadata(run))
+}
+
+func monitoringMetadata(run *monitoringRun) map[string]any {
+	return map[string]any{"monitor_run_id": run.id, "test_run_id": run.req.TestRunID, "source": run.req.Source, "interval_sec": run.req.IntervalSec, "baseline_sec": run.req.BaselineSec, "tail_sec": run.req.TailSec, "nodes": publicMonitoringNodes(run.req.Nodes), "started_at": run.startedAt, "output_dir": run.outputDir}
+}
+
+func publicMonitoringNodes(nodes []MonitoringNode) []MonitoringNode {
+	result := append([]MonitoringNode(nil), nodes...)
+	for i := range result {
+		result[i].BearerToken = ""
+	}
+	return result
+}
+
+func writeMonitoringJSON(path string, value any) {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err == nil {
+		writeFileAtomic(path, data, 0o644)
+	}
+}
+
+func monitoringFinalState(run *monitoringRun) string {
+	if run.errText != "" || len(run.gaps) > 0 || len(run.series) == 0 {
+		return "partial"
+	}
+	return "completed"
+}
+
+func isMonitoringTerminal(state string) bool {
+	return state == "completed" || state == "partial" || state == "failed"
+}
+
+func newMonitoringID() string {
+	return "monitor-" + time.Now().Format("20060102-150405") + "-" + randomHex(4)
+}
+func newMonitoringToken() string { return randomHex(24) }
+func randomHex(bytesLen int) string {
+	buf := make([]byte, bytesLen)
+	if _, err := rand.Read(buf); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(buf)
+}
+func safeMonitoringID(value string) bool {
+	if value == "" || len(value) > 96 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func safeMonitoringFileName(value string) string {
+	if safeMonitoringID(value) {
+		return value
+	}
+	return "monitor-run"
+}
+
+func (s *Server) handleMonitoringStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req MonitoringStartRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, monitoringMaxRequestBytes)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	run, err := s.monitoring.start(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	snapshot := s.monitoring.snapshot(run, time.Time{})
+	if req.Source == "categraf" {
+		// The short-lived Remote Write token is deliberately retained only by the
+		// Agent/Manager deployment path. Do not return it through the GUI proxy.
+		writeJSON(w, http.StatusOK, map[string]any{"snapshot": snapshot, "deployment_required": true})
+		return
+	}
+	writeJSON(w, http.StatusOK, snapshot)
+}
+
+func (s *Server) handleMonitoringRuns(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": s.monitoring.list()})
+}
+
+// buildCategrafRemoteWriteConfig overlays the official package configuration.
+// Each deployed collector gets one stable node_id, while the write token stays
+// between the coordinator Agent and Manager and is never returned to the GUI.
+func buildCategrafRemoteWriteConfig(run *monitoringRun, receiverURL, nodeID string) (string, error) {
+	receiverURL = strings.TrimRight(strings.TrimSpace(receiverURL), "/")
+	parsed, err := url.Parse(receiverURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("receiver_url must be an absolute http(s) URL")
+	}
+	if !safeMonitoringID(nodeID) {
+		return "", fmt.Errorf("invalid node_id")
+	}
+	remoteURL := fmt.Sprintf("%s/api/monitor/runs/%s/remote-write", receiverURL, run.id)
+	return strings.Join([]string{
+		"[global]",
+		fmt.Sprintf("interval = %d", run.req.IntervalSec),
+		fmt.Sprintf("hostname = %q", nodeID),
+		"",
+		"[global.labels]",
+		fmt.Sprintf("node_id = %q", nodeID),
+		fmt.Sprintf("test_run_hint = %q", run.req.TestRunID),
+		"",
+		"[writer_opt]",
+		"batch = 200",
+		"chan_size = 10000",
+		"",
+		"[[writers]]",
+		fmt.Sprintf("url = %q", remoteURL),
+		fmt.Sprintf("headers = [\"X-Monitor-Token\", %q]", run.writeToken),
+		"timeout = 5000",
+	}, "\n") + "\n", nil
+}
+
+func (s *Server) handleMonitoringRun(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/monitor/runs/"), "/"), "/")
+	if len(parts) != 2 || !safeMonitoringID(parts[0]) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	id, action := parts[0], parts[1]
+	if action == "remote-write" {
+		s.handleMonitoringRemoteWrite(w, r, id)
+		return
+	}
+	if token := s.currentAuthToken(); token != "" && r.Header.Get("X-Agent-Token") != token {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "agent token required or invalid"})
+		return
+	}
+	run, err := s.monitoring.get(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	switch action {
+	case "categraf-config":
+		if r.Method != http.MethodPost || !monitoringHasSource(run.req.Nodes, "categraf") {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "categraf deployment configuration is unavailable"})
+			return
+		}
+		var req struct {
+			ReceiverURL string `json:"receiver_url"`
+			NodeID      string `json:"node_id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, monitoringMaxRequestBytes)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		config, err := buildCategrafRemoteWriteConfig(run, req.ReceiverURL, req.NodeID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"config_toml": config})
+	case "status":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.monitoring.snapshot(run, time.Time{}))
+	case "snapshot":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		since := time.Time{}
+		if raw := r.URL.Query().Get("since"); raw != "" {
+			if millis, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				since = time.UnixMilli(millis)
+			}
+		}
+		writeJSON(w, http.StatusOK, s.monitoring.snapshot(run, since))
+	case "stop":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		stopped, err := s.monitoring.stop(id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.monitoring.snapshot(stopped, time.Time{}))
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	}
+}
+
+func (s *Server) handleMonitoringRemoteWrite(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	run, err := s.monitoring.get(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	run.mu.RLock()
+	token := run.writeToken
+	source := run.req.Source
+	run.mu.RUnlock()
+	if (source != "categraf" && source != "mixed") || r.Header.Get("X-Monitor-Token") != token {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid monitor write token"})
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, monitoringMaxRequestBytes))
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "invalid remote write body"})
+		return
+	}
+	decoded, err := snappy.Decode(nil, body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "remote write must use snappy compression"})
+		return
+	}
+	var request prompb.WriteRequest
+	if err := request.Unmarshal(decoded); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid remote write protobuf"})
+		return
+	}
+	accepted := 0
+	aggregatedRates := map[string]struct {
+		nodeID, metric, unit string
+		at                   time.Time
+		value                float64
+	}{}
+	for _, item := range request.Timeseries {
+		labels := map[string]string{}
+		metricName := ""
+		for _, label := range item.Labels {
+			if label.Name == "__name__" {
+				metricName = label.Value
+			} else {
+				labels[label.Name] = label.Value
+			}
+		}
+		metric, unit, ok := normalizeRemoteMetric(metricName, labels)
+		if !ok {
+			continue
+		}
+		nodeID := monitoringNodeForLabels(run.req.Nodes, labels)
+		if nodeID == "" {
+			continue
+		}
+		for _, sample := range item.Samples {
+			if math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
+				continue
+			}
+			if remoteRateMetric(metric) {
+				counterKey := nodeID + "\x00" + metric + "\x00" + firstNonEmptyString(labels["interface"], labels["name"], labels["device"])
+				run.mu.Lock()
+				if _, exists := run.remoteCounters[counterKey]; !exists && len(run.remoteCounters) >= monitoringMaxRemoteCounters {
+					pruneOldestRemoteCounterLocked(run.remoteCounters)
+				}
+				previous, exists := run.remoteCounters[counterKey]
+				run.remoteCounters[counterKey] = remoteCounter{at: time.UnixMilli(sample.Timestamp), value: sample.Value}
+				run.mu.Unlock()
+				if !exists || sample.Timestamp <= previous.at.UnixMilli() || sample.Value < previous.value {
+					continue
+				}
+				rate := (sample.Value - previous.value) * 1000 / float64(sample.Timestamp-previous.at.UnixMilli()) * remoteRateFactor(metric)
+				key := nodeID + "\x00" + metric + "\x00" + strconv.FormatInt(sample.Timestamp, 10)
+				entry := aggregatedRates[key]
+				entry.nodeID, entry.metric, entry.unit, entry.at = nodeID, metric, unit, time.UnixMilli(sample.Timestamp)
+				entry.value += rate
+				aggregatedRates[key] = entry
+				continue
+			}
+			value := sample.Value
+			s.monitoring.addPoint(run, nodeID, metric, unit, MonitoringPoint{At: time.UnixMilli(sample.Timestamp), Value: &value})
+			accepted++
+		}
+	}
+	for _, entry := range aggregatedRates {
+		value := entry.value
+		s.monitoring.addPoint(run, entry.nodeID, entry.metric, entry.unit, MonitoringPoint{At: entry.at, Value: &value})
+		accepted++
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"accepted_samples": accepted})
+}
+
+func pruneOldestRemoteCounterLocked(counters map[string]remoteCounter) {
+	oldestKey := ""
+	var oldest time.Time
+	for key, counter := range counters {
+		if oldestKey == "" || counter.at.Before(oldest) {
+			oldestKey, oldest = key, counter.at
+		}
+	}
+	if oldestKey != "" {
+		delete(counters, oldestKey)
+	}
+}
+
+func remoteRateMetric(metric string) bool {
+	switch metric {
+	case "network_rx_bps", "network_tx_bps", "disk_read_MBps", "disk_write_MBps", "disk_read_iops", "disk_write_iops":
+		return true
+	default:
+		return false
+	}
+}
+
+func remoteRateFactor(metric string) float64 {
+	if metric == "disk_read_MBps" || metric == "disk_write_MBps" {
+		return 1 / (1024 * 1024)
+	}
+	return 1
+}
+
+func aggregateCPUSample(labels map[string]string) bool {
+	return labels["cpu"] == "" || labels["cpu"] == "cpu-total"
+}
+
+func physicalDiskSample(labels map[string]string) bool {
+	device := firstNonEmptyString(labels["name"], labels["device"])
+	return device == "" || !strings.HasPrefix(device, "loop") && !strings.HasPrefix(device, "ram") && !strings.HasPrefix(device, "fd") && !strings.HasPrefix(device, "sr") && !strings.HasPrefix(device, "dm-")
+}
+
+func normalizeRemoteMetric(name string, labels map[string]string) (string, string, bool) {
+	switch name {
+	case "cpu_usage_pct", "quic_monitor_cpu_usage_pct", "cpu_usage_active":
+		if name == "cpu_usage_active" && !aggregateCPUSample(labels) {
+			return "", "", false
+		}
+		return "cpu_usage_pct", "percent", true
+	case "cpu_user_pct", "quic_monitor_cpu_user_pct", "cpu_usage_user":
+		if !aggregateCPUSample(labels) {
+			return "", "", false
+		}
+		return "cpu_user_pct", "percent", true
+	case "cpu_system_pct", "quic_monitor_cpu_system_pct", "cpu_usage_system":
+		if !aggregateCPUSample(labels) {
+			return "", "", false
+		}
+		return "cpu_system_pct", "percent", true
+	case "cpu_iowait_pct", "quic_monitor_cpu_iowait_pct", "cpu_usage_iowait":
+		if !aggregateCPUSample(labels) {
+			return "", "", false
+		}
+		return "cpu_iowait_pct", "percent", true
+	case "memory_used_pct", "quic_monitor_memory_used_pct", "mem_used_percent":
+		return "memory_used_pct", "percent", true
+	case "memory_available_bytes", "quic_monitor_memory_available_bytes", "mem_available", "memavailable", "mem_available_bytes", "node_memory_MemAvailable_bytes", "mem_free":
+		return "memory_available_bytes", "bytes", true
+	case "memory_swap_used_pct", "quic_monitor_memory_swap_used_pct", "mem_swap_used_percent":
+		return "memory_swap_used_pct", "percent", true
+	case "load_1", "quic_monitor_load_1", "system_load1":
+		return "load_1", "count", true
+	case "load_5", "quic_monitor_load_5", "system_load5":
+		return "load_5", "count", true
+	case "filesystem_used_pct", "quic_monitor_filesystem_used_pct", "disk_used_percent":
+		if name == "disk_used_percent" && labels["path"] != "" && labels["path"] != "/" {
+			return "", "", false
+		}
+		return "filesystem_used_pct", "percent", true
+	case "disk_io_util_pct", "quic_monitor_disk_io_util_pct", "disk_io_util", "disk_io_utilization", "diskio_io_util":
+		if !physicalDiskSample(labels) {
+			return "", "", false
+		}
+		return "disk_io_util_pct", "percent", true
+	case "disk_io_queue_depth", "quic_monitor_disk_io_queue_depth", "diskio_iops_in_progress":
+		if !physicalDiskSample(labels) {
+			return "", "", false
+		}
+		return "disk_io_queue_depth", "count", true
+	case "disk_io_await_ms", "quic_monitor_disk_io_await_ms", "diskio_io_await":
+		if !physicalDiskSample(labels) {
+			return "", "", false
+		}
+		return "disk_io_await_ms", "ms", true
+	case "disk_read_MBps", "quic_monitor_disk_read_MBps", "diskio_read_bytes":
+		if !physicalDiskSample(labels) {
+			return "", "", false
+		}
+		return "disk_read_MBps", "MBps", true
+	case "disk_write_MBps", "quic_monitor_disk_write_MBps", "diskio_write_bytes":
+		if !physicalDiskSample(labels) {
+			return "", "", false
+		}
+		return "disk_write_MBps", "MBps", true
+	case "disk_read_iops", "quic_monitor_disk_read_iops", "diskio_reads":
+		if !physicalDiskSample(labels) {
+			return "", "", false
+		}
+		return "disk_read_iops", "iops", true
+	case "disk_write_iops", "quic_monitor_disk_write_iops", "diskio_writes":
+		if !physicalDiskSample(labels) {
+			return "", "", false
+		}
+		return "disk_write_iops", "iops", true
+	case "network_rx_bps", "quic_monitor_network_rx_bps", "net_bits_recv":
+		return "network_rx_bps", "bps", true
+	case "network_tx_bps", "quic_monitor_network_tx_bps", "net_bits_sent":
+		return "network_tx_bps", "bps", true
+	case "tcp_established", "quic_monitor_tcp_established", "netstat_tcp_established":
+		return "tcp_established", "count", true
+	default:
+		return "", "", false
+	}
+}
+
+func monitoringNodeForLabels(nodes []MonitoringNode, labels map[string]string) string {
+	for _, node := range nodes {
+		if node.Source != "categraf" {
+			continue
+		}
+		if labels["node_id"] == node.NodeID {
+			return node.NodeID
+		}
+		if node.LabelValue != "" && labels[firstNonEmptyString(node.LabelName, "instance")] == node.LabelValue {
+			return node.NodeID
+		}
+	}
+	return ""
+}

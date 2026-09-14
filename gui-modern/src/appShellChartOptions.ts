@@ -1,0 +1,180 @@
+import { businessGroupRows, type BusinessTrendPoint } from "./businessResult";
+import type { TrendPoint } from "./runHistory";
+import type { TunnelSampleRecord } from "./tunnelResult";
+
+function shortTime(value: string): string {
+  if (!value) return "-";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString();
+}
+
+function roundNumber(value: unknown, digits = 3): number {
+  const number = Number(value || 0);
+  return Number.isFinite(number) ? Number(number.toFixed(digits)) : 0;
+}
+
+export function controlLatencyChartOption(points: TrendPoint[]) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["TPS", "平均(ms)", "P95(ms)"], bottom: 0 },
+    grid: { left: 44, right: 50, top: 24, bottom: 44 },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: true },
+    yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "ms" }],
+    series: [
+      { name: "TPS", type: "bar", data: points.map((item) => item.tps), barMaxWidth: 22 },
+      { name: "平均(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 2 } },
+      { name: "P95(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.p95), lineStyle: { width: 3 } }
+    ]
+  };
+}
+
+export function controlThroughputChartOption(points: TrendPoint[]) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["TPS", "并发数"], bottom: 0 },
+    grid: { left: 44, right: 44, top: 24, bottom: 44 },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "并发" }],
+    series: [
+      { name: "TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.tps), lineStyle: { width: 3 } },
+      { name: "并发数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => Number.isFinite(Number(item.concurrency)) ? Number(item.concurrency) : null), lineStyle: { width: 2, type: "dashed" } }
+    ]
+  };
+}
+
+export function tunnelThroughputChartOption(samples: TunnelSampleRecord[]) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["发送 Mbps", "接收 Mbps"], bottom: 0 },
+    grid: { left: 54, right: 18, top: 24, bottom: 44 },
+    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
+    yAxis: { type: "value", name: "Mbps" },
+    series: [
+      { name: "发送 Mbps", type: "line", smooth: true, showSymbol: false, data: samples.map((item) => roundNumber(item.sentMbps, 3)), lineStyle: { width: 3 } },
+      { name: "接收 Mbps", type: "line", smooth: true, showSymbol: false, data: samples.map((item) => roundNumber(item.receivedMbps, 3)), lineStyle: { width: 3 } }
+    ]
+  };
+}
+
+export function tunnelLossChartOption(samples: TunnelSampleRecord[]) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["丢包率(%)", "Jitter(ms)"], bottom: 0 },
+    grid: { left: 54, right: 44, top: 24, bottom: 44 },
+    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
+    yAxis: [{ type: "value", name: "丢包率" }, { type: "value", name: "Jitter" }],
+    series: [
+      { name: "丢包率(%)", type: "line", smooth: true, showSymbol: false, data: samples.map((item) => item.lossPercent === undefined ? null : roundNumber(item.lossPercent, 3)), lineStyle: { width: 3 } },
+      { name: "Jitter(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: samples.map((item) => item.jitterMs === undefined ? null : roundNumber(item.jitterMs, 3)), lineStyle: { width: 3 } }
+    ]
+  };
+}
+
+export function businessThroughputChartOption(summary: any) {
+  const scenarios = businessGroupRows(summary?.business_scenarios, "scenario").slice(0, 20);
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["RPS", "下载 Mbps", "上传 Mbps"], bottom: 0 },
+    grid: { left: 54, right: 24, top: 24, bottom: 58 },
+    xAxis: { type: "category", data: scenarios.map((item) => item.name) },
+    yAxis: [{ type: "value", name: "RPS" }, { type: "value", name: "Mbps" }],
+    series: [
+      { name: "RPS", type: "bar", data: scenarios.map((item) => Number(item.rps.toFixed(2))) },
+      { name: "下载 Mbps", type: "line", yAxisIndex: 1, smooth: true, data: scenarios.map((item) => Number(item.downloadMbps.toFixed(2))) },
+      { name: "上传 Mbps", type: "line", yAxisIndex: 1, smooth: true, data: scenarios.map((item) => Number(item.uploadMbps.toFixed(2))) }
+    ]
+  };
+}
+
+export function businessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["平均(ms)", "P95(ms)", "P99(ms)", "失败数"], bottom: 0 },
+    grid: { left: 54, right: 44, top: 24, bottom: 44 },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    yAxis: [{ type: "value", name: "ms" }, { type: "value", name: "失败" }],
+    series: [
+      { name: "平均(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 3 } },
+      { name: "P95(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.p95Ms), lineStyle: { width: 3 } },
+      { name: "P99(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.p99Ms), lineStyle: { width: 3 } },
+      { name: "失败数", type: "bar", yAxisIndex: 1, data: points.map((item) => item.fail) }
+    ]
+  };
+}
+
+export function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["业务RPS", "下载 Mbps", "上传 Mbps", "连接数"], bottom: 0 },
+    grid: { left: 54, right: 54, top: 24, bottom: 54 },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    yAxis: [{ type: "value", name: "RPS/Mbps" }, { type: "value", name: "连接" }],
+    series: [
+      { name: "业务RPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.rps.toFixed(2))), lineStyle: { width: 3 } },
+      { name: "下载 Mbps", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.downloadMbps.toFixed(2))), lineStyle: { width: 3 } },
+      { name: "上传 Mbps", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.uploadMbps.toFixed(2))), lineStyle: { width: 3 } },
+      { name: "连接数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.maxConnections), lineStyle: { width: 2, type: "dashed" } }
+    ]
+  };
+}
+
+export function realBusinessStageCapacityChartOption(rows: Array<{ name: string; concurrency: number; completedUsers: number; failedUsers: number; readyClients: number }>) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["阶段并发", "完成场景", "Ready客户端", "失败场景"], bottom: 0 },
+    grid: { left: 54, right: 24, top: 24, bottom: 52 },
+    xAxis: { type: "category", data: rows.map((item) => item.name) },
+    yAxis: { type: "value", name: "用户" },
+    series: [
+      { name: "阶段并发", type: "bar", data: rows.map((item) => item.concurrency) },
+      { name: "完成场景", type: "bar", data: rows.map((item) => item.completedUsers) },
+      { name: "Ready客户端", type: "line", smooth: true, data: rows.map((item) => item.readyClients), lineStyle: { width: 3 } },
+      { name: "失败场景", type: "bar", data: rows.map((item) => item.failedUsers), itemStyle: { color: "#ff4d4f" } }
+    ]
+  };
+}
+
+export function realBusinessStageQualityChartOption(rows: Array<{ name: string; businessRps: number; businessP95: number; failedUsers: number; totalUsers: number }>) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { data: ["业务RPS", "业务P95(ms)", "失败率(%)"], bottom: 0 },
+    grid: { left: 54, right: 54, top: 24, bottom: 52 },
+    xAxis: { type: "category", data: rows.map((item) => item.name) },
+    yAxis: [{ type: "value", name: "RPS/ms" }, { type: "value", name: "失败率" }],
+    series: [
+      { name: "业务RPS", type: "line", smooth: true, data: rows.map((item) => roundNumber(item.businessRps, 2)), lineStyle: { width: 3 } },
+      { name: "业务P95(ms)", type: "line", smooth: true, data: rows.map((item) => roundNumber(item.businessP95, 2)), lineStyle: { width: 3 } },
+      { name: "失败率(%)", type: "bar", yAxisIndex: 1, data: rows.map((item) => item.totalUsers > 0 ? roundNumber(item.failedUsers / item.totalUsers * 100, 2) : 0) }
+    ]
+  };
+}
+
+export function realBusinessBottleneckChartOption(rows: Array<{ domain: string; success: number; fail: number }>) {
+  return {
+    tooltip: { trigger: "item" },
+    legend: { bottom: 0 },
+    series: [{
+      name: "失败归因",
+      type: "pie",
+      radius: ["42%", "68%"],
+      center: ["50%", "45%"],
+      data: rows.map((item) => ({ name: item.domain, value: item.fail || 0 })),
+      label: { formatter: "{b}: {c}" }
+    }]
+  };
+}
+
+export function realBusinessScenarioAttributionChartOption(rows: Array<{ name: string; completedUsers: number; failedUsers: number; readyClients: number }>) {
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { top: 0 },
+    grid: { left: 48, right: 24, top: 48, bottom: 42 },
+    xAxis: { type: "category", data: rows.map((row) => row.name), axisLabel: { interval: 0, overflow: "truncate", width: 120 } },
+    yAxis: { type: "value" },
+    series: [
+      { name: "完成场景", type: "bar", stack: "journey", data: rows.map((row) => row.completedUsers) },
+      { name: "失败场景", type: "bar", stack: "journey", data: rows.map((row) => row.failedUsers) },
+      { name: "Ready客户端", type: "line", data: rows.map((row) => row.readyClients) }
+    ]
+  };
+}

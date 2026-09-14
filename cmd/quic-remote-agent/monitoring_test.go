@@ -1,0 +1,665 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang/snappy"
+	"github.com/prometheus/prometheus/prompb"
+)
+
+func TestInstallManagedCategrafArchive(t *testing.T) {
+	var archive bytes.Buffer
+	gzipWriter := gzip.NewWriter(&archive)
+	tarWriter := tar.NewWriter(gzipWriter)
+	if err := tarWriter.WriteHeader(&tar.Header{Name: "categraf-v0.5.16", Typeflag: tar.TypeDir, Mode: 0o750}); err != nil {
+		t.Fatal(err)
+	}
+	binary := []byte("#!/bin/sh\n")
+	if err := tarWriter.WriteHeader(&tar.Header{Name: "categraf-v0.5.16/categraf", Typeflag: tar.TypeReg, Mode: 0o750, Size: int64(len(binary))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tarWriter.Write(binary); err != nil {
+		t.Fatal(err)
+	}
+	if err := tarWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(archive.Bytes())
+	encoded := base64.StdEncoding.EncodeToString(archive.Bytes())
+	workDir := t.TempDir()
+	path, err := installManagedCategrafArchive(workDir, "", encoded, hex.EncodeToString(digest[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(path) != "categraf" {
+		t.Fatalf("unexpected binary path: %s", path)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != string(binary) {
+		t.Fatalf("unexpected binary content: %q", content)
+	}
+	second, err := installManagedCategrafArchive(workDir, "", encoded, hex.EncodeToString(digest[:]))
+	if err != nil || second != path {
+		t.Fatalf("expected idempotent install, path=%q err=%v", second, err)
+	}
+}
+
+func TestCopyManagedCategrafConfigCopiesInputsWithoutOverwritingRuntimeConfig(t *testing.T) {
+	root := t.TempDir()
+	binaryPath := filepath.Join(root, "categraf-v0.5.17", "categraf")
+	sourceDir := filepath.Join(root, "categraf-v0.5.17", "conf")
+	if err := os.MkdirAll(filepath.Join(sourceDir, "input.cpu"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binaryPath, []byte("binary"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceDir, "config.toml"), []byte("old runtime config"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceDir, "input.cpu", "cpu.toml"), []byte("collect_per_cpu = false"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := filepath.Join(root, "run", "conf")
+	if err := copyManagedCategrafConfig(binaryPath, targetDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "input.cpu", "cpu.toml")); err != nil {
+		t.Fatalf("input config was not copied: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "config.toml")); !os.IsNotExist(err) {
+		t.Fatalf("runtime config should be generated after input copy, err=%v", err)
+	}
+}
+
+func TestManagedCategrafFingerprintSurvivesRestart(t *testing.T) {
+	var archive bytes.Buffer
+	gzipWriter := gzip.NewWriter(&archive)
+	tarWriter := tar.NewWriter(gzipWriter)
+	if err := tarWriter.WriteHeader(&tar.Header{Name: "categraf-v0.5.17", Typeflag: tar.TypeDir, Mode: 0o750}); err != nil {
+		t.Fatal(err)
+	}
+	binary := []byte("#!/bin/sh\n")
+	if err := tarWriter.WriteHeader(&tar.Header{Name: "categraf-v0.5.17/categraf", Typeflag: tar.TypeReg, Mode: 0o750, Size: int64(len(binary))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tarWriter.Write(binary); err != nil {
+		t.Fatal(err)
+	}
+	if err := tarWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(archive.Bytes())
+	expectedFingerprint := hex.EncodeToString(digest[:])[:managedCategrafFingerprintLength]
+	workDir := t.TempDir()
+
+	// A fresh Agent has nothing installed, so the manager must ship the archive.
+	fresh := &Server{workDir: workDir}
+	if binaryPath, fingerprint := fresh.managedCategrafFingerprint(); binaryPath != "" || fingerprint != "" {
+		t.Fatalf("expected no managed release, got path=%q fingerprint=%q", binaryPath, fingerprint)
+	}
+
+	installed, err := installManagedCategrafArchive(workDir, "", base64.StdEncoding.EncodeToString(archive.Bytes()), hex.EncodeToString(digest[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A restarted Agent has an empty categrafBin but must still find the release
+	// on disk, otherwise the manager resends the whole archive every time.
+	restarted := &Server{workDir: workDir}
+	binaryPath, fingerprint := restarted.managedCategrafFingerprint()
+	if binaryPath != installed {
+		t.Fatalf("fingerprint scan binary = %q, want %q", binaryPath, installed)
+	}
+	if fingerprint != expectedFingerprint {
+		t.Fatalf("fingerprint = %q, want %q", fingerprint, expectedFingerprint)
+	}
+	if resolved, err := restarted.resolveCategraf(); err != nil || resolved != installed {
+		t.Fatalf("resolveCategraf after restart = %q err=%v, want %q", resolved, err, installed)
+	}
+}
+
+func TestInstallManagedCategrafArchiveRejectsTraversal(t *testing.T) {
+	var archive bytes.Buffer
+	gzipWriter := gzip.NewWriter(&archive)
+	tarWriter := tar.NewWriter(gzipWriter)
+	payload := []byte("bad")
+	if err := tarWriter.WriteHeader(&tar.Header{Name: "../categraf", Typeflag: tar.TypeReg, Mode: 0o750, Size: int64(len(payload))}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = tarWriter.Write(payload)
+	_ = tarWriter.Close()
+	_ = gzipWriter.Close()
+	digest := sha256.Sum256(archive.Bytes())
+	_, err := installManagedCategrafArchive(t.TempDir(), "", base64.StdEncoding.EncodeToString(archive.Bytes()), hex.EncodeToString(digest[:]))
+	if err == nil || !strings.Contains(err.Error(), "unsafe") {
+		t.Fatalf("expected unsafe path error, got %v", err)
+	}
+}
+
+func TestMonitoringPrometheusCollectsAndPersists(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/query" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer monitor-secret" {
+			t.Fatalf("authorization=%q", got)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{map[string]any{"value": []any{float64(time.Now().Unix()), "42.5"}}}}})
+	}))
+	defer server.Close()
+
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-prometheus-test",
+		Source:       "prometheus",
+		IntervalSec:  5,
+		Prometheus:   MonitoringPrometheusConfig{URL: server.URL, BearerToken: "monitor-secret"},
+		Nodes:        []MonitoringNode{{NodeID: "app-01", Selector: `instance="app-01:9100"`}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(manager.snapshot(run, time.Time{}).Series) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	snapshot := manager.snapshot(run, time.Time{})
+	if snapshot.Coverage.Reporting != 1 || len(snapshot.Series) == 0 {
+		t.Fatalf("expected resource samples, got %+v", snapshot)
+	}
+	if _, err := manager.stop(run.id); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot := manager.snapshot(run, time.Time{}); snapshot.State != "completed" {
+		t.Fatalf("state=%s", snapshot.State)
+	}
+}
+
+func TestMonitoringPrometheusUsesPerNodeAuthenticationWithoutExposingTokens(t *testing.T) {
+	seenTokens := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenTokens <- r.Header.Get("Authorization")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{map[string]any{"value": []any{float64(time.Now().Unix()), "1"}}}}})
+	}))
+	defer server.Close()
+
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-node-auth-test",
+		Source:       "prometheus",
+		IntervalSec:  120,
+		Nodes: []MonitoringNode{
+			{NodeID: "app-01", Source: "prometheus", PrometheusURL: server.URL, BearerToken: "token-one"},
+			{NodeID: "app-02", Source: "prometheus", PrometheusURL: server.URL, BearerToken: "token-two"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.stop(run.id) //nolint:errcheck
+
+	want := map[string]bool{"Bearer token-one": false, "Bearer token-two": false}
+	deadline := time.After(2 * time.Second)
+	for remaining := 2; remaining > 0; {
+		select {
+		case token := <-seenTokens:
+			if _, ok := want[token]; ok && !want[token] {
+				want[token] = true
+				remaining--
+			}
+		case <-deadline:
+			t.Fatalf("did not observe both node tokens: %+v", want)
+		}
+	}
+	for _, node := range manager.snapshot(run, time.Time{}).Nodes {
+		if node.BearerToken != "" {
+			t.Fatalf("snapshot exposed bearer token for %s", node.NodeID)
+		}
+	}
+}
+
+func TestSelfUpdatePreflightVerifiesManagerBundleReachability(t *testing.T) {
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/bundle/info" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"bundle_ready":    true,
+			"bundle_version":  agentVersion,
+			"bundle_manifest": map[string]any{"bundle_revision": "release-revision"},
+		})
+	}))
+	defer manager.Close()
+
+	server := &Server{}
+	req := httptest.NewRequest(http.MethodPost, "/api/self/update/preflight", strings.NewReader(`{"manager_url":"`+manager.URL+`"}`))
+	rec := httptest.NewRecorder()
+	server.handleSelfUpdatePreflight(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["reachable"] != true || got["bundle_version"] != agentVersion || got["bundle_revision"] != "release-revision" {
+		t.Fatalf("unexpected preflight response: %#v", got)
+	}
+}
+
+func TestReleaseVersionAtLeastAllowsUpgradeAndRejectsDowngrade(t *testing.T) {
+	if !releaseVersionAtLeast("0.5.46", "0.5.45") {
+		t.Fatal("newer manager bundle should be accepted for self update")
+	}
+	if !releaseVersionAtLeast("v0.5.45", "0.5.45") {
+		t.Fatal("matching release with v prefix should be accepted")
+	}
+	if releaseVersionAtLeast("0.5.44", "0.5.45") {
+		t.Fatal("older manager bundle must be rejected")
+	}
+}
+
+func TestMonitoringCPUQueryUsesInstantRateWindow(t *testing.T) {
+	query := monitoringMetricDefinitions[0].query(`job="node-exporter",instance="127.0.0.1"`)
+	if !strings.Contains(query, `irate(node_cpu_seconds_total{mode="idle",job="node-exporter",instance="127.0.0.1"}[3m])`) {
+		t.Fatalf("unexpected cpu query: %s", query)
+	}
+}
+
+func TestMonitoringDefaultsToTenSecondInterval(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-default-interval",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.req.IntervalSec != 10 {
+		t.Fatalf("interval=%d, want 10", run.req.IntervalSec)
+	}
+	if _, err := manager.stop(run.id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMonitoringListReturnsSummariesWithoutSeries(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-list-summary",
+		TestRunID:    "test-list-summary",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = manager.stop(run.id) })
+	value := 42.0
+	manager.addPoint(run, "app-01", "cpu_usage_pct", "pct", MonitoringPoint{At: time.Now(), Value: &value})
+
+	list := manager.list()
+	if len(list) != 1 {
+		t.Fatalf("list length=%d, want 1", len(list))
+	}
+	if list[0].MonitorRunID != run.id || list[0].TestRunID != "test-list-summary" {
+		t.Fatalf("unexpected run identity: %+v", list[0])
+	}
+	if list[0].Coverage != (MonitoringCoverage{Expected: 1, Reporting: 1}) {
+		t.Fatalf("unexpected coverage: %+v", list[0].Coverage)
+	}
+	if list[0].Series != nil {
+		t.Fatalf("task list must not include full series: %+v", list[0].Series)
+	}
+
+	server := &Server{monitoring: manager}
+	recorder := httptest.NewRecorder()
+	server.handleMonitoringRuns(recorder, httptest.NewRequest(http.MethodGet, "/api/monitor/runs", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("list endpoint status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var response struct {
+		Runs []MonitoringSnapshot `json:"runs"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Runs) != 1 || response.Runs[0].MonitorRunID != run.id {
+		t.Fatalf("unexpected endpoint response: %+v", response.Runs)
+	}
+}
+
+func TestMonitoringMixedSourcesKeepsCategrafOutOfPrometheusQueries(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-mixed-sources",
+		Source:       "mixed",
+		Prometheus:   MonitoringPrometheusConfig{URL: "http://127.0.0.1:1"},
+		Nodes: []MonitoringNode{
+			{NodeID: "prometheus-node", Source: "prometheus"},
+			{NodeID: "categraf-node", Source: "categraf"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.req.Source != "mixed" {
+		t.Fatalf("source=%q, want mixed", run.req.Source)
+	}
+	if !monitoringHasSource(run.req.Nodes, "categraf") || !monitoringHasSource(run.req.Nodes, "prometheus") {
+		t.Fatalf("unexpected node sources: %+v", run.req.Nodes)
+	}
+	if _, err := manager.stop(run.id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMonitoringRemoteWriteRejectsUnknownAndAcceptsWhitelistedMetric(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-categraf-test",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01", LabelName: "ident", LabelValue: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{
+		{Labels: []prompb.Label{{Name: "__name__", Value: "cpu_usage_active"}, {Name: "ident", Value: "app-01"}}, Samples: []prompb.Sample{{Timestamp: time.Now().UnixMilli(), Value: 77.1}}},
+		{Labels: []prompb.Label{{Name: "__name__", Value: "unknown_metric"}, {Name: "ident", Value: "app-01"}}, Samples: []prompb.Sample{{Timestamp: time.Now().UnixMilli(), Value: 1}}},
+	}}
+	body, err := request.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{monitoring: manager}
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/monitor/runs/monitor-categraf-test/remote-write", strings.NewReader(string(snappy.Encode(nil, body))))
+	httpRequest.Header.Set("X-Monitor-Token", run.writeToken)
+	recorder := httptest.NewRecorder()
+	server.handleMonitoringRun(recorder, httpRequest)
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	snapshot := manager.snapshot(run, time.Time{})
+	if len(snapshot.Series) != 1 || snapshot.Series[0].Metric != "cpu_usage_pct" {
+		t.Fatalf("unexpected series: %+v", snapshot.Series)
+	}
+	if _, err := manager.stop(run.id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMonitoringAddPointCapsSeriesLengthAndKeepsNewest guards against
+// unbounded growth of a single (node, metric) series. Before
+// monitoringMaxPointsPerSeries existed, a long-running monitor run would
+// accumulate points forever; a full snapshot of that series is what a
+// since-less poll returns, and that response is proxied through the reverse
+// command channel's fixed 32 MiB ceiling (reverseMaxResponseBytes in
+// reverse_session.go), so an unbounded series eventually makes every future
+// snapshot poll for this run fail outright.
+func TestMonitoringAddPointCapsSeriesLengthAndKeepsNewest(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-cap-test",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-24 * time.Hour)
+	total := monitoringMaxPointsPerSeries + 50
+	for i := 0; i < total; i++ {
+		value := float64(i)
+		manager.addPoint(run, "app-01", "cpu_usage_pct", "pct", MonitoringPoint{At: base.Add(time.Duration(i) * time.Second), Value: &value})
+	}
+	snapshot := manager.snapshot(run, time.Time{})
+	if len(snapshot.Series) != 1 {
+		t.Fatalf("expected exactly one series, got %d", len(snapshot.Series))
+	}
+	points := snapshot.Series[0].Points
+	if len(points) != monitoringMaxPointsPerSeries {
+		t.Fatalf("series length=%d, want %d (cap not enforced)", len(points), monitoringMaxPointsPerSeries)
+	}
+	// The oldest points (value 0..49) must have been dropped, not the newest.
+	if *points[0].Value != 50 {
+		t.Fatalf("oldest retained point value=%v, want 50 (points 0-49 should have been evicted)", *points[0].Value)
+	}
+	if last := *points[len(points)-1].Value; last != float64(total-1) {
+		t.Fatalf("newest retained point value=%v, want %v", last, float64(total-1))
+	}
+	if _, err := manager.stop(run.id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMonitoringSnapshotCursorUsesSampleClockNotWallClock guards against the
+// Cursor field regressing back to the collector process's wall clock. If a
+// caller polls with `since=<returned cursor>` and the sample source's clock
+// lags behind this process's clock, a wall-clock cursor would silently and
+// permanently filter out every sample in between on the next poll (see the
+// snapshot function's cursorAt comment). The cursor must instead track the
+// latest point.At actually returned.
+func TestMonitoringSnapshotCursorUsesSampleClockNotWallClock(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-cursor-test",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a sample source whose clock lags a full hour behind this
+	// process's wall clock.
+	sampleAt := time.Now().Add(-time.Hour)
+	value := 12.5
+	manager.addPoint(run, "app-01", "cpu_usage_pct", "pct", MonitoringPoint{At: sampleAt, Value: &value})
+
+	snapshot := manager.snapshot(run, time.Time{})
+	if snapshot.Cursor == "" {
+		t.Fatal("expected a non-empty cursor after at least one point was recorded")
+	}
+	cursorMillis, parseErr := strconv.ParseInt(snapshot.Cursor, 10, 64)
+	if parseErr != nil {
+		t.Fatalf("cursor %q is not a millisecond timestamp: %v", snapshot.Cursor, parseErr)
+	}
+	cursorAt := time.UnixMilli(cursorMillis)
+	// Cursor is serialized with millisecond precision (UnixMilli), while
+	// sampleAt retains sub-millisecond precision in memory, so compare with a
+	// millisecond-scale tolerance rather than exact equality.
+	if diff := cursorAt.Sub(sampleAt); diff < -time.Millisecond || diff > time.Millisecond {
+		t.Fatalf("cursor=%v, want it to equal the sample timestamp %v (not time.Now(), which would be ~1h later)", cursorAt, sampleAt)
+	}
+	if _, err := manager.stop(run.id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMonitoringCoverageCountsEverReportedNodesNotJustSinceWindow guards
+// against Coverage.Reporting collapsing on an incremental (since-filtered)
+// poll. verifyMonitoringConfiguration in the GUI treats
+// coverage.reporting >= coverage.expected as "every node has been observed",
+// and polls repeatedly with an ever-advancing since cursor; if Reporting were
+// computed only from points inside the since window, a node that reported
+// once and then had no new sample in the latest short window would look like
+// it stopped reporting even though the run is healthy.
+func TestMonitoringCoverageCountsEverReportedNodesNotJustSinceWindow(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-coverage-test",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01"}, {NodeID: "app-02"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := 1.0
+	manager.addPoint(run, "app-01", "cpu_usage_pct", "pct", MonitoringPoint{At: time.Now().Add(-time.Minute), Value: &value})
+	manager.addPoint(run, "app-02", "cpu_usage_pct", "pct", MonitoringPoint{At: time.Now().Add(-time.Minute), Value: &value})
+
+	full := manager.snapshot(run, time.Time{})
+	if full.Coverage.Reporting != 2 {
+		t.Fatalf("full snapshot coverage.reporting=%d, want 2", full.Coverage.Reporting)
+	}
+	// A since cursor set to "now" excludes both existing points from the
+	// returned series, simulating the next poll in a run that has gone quiet
+	// for a moment (e.g. between collection intervals).
+	incremental := manager.snapshot(run, time.Now())
+	if len(incremental.Series) != 0 {
+		t.Fatalf("expected the since filter to exclude all points, got %d series", len(incremental.Series))
+	}
+	if incremental.Coverage.Reporting != 2 {
+		t.Fatalf("incremental snapshot coverage.reporting=%d, want 2 (must count nodes that ever reported, not just this window)", incremental.Coverage.Reporting)
+	}
+}
+
+func TestMonitoringManagerPrunesExpiredTerminalRuns(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	now := time.Now()
+	oldFinished := now.Add(-monitoringRunRetention - time.Minute)
+	recentFinished := now.Add(-time.Minute)
+	manager.runs["old"] = &monitoringRun{id: "old", state: "completed", finishedAt: &oldFinished}
+	manager.runs["recent"] = &monitoringRun{id: "recent", state: "partial", finishedAt: &recentFinished}
+	manager.runs["active"] = &monitoringRun{id: "active", state: "collecting"}
+	manager.mu.Lock()
+	manager.pruneRunsLocked(now)
+	manager.mu.Unlock()
+	if manager.runs["old"] != nil {
+		t.Fatal("expired terminal run was retained")
+	}
+	if manager.runs["recent"] == nil || manager.runs["active"] == nil {
+		t.Fatal("recent terminal or active run was pruned")
+	}
+}
+
+func TestAppendRotatingJSONLineBoundsTimelineFiles(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "resource_timeline.jsonl")
+	for i := 0; i < 20; i++ {
+		if err := appendRotatingJSONLine(filePath, map[string]any{"index": i, "value": "0123456789"}, 100, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filePath + ".1"); err != nil {
+		t.Fatalf("timeline backup was not created: %v", err)
+	}
+	for _, name := range []string{filePath, filePath + ".1", filePath + ".2"} {
+		if info, err := os.Stat(name); err == nil && info.Size() > 100 {
+			t.Fatalf("timeline file %s exceeded rotation limit: %d", name, info.Size())
+		}
+	}
+}
+
+func TestPruneOldestRemoteCounterBoundsState(t *testing.T) {
+	base := time.Now()
+	counters := make(map[string]remoteCounter, monitoringMaxRemoteCounters)
+	for i := 0; i < monitoringMaxRemoteCounters; i++ {
+		counters[strconv.Itoa(i)] = remoteCounter{at: base.Add(time.Duration(i) * time.Second)}
+	}
+	pruneOldestRemoteCounterLocked(counters)
+	if len(counters) != monitoringMaxRemoteCounters-1 {
+		t.Fatalf("counter length = %d", len(counters))
+	}
+	if _, exists := counters["0"]; exists {
+		t.Fatal("oldest counter was not evicted")
+	}
+}
+
+func TestCategrafDeploymentConfigUsesStableNodeLabelAndReceiver(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-config-test",
+		TestRunID:    "test-001",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := buildCategrafRemoteWriteConfig(run, "https://coordinator.example:18080", "app-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		`node_id = "app-01"`,
+		`url = "https://coordinator.example:18080/api/monitor/runs/monitor-config-test/remote-write"`,
+		`X-Monitor-Token`,
+	} {
+		if !strings.Contains(config, expected) {
+			t.Fatalf("missing %q in config: %s", expected, config)
+		}
+	}
+	if _, err := buildCategrafRemoteWriteConfig(run, "not-a-url", "app-01"); err == nil {
+		t.Fatal("expected receiver URL validation error")
+	}
+}
+
+func TestNormalizeOfficialCategrafMetrics(t *testing.T) {
+	cases := []struct {
+		name, want string
+		labels     map[string]string
+	}{
+		{"cpu_usage_active", "cpu_usage_pct", map[string]string{"cpu": "cpu-total"}},
+		{"cpu_usage_user", "cpu_user_pct", map[string]string{"cpu": "cpu-total"}},
+		{"cpu_usage_system", "cpu_system_pct", map[string]string{"cpu": "cpu-total"}},
+		{"cpu_usage_iowait", "cpu_iowait_pct", map[string]string{"cpu": "cpu-total"}},
+		{"mem_used_percent", "memory_used_pct", nil},
+		{"mem_available", "memory_available_bytes", nil},
+		{"mem_swap_used_percent", "memory_swap_used_pct", nil},
+		{"system_load1", "load_1", nil},
+		{"system_load5", "load_5", nil},
+		{"disk_used_percent", "filesystem_used_pct", map[string]string{"path": "/"}},
+		{"disk_io_util", "disk_io_util_pct", nil},
+		{"diskio_iops_in_progress", "disk_io_queue_depth", map[string]string{"name": "sda"}},
+		{"diskio_io_await", "disk_io_await_ms", map[string]string{"name": "sda"}},
+		{"diskio_read_bytes", "disk_read_MBps", map[string]string{"name": "sda"}},
+		{"diskio_write_bytes", "disk_write_MBps", map[string]string{"name": "sda"}},
+		{"diskio_reads", "disk_read_iops", map[string]string{"name": "sda"}},
+		{"diskio_writes", "disk_write_iops", map[string]string{"name": "sda"}},
+		{"net_bits_recv", "network_rx_bps", map[string]string{"interface": "eth0"}},
+		{"net_bits_sent", "network_tx_bps", map[string]string{"interface": "eth0"}},
+		{"netstat_tcp_established", "tcp_established", nil},
+	}
+	for _, tc := range cases {
+		got, _, ok := normalizeRemoteMetric(tc.name, tc.labels)
+		if !ok || got != tc.want {
+			t.Fatalf("%s => %q, %v; want %q, true", tc.name, got, ok, tc.want)
+		}
+	}
+	if _, _, ok := normalizeRemoteMetric("cpu_usage_active", map[string]string{"cpu": "cpu0"}); ok {
+		t.Fatal("per-CPU Categraf sample must not duplicate the aggregate CPU curve")
+	}
+	if _, _, ok := normalizeRemoteMetric("diskio_read_bytes", map[string]string{"name": "dm-0"}); ok {
+		t.Fatal("logical volume sample must not duplicate the physical disk throughput curve")
+	}
+}

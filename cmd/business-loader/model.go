@@ -43,6 +43,7 @@ type BusinessInterface struct {
 	Headers    map[string]string `json:"headers"`
 	Cookies    map[string]string `json:"cookies"`
 	Body       string            `json:"body"`
+	ContentType string           `json:"content_type,omitempty"`
 	TimeoutSec int               `json:"timeout_sec"`
 	Validation ValidationConfig  `json:"validation"`
 	Extractors []Extractor       `json:"extractors"`
@@ -131,7 +132,12 @@ type CapacityMetrics struct {
 }
 
 type BusinessRunResult struct {
+	// Metrics is retained for small synthetic tests and callers that construct a
+	// result directly. Production runs populate metricState instead of retaining
+	// every raw request in memory.
 	Metrics         []BusinessMetric
+	metricState     *businessMetricAccumulator
+	timelineErr     error
 	Capacity        BusinessCapacitySummary
 	WGStart         WGInterfaceStats
 	WGEnd           WGInterfaceStats

@@ -1494,7 +1494,29 @@ func writeJSON(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o644)
+	return writeFileAtomic(path, b, 0o644)
+}
+
+// writeFileAtomic writes via a temp file + rename so a concurrent reader (the
+// Agent polls summary.json/live_summary.json while this process is running)
+// never observes a truncated or partially-written file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp := filepath.Join(dir, fmt.Sprintf(".%s.tmp-%d", filepath.Base(path), time.Now().UnixNano()))
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	// Windows does not reliably replace an existing destination with Rename.
+	_ = os.Remove(path)
+	if err := os.Rename(tmp, path); err != nil {
+		if writeErr := os.WriteFile(path, data, perm); writeErr == nil {
+			_ = os.Remove(tmp)
+			return nil
+		}
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func writeJSONLines[T any](path string, values []T) error {

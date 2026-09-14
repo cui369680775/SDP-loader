@@ -2,6 +2,7 @@ import type { ResultRow, RunConfig } from "./types";
 import type { BusinessExecutionJob, ExecutionJob, TunnelExecutionJob, WireGuardClientsExecutionJob } from "./runJob";
 import type { BusinessTrendPoint } from "./businessResult";
 import type { TunnelSummary } from "./tunnelResult";
+import type { MonitoringSnapshot } from "./monitoringTypes";
 
 const HISTORY_KEY = "quic-loader.run-history.v1";
 const MAX_HISTORY = 50;
@@ -28,6 +29,7 @@ export type RunHistoryRecord = {
   updatedAt: string;
   finishedAt?: string;
   mode: "local" | "remote";
+  domain?: "control" | "business" | "wireguard" | "tunnel" | "composite";
   scenarioIds: string[];
   scenarioNames: string[];
   run: RunConfig;
@@ -36,14 +38,41 @@ export type RunHistoryRecord = {
   businessSummary?: any;
   businessTrend?: BusinessTrendPoint[];
   wireGuardClientsJobs?: WireGuardClientsExecutionJob[];
+  /** Snapshot captured before client-pool cleanup changes the live job summary. */
+  wireGuardClientHealthRows?: any[];
   tunnelJobs?: TunnelExecutionJob[];
   tunnelSummaries?: TunnelSummary[];
   tunnelSamples?: Array<TunnelSummary & { key: string; sampledAt: string; status: string; final?: boolean; jobId?: string }>;
   summary?: any;
   rows: ResultRow[];
   trend: TrendPoint[];
+  monitoring?: {
+    monitorRunId: string;
+    source: string;
+    state: string;
+    coverage: { expected: number; reporting: number };
+    lastSampleAt?: string;
+    gaps: Array<{ node_id?: string; metric?: string; reason: string }>;
+    alerts: Array<{ node_id: string; metric: string; threshold: number; value: number }>;
+  };
+  monitoringSnapshot?: MonitoringSnapshot;
   error?: string;
 };
+
+export function historySampleCount(record: RunHistoryRecord): number {
+  const overall = (record.rows || []).find((row) => row.label === "overall") || record.rows?.[0];
+  const controlSamples = Number(overall?.samples || 0);
+  if (controlSamples > 0) return controlSamples;
+
+  const businessSummary = record.businessSummary || {};
+  const businessSamples = Number(businessSummary.total_requests || businessSummary.total || 0);
+  if (businessSamples > 0) return businessSamples;
+
+  const clients = record.wireGuardClientHealthRows?.length
+    ? record.wireGuardClientHealthRows
+    : (record.wireGuardClientsJobs || []).flatMap((job) => Array.isArray(job.summary?.health_clients) ? job.summary.health_clients : []);
+  return clients.length;
+}
 
 
 function compactValue(value: any, maxChars = 12000): any {
@@ -74,12 +103,19 @@ function compactRecord(record: RunHistoryRecord): RunHistoryRecord {
     wireGuardClientsJobs: (record.wireGuardClientsJobs || []).map(compactJob),
     tunnelJobs: (record.tunnelJobs || []).map((job) => compactJob({ ...job, iperf3ClientLog: job.iperf3ClientLog ? "[see task output]" : job.iperf3ClientLog })),
     businessSummary: compactValue(record.businessSummary, 12000),
+    wireGuardClientHealthRows: (record.wireGuardClientHealthRows || []).slice(0, 2000),
     tunnelSummaries: (record.tunnelSummaries || []).slice(-20),
     tunnelSamples: (record.tunnelSamples || []).slice(-50),
     summary: compactValue(record.summary, 12000),
     rows: (record.rows || []).slice(0, 200),
     trend: (record.trend || []).slice(-300),
     businessTrend: (record.businessTrend || []).slice(-300)
+    , monitoringSnapshot: record.monitoringSnapshot ? {
+      ...record.monitoringSnapshot,
+      series: (record.monitoringSnapshot.series || []).map((series) => ({ ...series, points: (series.points || []).slice(-720) })),
+      gaps: (record.monitoringSnapshot.gaps || []).slice(-100),
+      alerts: (record.monitoringSnapshot.alerts || []).slice(-100)
+    } : undefined
   };
 }
 
@@ -104,6 +140,7 @@ function writeAll(records: RunHistoryRecord[]): void {
       rows: [],
       trend: [],
       businessTrend: [],
+      wireGuardClientHealthRows: (record.wireGuardClientHealthRows || []).slice(0, 2000),
       tunnelSummaries: [],
       tunnelSamples: [],
       jobs: (record.jobs || []).map((job) => ({ ...job, summary: undefined })),
@@ -111,7 +148,11 @@ function writeAll(records: RunHistoryRecord[]): void {
       wireGuardClientsJobs: (record.wireGuardClientsJobs || []).map((job) => ({ ...job, summary: undefined })),
       tunnelJobs: (record.tunnelJobs || []).map((job) => ({ ...job, summary: undefined, iperf3ClientLog: undefined }))
     }));
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(minimal));
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(minimal));
+    } catch (error) {
+      console.warn("无法保存压缩后的压测历史记录", error);
+    }
   }
 }
 

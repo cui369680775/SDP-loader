@@ -1,0 +1,49 @@
+{
+  "total_steps": 120,
+  "successful_steps": 90,
+  "failed_steps": 30,
+  "overall_rps": 10,
+  "overall_avg_ms": 180,
+  "overall_p95_ms": 480,
+  "overall_p99_ms": 900,
+  "steps": {
+    "login": {
+      "count": 40,
+      "success": 30,
+      "fail": 10,
+      "rps": 3.33,
+      "avg_ms": 220,
+      "p95_ms": 520,
+      "p99_ms": 960
+    },
+    "access_policy": {
+      "count": 80,
+      "success": 60,
+      "fail": 20,
+      "rps": 6.67,
+      "avg_ms": 160,
+      "p95_ms": 460,
+      "p99_ms": 840
+    }
+  },
+  "per_step_errors": {
+    "login": {
+      "http_status": 8,
+      "timeout": 2
+    },
+    "access_policy": {
+      "timeout": 20
+    }
+  },
+  "failure_samples": [
+    {
+      "at": "2026-08-04T04:10:00Z",
+      "user": "user-0188",
+      "scenario": "active-users",
+      "interface": "access_policy",
+      "status_code": 0,
+      "error_type": "timeout",
+      "error_msg": "request deadline exceeded"
+    }
+  ]
+}

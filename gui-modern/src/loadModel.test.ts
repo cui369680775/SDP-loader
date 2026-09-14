@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { equalScenarioAssignments, planDurationSec, stageScenarioAssignments } from "./loadModel";
+import { effectivePlanScenarioIds, equalScenarioAssignments, planDurationSec, stageScenarioAssignments } from "./loadModel";
 
 describe("stageScenarioAssignments", () => {
   it("assigns a complete percentage across default scenarios", () => {
@@ -22,5 +22,15 @@ describe("stageScenarioAssignments", () => {
         { id: "stage-4", name: "阶段 4", targetConcurrency: 100, transitionSec: 30, holdSec: 60 }
       ]
     })).toBe(360);
+  });
+
+  it("uses stage scenarios as the effective staircase selection", () => {
+    expect(effectivePlanScenarioIds({
+      model: "staircase",
+      stages: [
+        { id: "stage-1", name: "阶段 1", targetConcurrency: 10, transitionSec: 0, holdSec: 10, scenarioIds: ["a"] },
+        { id: "stage-2", name: "阶段 2", targetConcurrency: 20, transitionSec: 0, holdSec: 10, scenarioAssignments: [{ scenarioId: "b", weight: 100 }] }
+      ]
+    }, ["legacy"])).toEqual(["a", "b"]);
   });
 });

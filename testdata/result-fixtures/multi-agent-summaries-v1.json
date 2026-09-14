@@ -1,0 +1,60 @@
+[
+  {
+    "total_steps": 200,
+    "successful_steps": 198,
+    "failed_steps": 2,
+    "overall_rps": 20,
+    "overall_avg_ms": 40,
+    "overall_p95_ms": 82,
+    "overall_p99_ms": 118,
+    "steps": {
+      "login": {
+        "count": 100,
+        "success": 99,
+        "fail": 1,
+        "rps": 10,
+        "avg_ms": 45,
+        "p95_ms": 88,
+        "p99_ms": 124
+      },
+      "access_policy": {
+        "count": 100,
+        "success": 99,
+        "fail": 1,
+        "rps": 10,
+        "avg_ms": 35,
+        "p95_ms": 76,
+        "p99_ms": 112
+      }
+    }
+  },
+  {
+    "total_steps": 200,
+    "successful_steps": 196,
+    "failed_steps": 4,
+    "overall_rps": 18,
+    "overall_avg_ms": 48,
+    "overall_p95_ms": 96,
+    "overall_p99_ms": 140,
+    "steps": {
+      "login": {
+        "count": 100,
+        "success": 98,
+        "fail": 2,
+        "rps": 9,
+        "avg_ms": 54,
+        "p95_ms": 104,
+        "p99_ms": 148
+      },
+      "access_policy": {
+        "count": 100,
+        "success": 98,
+        "fail": 2,
+        "rps": 9,
+        "avg_ms": 42,
+        "p95_ms": 88,
+        "p99_ms": 132
+      }
+    }
+  }
+]

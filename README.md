@@ -158,12 +158,14 @@ GUI 默认读取 `samples/users_base_info.csv`。打包脚本会把该文件复�
 
 ## 重要文档
 
-- [真实业务场景成熟度计划](docs/REAL_BUSINESS_SIMULATION_MATURITY_PLAN.md)
-- [真实业务场景引擎路线图](docs/REAL_BUSINESS_SIMULATION_ENGINE_ROADMAP.md)
-- [真实业务场景压测前检查](docs/REAL_BUSINESS_SIMULATION_SCALE_PREFLIGHT.md)
-- [仓库清理与版本管理](docs/REPOSITORY_HYGIENE_AND_VERSIONING.md)
-- [WireGuard Key 策略](docs/WIREGUARD_KEY_STRATEGY.md)
-- [多 WireGuard 客户端验证](docs/MULTI_WIREGUARD_CLIENT_VALIDATION.md)
+- [场景模型与重构总体计划](docs/SDP压测场景模型与重构计划.md)
+- [Agent 平台化架构与开发计划](docs/Agent平台化架构与开发计划.md)
+- [Agent 手册（Linux 远程 Agent）](REMOTE_MODE.md)
+- [客户端生命周期专项需求与开发计划](docs/客户端生命周期专项需求与开发计划.md)
+- [流程树编排改造计划](docs/流程树编排改造计划.md)
+- [资源监控集成技术设计](docs/资源监控集成技术设计.md)
+- [资源监控与历史结果专项化交接计划](docs/资源监控与历史结果专项化交接计划.md)
+- [项目建设历史与需求设计素材](docs/SDP压测工具建设历史与需求设计素材.md)
 
 ## 版本管理
 

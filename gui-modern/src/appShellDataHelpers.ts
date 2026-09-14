@@ -1,0 +1,479 @@
+import type { AppModel } from "./types";
+import type { Agent } from "./managerClient";
+import type { TrendPoint } from "./runHistory";
+import type { ControlLoadPhase } from "./scenarioBuilder";
+import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
+import { splitConcurrency } from "./runJob";
+import { defaultUnifiedLoadPlan, normalizeUnifiedLoadPlan, stageScenarioAssignments, type ScenarioAssignment } from "./loadModel";
+
+export function agentVersionAtLeast(version: string, expected: string) {
+  const parse = (value: string) => value.trim().replace(/^v/i, "").split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const actualParts = parse(version);
+  const expectedParts = parse(expected);
+  const size = Math.max(actualParts.length, expectedParts.length);
+  for (let index = 0; index < size; index += 1) {
+    const actual = actualParts[index] || 0;
+    const required = expectedParts[index] || 0;
+    if (actual !== required) return actual > required;
+  }
+  return true;
+}
+
+export function agentVersionState(version?: string) {
+  if (!version) return { status: "unknown", label: "版本未知", color: "orange" };
+  if (agentVersionAtLeast(version, EXPECTED_AGENT_VERSION)) return { status: "latest", label: "已最新", color: "green" };
+  return { status: "updatable", label: "可更新", color: "blue" };
+}
+
+export function agentUpdateState(agent: Pick<Agent, "version" | "update_available">) {
+  if (agent.update_available) return { status: "updatable", label: "需更新", color: "gold" };
+  return agentVersionState(agent.version);
+}
+
+export function agentBuildRevisionLabel(agent: Pick<Agent, "bundle_revision" | "bundle_built_at">) {
+  const revision = String(agent.bundle_revision || "").trim();
+  if (!revision) return "构建修订未知";
+  const builtAt = String(agent.bundle_built_at || "").trim();
+  return `构建 ${revision.slice(0, 8)}${builtAt ? ` | ${builtAt}` : ""}`;
+}
+
+export function hasRealBusinessAgentCapability(agent: Pick<Agent, "version" | "mixed_journey" | "real_business">) {
+  return agent.version === EXPECTED_AGENT_VERSION && agent.mixed_journey === true && agent.real_business === true;
+}
+
+export function validateWireGuardContextContent(content: string): string | null {
+  const lines = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const seenPrivate = new Map<string, number>();
+  const seenPublic = new Map<string, number>();
+  for (let i = 0; i < lines.length; i += 1) {
+    let item: any;
+    try {
+      item = JSON.parse(lines[i]);
+    } catch {
+      return `user_contexts.jsonl 第 ${i + 1} 行不是有效 JSON`;
+    }
+    const privateKey = String(item?.wireguard?.private_key || item?.control?.wireguard_private_key || item?.control?.private_key || "").trim();
+    const publicKey = String(item?.wireguard?.public_key || item?.control?.wireguard_public_key || item?.control?.public_key || "").trim();
+    if (privateKey) {
+      const prev = seenPrivate.get(privateKey);
+      if (prev) return `user_contexts.jsonl 第 ${i + 1} 行 private_key 与第 ${prev} 行重复，请使用最新控制层任务刷新上下文缓存`;
+      seenPrivate.set(privateKey, i + 1);
+    }
+    if (publicKey) {
+      const prev = seenPublic.get(publicKey);
+      if (prev) return `user_contexts.jsonl 第 ${i + 1} 行 public_key 与第 ${prev} 行重复，请使用最新控制层任务刷新上下文缓存`;
+      seenPublic.set(publicKey, i + 1);
+    }
+  }
+  return null;
+}
+
+export type WireGuardContextStats = {
+  rows: number;
+  uniquePrivateKeys: number;
+  uniquePublicKeys: number;
+  allowedIpCount: number;
+  allowedIps: string[];
+  firstAllowedIps: string[];
+};
+
+function wireGuardValue(item: any, keys: string[]): any {
+  for (const key of keys) {
+    const value = item?.wireguard?.[key] ?? item?.control?.[key] ?? item?.[key];
+    if (value !== undefined && value !== null && String(value).trim() !== "") return value;
+  }
+  return "";
+}
+
+export function splitWireGuardAllowedIps(value: any): string[] {
+  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
+  return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+export function splitWireGuardContextLines(content: string): string[] {
+  return content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+
+export function mergeWireGuardContextContents(contents: string[]) {
+  const lines: string[] = [];
+  const seenPrivateKeys = new Set<string>();
+  const seenPublicKeys = new Set<string>();
+  let duplicatePrivateKeys = 0;
+  let duplicatePublicKeys = 0;
+  let skippedRows = 0;
+  for (const content of contents) {
+    for (const line of splitWireGuardContextLines(content)) {
+      try {
+        const item = JSON.parse(line);
+        const privateKey = String(wireGuardValue(item, ["private_key", "wireguard_private_key"])).trim();
+        const publicKey = String(wireGuardValue(item, ["public_key", "wireguard_public_key"])).trim();
+        const duplicatePrivate = Boolean(privateKey && seenPrivateKeys.has(privateKey));
+        const duplicatePublic = Boolean(publicKey && seenPublicKeys.has(publicKey));
+        if (duplicatePrivate || duplicatePublic) {
+          skippedRows += 1;
+          if (duplicatePrivate) duplicatePrivateKeys += 1;
+          if (duplicatePublic) duplicatePublicKeys += 1;
+          continue;
+        }
+        if (privateKey) seenPrivateKeys.add(privateKey);
+        if (publicKey) seenPublicKeys.add(publicKey);
+      } catch {
+        // Keep malformed records so the existing validation can identify the source line.
+      }
+      lines.push(line);
+    }
+  }
+  return {
+    content: lines.length ? `${lines.join("\n")}\n` : "",
+    skippedRows,
+    duplicatePrivateKeys,
+    duplicatePublicKeys
+  };
+}
+
+export function sliceWireGuardContextContent(content: string, start: number, count: number): string {
+  const lines = splitWireGuardContextLines(content);
+  const selected = lines.slice(Math.max(0, start), Math.max(0, start) + Math.max(0, count));
+  return selected.length ? `${selected.join("\n")}\n` : "";
+}
+
+export function summarizeWireGuardContextContent(content: string): WireGuardContextStats {
+  const lines = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const privateKeys = new Set<string>();
+  const publicKeys = new Set<string>();
+  const allowedIps = new Set<string>();
+  for (const line of lines) {
+    try {
+      const item = JSON.parse(line);
+      const privateKey = String(wireGuardValue(item, ["private_key", "wireguard_private_key"])).trim();
+      const publicKey = String(wireGuardValue(item, ["public_key", "wireguard_public_key"])).trim();
+      if (privateKey) privateKeys.add(privateKey);
+      if (publicKey) publicKeys.add(publicKey);
+      splitWireGuardAllowedIps(wireGuardValue(item, ["allowed_ips", "wireguard_allowed_ips", "wg_allowed_ips", "allowIps"])).forEach((ip) => allowedIps.add(ip));
+    } catch {
+      // Validation reports malformed lines before start; stats simply skips them.
+    }
+  }
+  return {
+    rows: lines.length,
+    uniquePrivateKeys: privateKeys.size,
+    uniquePublicKeys: publicKeys.size,
+    allowedIpCount: allowedIps.size,
+    allowedIps: Array.from(allowedIps),
+    firstAllowedIps: Array.from(allowedIps).slice(0, 8)
+  };
+}
+
+export function extractBusinessTargetHosts(content: string): string[] {
+  const hosts = new Set<string>();
+  if (!content) return [];
+  try {
+    const parsed = JSON.parse(content);
+    for (const item of Array.isArray(parsed?.interfaces) ? parsed.interfaces : []) {
+      const url = String(item?.url || "").trim();
+      if (!url) continue;
+      try {
+        const host = new URL(url).hostname.trim();
+        if (host) hosts.add(host);
+      } catch {
+        const match = url.match(/^(?:https?:\/\/)?([^/:?#\s]+)/i);
+        if (match?.[1]) hosts.add(match[1].trim());
+      }
+    }
+  } catch {
+    return [];
+  }
+  return Array.from(hosts);
+}
+
+export function normalizeWireGuardAllowedIp(value: string): string {
+  return String(value || "").trim().split("/")[0];
+}
+
+export function parseObjectText(text: string, fieldName: string): Record<string, any> {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${fieldName} 必须是 JSON 对象`);
+    }
+    return parsed as Record<string, any>;
+  } catch (error) {
+    throw new Error(`${fieldName} JSON 格式错误: ${(error as Error).message}`);
+  }
+}
+
+export function safeUrlHostname(value: string): string {
+  try {
+    return new URL(value).hostname;
+  } catch {
+    return "";
+  }
+}
+
+export function parseCsvLine(line: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quoted = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quoted && ch === '"' && line[i + 1] === '"') {
+      cur += '"';
+      i += 1;
+    } else if (ch === '"') {
+      quoted = !quoted;
+    } else if (ch === "," && !quoted) {
+      out.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out.map((item) => item.trim().replace(/^\uFEFF/, ""));
+}
+
+function percentileValue(values: number[], percentile: number): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1));
+  return sorted[index] || 0;
+}
+
+export function parseControlTimelineCsv(content: string, bucketSec = 5, summary?: any): TrendPoint[] {
+  const lines = String(content || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter(Boolean);
+  if (lines.length < 2) return [];
+  const headers = parseCsvLine(lines[0]).map((item) => item.trim().toLowerCase());
+  const atIndex = headers.indexOf("at");
+  const successIndex = headers.indexOf("success");
+  const latencyIndex = headers.indexOf("latency_ms");
+  if (atIndex < 0 || successIndex < 0 || latencyIndex < 0) return [];
+  const bucketMs = Math.max(1, bucketSec) * 1000;
+  const stages = Array.isArray(summary?.load_stages) ? summary.load_stages.map((row: any) => ({ name: String(row?.name || row?.phase || "").trim(), durationSec: Math.max(0, Number(row?.duration_sec ?? row?.durationSec ?? 0)), concurrency: Math.max(0, Number(row?.concurrency ?? 0)) })).filter((row: any) => row.concurrency > 0) : [];
+  const runtimeTimeline = Array.isArray(summary?.runtime_timeline) ? summary.runtime_timeline
+    .map((item: any) => ({ at: new Date(item?.at || item?.At || 0).getTime(), target: Number(item?.target ?? item?.Target ?? 0) }))
+    .filter((item: any) => Number.isFinite(item.at) && item.target >= 0)
+    .sort((a: any, b: any) => a.at - b.at) : [];
+  const buckets = new Map<number, { samples: number; success: number; fail: number; latencies: number[] }>();
+  for (const line of lines.slice(1)) {
+    const cols = parseCsvLine(line);
+    const ts = new Date(cols[atIndex] || "").getTime();
+    if (!Number.isFinite(ts)) continue;
+    const bucket = Math.floor(ts / bucketMs) * bucketMs;
+    const item = buckets.get(bucket) || { samples: 0, success: 0, fail: 0, latencies: [] };
+    const ok = String(cols[successIndex] || "").toLowerCase() === "true";
+    const latency = Number(cols[latencyIndex] || 0);
+    item.samples += 1;
+    if (ok) item.success += 1;
+    else item.fail += 1;
+    if (ok && Number.isFinite(latency) && latency >= 0) item.latencies.push(latency);
+    buckets.set(bucket, item);
+  }
+  const sortedBuckets = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
+  const firstBucket = sortedBuckets[0]?.[0] ?? 0;
+  return sortedBuckets.map(([bucket, item]) => {
+    const avgMs = item.latencies.length ? item.latencies.reduce((acc, value) => acc + value, 0) / item.latencies.length : 0;
+    const elapsedSec = Math.max(0, (bucket - firstBucket) / 1000);
+    let cursorSec = 0;
+    const stage = stages.find((row: any) => { const duration = Math.max(0, Number(row.durationSec || 0)); const matched = duration === 0 || elapsedSec < cursorSec + duration; cursorSec += duration; return matched; }) || stages[stages.length - 1];
+    const runtimePoint = runtimeTimeline.reduce((current: any, point: any) => point.at <= bucket ? point : current, null);
+    return {
+      at: new Date(bucket).toISOString(),
+      phase: stage?.name || undefined,
+      concurrency: runtimePoint ? runtimePoint.target : stage?.concurrency || undefined,
+      samples: item.samples,
+      success: item.success,
+      fail: item.fail,
+      tps: Number((item.samples / Math.max(1, bucketSec)).toFixed(2)),
+      avgMs: Number(avgMs.toFixed(2)),
+      p95: percentileValue(item.latencies, 95),
+      p99: percentileValue(item.latencies, 99),
+      latencyPercentilesHidden: item.success < 20
+    };
+  });
+}
+
+export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
+  const buckets = new Map<string, { samples: number; success: number; fail: number; tps: number; concurrency: number; avgWeighted: number; p95: number; p99: number; hidden: boolean }>();
+  for (const points of series) {
+    for (const point of points) {
+      const item = buckets.get(point.at) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0, hidden: false };
+      item.samples += Number(point.samples || 0);
+      item.success += Number(point.success || 0);
+      item.fail += Number(point.fail || 0);
+      item.tps += Number(point.tps || 0);
+      item.concurrency += Number(point.concurrency || 0);
+      item.avgWeighted += Number(point.avgMs || 0) * Number(point.samples || 0);
+      item.p95 = Math.max(item.p95, Number(point.p95 || 0));
+      item.p99 = Math.max(item.p99, Number(point.p99 || 0));
+      item.hidden = Boolean(item.hidden || point.latencyPercentilesHidden);
+      buckets.set(point.at, item);
+    }
+  }
+  return [...buckets.entries()].sort((a, b) => new Date(a[0]).getTime() - new Date(b[0]).getTime()).map(([at, item]) => ({
+    at,
+    samples: item.samples,
+    success: item.success,
+    fail: item.fail,
+    tps: Number(item.tps.toFixed(2)),
+    concurrency: item.concurrency > 0 ? item.concurrency : undefined,
+    avgMs: item.samples > 0 ? Number((item.avgWeighted / item.samples).toFixed(2)) : 0,
+    p95: item.p95,
+    p99: item.p99,
+    latencyPercentilesHidden: item.hidden
+  }));
+}
+
+export function inspectCsvContent(content: string, requiredFields: string[]) {
+  const lines = String(content || "").split(/\r?\n/).filter((line) => line.trim());
+  const headers = lines.length ? parseCsvLine(lines[0]) : [];
+  const firstRow = lines.length > 1 ? parseCsvLine(lines[1]) : [];
+  const headerSet = new Set(headers.map((header) => header.toLowerCase()));
+  const requiredSet = new Set(requiredFields.map((field) => field.toLowerCase()));
+  const missing = requiredFields.filter((field) => !headerSet.has(field.toLowerCase()));
+  const emptyInFirstRow = headers.filter((header, index) => requiredSet.has(header.toLowerCase()) && !String(firstRow[index] || "").trim());
+  return {
+    headers,
+    rowCount: Math.max(0, lines.length - 1),
+    missing,
+    emptyInFirstRow
+  };
+}
+
+export type CsvShardInfo = {
+  content: string;
+  rowCount: number;
+  startRow: number;
+  endRow: number;
+  firstUser: string;
+  lastUser: string;
+};
+
+function csvUsernameFromLine(headerLine: string, rowLine: string): string {
+  const headers = parseCsvLine(headerLine).map((item) => item.trim().toLowerCase());
+  const cols = parseCsvLine(rowLine);
+  const usernameIndex = headers.findIndex((item) => ["username", "user", "account", "loginname", "login_name"].includes(item));
+  const fallbackIndex = usernameIndex >= 0 ? usernameIndex : 0;
+  return String(cols[fallbackIndex] || "").trim();
+}
+
+export function buildCsvContentShards(content: string, weights: number[]): CsvShardInfo[] {
+  const lines = String(content || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((line) => line.trim());
+  if (lines.length < 2 || !weights.length) return [];
+  const header = lines[0];
+  const rows = lines.slice(1);
+  const allocations = splitConcurrency(rows.length, weights.map((item) => Math.max(0, Number(item || 0))));
+  let offset = 0;
+  return weights.map((_, index) => {
+    const take = Math.max(0, allocations[index] || 0);
+    const shardRows = rows.slice(offset, offset + take);
+    const startRow = shardRows.length ? offset + 1 : 0;
+    const endRow = shardRows.length ? offset + shardRows.length : 0;
+    offset += take;
+    return {
+      content: shardRows.length ? [header, ...shardRows].join("\n") : "",
+      rowCount: shardRows.length,
+      startRow,
+      endRow,
+      firstUser: shardRows.length ? csvUsernameFromLine(header, shardRows[0]) : "",
+      lastUser: shardRows.length ? csvUsernameFromLine(header, shardRows[shardRows.length - 1]) : ""
+    };
+  });
+}
+
+export type BusinessLoadPhase = {
+  name: string;
+  durationSec: number;
+  duration: string;
+  concurrency: number;
+  rps: number;
+  scenarioIds: string[];
+  scenarioAssignments: ScenarioAssignment[];
+};
+
+export function buildBusinessLoadPhases(business: AppModel["business"]): BusinessLoadPhase[] {
+  const selectedIds = (business.selectedScenarioIds || []).filter(Boolean);
+  const defaultScenarioIds = selectedIds.length ? selectedIds : (business.scenarios[0]?.id ? [business.scenarios[0].id] : []);
+  const phase = (name: string, durationSec: number, concurrency: number, rps = business.rps, scenarioAssignments = defaultScenarioIds.map((scenarioId) => ({ scenarioId, weight: 1 }))): BusinessLoadPhase => {
+    const safeDuration = Math.max(1, Math.round(Number(durationSec || 1)));
+    return {
+      name,
+      durationSec: safeDuration,
+      duration: `${safeDuration}s`,
+      concurrency: Math.max(1, Math.round(Number(concurrency || 1))),
+      rps: Math.max(0, Number(rps || 0)),
+      scenarioIds: scenarioAssignments.map((item) => item.scenarioId).filter(Boolean),
+      scenarioAssignments
+    };
+  };
+  const plan = normalizeUnifiedLoadPlan(
+    business.loadPlan || business,
+    defaultUnifiedLoadPlan(Math.max(1, Number(business.concurrency || 1)), Math.max(1, Number(business.durationSec || 60)))
+  );
+  if (plan.model === "fixed") {
+    return [phase("固定并发", plan.rampUpSec + plan.holdSec, plan.targetConcurrency)];
+  }
+  return plan.stages.map((stage, index) => phase(
+    stage.name || `阶段 ${index + 1}`,
+    stage.transitionSec + stage.holdSec,
+    stage.targetConcurrency,
+    business.rps,
+    stageScenarioAssignments(stage, defaultScenarioIds)
+  ));
+}
+
+export function agentLoadPlan(value: unknown, fallback: ReturnType<typeof defaultUnifiedLoadPlan>) {
+  const raw = value && typeof value === "object" ? value as Record<string, any> : null;
+  if (raw?.model === "staircase" && Array.isArray(raw.stages)) {
+    return {
+      model: "staircase" as const,
+      stages: raw.stages.map((stage: any, index: number) => ({
+        id: String(stage.id || `stage-${index + 1}`),
+        name: String(stage.name || `阶段 ${index + 1}`),
+        targetConcurrency: Math.max(0, Math.floor(Number(stage.targetConcurrency ?? stage.target_concurrency) || 0)),
+        transitionSec: Math.max(0, Number(stage.transitionSec ?? stage.transition_sec) || 0),
+        holdSec: Math.max(1, Number(stage.holdSec ?? stage.hold_sec) || 1),
+        scenarioIds: Array.isArray(stage.scenarioIds ?? stage.scenario_ids) ? (stage.scenarioIds ?? stage.scenario_ids).filter(Boolean).map(String) : undefined
+      }))
+    };
+  }
+  const plan = normalizeUnifiedLoadPlan(value, fallback);
+  return {
+    model: plan.model,
+    stages: plan.model === "fixed"
+      ? [{ id: "fixed", name: "固定并发", targetConcurrency: plan.targetConcurrency, transitionSec: plan.rampUpSec, holdSec: plan.holdSec }]
+      : plan.stages.map((stage) => ({ id: stage.id, name: stage.name, targetConcurrency: stage.targetConcurrency, transitionSec: stage.transitionSec, holdSec: stage.holdSec, scenarioIds: stage.scenarioIds }))
+  };
+}
+
+export function agentLoadPlanDurationSec(plan: ReturnType<typeof agentLoadPlan>): number {
+  return plan.stages.reduce((total, stage) => {
+    return total + Math.max(0, Number(stage.transitionSec) || 0) + Math.max(0, Number(stage.holdSec) || 0);
+  }, 0);
+}
+
+export function buildControlLoadPhasesPreview(model: AppModel, scenarioRef: string): ControlLoadPhase[] {
+  const plan = normalizeUnifiedLoadPlan(
+    model.run.loadPlan || model.run,
+    defaultUnifiedLoadPlan(Math.max(1, Number(model.run.concurrency || 1)), Math.max(1, Number(model.run.durationSec || 60)))
+  );
+  if (plan.model === "fixed") {
+    return [{
+      name: "固定并发",
+      durationSec: plan.rampUpSec + plan.holdSec,
+      duration: `${plan.rampUpSec + plan.holdSec}s`,
+      concurrency: plan.targetConcurrency,
+      accessPolicyRps: Math.max(0, Math.round(Number(model.run.accessPolicyRps || 0))),
+      scenarioRef
+    }];
+  }
+  return plan.stages.map((stage, index) => ({
+    name: stage.name || `阶段 ${index + 1}`,
+    durationSec: stage.transitionSec + stage.holdSec,
+    duration: `${stage.transitionSec + stage.holdSec}s`,
+    concurrency: stage.targetConcurrency,
+    accessPolicyRps: Math.max(0, Math.round(Number(model.run.accessPolicyRps || 0))),
+    scenarioRef
+  }));
+}

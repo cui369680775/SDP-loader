@@ -140,6 +140,15 @@ func buildHTTPRequest(ctx UserContext, iface BusinessInterface) (*http.Request, 
 	headers, missingHeaders := renderMap(iface.Headers, ctx)
 	body, missingBody := renderString(iface.Body, ctx)
 	missing := append(append(missingURL, missingHeaders...), missingBody...)
+	contentType := strings.ToLower(strings.TrimSpace(iface.ContentType))
+	switch contentType {
+	case "json":
+		headers["Content-Type"] = "application/json"
+	case "form-urlencoded":
+		headers["Content-Type"] = "application/x-www-form-urlencoded"
+	case "text":
+		headers["Content-Type"] = "text/plain"
+	}
 	var reader io.Reader
 	var sent int64
 	if iface.Kind == "upload" && iface.Upload.FilePath != "" {

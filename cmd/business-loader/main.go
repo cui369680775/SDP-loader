@@ -28,10 +28,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[ERR] load scenario-file failed: %v\n", err)
 		os.Exit(2)
 	}
-	contexts, err := loadUserContexts(cfg.ContextFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERR] load context-file failed: %v\n", err)
-		os.Exit(2)
+	contexts := make([]UserContext, 0)
+	if cfg.ContextFile != "" {
+		contexts, err = loadUserContexts(cfg.ContextFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ERR] load context-file failed: %v\n", err)
+			os.Exit(2)
+		}
+	} else {
+		contexts = anonymousBusinessContexts(effectiveBusinessPeak(cfg))
 	}
 	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "[ERR] create output dir failed: %v\n", err)
@@ -132,9 +137,6 @@ func validateBusinessConfig(cfg *BusinessConfig) error {
 	if cfg.ScenarioFile == "" {
 		return fmt.Errorf("scenario-file is required")
 	}
-	if cfg.ContextFile == "" {
-		return fmt.Errorf("context-file is required")
-	}
 	if cfg.OutputDir == "" {
 		return fmt.Errorf("output is required")
 	}
@@ -158,4 +160,20 @@ func validateBusinessConfig(cfg *BusinessConfig) error {
 	}
 	_ = http.MethodGet
 	return nil
+}
+
+func anonymousBusinessContexts(count int) []UserContext {
+	if count < 1 {
+		count = 1
+	}
+	contexts := make([]UserContext, count)
+	for i := range contexts {
+		contexts[i] = UserContext{
+			User:     fmt.Sprintf("anonymous-%d", i+1),
+			CSV:      map[string]string{},
+			Control:  map[string]string{},
+			Business: map[string]string{},
+		}
+	}
+	return contexts
 }

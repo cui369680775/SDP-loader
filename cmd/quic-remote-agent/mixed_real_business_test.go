@@ -18,6 +18,26 @@ func TestMixedObservationModeDefaultsToFormal(t *testing.T) {
 	}
 }
 
+func TestContinuousBusinessActionUsesRequestDurationWhenUnset(t *testing.T) {
+	plan := buildRealBusinessActionSchedulePlan(
+		map[string]any{"action": "business_access", "run_mode": "continuous"},
+		MixedStartRequest{Duration: "60s"},
+		60,
+	)
+	if plan.DurationSec != 60 {
+		t.Fatalf("continuous action duration = %d, want request duration 60", plan.DurationSec)
+	}
+}
+
+func TestMixedStepChainReleaseHonorsDisabledLogout(t *testing.T) {
+	job := &Job{ID: "release-disabled-logout", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
+	state := &mixedStepChainState{controlReady: true, controlOK: 1, contextPath: filepath.Join(job.OutputDir, "user_contexts.jsonl")}
+	ensureMixedStepChainRelease(job, MixedStartRequest{Journey: map[string]any{"logout": false}}, state)
+	if state.logoutOK != 0 || state.logoutFailed != 0 {
+		t.Fatalf("disabled logout should not run: ok=%d failed=%d", state.logoutOK, state.logoutFailed)
+	}
+}
+
 func TestRealBusinessFlowScenarioIsParsedBeforeExecution(t *testing.T) {
 	job := &Job{ID: "flow", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
 	req := MixedStartRequest{
@@ -434,6 +454,54 @@ func TestRealBusinessMetricModelSummarizesUserStatesAndActions(t *testing.T) {
 	}
 	if intFromAny(capacity["capacity_users"]) != 0 || intFromAny(capacity["peak_concurrency"]) != 10 {
 		t.Fatalf("capacity model should separate peak and accepted capacity: %+v", capacity)
+	}
+}
+
+func TestRealBusinessActionMetricsPreserveSkipAndReason(t *testing.T) {
+	metrics := buildMixedActionMetricsFromSummary(map[string]any{
+		"step_results": []any{map[string]any{
+			"step_id":      "branch-download",
+			"step_name":    "文件下载",
+			"action":       "business_access",
+			"type":         "business",
+			"stage":        "business",
+			"phase":        "business",
+			"run_mode":     "once",
+			"success":      0,
+			"fail":         0,
+			"skipped":      2,
+			"reason":       "条件分支未命中",
+			"missing_vars": []string{"downloadUrl"},
+		}},
+	})
+	if len(metrics) != 1 {
+		t.Fatalf("expected one action metric, got %+v", metrics)
+	}
+	metric := mapFromAny(metrics[0])
+	if intFromAny(metric["skipped"]) != 2 || stringFromAny(metric["reason"]) != "条件分支未命中" {
+		t.Fatalf("skip count and reason should be preserved: %+v", metric)
+	}
+	if stringFromAny(metric["phase"]) != "business" || stringFromAny(metric["run_mode"]) != "once" {
+		t.Fatalf("action lifecycle should be preserved: %+v", metric)
+	}
+	if missing := stringSliceFromAny(metric["missing_vars"]); len(missing) != 1 || missing[0] != "downloadUrl" {
+		t.Fatalf("missing vars should be preserved: %+v", metric)
+	}
+}
+
+func TestMixedUserStatesDoNotUseCumulativeJourneysAsConcurrentUsers(t *testing.T) {
+	states := buildMixedUserStatesFromSummary(map[string]any{
+		"configured_concurrency":   300,
+		"completed_users":          43839008,
+		"failed_users":             0,
+		"peak_ready_clients":       300,
+		"online_effective_current": 300,
+	})
+	if got := intFromAny(states["done"]); got != 300 {
+		t.Fatalf("done users = %d, want capped concurrent users 300; states=%+v", got, states)
+	}
+	if total := intFromAny(states["done"]) + intFromAny(states["failed"]); total > 300 {
+		t.Fatalf("terminal user states must not exceed configured concurrency: %+v", states)
 	}
 }
 

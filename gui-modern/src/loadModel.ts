@@ -64,6 +64,14 @@ export function stageScenarioAssignments(stage: Pick<UnifiedLoadStage, "scenario
   return equalScenarioAssignments(ids);
 }
 
+// 阶梯模式优先使用各阶段配置的场景，未配置时回退到全局选择。
+export function effectivePlanScenarioIds(plan: UnifiedLoadPlan, fallbackIds: string[] = []): string[] {
+  const fallback = Array.from(new Set(fallbackIds.filter(Boolean)));
+  if (plan.model !== "staircase") return fallback;
+  const stageIds = plan.stages.flatMap((stage) => stageScenarioAssignments(stage, fallback).map((item) => item.scenarioId));
+  return Array.from(new Set((stageIds.length ? stageIds : fallback).filter(Boolean)));
+}
+
 export function normalizeUnifiedLoadPlan(raw: unknown, fallback?: UnifiedLoadPlan): UnifiedLoadPlan {
   const value = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
   if (value.model === "fixed") {

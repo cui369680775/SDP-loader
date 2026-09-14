@@ -25,6 +25,7 @@ import (
 
 	"github.com/quic-go/quic-go/http3"
 
+	"quic-loader/internal/clientruntime"
 	"quic-loader/internal/flow"
 	"quic-loader/internal/loadplan"
 )
@@ -34,6 +35,12 @@ type Mode string
 const (
 	ModeReuseConnection Mode = "reuse_connection"
 	ModeNewConnection   Mode = "new_connection"
+
+	// Context generation is a prerequisite for the client-pool workflow. Retry
+	// transient transport and server failures so a short control-plane stall does
+	// not discard an otherwise usable user context.
+	userContextRequestAttempts = 5
+	userContextRetryDelay      = 250 * time.Millisecond
 )
 
 type Scenario string
@@ -389,12 +396,16 @@ func main() {
 	}
 
 	start := time.Now()
-	metrics := runLoad(cfg, users, start)
+	runResult := runLoad(cfg, users, start)
 	end := time.Now()
 
-	summary := buildSummary(cfg, start, end, metrics)
-	if err := writeOutputs(cfg.OutputDir, summary, metrics); err != nil {
+	summary := buildSummaryFromSnapshot(cfg, start, end, runResult.metrics.snapshot())
+	if err := writeOutputs(cfg.OutputDir, summary); err != nil {
 		fmt.Fprintf(os.Stderr, "write outputs failed: %v\n", err)
+		os.Exit(1)
+	}
+	if runResult.timelineErr != nil {
+		fmt.Fprintf(os.Stderr, "write timeline failed: %v\n", runResult.timelineErr)
 		os.Exit(1)
 	}
 
@@ -736,6 +747,7 @@ func buildNamedScenarios(interfaces []ScenarioStepDef, scenarios []ScenarioDef) 
 			if !ok {
 				return nil, fmt.Errorf("scenario %s references unknown interface: %s", name, ref)
 			}
+			step.interfaceRef = ref
 			if alias != "" {
 				step.name = alias
 			}
@@ -1443,7 +1455,7 @@ func scenarioStepsForRun(cfg Config, scenarioRef string) []scenarioStep {
 	return buildScenarioSteps(cfg)
 }
 
-func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
+func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 	if cfg.Username != "" {
 		filtered := make([]User, 0, 1)
 		for _, u := range users {
@@ -1459,7 +1471,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 		plan, err := normalizedControlPlan(cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid unified load plan: %v\n", err)
-			return nil
+			return loadRunResult{metrics: newLoadMetricAccumulator(cfg, runStartedAt)}
 		}
 		return runUnifiedControlLoad(cfg, users, plan, runStartedAt)
 	}
@@ -1470,12 +1482,16 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 
 	metricsCh := make(chan StepMetric, 4096)
 	var collectorDone sync.WaitGroup
-	allMetrics := make([]StepMetric, 0, 10000)
-	mu := sync.Mutex{}
+	metrics := newLoadMetricAccumulator(cfg, runStartedAt)
+	timeline, timelineErr := newStepTimelineWriter(cfg.OutputDir)
+	result := loadRunResult{metrics: metrics, timelineErr: timelineErr}
 	contextWriter, err := newUserContextWriter(cfg.UserContextOutput)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create user context output failed: %v\n", err)
-		return nil
+		if closeErr := timeline.close(); result.timelineErr == nil {
+			result.timelineErr = closeErr
+		}
+		return result
 	}
 	defer contextWriter.Close()
 
@@ -1483,15 +1499,19 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 	go func() {
 		defer collectorDone.Done()
 		for m := range metricsCh {
-			mu.Lock()
-			allMetrics = append(allMetrics, m)
-			mu.Unlock()
+			metrics.add(m)
+			if err := timeline.write(m); err != nil && result.timelineErr == nil {
+				result.timelineErr = err
+			}
 		}
 	}()
 
 	stopLive := make(chan struct{})
+	var liveWriter sync.WaitGroup
 	if cfg.LiveSummaryInterval > 0 && strings.TrimSpace(cfg.OutputDir) != "" {
+		liveWriter.Add(1)
 		go func() {
+			defer liveWriter.Done()
 			ticker := time.NewTicker(cfg.LiveSummaryInterval)
 			defer ticker.Stop()
 			for {
@@ -1499,10 +1519,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 				case <-stopLive:
 					return
 				case <-ticker.C:
-					mu.Lock()
-					snap := append([]StepMetric(nil), allMetrics...)
-					mu.Unlock()
-					sum := buildSummary(cfg, runStartedAt, time.Now(), snap)
+					sum := buildSummaryFromSnapshot(cfg, runStartedAt, time.Now(), metrics.snapshot())
 					_ = writeLiveSummary(cfg.OutputDir, sum)
 				}
 			}
@@ -1547,8 +1564,8 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 						transportToClose = newHTTP3Transport(cfg)
 						client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 					}
-					_, ctx := runScenario(cfg, user, client, steps, "固定负载", keyManager, workerPair, nil, metricsCh, true)
-					if hasUsableWireGuardContext(ctx) {
+					success, ctx := runScenario(cfg, user, client, steps, "固定负载", keyManager, workerPair, nil, metricsCh, true)
+					if success {
 						writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
 					}
 					if transportToClose != nil {
@@ -1561,10 +1578,14 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 		close(metricsCh)
 		collectorDone.Wait()
 		close(stopLive)
+		liveWriter.Wait()
+		if err := timeline.close(); result.timelineErr == nil {
+			result.timelineErr = err
+		}
 		if sharedTransport != nil {
 			_ = sharedTransport.Close()
 		}
-		return allMetrics
+		return result
 	}
 
 	phases := resolvePhases(cfg)
@@ -1611,8 +1632,8 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 						client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 					}
 
-					_, ctx := runScenario(phaseCfg, user, client, phaseSteps, phase.Name, keyManager, workerPair, accessPolicyLimiter, metricsCh, false)
-					if hasUsableWireGuardContext(ctx) {
+					success, ctx := runScenario(phaseCfg, user, client, phaseSteps, phase.Name, keyManager, workerPair, accessPolicyLimiter, metricsCh, false)
+					if success {
 						writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
 					}
 
@@ -1631,10 +1652,14 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) []StepMetric {
 	close(metricsCh)
 	collectorDone.Wait()
 	close(stopLive)
+	liveWriter.Wait()
+	if err := timeline.close(); result.timelineErr == nil {
+		result.timelineErr = err
+	}
 	if sharedTransport != nil {
 		_ = sharedTransport.Close()
 	}
-	return allMetrics
+	return result
 }
 
 func precheckUsers(cfg Config, users []User) ([]User, error) {
@@ -1796,16 +1821,26 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 			}
 		}
 		start := time.Now()
-		resp, status, rawResponse, err := doRequest(
-			client,
-			cfg,
-			step.method,
-			step.path,
-			step.headers,
-			reqPayload,
-			step.successCodes,
-			step.skipBusinessCodeChk,
-		)
+		var resp APIResponse
+		var status int
+		var rawResponse string
+		var err error
+		for attempt := 0; ; attempt++ {
+			resp, status, rawResponse, err = doRequest(
+				client,
+				cfg,
+				step.method,
+				step.path,
+				step.headers,
+				reqPayload,
+				step.successCodes,
+				step.skipBusinessCodeChk,
+			)
+			if err == nil || attempt+1 >= userContextRequestAttempts || !shouldRetryUserContextRequest(cfg, status, err) {
+				break
+			}
+			time.Sleep(time.Duration(attempt+1) * userContextRetryDelay)
+		}
 		latency := time.Since(start)
 
 		m := StepMetric{
@@ -1901,6 +1936,13 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 	return true, ctx
 }
 
+func shouldRetryUserContextRequest(cfg Config, status int, err error) bool {
+	if strings.TrimSpace(cfg.UserContextOutput) == "" || err == nil {
+		return false
+	}
+	return status == 0 || status >= http.StatusInternalServerError
+}
+
 // evaluateFlowCondition supports the intentionally small expression grammar used
 // by the editor: variable presence, "name == value", and "name != value".
 func evaluateFlowCondition(vars map[string]string, expression string) (bool, error) {
@@ -1934,7 +1976,7 @@ func controlStepForFlowAction(action map[string]any, steps []scenarioStep) (scen
 		}
 	}
 	for _, step := range steps {
-		if step.name == ref {
+		if step.name == ref || step.interfaceRef == ref {
 			return step, nil
 		}
 	}
@@ -1946,6 +1988,7 @@ func controlStepForFlowAction(action map[string]any, steps []scenarioStep) (scen
 
 type scenarioStep struct {
 	name                string
+	interfaceRef        string
 	method              string
 	path                string
 	headers             map[string]string
@@ -2535,19 +2578,13 @@ func newJMeterSessionID() string {
 	return fmt.Sprintf("%x", b)
 }
 
-func metricDurations(metrics []StepMetric, successOnly bool) []time.Duration {
-	values := make([]time.Duration, 0, len(metrics))
-	for _, metric := range metrics {
-		if successOnly && !metric.Success {
-			continue
-		}
-		values = append(values, metric.Duration)
+func buildLatencyStats(group clientruntime.GroupSnapshot, basis string) LatencyStats {
+	return LatencyStats{
+		Basis: basis, Samples: int(group.Count), AvgMs: clientruntime.AvgMs(group),
+		P50Ms: clientruntime.PercentileMs(group, .50), P90Ms: clientruntime.PercentileMs(group, .90),
+		P95Ms: clientruntime.PercentileMs(group, .95), P99Ms: clientruntime.PercentileMs(group, .99),
+		MaxMs: clientruntime.PercentileMs(group, 1),
 	}
-	return values
-}
-
-func buildLatencyStats(durations []time.Duration, basis string) LatencyStats {
-	return LatencyStats{Basis: basis, Samples: len(durations), AvgMs: averageDurationMs(durations), P50Ms: percentileMs(durations, 50), P90Ms: percentileMs(durations, 90), P95Ms: percentileMs(durations, 95), P99Ms: percentileMs(durations, 99), MaxMs: percentileMs(durations, 100)}
 }
 
 func hideInsufficientPercentiles(stats LatencyStats) LatencyStats {
@@ -2558,130 +2595,54 @@ func hideInsufficientPercentiles(stats LatencyStats) LatencyStats {
 	return stats
 }
 
-func buildLatencyHistogram(durations []time.Duration) LatencyHistogram {
-	bounds := []int{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000}
-	counts := make([]int, len(bounds))
-	overflow := 0
-	for _, duration := range durations {
-		ms := duration.Milliseconds()
-		placed := false
-		for i, bound := range bounds {
-			if ms <= int64(bound) {
-				counts[i]++
-				placed = true
-				break
-			}
-		}
-		if !placed {
-			overflow++
-		}
-	}
+func buildLatencyHistogram(group clientruntime.GroupSnapshot) LatencyHistogram {
+	bounds := clientruntime.LatencyBucketBounds()
 	buckets := make([]LatencyBucket, len(bounds))
 	for i, bound := range bounds {
-		buckets[i] = LatencyBucket{LE: bound, Count: counts[i]}
+		buckets[i] = LatencyBucket{LE: int(bound), Count: int(group.Histogram[strconv.FormatInt(bound, 10)])}
 	}
-	return LatencyHistogram{Unit: "ms", Buckets: buckets, OverflowCount: overflow}
+	return LatencyHistogram{Unit: "ms", Buckets: buckets, OverflowCount: int(group.Histogram["+Inf"])}
 }
+
+// buildSummary remains as a small compatibility entry point for focused tests.
+// Production runs aggregate each metric as it arrives and call buildSummaryFromSnapshot.
 func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summary {
-	totalSuccess := 0
-	all := make([]time.Duration, 0, len(metrics))
-	stepAgg := make(map[string]StepAgg)
-	errs := make(map[string]int)
-	perStepErrors := make(map[string]map[string]int)
-	errMsgs := make(map[string]int)
-	perStepErrMsgs := make(map[string]map[string]int)
-	failureSamples := make([]FailureSample, 0, 20)
-
-	for _, m := range metrics {
-		all = append(all, m.Duration)
-		if m.Success {
-			totalSuccess++
-		} else {
-			errs[m.ErrorType]++
-			if len(failureSamples) < 20 {
-				failureSamples = append(failureSamples, FailureSample{
-					At:         m.At,
-					User:       m.User,
-					Step:       m.Step,
-					StatusCode: m.StatusCode,
-					ErrorType:  m.ErrorType,
-					ErrorMsg:   m.ErrorMsg,
-					Request:    trimEvidence(m.Request, 4000),
-					Response:   trimEvidence(m.Response, 4000),
-				})
-			}
-			if perStepErrors[m.Step] == nil {
-				perStepErrors[m.Step] = make(map[string]int)
-			}
-			perStepErrors[m.Step][m.ErrorType]++
-			msg := strings.TrimSpace(m.ErrorMsg)
-			if msg != "" {
-				errMsgs[msg]++
-				if perStepErrMsgs[m.Step] == nil {
-					perStepErrMsgs[m.Step] = make(map[string]int)
-				}
-				perStepErrMsgs[m.Step][msg]++
-			}
-		}
-
-		s := stepAgg[m.Step]
-		s.Count++
-		if m.Success {
-			s.Success++
-		} else {
-			s.Fail++
-		}
-		stepAgg[m.Step] = s
+	accumulator := newLoadMetricAccumulator(cfg, start)
+	for _, metric := range metrics {
+		accumulator.add(metric)
 	}
+	return buildSummaryFromSnapshot(cfg, start, end, accumulator.snapshot())
+}
 
+func buildSummaryFromSnapshot(cfg Config, start, end time.Time, metrics loadMetricSnapshot) Summary {
 	elapsedSec := end.Sub(start).Seconds()
 	if elapsedSec <= 0 {
 		elapsedSec = 0.001
 	}
-
-	for name, s := range stepAgg {
-		s.RPS = float64(s.Count) / elapsedSec
-		if s.Count > 0 {
-			s.SuccessRate = float64(s.Success) / float64(s.Count)
+	stepAgg := make(map[string]StepAgg, len(metrics.all.Groups))
+	for name, allGroup := range metrics.all.Groups {
+		successGroup := metrics.success.Groups[name]
+		successLatency := hideInsufficientPercentiles(buildLatencyStats(successGroup, "successful_samples"))
+		step := StepAgg{
+			Count: int(allGroup.Count), Success: int(allGroup.Success), Fail: int(allGroup.Fail),
+			RPS:            float64(allGroup.Count) / elapsedSec,
+			LatencySuccess: successLatency, LatencyAllTimed: buildLatencyStats(allGroup, "all_timed_samples"),
+			LatencyHistogramSuccess: buildLatencyHistogram(successGroup), LatencyHistogramAllTimed: buildLatencyHistogram(allGroup),
+			P50Ms: successLatency.P50Ms, AvgMs: successLatency.AvgMs, P95Ms: successLatency.P95Ms, P99Ms: successLatency.P99Ms,
 		}
-		// Calculate percentiles per step
-		var stepDurations []time.Duration
-		for _, m := range metrics {
-			if m.Step == name {
-				stepDurations = append(stepDurations, m.Duration)
-			}
+		if allGroup.Count > 0 {
+			step.SuccessRate = float64(allGroup.Success) / float64(allGroup.Count)
 		}
-		s.P50Ms = percentileMs(stepDurations, 50)
-		s.AvgMs = averageDurationMs(stepDurations)
-		s.P95Ms = percentileMs(stepDurations, 95)
-		s.P99Ms = percentileMs(stepDurations, 99)
-		successDurations := make([]time.Duration, 0, len(stepDurations))
-		for _, m := range metrics {
-			if m.Step == name && m.Success {
-				successDurations = append(successDurations, m.Duration)
-			}
-		}
-		// Percentiles use successful samples and remain hidden until the sample size is meaningful.
-		s.LatencySuccess = hideInsufficientPercentiles(buildLatencyStats(successDurations, "successful_samples"))
-		s.P50Ms = s.LatencySuccess.P50Ms
-		s.AvgMs = s.LatencySuccess.AvgMs
-		s.P95Ms = s.LatencySuccess.P95Ms
-		s.P99Ms = s.LatencySuccess.P99Ms
-		s.LatencyAllTimed = buildLatencyStats(stepDurations, "all_timed_samples")
-		s.LatencyHistogramSuccess = buildLatencyHistogram(successDurations)
-		s.LatencyHistogramAllTimed = buildLatencyHistogram(stepDurations)
-		stepAgg[name] = s
+		stepAgg[name] = step
 	}
 
+	overallAll := mergeSnapshotGroups(metrics.all.Groups)
+	overallSuccess := mergeSnapshotGroups(metrics.success.Groups)
+	overallSuccessLatency := hideInsufficientPercentiles(buildLatencyStats(overallSuccess, "successful_samples"))
 	successRate := 0.0
-	if len(metrics) > 0 {
-		successRate = float64(totalSuccess) / float64(len(metrics))
+	if metrics.all.Total > 0 {
+		successRate = float64(metrics.all.Success) / float64(metrics.all.Total)
 	}
-
-	successDurations := metricDurations(metrics, true)
-	allTimedDurations := metricDurations(metrics, false)
-	overallSuccessLatency := hideInsufficientPercentiles(buildLatencyStats(successDurations, "successful_samples"))
-
 	return Summary{
 		Config: ConfigView{
 			Host:                   cfg.Host,
@@ -2707,31 +2668,39 @@ func buildSummary(cfg Config, start, end time.Time, metrics []StepMetric) Summar
 		RunStartedAt:             start,
 		RunEndedAt:               end,
 		ElapsedSec:               elapsedSec,
-		TotalSteps:               len(metrics),
-		SuccessfulSteps:          totalSuccess,
-		FailedSteps:              len(metrics) - totalSuccess,
+		TotalSteps:               int(metrics.all.Total),
+		SuccessfulSteps:          int(metrics.all.Success),
+		FailedSteps:              int(metrics.all.Fail),
 		SuccessRate:              successRate,
-		OverallRPS:               float64(len(metrics)) / elapsedSec,
+		OverallRPS:               float64(metrics.all.Total) / elapsedSec,
 		OverallP50Ms:             overallSuccessLatency.P50Ms,
 		OverallAvgMs:             overallSuccessLatency.AvgMs,
 		OverallP95Ms:             overallSuccessLatency.P95Ms,
 		OverallP99Ms:             overallSuccessLatency.P99Ms,
 		Steps:                    stepAgg,
-		LoadStages:               buildLoadStageSummaries(cfg, metrics, start, elapsedSec),
-		ErrorTypeCounter:         errs,
-		PerStepErrors:            perStepErrors,
-		ErrorMsgCounter:          errMsgs,
-		PerStepErrorMsgs:         perStepErrMsgs,
-		FailureSamples:           failureSamples,
+		LoadStages:               buildLoadStageSummariesFromSnapshot(cfg, metrics, elapsedSec),
+		ErrorTypeCounter:         metrics.errorTypes,
+		PerStepErrors:            metrics.perStepErrors,
+		ErrorMsgCounter:          metrics.errorMessages,
+		PerStepErrorMsgs:         metrics.perStepErrorMsgs,
+		FailureSamples:           failureSamplesFromSnapshot(metrics.all.FailureSamples),
 		LatencySuccess:           overallSuccessLatency,
-		LatencyAllTimed:          buildLatencyStats(allTimedDurations, "all_timed_samples"),
-		LatencyHistogramSuccess:  buildLatencyHistogram(successDurations),
-		LatencyHistogramAllTimed: buildLatencyHistogram(allTimedDurations),
+		LatencyAllTimed:          buildLatencyStats(overallAll, "all_timed_samples"),
+		LatencyHistogramSuccess:  buildLatencyHistogram(overallSuccess),
+		LatencyHistogramAllTimed: buildLatencyHistogram(overallAll),
 		TargetDurationSec:        effectiveDurationSec(cfg),
 	}
 }
 
 func buildLoadStageSummaries(cfg Config, metrics []StepMetric, started time.Time, elapsedSec float64) []LoadStageSummary {
+	accumulator := newLoadMetricAccumulator(cfg, started)
+	for _, metric := range metrics {
+		accumulator.add(metric)
+	}
+	return buildLoadStageSummariesFromSnapshot(cfg, accumulator.snapshot(), elapsedSec)
+}
+
+func buildLoadStageSummariesFromSnapshot(cfg Config, metrics loadMetricSnapshot, elapsedSec float64) []LoadStageSummary {
 	type stageDefinition struct {
 		key         string
 		name        string
@@ -2740,18 +2709,11 @@ func buildLoadStageSummaries(cfg Config, metrics []StepMetric, started time.Time
 		scenarioRef string
 	}
 	stages := []stageDefinition{}
-	metricsByStage := make(map[string][]StepMetric)
 	if cfg.LoadPlan != nil {
 		for _, stage := range cfg.LoadPlan.Stages {
 			stages = append(stages, stageDefinition{
 				key: stage.ID, name: stage.Name, durationSec: int((stage.Transition + stage.Hold).Seconds()), concurrency: stage.TargetConcurrency,
 			})
-		}
-		for _, metric := range metrics {
-			stage, ok := cfg.LoadPlan.StageAt(metric.At.Sub(started))
-			if ok {
-				metricsByStage[stage.ID] = append(metricsByStage[stage.ID], metric)
-			}
 		}
 	} else {
 		for _, phase := range resolvePhases(cfg) {
@@ -2759,124 +2721,72 @@ func buildLoadStageSummaries(cfg Config, metrics []StepMetric, started time.Time
 				key: phase.Name, name: phase.Name, durationSec: int(phase.Duration.Seconds()), concurrency: phase.Concurrency, scenarioRef: phase.ScenarioRef,
 			})
 		}
-		for _, metric := range metrics {
-			name := strings.TrimSpace(metric.Phase)
-			if name == "" {
-				name = "固定负载"
-			}
-			metricsByStage[name] = append(metricsByStage[name], metric)
-		}
 	}
 	if len(stages) == 0 {
 		return nil
 	}
 	out := make([]LoadStageSummary, 0, len(stages))
 	for _, stage := range stages {
-		items := metricsByStage[stage.key]
-		success := 0
-		durations := make([]time.Duration, 0, len(items))
-		for _, m := range items {
-			durations = append(durations, m.Duration)
-			if m.Success {
-				success++
-			}
-		}
+		allGroup := metrics.stageAll.Groups[stage.key]
+		successGroup := metrics.stageSuccess.Groups[stage.key]
 		stageElapsed := float64(stage.durationSec)
 		if stageElapsed <= 0 {
 			stageElapsed = elapsedSec
 		}
 		successRate := 0.0
-		if len(items) > 0 {
-			successRate = float64(success) / float64(len(items))
+		if allGroup.Count > 0 {
+			successRate = float64(allGroup.Success) / float64(allGroup.Count)
 		}
-		successDurations := make([]time.Duration, 0, len(items))
-		for _, item := range items {
-			if item.Success {
-				successDurations = append(successDurations, item.Duration)
-			}
-		}
-		successLatency := hideInsufficientPercentiles(buildLatencyStats(successDurations, "successful_samples"))
+		successLatency := hideInsufficientPercentiles(buildLatencyStats(successGroup, "successful_samples"))
 		out = append(out, LoadStageSummary{
-			Name:        stage.name,
-			DurationSec: stage.durationSec,
-			Concurrency: stage.concurrency,
-			ScenarioRef: stage.scenarioRef,
-			TotalSteps:  len(items),
-			Success:     success,
-			Fail:        len(items) - success,
-			SuccessRate: successRate,
-			RPS:         float64(len(items)) / stageElapsed,
-			AvgMs:       successLatency.AvgMs,
-			P95Ms:       successLatency.P95Ms,
-			P99Ms:       successLatency.P99Ms,
+			Name:                     stage.name,
+			DurationSec:              stage.durationSec,
+			Concurrency:              stage.concurrency,
+			ScenarioRef:              stage.scenarioRef,
+			TotalSteps:               int(allGroup.Count),
+			Success:                  int(allGroup.Success),
+			Fail:                     int(allGroup.Fail),
+			SuccessRate:              successRate,
+			RPS:                      float64(allGroup.Count) / stageElapsed,
+			AvgMs:                    successLatency.AvgMs,
+			P95Ms:                    successLatency.P95Ms,
+			P99Ms:                    successLatency.P99Ms,
+			LatencySuccess:           successLatency,
+			LatencyAllTimed:          buildLatencyStats(allGroup, "all_timed_samples"),
+			LatencyHistogramSuccess:  buildLatencyHistogram(successGroup),
+			LatencyHistogramAllTimed: buildLatencyHistogram(allGroup),
 		})
 	}
 	return out
 }
 
-func averageDurationMs(durations []time.Duration) int64 {
-	if len(durations) == 0 {
-		return 0
+func mergeSnapshotGroups(groups map[string]clientruntime.GroupSnapshot) clientruntime.GroupSnapshot {
+	values := make([]clientruntime.GroupSnapshot, 0, len(groups))
+	for _, group := range groups {
+		values = append(values, group)
 	}
-	var total int64
-	for _, d := range durations {
-		total += d.Milliseconds()
-	}
-	return total / int64(len(durations))
+	return clientruntime.MergeGroups(values...)
 }
 
-func percentileMs(durations []time.Duration, p int) int64 {
-	if len(durations) == 0 {
-		return 0
+func failureSamplesFromSnapshot(items []map[string]any) []FailureSample {
+	result := make([]FailureSample, 0, len(items))
+	for _, item := range items {
+		sample := FailureSample{}
+		sample.At, _ = item["at"].(time.Time)
+		sample.User, _ = item["user"].(string)
+		sample.Step, _ = item["step"].(string)
+		sample.StatusCode, _ = item["status_code"].(int)
+		sample.ErrorType, _ = item["error_type"].(string)
+		sample.ErrorMsg, _ = item["error_msg"].(string)
+		sample.Request, _ = item["request"].(string)
+		sample.Response, _ = item["response"].(string)
+		result = append(result, sample)
 	}
-	cp := make([]time.Duration, len(durations))
-	copy(cp, durations)
-	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
-
-	if p <= 0 {
-		return cp[0].Milliseconds()
-	}
-	if p >= 100 {
-		return cp[len(cp)-1].Milliseconds()
-	}
-	rank := int(float64(len(cp)-1) * (float64(p) / 100.0))
-	return cp[rank].Milliseconds()
+	return result
 }
 
-func writeOutputs(dir string, summary Summary, metrics []StepMetric) error {
-	sumPath := filepath.Join(dir, "summary.json")
-	if err := writeJSONAtomic(sumPath, summary); err != nil {
-		return err
-	}
-
-	csvPath := filepath.Join(dir, "timeline.csv")
-	f, err := os.Create(csvPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	w := csv.NewWriter(f)
-	defer w.Flush()
-
-	if err := w.Write([]string{"at", "phase", "step", "success", "latency_ms", "status_code", "error_type", "error_msg"}); err != nil {
-		return err
-	}
-	for _, m := range metrics {
-		if err := w.Write([]string{
-			m.At.Format(time.RFC3339Nano),
-			m.Phase,
-			m.Step,
-			strconv.FormatBool(m.Success),
-			strconv.FormatInt(m.LatencyMs, 10),
-			strconv.Itoa(m.StatusCode),
-			m.ErrorType,
-			m.ErrorMsg,
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+func writeOutputs(dir string, summary Summary) error {
+	return writeJSONAtomic(filepath.Join(dir, "summary.json"), summary)
 }
 
 func writeLiveSummary(dir string, summary Summary) error {

@@ -21,7 +21,7 @@ if (-not (Test-Path $windowsSdkIncludeDir)) {
 }
 
 $sdkVersion = Get-ChildItem -LiteralPath $windowsSdkIncludeDir -Directory |
-  Where-Object { Test-Path (Join-Path $_.FullName "shared\specstrings_strict.h") } |
+  Where-Object { (Test-Path (Join-Path $_.FullName "shared\specstrings_strict.h")) -and (Test-Path (Join-Path $_.FullName "ucrt\stdio.h")) } |
   Sort-Object Name -Descending |
   Select-Object -First 1 -ExpandProperty Name
 
@@ -57,8 +57,20 @@ function Assert-DesktopEntry {
   if (-not (Select-String -LiteralPath $main -SimpleMatch "AppShellJmxV5" -Quiet)) {
     throw "src\main.tsx is not using AppShellJmxV5."
   }
-  if (-not (Select-String -LiteralPath $app -SimpleMatch "/api/tunnel/iperf3/start" -Quiet)) {
-    throw "Current AppShellJmxV5.tsx does not contain stage-seven tunnel API marker."
+  $sourcePaths = @(
+    $app,
+    (Join-Path $GuiDir "src\AppShellJmxV5.split-recovered.tsx"),
+    (Join-Path $GuiDir "src\AppShellJmxV5Legacy.tsx"),
+    (Join-Path $GuiDir "src\AppShellJmxV5Controller.tsx"),
+    (Join-Path $GuiDir "src\AppShellJmxV5Layout.tsx"),
+    (Join-Path $GuiDir "src\AppShellJmxV5ContentA.tsx"),
+    (Join-Path $GuiDir "src\AppShellJmxV5ContentB.tsx"),
+    (Join-Path $GuiDir "src\AppShellJmxV5ContentC.tsx"),
+    (Join-Path $GuiDir "src\AppShellJmxV5Overlays.tsx")
+  ) | Where-Object { Test-Path $_ }
+  $source = ($sourcePaths | ForEach-Object { [System.IO.File]::ReadAllText($_) }) -join "`n"
+  if (-not $source.Contains("/api/tunnel/iperf3/start")) {
+    throw "Active AppShell source does not contain stage-seven tunnel API marker."
   }
   Write-Host "[OK] Entry is AppShellJmxV5 and stage-seven tunnel marker exists."
 }

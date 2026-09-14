@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,71 +18,99 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"quic-loader/internal/agentgateway"
+	"quic-loader/internal/assessment"
 )
 
 type Agent struct {
-	ID                 string    `json:"id"`
-	BaseURL            string    `json:"base_url"`
-	Label              string    `json:"label"`
-	Name               string    `json:"name,omitempty"`
-	DisplayName        string    `json:"display_name,omitempty"`
-	Host               string    `json:"host,omitempty"`
-	AgentPort          int       `json:"agent_port,omitempty"`
-	Status             string    `json:"status"`
-	LastSeen           time.Time `json:"last_seen"`
-	LastError          string    `json:"last_error,omitempty"`
-	Version            string    `json:"version,omitempty"`
-	BundleRevision     string    `json:"bundle_revision,omitempty"`
-	BundleBuiltAt      string    `json:"bundle_built_at,omitempty"`
-	UpdateAvailable    bool      `json:"update_available"`
-	AuthToken          string    `json:"auth_token,omitempty"`
-	DiskUsage          string    `json:"disk_usage"`
-	Iperf3Available    bool      `json:"iperf3_available"`
-	Iperf3Version      string    `json:"iperf3_version,omitempty"`
-	Iperf3Path         string    `json:"iperf3_path,omitempty"`
-	Iperf3Source       string    `json:"iperf3_source,omitempty"`
-	Iperf3Error        string    `json:"iperf3_error,omitempty"`
-	PID                int       `json:"pid,omitempty"`
-	OS                 string    `json:"os,omitempty"`
-	Arch               string    `json:"arch,omitempty"`
-	CPUNum             int       `json:"cpu_num,omitempty"`
-	Goroutines         int       `json:"goroutines,omitempty"`
-	UptimeSec          int64     `json:"uptime_sec,omitempty"`
-	MemAllocMB         float64   `json:"mem_alloc_mb,omitempty"`
-	MemSysMB           float64   `json:"mem_sys_mb,omitempty"`
-	JobsTotal          int       `json:"jobs_total,omitempty"`
-	JobsRunning        int       `json:"jobs_running,omitempty"`
-	BusinessLoader     bool      `json:"business_loader,omitempty"`
-	BusinessLoaderPath string    `json:"business_loader_path,omitempty"`
-	WGLoader           bool      `json:"wg_loader,omitempty"`
-	WGLoaderPath       string    `json:"wg_loader_path,omitempty"`
-	MixedJourney       bool      `json:"mixed_journey,omitempty"`
-	RealBusiness       bool      `json:"real_business,omitempty"`
-	NamespaceMode      bool      `json:"namespace_mode,omitempty"`
-	IPCmdPath          string    `json:"ip_cmd_path,omitempty"`
-	IPCmdError         string    `json:"ip_cmd_error,omitempty"`
-	WGCmdPath          string    `json:"wg_cmd_path,omitempty"`
-	WGCmdError         string    `json:"wg_cmd_error,omitempty"`
-	Transport          string    `json:"transport,omitempty"`
-	SSHHost            string    `json:"ssh_host,omitempty"`
-	SSHPort            int       `json:"ssh_port,omitempty"`
-	SSHUser            string    `json:"ssh_user,omitempty"`
-	SSHPassword        string    `json:"ssh_password,omitempty"`
-	SSHPrivateKey      string    `json:"ssh_private_key,omitempty"`
-	SSHInstallDir      string    `json:"ssh_install_dir,omitempty"`
-	SSHRemoteHost      string    `json:"ssh_remote_host,omitempty"`
-	SSHRemotePort      int       `json:"ssh_remote_port,omitempty"`
-	SSHLocalPort       int       `json:"ssh_local_port,omitempty"`
-	SSHAutoReconnect   bool      `json:"ssh_auto_reconnect,omitempty"`
-	SSHEnsureAgent     bool      `json:"ssh_ensure_agent,omitempty"`
-	SSHUploadBundle    bool      `json:"ssh_upload_bundle,omitempty"`
-	RemoteAgentURL     string    `json:"remote_agent_url,omitempty"`
+	ID                   string    `json:"id"`
+	BaseURL              string    `json:"base_url"`
+	Label                string    `json:"label"`
+	Name                 string    `json:"name,omitempty"`
+	DisplayName          string    `json:"display_name,omitempty"`
+	Host                 string    `json:"host,omitempty"`
+	AgentPort            int       `json:"agent_port,omitempty"`
+	Status               string    `json:"status"`
+	LastSeen             time.Time `json:"last_seen"`
+	LastError            string    `json:"last_error,omitempty"`
+	HealthFailures       int       `json:"health_failures,omitempty"`
+	Version              string    `json:"version,omitempty"`
+	BundleRevision       string    `json:"bundle_revision,omitempty"`
+	BundleBuiltAt        string    `json:"bundle_built_at,omitempty"`
+	UpdateAvailable      bool      `json:"update_available"`
+	BundleMismatch       bool      `json:"bundle_mismatch,omitempty"`
+	BundleMismatchReason string    `json:"bundle_mismatch_reason,omitempty"`
+	AuthToken            string    `json:"auth_token,omitempty"`
+	// CredentialReset marks an Agent record whose AuthToken was cleared via
+	// handleReverseCredentialReset (an explicit, authenticated administrator
+	// action). It lets authorizeReverseAgent allow exactly this one Agent ID to
+	// re-enroll without an enrollment token, without reopening that door for
+	// every unknown agent_id -- see authorizeReverseAgent for why an empty
+	// AuthToken can no longer mean "allow" by itself.
+	CredentialReset       bool              `json:"credential_reset,omitempty"`
+	DiskUsage             string            `json:"disk_usage"`
+	Iperf3Available       bool              `json:"iperf3_available"`
+	Iperf3Version         string            `json:"iperf3_version,omitempty"`
+	Iperf3Path            string            `json:"iperf3_path,omitempty"`
+	Iperf3Source          string            `json:"iperf3_source,omitempty"`
+	Iperf3Error           string            `json:"iperf3_error,omitempty"`
+	CategrafAvailable     bool              `json:"categraf_available,omitempty"`
+	CategrafPath          string            `json:"categraf_path,omitempty"`
+	CategrafFingerprint   string            `json:"categraf_fingerprint,omitempty"`
+	CategrafError         string            `json:"categraf_error,omitempty"`
+	PID                   int               `json:"pid,omitempty"`
+	OS                    string            `json:"os,omitempty"`
+	Arch                  string            `json:"arch,omitempty"`
+	CPUNum                int               `json:"cpu_num,omitempty"`
+	Goroutines            int               `json:"goroutines,omitempty"`
+	UptimeSec             int64             `json:"uptime_sec,omitempty"`
+	MemAllocMB            float64           `json:"mem_alloc_mb,omitempty"`
+	MemSysMB              float64           `json:"mem_sys_mb,omitempty"`
+	HostMetrics           map[string]any    `json:"host_metrics,omitempty"`
+	Capacity              map[string]any    `json:"capacity,omitempty"`
+	AgentValidity         map[string]any    `json:"agent_validity,omitempty"`
+	JobsTotal             int               `json:"jobs_total,omitempty"`
+	JobsRunning           int               `json:"jobs_running,omitempty"`
+	BusinessLoader        bool              `json:"business_loader,omitempty"`
+	BusinessLoaderPath    string            `json:"business_loader_path,omitempty"`
+	NamespaceBusinessPool bool              `json:"namespace_business_pool,omitempty"`
+	ClientRuntime         string            `json:"client_runtime,omitempty"`
+	WGLoader              bool              `json:"wg_loader,omitempty"`
+	WGLoaderPath          string            `json:"wg_loader_path,omitempty"`
+	MixedJourney          bool              `json:"mixed_journey,omitempty"`
+	RealBusiness          bool              `json:"real_business,omitempty"`
+	NamespaceMode         bool              `json:"namespace_mode,omitempty"`
+	IPCmdPath             string            `json:"ip_cmd_path,omitempty"`
+	IPCmdError            string            `json:"ip_cmd_error,omitempty"`
+	WGCmdPath             string            `json:"wg_cmd_path,omitempty"`
+	WGCmdError            string            `json:"wg_cmd_error,omitempty"`
+	Transport             string            `json:"transport,omitempty"`
+	SSHHost               string            `json:"ssh_host,omitempty"`
+	SSHPort               int               `json:"ssh_port,omitempty"`
+	SSHUser               string            `json:"ssh_user,omitempty"`
+	SSHPassword           string            `json:"ssh_password,omitempty"`
+	SSHPrivateKey         string            `json:"ssh_private_key,omitempty"`
+	SSHInstallDir         string            `json:"ssh_install_dir,omitempty"`
+	SSHRemoteHost         string            `json:"ssh_remote_host,omitempty"`
+	SSHRemotePort         int               `json:"ssh_remote_port,omitempty"`
+	SSHLocalPort          int               `json:"ssh_local_port,omitempty"`
+	SSHAutoReconnect      bool              `json:"ssh_auto_reconnect,omitempty"`
+	SSHEnsureAgent        bool              `json:"ssh_ensure_agent,omitempty"`
+	SSHUploadBundle       bool              `json:"ssh_upload_bundle,omitempty"`
+	RemoteAgentURL        string            `json:"remote_agent_url,omitempty"`
+	Capabilities          []string          `json:"capabilities,omitempty"`
+	CapabilityStatus      map[string]any    `json:"capability_status,omitempty"`
+	AllowedRoles          []string          `json:"allowed_roles,omitempty"`
+	Labels                map[string]string `json:"labels,omitempty"`
+	SessionID             string            `json:"session_id,omitempty"`
+	SessionGeneration     int64             `json:"session_generation,omitempty"`
 }
 
 type SSHTunnel struct {
@@ -102,12 +132,13 @@ type SSHTunnel struct {
 	activeConnWait sync.WaitGroup
 }
 
+const reverseSessionStaleAfter = 90 * time.Second
+
 type Server struct {
 	mu                     sync.Mutex
 	agents                 map[string]Agent
 	localWorkDir           string
 	storePath              string
-	statusRetry            map[string]int
 	localAgentBin          string
 	localLoaderBin         string
 	localBusinessLoaderBin string
@@ -119,9 +150,13 @@ type Server struct {
 	bundleDir              string
 	historyPath            string
 	sshTunnels             map[string]*SSHTunnel
+	categrafDeployments    map[string]categrafDeployment
+	reverseSessions        map[string]*reverseSession
+	reversePending         map[string]chan agentgateway.CommandResult
+	publicURL              string
+	enrollmentToken        string
+	iperfLeases            map[string]iperfLease
 }
-
-const expectedLocalAgentVersion = "0.4.48"
 
 func main() {
 	port := flag.Int("port", 18081, "manager listen port")
@@ -136,17 +171,27 @@ func main() {
 	localRunWorkDir := flag.String("local-work-dir", "./remote-jobs", "work dir for local quic-remote-agent")
 	bundleDir := flag.String("bundle-dir", "./dist/quic-remote-bundle-linux-amd64", "directory containing linux remote agent bundle binaries")
 	historyPath := flag.String("history-store", "./manager-data/run-history.json", "persistence store for run history records")
+	publicURL := flag.String("public-url", "", "stable public Manager URL advertised to Agents and install bundles")
+	enrollmentToken := flag.String("agent-enrollment-token", "", "shared enrollment token for first Agent registration; if empty, one is auto-generated and persisted next to -store")
 	flag.Parse()
 
 	if err := os.MkdirAll(*workDir, 0o755); err != nil {
 		log.Fatalf("failed to create work dir: %v", err)
 	}
 
+	resolvedEnrollmentToken := strings.TrimSpace(*enrollmentToken)
+	if resolvedEnrollmentToken == "" {
+		token, err := loadOrGenerateEnrollmentToken(*storePath)
+		if err != nil {
+			log.Fatalf("failed to load/generate enrollment token: %v", err)
+		}
+		resolvedEnrollmentToken = token
+	}
+
 	s := &Server{
 		agents:                 make(map[string]Agent),
 		localWorkDir:           *workDir,
 		storePath:              *storePath,
-		statusRetry:            make(map[string]int),
 		localAgentBin:          *localAgentBin,
 		localLoaderBin:         *localLoaderBin,
 		localBusinessLoaderBin: *localBusinessLoaderBin,
@@ -157,6 +202,12 @@ func main() {
 		bundleDir:              *bundleDir,
 		historyPath:            *historyPath,
 		sshTunnels:             make(map[string]*SSHTunnel),
+		categrafDeployments:    make(map[string]categrafDeployment),
+		reverseSessions:        make(map[string]*reverseSession),
+		reversePending:         make(map[string]chan agentgateway.CommandResult),
+		publicURL:              strings.TrimRight(strings.TrimSpace(*publicURL), "/"),
+		enrollmentToken:        resolvedEnrollmentToken,
+		iperfLeases:            make(map[string]iperfLease),
 	}
 	if abs, err := filepath.Abs(s.localAgentBin); err == nil {
 		s.localAgentBin = abs
@@ -185,6 +236,8 @@ func main() {
 	go s.startHealthCheckLoop()
 
 	http.HandleFunc("/api/agent/register", s.handleRegister)
+	http.HandleFunc("/api/agent/session/poll", s.handleReversePoll)
+	http.HandleFunc("/api/agent/session/result", s.handleReverseResult)
 	http.HandleFunc("/api/agent/list", s.handleList)
 	http.HandleFunc("/api/agent/delete", s.handleDelete)
 	http.HandleFunc("/api/agent/refresh", s.handleRefresh)
@@ -193,13 +246,24 @@ func main() {
 	http.HandleFunc("/api/agent/ssh/connect", s.handleSSHConnect)
 	http.HandleFunc("/api/agent/ssh/disconnect", s.handleSSHDisconnect)
 	http.HandleFunc("/api/agent/update", s.handleAgentUpdate)
+	http.HandleFunc("/api/agent/auth-token", s.handleAgentAuthTokenUpdate)
+	http.HandleFunc("/api/agent/reverse-credential/reset", s.handleReverseCredentialReset)
 	http.HandleFunc("/api/agent/rename", s.handleAgentRename)
+	http.HandleFunc("/api/agent/policy", s.handleAgentPolicy)
 	http.HandleFunc("/api/agent/proxy", s.handleAgentProxy)
 	http.HandleFunc("/api/agent/proxy/", s.handleAgentProxy)
+	http.HandleFunc("/api/monitor/categraf/deploy", s.handleCategrafDeploy)
+	http.HandleFunc("/api/monitor/categraf/stop", s.handleCategrafStop)
+	http.HandleFunc("/api/monitor/categraf/stop-by-run", s.handleCategrafStopByRun)
+	http.HandleFunc("/api/monitor/categraf/status", s.handleCategrafStatus)
 	http.HandleFunc("/api/bundle/install.sh", s.handleInstallScript)
 	http.HandleFunc("/api/bundle/info", s.handleBundleInfo)
 	http.HandleFunc("/api/bundle/manifest", s.handleBundleManifest)
+	http.HandleFunc("/api/bundle/manifest.json", s.handleBundleManifest)
 	http.HandleFunc("/api/bundle/quic-remote-agent", s.handleBundleAgentBinary)
+	http.HandleFunc("/api/bundle/agentctl", s.handleBundleAgentctlBinary)
+	http.HandleFunc("/api/bundle/install-agent.sh", s.handleBundleOfflineInstaller)
+	http.HandleFunc("/api/bundle/SHA256SUMS", s.handleBundleSHA256Sums)
 	http.HandleFunc("/api/bundle/quic-loader", s.handleBundleLoaderBinary)
 	http.HandleFunc("/api/bundle/business-loader", s.handleBundleBusinessLoaderBinary)
 	http.HandleFunc("/api/bundle/seed-loader", s.handleBundleSeedLoaderBinary)
@@ -207,6 +271,7 @@ func main() {
 	http.HandleFunc("/api/bundle/iperf3", s.handleBundleIperf3Binary)
 	http.HandleFunc("/api/bundle/linux-rpms/", s.handleBundleLinuxRPM)
 	http.HandleFunc("/api/health", s.handleHealth)
+	http.HandleFunc("/api/assessment/evaluate", s.handleAssessmentEvaluate)
 	http.HandleFunc("/api/local-agent/ensure", s.handleEnsureLocalAgent)
 	http.HandleFunc("/api/local-agent/stop", s.handleStopLocalAgent)
 	http.HandleFunc("/api/local-runtime/stop", s.handleStopLocalRuntime)
@@ -217,9 +282,44 @@ func main() {
 
 	addr := fmt.Sprintf(":%d", *port)
 	log.Printf("Manager listening on %s", addr)
-	if err := http.ListenAndServe(addr, nil); err != nil {
+	// A bare http.ListenAndServe(addr, nil) has no read/write/header timeouts at
+	// all, so a client that opens a connection and trickles bytes (or never
+	// sends a body) can hold a handler goroutine and its buffers open
+	// indefinitely. ReadHeaderTimeout only bounds the time to receive request
+	// headers; it must NOT be set on the request body itself, because
+	// handleReversePoll deliberately holds the connection open for up to 25
+	// seconds while long-polling for a command (reverse_gateway.go). Body size
+	// is separately bounded per-handler via http.MaxBytesReader (decodeJSON,
+	// handleAgentProxy, handleReversePoll, handleReverseResult).
+	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func (s *Server) handleAssessmentEvaluate(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		writeJSON(w, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var input assessment.Input
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, decodeJSONMaxBytes)).Decode(&input); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	output, err := assessment.Evaluate(input)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, output)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -406,7 +506,14 @@ func (s *Server) handleHistoryList(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, map[string]any{"records": s.readHistoryRecords()})
+	records := s.readHistoryRecords()
+	if reconciled, changed := s.reconcileHistoryRecords(records, time.Now()); changed {
+		records = reconciled
+		if err := s.writeHistoryRecords(records); err != nil {
+			log.Printf("[warn] persist reconciled history failed: %v", err)
+		}
+	}
+	writeJSON(w, map[string]any{"records": records})
 }
 
 func (s *Server) handleHistoryUpsert(w http.ResponseWriter, r *http.Request) {
@@ -419,7 +526,7 @@ func (s *Server) handleHistoryUpsert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var record map[string]any
-	if err := decodeJSON(r, &record); err != nil {
+	if err := decodeJSON(w, r, &record); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -429,6 +536,21 @@ func (s *Server) handleHistoryUpsert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	records := s.readHistoryRecords()
+	for _, existing := range records {
+		if strings.TrimSpace(fmt.Sprintf("%v", existing["id"])) != id {
+			continue
+		}
+		// Monitoring terminal snapshots are written by the proxy when the
+		// Agent stop response arrives. A later status/history update may carry
+		// the same task without that snapshot; preserve the terminal evidence.
+		if _, hasExistingMonitoring := existing["monitoringSnapshot"]; hasExistingMonitoring {
+			if _, hasIncomingMonitoring := record["monitoringSnapshot"]; !hasIncomingMonitoring {
+				record["monitoring"] = existing["monitoring"]
+				record["monitoringSnapshot"] = existing["monitoringSnapshot"]
+			}
+		}
+		break
+	}
 	next := make([]map[string]any, 0, len(records)+1)
 	next = append(next, record)
 	for _, item := range records {
@@ -458,7 +580,7 @@ func (s *Server) handleHistoryDelete(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -586,12 +708,25 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var a Agent
-	if err := decodeJSON(r, &a); err != nil {
+	if err := decodeJSON(w, r, &a); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
 	if a.ID == "" || a.BaseURL == "" {
 		http.Error(w, "missing id or base_url", 400)
+		return
+	}
+	s.mu.Lock()
+	existing, exists := s.agents[a.ID]
+	enrollmentToken := s.enrollmentToken
+	s.mu.Unlock()
+	presentedToken := strings.TrimSpace(a.AuthToken)
+	if exists && strings.TrimSpace(existing.AuthToken) != "" && presentedToken != strings.TrimSpace(existing.AuthToken) {
+		http.Error(w, "invalid Agent credential", http.StatusUnauthorized)
+		return
+	}
+	if !exists && strings.TrimSpace(enrollmentToken) != "" && presentedToken != strings.TrimSpace(enrollmentToken) {
+		http.Error(w, "enrollment token required", http.StatusUnauthorized)
 		return
 	}
 	a.LastSeen = time.Now()
@@ -626,7 +761,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -647,8 +782,11 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		return
 	}
-	go s.refreshHealthOnce()
-	writeJSON(w, map[string]any{"ok": true, "refreshing": true})
+	// The desktop client reads the list after this request. Waiting until the
+	// probe results are committed prevents a healthy Agent from briefly showing
+	// the previous offline state.
+	s.refreshHealthOnce()
+	writeJSON(w, map[string]any{"ok": true, "refreshing": false})
 }
 
 func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
@@ -662,7 +800,7 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		User     string `json:"user"`
 		Password string `json:"password"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
@@ -705,7 +843,7 @@ func (s *Server) handleSSHTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req sshAgentRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -733,7 +871,7 @@ func (s *Server) handleSSHConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req sshAgentRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -780,7 +918,7 @@ func (s *Server) handleSSHDisconnect(w http.ResponseWriter, r *http.Request) {
 		ID      string `json:"id"`
 		BaseURL string `json:"base_url"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -818,7 +956,7 @@ func (s *Server) handleAgentUpdate(w http.ResponseWriter, r *http.Request) {
 		ID      string `json:"id"`
 		BaseURL string `json:"base_url"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -831,25 +969,135 @@ func (s *Server) handleAgentUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	managerURL := "http://" + managerPublicHost(r.Host)
+	managerURL := s.managerPublicURLForAgent(agent, r.Host)
+	preflightData, preflightStatus, preflightErr := s.postAgentJSON(agent, "/api/self/update/preflight", map[string]any{"manager_url": managerURL})
+	preflightMode := "verified"
+	if preflightErr != nil {
+		if preflightStatus != http.StatusNotFound && !(preflightStatus == http.StatusConflict && s.bundleInfoMatches(preflightData)) {
+			http.Error(w, fmt.Sprintf("Agent 更新前可达性预检失败：Agent 无法确认访问 Manager 发布地址 %s。请检查网络/防火墙或使用 SSH 重新部署。原始错误：%v", managerURL, preflightErr), http.StatusBadGateway)
+			return
+		}
+		if preflightStatus == http.StatusNotFound {
+			// Older Agents do not expose preflight. Version-driven update remains
+			// available through the self-update endpoint.
+			preflightMode = "legacy-agent-no-preflight"
+		} else {
+			// An older Agent can report a version mismatch against the newer
+			// Manager bundle. The Manager has already verified the bundle below.
+			preflightMode = "legacy-agent-version-mismatch"
+		}
+	} else if !s.bundlePreflightMatches(preflightData) {
+		http.Error(w, fmt.Sprintf("Agent 更新前可达性预检返回的发布包与当前 Manager 不一致：%s", strings.TrimSpace(string(preflightData))), http.StatusBadGateway)
+		return
+	}
 	payload := map[string]any{"manager_url": managerURL}
-	data, status, err := s.postAgentJSON(agent, "/api/self/update", payload)
+	data, status, err := s.postAgentJSONWithTimeout(agent, "/api/self/update", payload, 30*time.Second)
 	if err != nil {
 		if isSelfUpdateConnectionDrop(err) {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
 			writeJSON(w, map[string]any{
-				"ok":      true,
-				"status":  "accepted",
-				"message": "Agent 自更新已触发，连接在重启过程中被关闭；请稍后刷新 Agent 状态。",
-				"detail":  err.Error(),
+				"ok":                       true,
+				"status":                   "accepted",
+				"message":                  "Agent 自更新请求已进入提交窗口，但旧进程未及时返回响应；请等待 Agent 重连后刷新状态。",
+				"detail":                   err.Error(),
+				"expected_version":         expectedLocalAgentVersion,
+				"expected_bundle_revision": s.expectedBundleRevision(),
+				"manager_url":              managerURL,
+				"preflight":                preflightMode,
 			})
+			return
+		}
+		if isSelfUpdateRequestTimeout(err) {
+			http.Error(w, fmt.Sprintf("Agent 更新请求在 30 秒内未返回，未确认更新任务已接收：%v。请先停止当前任务并诊断 Agent，或使用 SSH/安装命令部署。", err), http.StatusGatewayTimeout)
 			return
 		}
 		http.Error(w, fmt.Sprintf("%v. If the agent is stuck or returns an empty response, redeploy it through SSH/install script from Agent management.", err), http.StatusBadGateway)
 		return
 	}
+	response := map[string]any{}
+	if err := json.Unmarshal(data, &response); err != nil {
+		response["detail"] = strings.TrimSpace(string(data))
+	}
+	response["ok"] = true
+	response["expected_version"] = expectedLocalAgentVersion
+	response["expected_bundle_revision"] = s.expectedBundleRevision()
+	response["manager_url"] = managerURL
+	response["preflight"] = preflightMode
 	w.WriteHeader(status)
-	_, _ = w.Write(data)
+	writeJSON(w, response)
+}
+
+func (s *Server) handleAgentAuthTokenUpdate(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID        string `json:"id"`
+		BaseURL   string `json:"base_url"`
+		AuthToken string `json:"auth_token"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	token := strings.TrimSpace(req.AuthToken)
+	if token == "" {
+		http.Error(w, "auth_token is required", http.StatusBadRequest)
+		return
+	}
+	agent, ok := s.findAgentForUpdate(req.ID, req.BaseURL)
+	if !ok {
+		http.Error(w, "agent not found", http.StatusNotFound)
+		return
+	}
+	data, status, err := s.postAgentJSONWithTimeout(agent, "/api/self/auth-token", map[string]any{"auth_token": token}, 15*time.Second)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Agent Token 更新失败：%v", err), http.StatusBadGateway)
+		return
+	}
+	s.mu.Lock()
+	if current, exists := s.agents[agent.ID]; exists {
+		current.AuthToken = token
+		s.agents[agent.ID] = current
+	}
+	s.mu.Unlock()
+	s.saveStore()
+	var response map[string]any
+	if json.Unmarshal(data, &response) != nil {
+		response = map[string]any{"detail": strings.TrimSpace(string(data))}
+	}
+	response["ok"] = true
+	response["status"] = status
+	writeJSON(w, response)
+}
+
+func (s *Server) bundlePreflightMatches(data []byte) bool {
+	var result struct {
+		Reachable      bool   `json:"reachable"`
+		BundleVersion  string `json:"bundle_version"`
+		BundleRevision string `json:"bundle_revision"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return false
+	}
+	return result.Reachable && s.bundleInfoMatches(data)
+}
+
+func (s *Server) bundleInfoMatches(data []byte) bool {
+	var result struct {
+		BundleVersion  string `json:"bundle_version"`
+		BundleRevision string `json:"bundle_revision"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return false
+	}
+	return result.BundleVersion == expectedLocalAgentVersion && result.BundleRevision == s.expectedBundleRevision()
 }
 
 func (s *Server) handleAgentRename(w http.ResponseWriter, r *http.Request) {
@@ -866,7 +1114,7 @@ func (s *Server) handleAgentRename(w http.ResponseWriter, r *http.Request) {
 		BaseURL     string `json:"base_url"`
 		DisplayName string `json:"display_name"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -887,6 +1135,111 @@ func (s *Server) handleAgentRename(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	s.saveStore()
 	writeJSON(w, map[string]any{"ok": true, "id": agent.ID, "display_name": displayName})
+}
+
+// handleReverseCredentialReset permits an explicitly selected offline reverse
+// Agent to exchange a stale persisted credential on its next poll. It never
+// alters names, roles, labels, or any other Manager-owned Agent metadata.
+func (s *Server) handleReverseCredentialReset(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		http.Error(w, "id is required", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	agent, exists := s.agents[id]
+	if !exists {
+		s.mu.Unlock()
+		http.Error(w, "agent not found", http.StatusNotFound)
+		return
+	}
+	if agent.Transport != "reverse" && !strings.HasPrefix(agent.BaseURL, "reverse://") {
+		s.mu.Unlock()
+		http.Error(w, "credential recovery is only supported for reverse agents", http.StatusBadRequest)
+		return
+	}
+	agent.AuthToken = ""
+	agent.CredentialReset = true
+	s.agents[id] = agent
+	s.mu.Unlock()
+	s.saveStore()
+	writeJSON(w, map[string]any{"ok": true, "id": id, "message": "stale reverse credential cleared; waiting for the Agent to reconnect"})
+}
+
+func (s *Server) handleAgentPolicy(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID           string            `json:"id"`
+		AllowedRoles []string          `json:"allowed_roles"`
+		Labels       map[string]string `json:"labels"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		http.Error(w, "id is required", http.StatusBadRequest)
+		return
+	}
+	roles := make([]string, 0, len(req.AllowedRoles))
+	seen := map[string]struct{}{}
+	for _, role := range req.AllowedRoles {
+		role = strings.TrimSpace(role)
+		if role == "" {
+			continue
+		}
+		if _, exists := seen[role]; exists {
+			http.Error(w, "duplicate allowed role: "+role, http.StatusBadRequest)
+			return
+		}
+		seen[role] = struct{}{}
+		roles = append(roles, role)
+	}
+	labels := map[string]string{}
+	for key, value := range req.Labels {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			http.Error(w, "label key cannot be empty", http.StatusBadRequest)
+			return
+		}
+		labels[key] = strings.TrimSpace(value)
+	}
+	s.mu.Lock()
+	agent, exists := s.agents[id]
+	if !exists {
+		s.mu.Unlock()
+		http.Error(w, "agent not found", http.StatusNotFound)
+		return
+	}
+	agent.AllowedRoles = roles
+	agent.Labels = labels
+	s.agents[id] = agent
+	s.mu.Unlock()
+	s.saveStore()
+	writeJSON(w, map[string]any{"ok": true, "agent": sanitizeAgentForResponse(agent)})
 }
 
 func (s *Server) findAgentForUpdate(id, baseURL string) (Agent, bool) {
@@ -921,210 +1274,61 @@ func isSelfUpdateConnectionDrop(err error) bool {
 		strings.Contains(text, "wsarecv")
 }
 
+func isSelfUpdateRequestTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "context deadline exceeded") ||
+		strings.Contains(text, "client.timeout") ||
+		strings.Contains(text, "awaiting headers") ||
+		strings.Contains(text, "i/o timeout")
+}
+
 func (s *Server) postAgentJSON(agent Agent, apiPath string, payload any) ([]byte, int, error) {
-	target := strings.TrimRight(agent.BaseURL, "/") + apiPath
+	return s.postAgentJSONWithTimeout(agent, apiPath, payload, 10*time.Second)
+}
+
+func (s *Server) postAgentJSONWithTimeout(agent Agent, apiPath string, payload any, timeout time.Duration) ([]byte, int, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, 0, err
 	}
-	req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+	response, err := s.dispatchAgentRequest(agent, http.MethodPost, apiPath, map[string]string{"Content-Type": "application/json"}, body, timeout)
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(agent.AuthToken) != "" {
-		req.Header.Set("X-Agent-Token", strings.TrimSpace(agent.AuthToken))
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return response.Body, response.StatusCode, fmt.Errorf("agent update request failed: HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(response.Body)))
 	}
-	client := &http.Client{
-		Timeout: 6 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal agent management channel.
-		},
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return data, resp.StatusCode, fmt.Errorf("agent update request failed: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
-	}
-	return data, resp.StatusCode, nil
+	return response.Body, response.StatusCode, nil
 }
 
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
-	managerIP := managerPublicHost(r.Host)
-	script := fmt.Sprintf(`#!/bin/bash
-set -e
-echo "Installing quic-remote-agent..."
-mkdir -p /opt/quic-remote
-cd /opt/quic-remote
-
-tmp_dir="$(mktemp -d /opt/quic-remote/.install.XXXXXX)"
-cleanup() {
-  rm -rf "$tmp_dir"
-}
+	base := s.managerPublicURL(r.Host)
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+MANAGER_URL=%s
+TMP_DIR="$(mktemp -d)"
+cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
-
-detect_pkg_manager() {
-  if command -v apt-get >/dev/null 2>&1; then
-    echo "apt"
-  elif command -v dnf >/dev/null 2>&1; then
-    echo "dnf"
-  elif command -v yum >/dev/null 2>&1; then
-    echo "yum"
-  else
-    echo ""
-  fi
-}
-
-install_network_tools() {
-  missing_ip=0
-  missing_wg=0
-  command -v ip >/dev/null 2>&1 || missing_ip=1
-  command -v wg >/dev/null 2>&1 || missing_wg=1
-  if [ "$missing_ip" -eq 0 ] && [ "$missing_wg" -eq 0 ]; then
-    echo "Network namespace dependencies are already available: ip, wg"
-    return 0
-  fi
-
-  pkg_manager="$(detect_pkg_manager)"
-  if [ -z "$pkg_manager" ]; then
-    echo "No supported package manager found. Please install iproute2/iproute and wireguard-tools manually."
-    return 0
-  fi
-
-  echo "Installing network namespace dependencies with $pkg_manager..."
-  if [ "$pkg_manager" = "apt" ]; then
-    if ! (apt-get update && apt-get install -y iproute2 wireguard-tools); then
-      echo "Failed to install iproute2/wireguard-tools with apt-get. Please install them manually."
-    fi
-  elif [ "$pkg_manager" = "dnf" ]; then
-    if ! dnf install -y iproute wireguard-tools; then
-      echo "Failed to install iproute/wireguard-tools with dnf. Trying bundled offline RPM if available..."
-      install_bundled_wireguard_rpm
-    fi
-  elif [ "$pkg_manager" = "yum" ]; then
-    if ! yum install -y iproute wireguard-tools; then
-      echo "Failed to install iproute/wireguard-tools with yum. Trying bundled offline RPM if available..."
-      install_bundled_wireguard_rpm
-    fi
-  fi
-
-  if command -v ip >/dev/null 2>&1 && command -v wg >/dev/null 2>&1; then
-    echo "Network namespace dependencies are ready: ip=$(command -v ip), wg=$(command -v wg)"
-  else
-    echo "Network namespace dependencies are still incomplete. ip=$(command -v ip 2>/dev/null || true), wg=$(command -v wg 2>/dev/null || true)"
-  fi
-}
-
-install_bundled_wireguard_rpm() {
-  rpm_name="wireguard-tools-1.0.20210914-1.el8.x86_64.rpm"
-  rpm_path="$tmp_dir/$rpm_name"
-  if ! curl -fL http://%s/api/bundle/linux-rpms/$rpm_name -o "$rpm_path"; then
-    rm -f "$rpm_path"
-    echo "Bundled wireguard-tools RPM not found. Please put $rpm_name under tools/linux-rpms before packaging, or install wireguard-tools manually."
-    return 0
-  fi
-  echo "Installing bundled wireguard-tools RPM: $rpm_name"
-  if command -v dnf >/dev/null 2>&1; then
-    dnf install -y "$rpm_path" || rpm -Uvh --replacepkgs "$rpm_path" || true
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y "$rpm_path" || rpm -Uvh --replacepkgs "$rpm_path" || true
-  else
-    rpm -Uvh --replacepkgs "$rpm_path" || true
-  fi
-}
-
-install_network_tools
-
-curl -fL http://%s/api/bundle/quic-remote-agent -o "$tmp_dir/quic-remote-agent"
-chmod +x "$tmp_dir/quic-remote-agent"
-	curl -fL http://%s/api/bundle/manifest -o "$tmp_dir/manifest.json"
-	curl -fL http://%s/api/bundle/quic-loader -o "$tmp_dir/quic-loader"
-chmod +x "$tmp_dir/quic-loader"
-curl -fL http://%s/api/bundle/business-loader -o "$tmp_dir/business-loader"
-chmod +x "$tmp_dir/business-loader"
-curl -fL http://%s/api/bundle/seed-loader -o "$tmp_dir/seed-loader"
-chmod +x "$tmp_dir/seed-loader"
-if curl -fL http://%s/api/bundle/wg-loader -o "$tmp_dir/wg-loader"; then
-  chmod +x "$tmp_dir/wg-loader"
-  echo "Bundled wg-loader installed: /opt/quic-remote/wg-loader"
-else
-  rm -f "$tmp_dir/wg-loader"
-  echo "Bundled wg-loader not found in manager bundle; WireGuard routed traffic validation will be unavailable."
-fi
-if curl -fL http://%s/api/bundle/iperf3 -o "$tmp_dir/iperf3"; then
-  chmod +x "$tmp_dir/iperf3"
-  echo "Bundled iperf3 installed: /opt/quic-remote/iperf3"
-else
-  rm -f "$tmp_dir/iperf3"
-  echo "Bundled iperf3 not found in manager bundle; system iperf3 will be used if available."
-fi
-
-# Do not curl directly into a running executable. Linux returns "Text file busy"
-# when overwriting the same inode that systemd is executing.
-systemctl stop quic-remote-agent 2>/dev/null || true
-mv -f "$tmp_dir/quic-remote-agent" /opt/quic-remote/quic-remote-agent
-mv -f "$tmp_dir/manifest.json" /opt/quic-remote/manifest.json
-mv -f "$tmp_dir/quic-loader" /opt/quic-remote/quic-loader
-mv -f "$tmp_dir/business-loader" /opt/quic-remote/business-loader
-mv -f "$tmp_dir/seed-loader" /opt/quic-remote/seed-loader
-if [ -f "$tmp_dir/wg-loader" ]; then
-  mv -f "$tmp_dir/wg-loader" /opt/quic-remote/wg-loader
-fi
-if [ -f "$tmp_dir/iperf3" ]; then
-  mv -f "$tmp_dir/iperf3" /opt/quic-remote/iperf3
-fi
-
-AGENT_HOST="$(hostname -I 2>/dev/null | awk '{print $1}')"
-if [ -z "$AGENT_HOST" ]; then
-  AGENT_HOST="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')"
-fi
-AGENT_NAME="$(hostname 2>/dev/null || echo quic-remote-agent)"
-AGENT_AUTH_ARG=""
-if [ -n "${SDP_AGENT_TOKEN:-}" ]; then
-  AGENT_AUTH_ARG=" -auth-token ${SDP_AGENT_TOKEN}"
-fi
-
-cat <<EOF > /etc/systemd/system/quic-remote-agent.service
-[Unit]
-Description=SDP Perfload Remote Agent
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/quic-remote
-ExecStart=/opt/quic-remote/quic-remote-agent -listen :18080 -loader-bin /opt/quic-remote/quic-loader -business-loader-bin /opt/quic-remote/business-loader -seed-loader-bin /opt/quic-remote/seed-loader -work-dir /opt/quic-remote/remote-jobs -manager-url http://%s -public-url http://${AGENT_HOST}:18080 -agent-name ${AGENT_NAME}${AGENT_AUTH_ARG}
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload
-systemctl enable quic-remote-agent
-systemctl restart quic-remote-agent
-sleep 1
-systemctl --no-pager --full status quic-remote-agent || true
-if [ -n "$AGENT_HOST" ]; then
-  echo "Registering agent to manager: http://%s"
-  curl -fsS -X POST "http://%s/api/agent/register" \
-    -H "Content-Type: application/json" \
-    -d "{\"id\":\"${AGENT_HOST}:18080\",\"name\":\"${AGENT_NAME}\",\"host\":\"${AGENT_HOST}\",\"agent_port\":18080,\"base_url\":\"http://${AGENT_HOST}:18080\",\"auth_token\":\"${SDP_AGENT_TOKEN:-}\"}" || true
-  curl -fsS "http://%s/api/agent/refresh" >/dev/null 2>&1 || true
-fi
-echo "Install complete."
-	`, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP, managerIP)
+cd "$TMP_DIR"
+for file in quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader manifest.json install-agent.sh SHA256SUMS; do
+  curl -fL "$MANAGER_URL/api/bundle/$file" -o "$file"
+done
+curl -fL "$MANAGER_URL/api/bundle/iperf3" -o iperf3 2>/dev/null || rm -f iperf3
+chmod +x install-agent.sh quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader
+if [ -f iperf3 ]; then chmod +x iperf3; fi
+exec bash ./install-agent.sh --manager-url "$MANAGER_URL" --mode "${SDP_AGENT_MODE:-reverse}"
+	`, shellQuote(base))
 	w.Header().Set("Content-Type", "text/x-shellscript")
 	_, _ = w.Write([]byte(script))
 }
 
 func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
-	base := fmt.Sprintf("http://%s", managerPublicHost(r.Host))
+	base := s.managerPublicURL(r.Host)
 	manifest := s.bundleManifest()
 	writeJSON(w, map[string]any{
 		"ok":                  true,
@@ -1136,18 +1340,23 @@ func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 		"seed_loader_url":     base + "/api/bundle/seed-loader",
 		"wg_loader_url":       base + "/api/bundle/wg-loader",
 		"agent_url":           base + "/api/bundle/quic-remote-agent",
+		"agentctl_url":        base + "/api/bundle/agentctl",
 		"iperf3_url":          base + "/api/bundle/iperf3",
 		"bundle_ready":        s.validateRequiredRemoteBundle() == nil,
 		"wg_loader_bundled":   s.bundleFileExists("wg-loader"),
 		"seed_loader_bundled": s.bundleFileExists("seed-loader"),
 		"iperf3_bundled":      s.bundleFileExists("iperf3"),
-		"curl_command":        fmt.Sprintf("curl -fsSL %s/api/bundle/install.sh | sudo bash", base),
-		"secure_curl_command": fmt.Sprintf(
-			"curl -fsSL %s/api/bundle/install.sh | sudo env SDP_AGENT_TOKEN='<token>' bash",
-			base,
+		"curl_command": fmt.Sprintf(
+			"curl -fsSL %s/api/bundle/install.sh | sudo env SDP_AGENT_ENROLLMENT_TOKEN=%s bash",
+			base, shellQuote(s.enrollmentToken),
 		),
-		"bundle_dir":      s.bundleDir,
-		"bundle_manifest": manifest,
+		"secure_curl_command": fmt.Sprintf(
+			"curl -fsSL %s/api/bundle/install.sh | sudo env SDP_AGENT_ENROLLMENT_TOKEN=%s bash",
+			base, shellQuote(s.enrollmentToken),
+		),
+		"enrollment_token": s.enrollmentToken,
+		"bundle_dir":       s.bundleDir,
+		"bundle_manifest":  manifest,
 	})
 }
 
@@ -1182,12 +1391,36 @@ func (s *Server) expectedBundleRevision() string {
 }
 
 func (s *Server) applyBundleUpdateState(agent *Agent) {
-	expected := s.expectedBundleRevision()
-	if expected == "" {
+	agent.BundleMismatch = false
+	agent.BundleMismatchReason = ""
+	if strings.TrimSpace(agent.Version) == "" {
 		agent.UpdateAvailable = false
 		return
 	}
-	agent.UpdateAvailable = agent.BundleRevision != expected
+	agent.UpdateAvailable = !agentVersionAtLeast(agent.Version, expectedLocalAgentVersion)
+}
+
+func agentVersionAtLeast(version, expected string) bool {
+	parse := func(value string) []int {
+		value = strings.TrimPrefix(strings.TrimSpace(value), "v")
+		parts := strings.Split(value, ".")
+		if len(parts) > 3 {
+			parts = parts[:3]
+		}
+		result := make([]int, 3)
+		for i, part := range parts {
+			result[i], _ = strconv.Atoi(part)
+		}
+		return result
+	}
+	actualParts, expectedParts := parse(version), parse(expected)
+	for i := 0; i < 3; i++ {
+		actual, wanted := actualParts[i], expectedParts[i]
+		if actual != wanted {
+			return actual > wanted
+		}
+	}
+	return true
 }
 
 func managerPublicHost(requestHost string) string {
@@ -1235,6 +1468,51 @@ func managerPublicHost(requestHost string) string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
+func (s *Server) managerPublicURL(requestHost string) string {
+	if strings.TrimSpace(s.publicURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(s.publicURL), "/")
+	}
+	return "http://" + managerPublicHost(requestHost)
+}
+
+func (s *Server) managerPublicURLForAgent(agent Agent, requestHost string) string {
+	if strings.TrimSpace(s.publicURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(s.publicURL), "/")
+	}
+	host := strings.TrimSpace(agent.Host)
+	if host == "" {
+		if parsed, err := url.Parse(strings.TrimSpace(agent.BaseURL)); err == nil {
+			host = parsed.Hostname()
+		}
+	}
+	if source := localSourceIPv4ForHost(host); source != "" {
+		_, port, err := net.SplitHostPort(requestHost)
+		if err != nil || port == "" {
+			port = "18081"
+		}
+		return "http://" + net.JoinHostPort(source, port)
+	}
+	return s.managerPublicURL(requestHost)
+}
+
+func localSourceIPv4ForHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
+	conn, err := dialer.Dial("udp4", net.JoinHostPort(host, "9"))
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	local := conn.LocalAddr().(*net.UDPAddr)
+	if local == nil || local.IP == nil || local.IP.IsLoopback() {
+		return ""
+	}
+	return local.IP.String()
+}
+
 func isBadAdvertiseIPv4(ip net.IP) bool {
 	return ip[0] == 169 && ip[1] == 254 || ip[0] == 198 && (ip[1] == 18 || ip[1] == 19)
 }
@@ -1242,6 +1520,21 @@ func isBadAdvertiseIPv4(ip net.IP) bool {
 func (s *Server) handleBundleAgentBinary(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	s.serveBundleBinary(w, r, "quic-remote-agent")
+}
+
+func (s *Server) handleBundleAgentctlBinary(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	s.serveBundleBinary(w, r, "agentctl")
+}
+
+func (s *Server) handleBundleOfflineInstaller(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	s.serveBundleBinary(w, r, "install-agent.sh")
+}
+
+func (s *Server) handleBundleSHA256Sums(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	s.serveBundleBinary(w, r, "SHA256SUMS")
 }
 
 func (s *Server) handleBundleLoaderBinary(w http.ResponseWriter, r *http.Request) {
@@ -1294,7 +1587,7 @@ func (s *Server) bundleFileExists(name string) bool {
 }
 
 func (s *Server) requiredRemoteBundleFiles() []string {
-	return []string{"quic-remote-agent", "quic-loader", "business-loader", "seed-loader"}
+	return []string{"quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader"}
 }
 
 func (s *Server) validateRequiredRemoteBundle() error {
@@ -1334,7 +1627,13 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 		Body      string            `json:"body"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	// This proxy forwards CSV/scenario content the GUI attaches to job-start
+	// requests, which is not size-capped at the Agent (large user pools can run
+	// tens of MB), so it needs a much larger ceiling than decodeJSONMaxBytes.
+	// The cap still exists -- without any limit, an unauthenticated body could
+	// be made arbitrarily large.
+	const agentProxyMaxBytes = 128 << 20
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, agentProxyMaxBytes)).Decode(&req); err != nil {
 		http.Error(w, "invalid proxy payload", 400)
 		return
 	}
@@ -1350,64 +1649,43 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-
-	// Important: Identify which agent we are talking to.
-	// We check our registered agents to see if this host matches any BaseURL.
-	// If not, we just proxy it anyway if it's a valid URL.
-
-	proxyReq, err := http.NewRequest(req.Method, targetURL, strings.NewReader(req.Body))
-	if err != nil {
-		http.Error(w, err.Error(), 500)
+	if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/categraf-config") {
+		http.Error(w, "deployment configuration is only available to the manager deployment path", http.StatusForbidden)
 		return
 	}
 
-	for k, v := range req.Headers {
-		if strings.ToLower(k) == "host" || strings.ToLower(k) == "origin" {
-			continue
-		}
-		proxyReq.Header.Set(k, v)
+	agent, requestPath, found := s.findAgentByTarget(targetURL)
+	if !found {
+		http.Error(w, "target Agent not found", http.StatusNotFound)
+		return
 	}
-	if token := s.agentTokenForTarget(targetURL); token != "" {
-		proxyReq.Header.Set("X-Agent-Token", token)
+	requestBody := []byte(req.Body)
+	requestBody, lease, leaseErr := s.prepareIperfRequest(agent, requestPath, requestBody)
+	if leaseErr != nil {
+		http.Error(w, leaseErr.Error(), http.StatusConflict)
+		return
 	}
-
-	client := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal test proxy; target services often use self-signed certs.
-		},
+	if strings.HasSuffix(strings.TrimSuffix(requestPath, "?"), "/stop") {
+		s.prepareIperfStop(agent, requestPath)
 	}
-	resp, err := client.Do(proxyReq)
+	dispatched, err := s.dispatchAgentRequest(agent, req.Method, requestPath, req.Headers, requestBody, 35*time.Second)
 	if err != nil {
+		if lease != nil {
+			s.releaseIperfLease(*lease)
+		}
 		log.Printf("[error] proxy failed for %s: %v", targetURL, err)
 		http.Error(w, err.Error(), 502)
 		return
 	}
-	defer resp.Body.Close()
-
-	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusBadRequest && u.Scheme == "http" && strings.Contains(string(b), "Client sent an HTTP request to an HTTPS server") {
-		_ = resp.Body.Close()
-		u.Scheme = "https"
-		retryReq, retryErr := http.NewRequest(req.Method, u.String(), strings.NewReader(req.Body))
-		if retryErr == nil {
-			for k, v := range req.Headers {
-				if strings.ToLower(k) == "host" || strings.ToLower(k) == "origin" {
-					continue
-				}
-				retryReq.Header.Set(k, v)
-			}
-			if token := s.agentTokenForTarget(u.String()); token != "" {
-				retryReq.Header.Set("X-Agent-Token", token)
-			}
-			retryResp, retryDoErr := client.Do(retryReq)
-			if retryDoErr != nil {
-				log.Printf("[error] proxy https retry failed for %s: %v", u.String(), retryDoErr)
-				http.Error(w, retryDoErr.Error(), 502)
-				return
-			}
-			defer retryResp.Body.Close()
-			resp = retryResp
-			b, _ = io.ReadAll(retryResp.Body)
+	b := dispatched.Body
+	if dispatched.StatusCode >= 200 && dispatched.StatusCode < 300 {
+		s.persistMonitoringTerminalSnapshot(requestPath, b)
+	}
+	if lease != nil {
+		if dispatched.StatusCode >= 200 && dispatched.StatusCode < 300 {
+			s.commitIperfLease(lease, dispatched.Body)
+		} else {
+			s.releaseIperfLease(*lease)
 		}
 	}
 
@@ -1415,13 +1693,12 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 	subPath := u.Path
 	if strings.Contains(subPath, "/status") || strings.Contains(subPath, "/api/run/") {
 		b = s.maybeFillStatusSummary(subPath, u.Hostname(), b)
-		b = s.maybeForceRunningForMissingSummary(subPath, u.Hostname(), b)
 	}
 
-	for k, v := range resp.Header {
+	for k, v := range dispatched.Headers {
 		w.Header()[k] = v
 	}
-	w.WriteHeader(resp.StatusCode)
+	w.WriteHeader(dispatched.StatusCode)
 	_, _ = w.Write(b)
 }
 
@@ -1486,59 +1763,6 @@ func (s *Server) maybeFillStatusSummary(reqPath string, targetHost string, raw [
 	return raw
 }
 
-func (s *Server) maybeForceRunningForMissingSummary(reqPath string, targetHost string, raw []byte) []byte {
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return raw
-	}
-	status := strings.ToLower(strings.TrimSpace(fmt.Sprint(payload["status"])))
-	if status != "done" {
-		return raw
-	}
-	if payload["summary"] != nil {
-		jobID := jobIDFromStatusPath(reqPath)
-		if jobID != "" {
-			s.mu.Lock()
-			delete(s.statusRetry, jobID)
-			s.mu.Unlock()
-		}
-		return raw
-	}
-	if !isLoopbackHost(targetHost) {
-		jobID := jobIDFromStatusPath(reqPath)
-		if jobID == "" {
-			return raw
-		}
-		s.mu.Lock()
-		hit := s.statusRetry[jobID] + 1
-		s.statusRetry[jobID] = hit
-		s.mu.Unlock()
-		if hit <= 10 {
-			payload["status"] = "running"
-			if b, err := json.Marshal(payload); err == nil {
-				return b
-			}
-		}
-		return raw
-	}
-
-	jobID := jobIDFromStatusPath(reqPath)
-	if jobID == "" {
-		return raw
-	}
-	s.mu.Lock()
-	hit := s.statusRetry[jobID] + 1
-	s.statusRetry[jobID] = hit
-	s.mu.Unlock()
-	if hit <= 3 {
-		payload["status"] = "running"
-		if b, err := json.Marshal(payload); err == nil {
-			return b
-		}
-	}
-	return raw
-}
-
 func (s *Server) deployAgent(host string, port int, user, password, managerIP string) {
 	log.Printf("Starting deployment to %s (manager at %s)", host, managerIP)
 	config := &ssh.ClientConfig{
@@ -1578,6 +1802,13 @@ func (s *Server) connectSSHManagedAgent(req sshAgentRequest) (Agent, *SSHTunnel,
 	}
 	if req.Port <= 0 {
 		req.Port = 22
+	}
+	if req.Name == "" {
+		host := strings.TrimPrefix(strings.TrimPrefix(req.Host, "jmeter-"), "JMETER-")
+		if host == "" {
+			host = "local"
+		}
+		req.Name = "sdp-agent-" + host
 	}
 	if strings.TrimSpace(req.RemoteAgentHost) == "" {
 		req.RemoteAgentHost = "127.0.0.1"
@@ -2170,6 +2401,28 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func isLegacyAgentDisplayName(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	return strings.HasPrefix(lower, "jmeter-") || strings.HasPrefix(lower, "jemter-")
+}
+
+func normalizeLegacyAgentDisplayName(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if !isLegacyAgentDisplayName(trimmed) {
+		return trimmed
+	}
+	for _, prefix := range []string{"jmeter-", "jemter-"} {
+		if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			suffix := strings.TrimSpace(trimmed[len(prefix):])
+			if suffix == "" {
+				return "sdp-agent"
+			}
+			return "sdp-agent-" + suffix
+		}
+	}
+	return trimmed
+}
+
 func defaultSSHInstallDir(user string) string {
 	if strings.TrimSpace(user) == "root" {
 		return "/opt/quic-remote"
@@ -2233,7 +2486,7 @@ func shellQuote(value string) string {
 }
 
 func (s *Server) startHealthCheckLoop() {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	for {
 		s.refreshHealthOnce()
 		<-ticker.C
@@ -2261,42 +2514,77 @@ func (s *Server) refreshHealthOnce() {
 	wg.Wait()
 	close(updates)
 
+	shouldPersist := false
 	s.mu.Lock()
 	for agent := range updates {
-		if existing, ok := s.agents[agent.ID]; ok && agent.AuthToken == "" {
-			agent.AuthToken = existing.AuthToken
+		if existing, ok := s.agents[agent.ID]; ok {
+			if agent.AuthToken == "" {
+				agent.AuthToken = existing.AuthToken
+			}
+			if !reflect.DeepEqual(persistentReverseAgent(existing), persistentReverseAgent(agent)) {
+				shouldPersist = true
+			}
+		} else {
+			shouldPersist = true
 		}
 		s.agents[agent.ID] = agent
 	}
 	s.dedupeAgentsLocked()
 	s.mu.Unlock()
-	s.saveStore()
+	if shouldPersist {
+		s.saveStore()
+	}
 }
 
 func (s *Server) probeAgentHealth(a Agent) Agent {
+	if strings.EqualFold(a.Transport, "reverse") || strings.HasPrefix(strings.ToLower(a.BaseURL), "reverse://") {
+		s.mu.Lock()
+		session := s.reverseSessions[a.ID]
+		s.mu.Unlock()
+		if session != nil && time.Since(session.LastSeen) <= reverseSessionStaleAfter {
+			a.Status = "online"
+			a.LastSeen = session.LastSeen
+			a.LastError = ""
+			a.HealthFailures = 0
+			a.SessionID = session.ID
+			a.SessionGeneration = session.Generation
+		} else {
+			a.HealthFailures++
+			a.Status = "offline"
+			a.LastError = "reverse Agent session heartbeat timed out"
+		}
+		s.applyBundleUpdateState(&a)
+		return a
+	}
 	status := "offline"
 	u := strings.TrimSuffix(a.BaseURL, "/") + "/health"
-	client := &http.Client{
-		Timeout: 2 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal test health check.
-		},
-	}
+	client := newAgentHealthClient()
 	resp, err := client.Get(u)
 	if err != nil {
 		a.LastError = err.Error()
 		log.Printf("[debug] health check offline for agent %s (%s): %v", a.ID, u, err)
-		a.Status = status
+		a.HealthFailures++
+		if a.Status != "online" || a.HealthFailures >= 3 {
+			a.Status = status
+		} else {
+			a.LastError = fmt.Sprintf("health probe transient failure (%d/3): %v", a.HealthFailures, err)
+		}
 		return a
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		a.LastError = fmt.Sprintf("health status %d", resp.StatusCode)
 		log.Printf("[debug] agent %s (%s) returned status %d", a.ID, u, resp.StatusCode)
-		a.Status = status
+		a.HealthFailures++
+		if a.Status != "online" || a.HealthFailures >= 3 {
+			a.Status = status
+		} else {
+			a.LastError = fmt.Sprintf("health probe transient failure (%d/3): HTTP %d", a.HealthFailures, resp.StatusCode)
+		}
 		return a
 	}
 	status = "online"
+	a.HealthFailures = 0
 	a.LastSeen = time.Now()
 	a.LastError = ""
 	var health map[string]any
@@ -2314,6 +2602,10 @@ func (s *Server) probeAgentHealth(a Agent) Agent {
 		a.Iperf3Path = healthString(health["iperf3_path"])
 		a.Iperf3Source = healthString(health["iperf3_source"])
 		a.Iperf3Error = healthString(health["iperf3_error"])
+		a.CategrafAvailable = healthBool(health["categraf_available"])
+		a.CategrafPath = healthString(health["categraf_path"])
+		a.CategrafError = healthString(health["categraf_error"])
+		a.CategrafFingerprint = healthString(health["categraf_fingerprint"])
 		a.PID = healthInt(health["pid"])
 		a.OS = healthString(health["os"])
 		a.Arch = healthString(health["arch"])
@@ -2322,10 +2614,15 @@ func (s *Server) probeAgentHealth(a Agent) Agent {
 		a.UptimeSec = int64(healthInt(health["uptime_sec"]))
 		a.MemAllocMB = healthFloat(health["mem_alloc_mb"])
 		a.MemSysMB = healthFloat(health["mem_sys_mb"])
+		a.HostMetrics = healthMap(health["host_metrics"])
+		a.Capacity = healthMap(health["capacity"])
+		a.AgentValidity = healthMap(health["agent_validity"])
 		a.JobsTotal = healthInt(health["jobs_total"])
 		a.JobsRunning = healthInt(health["jobs_running"])
 		a.BusinessLoader = healthBool(health["business_loader"])
 		a.BusinessLoaderPath = healthString(health["business_loader_path"])
+		a.NamespaceBusinessPool = healthBool(health["namespace_business_pool"])
+		a.ClientRuntime = healthString(health["client_runtime"])
 		a.WGLoader = healthBool(health["wg_loader"])
 		a.WGLoaderPath = healthString(health["wg_loader_path"])
 		a.MixedJourney = healthBool(health["mixed_journey"])
@@ -2339,6 +2636,23 @@ func (s *Server) probeAgentHealth(a Agent) Agent {
 	s.applyBundleUpdateState(&a)
 	a.Status = status
 	return a
+}
+
+func newAgentHealthClient() *http.Client {
+	return &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal test health check.
+			DisableKeepAlives: true,
+		},
+	}
+}
+
+func healthMap(value any) map[string]any {
+	if result, ok := value.(map[string]any); ok {
+		return result
+	}
+	return nil
 }
 
 func healthString(v any) string {
@@ -2401,12 +2715,13 @@ func healthBool(v any) bool {
 }
 
 func (s *Server) upsert(a Agent) {
+	a.DisplayName = normalizeLegacyAgentDisplayName(a.DisplayName)
 	s.mu.Lock()
 	if existing, ok := s.agents[a.ID]; ok {
 		if a.AuthToken == "" {
 			a.AuthToken = existing.AuthToken
 		}
-		if a.DisplayName == "" {
+		if existing.DisplayName != "" && !isLegacyAgentDisplayName(existing.DisplayName) {
 			a.DisplayName = existing.DisplayName
 		}
 	}
@@ -2435,6 +2750,41 @@ func (s *Server) agentTokenForTarget(targetURL string) string {
 		}
 	}
 	return ""
+}
+
+// enrollmentTokenSidecarPath returns the persisted-token file path kept next
+// to the agents store, so a restarted Manager reuses the same auto-generated
+// enrollment token instead of minting a new one and locking out Agents that
+// were already told the old value.
+func enrollmentTokenSidecarPath(storePath string) string {
+	return filepath.Join(filepath.Dir(storePath), "enrollment-token.txt")
+}
+
+// loadOrGenerateEnrollmentToken returns the Manager's persisted enrollment
+// token, generating and saving a new random one on first run. This makes the
+// "-agent-enrollment-token" flag optional: without it, the Manager still
+// requires a token for any first-time Agent registration (direct or
+// reverse), it just manages the value itself so operators don't have to
+// remember to set one and can copy it from the GUI/API instead.
+func loadOrGenerateEnrollmentToken(storePath string) (string, error) {
+	sidecar := enrollmentTokenSidecarPath(storePath)
+	if data, err := os.ReadFile(sidecar); err == nil {
+		if token := strings.TrimSpace(string(data)); token != "" {
+			return token, nil
+		}
+	}
+	buf := make([]byte, 20)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(buf)
+	if err := os.MkdirAll(filepath.Dir(sidecar), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(sidecar, []byte(token+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 func (s *Server) loadStore() {
@@ -2504,13 +2854,14 @@ func (s *Server) dedupeAgentsLocked() {
 			continue
 		}
 		a.BaseURL = baseURL
+		a.DisplayName = normalizeLegacyAgentDisplayName(a.DisplayName)
 		key := strings.ToLower(baseURL)
 		current, exists := byBaseURL[key]
 		if !exists || shouldReplaceAgent(current, a) {
 			if a.AuthToken == "" {
 				a.AuthToken = current.AuthToken
 			}
-			if a.DisplayName == "" {
+			if current.DisplayName != "" && !isLegacyAgentDisplayName(current.DisplayName) {
 				a.DisplayName = current.DisplayName
 			}
 			byBaseURL[key] = a
@@ -2569,6 +2920,12 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func decodeJSON(r *http.Request, v any) error {
-	return json.NewDecoder(r.Body).Decode(v)
+// decodeJSONMaxBytes bounds control-plane request bodies (agent registration,
+// deploy/rename/policy requests, etc). The one caller that can legitimately
+// carry large payloads -- handleAgentProxy, which forwards CSV/scenario
+// content to an Agent -- uses its own larger limit instead of this helper.
+const decodeJSONMaxBytes = 8 << 20
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, decodeJSONMaxBytes)).Decode(v)
 }

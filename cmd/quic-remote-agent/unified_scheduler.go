@@ -13,8 +13,11 @@ import (
 	"sync"
 	"time"
 
+	"quic-loader/internal/agentcapacity"
+	"quic-loader/internal/assessment"
 	"quic-loader/internal/loadplan"
 	"quic-loader/internal/vuscheduler"
+	"quic-loader/internal/workload"
 )
 
 func injectLoadPlanIntoScenarioFile(path string, plan *loadplan.Plan) error {
@@ -39,6 +42,28 @@ func injectLoadPlanIntoScenarioFile(path string, plan *loadplan.Plan) error {
 
 func runUnifiedMixed(ctx context.Context, plan loadplan.Plan, assignments vuscheduler.AssignmentSource, factory vuscheduler.Factory, opts vuscheduler.Options) vuscheduler.Result {
 	return vuscheduler.Run(ctx, plan, assignments, factory, opts)
+}
+
+// Real-business load duration is the online window. Let virtual users finish
+// the control/tunnel initialization first instead of consuming that window
+// while wait_ready is still in progress.
+func unifiedMixedInitializationGrace(req MixedStartRequest) time.Duration {
+	readyTimeout := secondsFromAny(mapFromAny(req.WireGuard)["ready_timeout"])
+	if readyTimeout <= 0 {
+		readyTimeout = 30
+	}
+	return time.Duration(readyTimeout+5) * time.Second
+}
+
+func unifiedMixedSchedulerPlan(plan loadplan.Plan, req MixedStartRequest) loadplan.Plan {
+	grace := unifiedMixedInitializationGrace(req)
+	if grace <= 0 || len(plan.Stages) == 0 {
+		return plan
+	}
+	plan.Stages = append([]loadplan.Stage(nil), plan.Stages...)
+	last := len(plan.Stages) - 1
+	plan.Stages[last].Hold += grace
+	return plan
 }
 
 type mixedCSVAssignmentSource struct {
@@ -102,10 +127,64 @@ type unifiedMixedBusinessMetric struct {
 	P99            float64
 	Groups         map[string]map[string]any
 	ScenarioGroups map[string]map[string]any
+	FailureSamples []map[string]any
+	FailureSeen    map[string]struct{}
 }
 
 func newUnifiedMixedMetrics() *unifiedMixedMetrics {
-	return &unifiedMixedMetrics{actions: map[string]*unifiedMixedActionMetric{}, failures: map[string]int{}, business: unifiedMixedBusinessMetric{Groups: map[string]map[string]any{}, ScenarioGroups: map[string]map[string]any{}}}
+	return &unifiedMixedMetrics{actions: map[string]*unifiedMixedActionMetric{}, failures: map[string]int{}, business: unifiedMixedBusinessMetric{Groups: map[string]map[string]any{}, ScenarioGroups: map[string]map[string]any{}, FailureSeen: map[string]struct{}{}}}
+}
+
+const unifiedMixedFailureSampleLimit = 100
+
+func unifiedMixedFailureSampleMaps(raw any) []map[string]any {
+	var values []any
+	switch typed := raw.(type) {
+	case []any:
+		values = typed
+	case []map[string]any:
+		values = make([]any, 0, len(typed))
+		for _, item := range typed {
+			values = append(values, item)
+		}
+	default:
+		return nil
+	}
+	samples := make([]map[string]any, 0, len(values))
+	for _, value := range values {
+		if sample := mapFromAny(value); len(sample) > 0 {
+			samples = append(samples, sample)
+		}
+	}
+	return samples
+}
+
+func unifiedMixedFailureSampleKey(sample map[string]any) string {
+	parts := make([]string, 0, 12)
+	for _, key := range []string{"stage", "user", "namespace", "scenario", "interface", "url", "status_code", "error_type", "error_msg", "request", "response", "missing_vars"} {
+		parts = append(parts, stringFromAny(sample[key]))
+	}
+	return strings.Join(parts, "\x00")
+}
+
+func (m *unifiedMixedBusinessMetric) recordFailureSamples(raw any) {
+	if m == nil || len(m.FailureSamples) >= unifiedMixedFailureSampleLimit {
+		return
+	}
+	if m.FailureSeen == nil {
+		m.FailureSeen = map[string]struct{}{}
+	}
+	for _, sample := range unifiedMixedFailureSampleMaps(raw) {
+		key := unifiedMixedFailureSampleKey(sample)
+		if _, exists := m.FailureSeen[key]; exists {
+			continue
+		}
+		m.FailureSeen[key] = struct{}{}
+		m.FailureSamples = append(m.FailureSamples, cloneAnyMap(sample))
+		if len(m.FailureSamples) >= unifiedMixedFailureSampleLimit {
+			return
+		}
+	}
 }
 
 func (m *unifiedMixedMetrics) recordAction(step map[string]any, success bool, duration time.Duration, reason string) {
@@ -164,6 +243,8 @@ func (m *unifiedMixedMetrics) recordBusiness(summary map[string]any) {
 	m.business.AvgWeighted += avg * float64(success)
 	m.business.P95 = math.Max(m.business.P95, numberFromAny(mapFromAny(summary["latency_success"])["p95_ms"]))
 	m.business.P99 = math.Max(m.business.P99, numberFromAny(mapFromAny(summary["latency_success"])["p99_ms"]))
+	m.business.recordFailureSamples(summary["failure_samples"])
+	m.business.recordFailureSamples(mapFromAny(summary["business"])["failure_samples"])
 	addGroup := func(groups map[string]map[string]any, name string, raw any) {
 		group := mapFromAny(raw)
 		current := groups[name]
@@ -230,6 +311,11 @@ func (m *unifiedMixedMetrics) snapshot() (int, int, int, []map[string]any, []map
 		"business_interfaces": map[string]any{},
 		"business_scenarios":  map[string]any{},
 	}
+	failureSamples := make([]any, 0, len(m.business.FailureSamples))
+	for _, sample := range m.business.FailureSamples {
+		failureSamples = append(failureSamples, cloneAnyMap(sample))
+	}
+	business["failure_samples"] = failureSamples
 	if m.business.Success > 0 {
 		business["avg_ms"] = m.business.AvgWeighted / float64(m.business.Success)
 	}
@@ -261,11 +347,14 @@ type unifiedMixedUser struct {
 	transactionSteps          []map[string]any
 	longLived                 bool
 	iteration                 int
+	lastTransactionAt         time.Time
 	metrics                   *unifiedMixedMetrics
 	nextLoopAt                map[string]time.Time
 	deadline                  time.Time
 	persistentBusiness        *unifiedMixedBusinessExecution
 	persistentBusinessStarted bool
+	onlineOnly                bool
+	behaviorInterval          time.Duration
 }
 
 type unifiedMixedBusinessResult struct {
@@ -329,6 +418,24 @@ func (u *unifiedMixedUser) Initialize(ctx context.Context) error {
 
 func (u *unifiedMixedUser) Iterate(ctx context.Context) error {
 	if !u.longLived {
+		// 事务型虚拟用户允许补充执行，但不能在调度 tick 内无间隔空转。
+		if !u.lastTransactionAt.IsZero() {
+			cadence := time.Second
+			if u.behaviorInterval > 0 {
+				cadence = u.behaviorInterval
+			}
+			wait := cadence - time.Since(u.lastTransactionAt)
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		u.lastTransactionAt = time.Now()
 		u.iteration++
 		u.request.RealBusiness["__iteration"] = u.iteration
 		u.resetState()
@@ -342,6 +449,19 @@ func (u *unifiedMixedUser) Iterate(ctx context.Context) error {
 		ensureMixedStepChainRelease(u.job, u.request, u.state)
 		return nil
 	}
+	if u.behaviorInterval > 0 && !u.lastTransactionAt.IsZero() {
+		wait := u.behaviorInterval - time.Since(u.lastTransactionAt)
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	u.lastTransactionAt = time.Now()
 	if len(u.loopSteps) == 0 {
 		select {
 		case <-ctx.Done():
@@ -360,7 +480,7 @@ func (u *unifiedMixedUser) Cleanup(ctx context.Context) error {
 	businessErr := u.stopPersistentBusiness(ctx)
 	cleanupErr := u.runSteps(ctx, u.cleanupSteps)
 	ensureMixedStepChainRelease(u.job, u.request, u.state)
-	if u.longLived {
+	if u.longLived && !u.onlineOnly {
 		u.metrics.recordScenario(businessErr == nil && cleanupErr == nil && !u.state.failedUser)
 	}
 	if businessErr != nil {
@@ -559,13 +679,14 @@ func (u *unifiedMixedUser) runOneStep(ctx context.Context, step map[string]any, 
 	return nil
 }
 
-func (s *Server) newUnifiedMixedUser(parent *Job, req MixedStartRequest, assignment vuscheduler.Assignment, metrics *unifiedMixedMetrics, deadline time.Time) (*unifiedMixedUser, error) {
+func (s *Server) newUnifiedMixedUser(parent *Job, req MixedStartRequest, runtimePlan *workload.RuntimePlan, assignment vuscheduler.Assignment, metrics *unifiedMixedMetrics, deadline time.Time) (*unifiedMixedUser, error) {
 	userDir := filepath.Join(parent.OutputDir, "users", fmt.Sprintf("user-%06d", assignment.UserID))
 	if err := os.MkdirAll(userDir, 0o755); err != nil {
 		return nil, err
 	}
 	userReq := cloneMixedStartRequest(req)
 	userReq.LoadPlan = nil
+	userReq.WorkloadPlan = nil
 	userReq.Concurrency = 1
 	userReq.CSVContent = sliceCSVRows(req.CSVContent, assignment.CSVRow, 1)
 	if strings.TrimSpace(userReq.CSVContent) == "" {
@@ -576,7 +697,21 @@ func (s *Server) newUnifiedMixedUser(parent *Job, req MixedStartRequest, assignm
 	userReq.RealBusiness["__virtual_user_id"] = fmt.Sprintf("vu-%06d", assignment.UserID)
 	userReq.RealBusiness["__worker_index"] = assignment.UserID
 	userReq.RealBusiness["__iteration"] = 1
-	if scenario := firstScenarioFromRealBusiness(userReq.RealBusiness); len(scenario) > 0 {
+	localIndex := assignment.CSVRow
+	if req.AgentShard != nil {
+		localIndex -= maxInt(0, req.AgentShard.CSVStartRow)
+	}
+	var behavior *workload.BehaviorAllocation
+	if runtimePlan != nil {
+		behavior = runtimePlan.BehaviorForUser(localIndex)
+	}
+	scenario := firstScenarioFromRealBusiness(userReq.RealBusiness)
+	if behavior != nil {
+		if selected := realBusinessScenarioByID(userReq.RealBusiness, behavior.FlowRef); len(selected) > 0 {
+			scenario = selected
+		}
+	}
+	if len(scenario) > 0 {
 		userReq.RealBusiness["scenarios"] = []any{scenario}
 	}
 	userJob := &Job{
@@ -590,11 +725,18 @@ func (s *Server) newUnifiedMixedUser(parent *Job, req MixedStartRequest, assignm
 		LogMode:   parent.LogMode,
 	}
 	steps := enabledRealBusinessSteps(userReq)
-	scenario := firstScenarioFromRealBusiness(userReq.RealBusiness)
 	journeyMode := firstNonEmptyString(stringFromAny(scenario["mode"]), "transactional")
-	longLived := journeyMode == "long_lived" || journeyMode == "hybrid"
-	user := &unifiedMixedUser{server: s, job: userJob, request: userReq, longLived: longLived, metrics: metrics, deadline: deadline}
+	onlineOnly := runtimePlan != nil && behavior == nil
+	longLived := onlineOnly || journeyMode == "long_lived" || journeyMode == "hybrid"
+	behaviorInterval := time.Duration(0)
+	if behavior != nil && behavior.Mode == workload.BehaviorInterval {
+		behaviorInterval = time.Duration(behavior.IntervalSec) * time.Second
+	}
+	user := &unifiedMixedUser{server: s, job: userJob, request: userReq, assignment: assignment, longLived: longLived, onlineOnly: onlineOnly, behaviorInterval: behaviorInterval, metrics: metrics, deadline: deadline}
 	for _, step := range steps {
+		if onlineOnly && strings.EqualFold(stringFromAny(step["action"]), "business_access") {
+			continue
+		}
 		switch unifiedMixedStepScope(step) {
 		case "cleanup":
 			user.cleanupSteps = append(user.cleanupSteps, step)
@@ -605,7 +747,7 @@ func (s *Server) newUnifiedMixedUser(parent *Job, req MixedStartRequest, assignm
 				user.transactionSteps = append(user.transactionSteps, step)
 			}
 		default:
-			if longLived {
+			if longLived || onlineOnly {
 				user.initSteps = append(user.initSteps, step)
 			} else {
 				user.transactionSteps = append(user.transactionSteps, step)
@@ -613,6 +755,16 @@ func (s *Server) newUnifiedMixedUser(parent *Job, req MixedStartRequest, assignm
 		}
 	}
 	return user, nil
+}
+
+func realBusinessScenarioByID(realBusiness map[string]any, id string) map[string]any {
+	for _, item := range sliceFromAny(realBusiness["scenarios"]) {
+		scenario := mapFromAny(item)
+		if stringFromAny(scenario["id"]) == id {
+			return scenario
+		}
+	}
+	return nil
 }
 
 func unifiedMixedStepScope(step map[string]any) string {
@@ -640,9 +792,27 @@ func firstMixedScenarioID(req MixedStartRequest) string {
 }
 
 func (s *Server) runUnifiedMixedJob(job *Job, req MixedStartRequest) {
-	plan, err := req.LoadPlan.Validated()
+	plan, runtimePlan, err := resolveMixedRuntimePlan(req)
 	if err != nil {
-		s.finishUnifiedMixedJob(job, nil, fmt.Errorf("invalid load plan: %w", err))
+		s.finishUnifiedMixedJob(job, nil, err)
+		return
+	}
+	if runtimePlan != nil {
+		writeJSONFile(filepath.Join(job.OutputDir, "runtime_plan.json"), runtimePlan)
+	}
+	agentValidity := s.assessAgentCapacity(agentcapacity.Request{TargetOnlineUsers: plan.PeakConcurrency(), RequireNamespace: true})
+	writeJSONFile(filepath.Join(job.OutputDir, "agent_validity.json"), agentValidity)
+	if agentValidity.Status == agentcapacity.StatusInvalid {
+		if runtimePlan != nil {
+			if output, assessmentErr := assessment.Evaluate(assessment.Input{
+				RunID: job.ID, ExecutionStatus: "failed", Workload: runtimePlan.Workload,
+				AgentValidities: []agentcapacity.Assessment{agentValidity}, DataComplete: false,
+			}); assessmentErr == nil {
+				writeJSONFile(filepath.Join(job.OutputDir, "result_summary.json"), output.ResultSummary)
+				writeJSONFile(filepath.Join(job.OutputDir, "assessment.json"), output.Assessment)
+			}
+		}
+		s.finishUnifiedMixedJob(job, nil, fmt.Errorf("Agent preflight invalid: %s", strings.Join(agentValidity.Reasons, "; ")))
 		return
 	}
 	if strings.TrimSpace(req.CSVContent) == "" {
@@ -674,11 +844,26 @@ func (s *Server) runUnifiedMixedJob(job *Job, req MixedStartRequest) {
 		}
 	}()
 
-	source := newMixedCSVAssignmentSource(req, plan)
+	schedulerPlan := unifiedMixedSchedulerPlan(plan, req)
+	source := newMixedCSVAssignmentSource(req, schedulerPlan)
 	metrics := newUnifiedMixedMetrics()
-	deadline := time.Now().Add(plan.PlannedDuration())
-	result := runUnifiedMixed(ctx, plan, source, func(assignment vuscheduler.Assignment, reporter vuscheduler.Reporter) vuscheduler.Worker {
-		user, createErr := s.newUnifiedMixedUser(job, req, assignment, metrics, deadline)
+	deadline := time.Now().Add(schedulerPlan.PlannedDuration())
+	// The scheduler ticks every 100ms (10/s), and writeUnifiedMixedSummary does a
+	// full JSON marshal + file rewrite of live_summary.json/summary.json (plus
+	// result_summary.json/assessment.json when a runtime plan is present) on
+	// every tick. That is 20-40 full rewrites per second for the lifetime of the
+	// job, which both wastes disk I/O and -- combined with a status poll landing
+	// mid-write -- widens the window in which a concurrent reader can observe a
+	// partially written file. Throttle to the same cadence the GUI already
+	// polls at (LiveSummaryIntervalSec, same field and default/ceiling as the
+	// mixed-journey-parts path in main.go), and always write once more after
+	// the loop so the final state is never stale. vuscheduler.Run invokes
+	// Snapshot from a single goroutine (see internal/vuscheduler/scheduler.go),
+	// so lastWrittenAt needs no locking here.
+	liveSummaryInterval := time.Duration(maxInt(1, minInt(60, req.LiveSummaryIntervalSec))) * time.Second
+	lastWrittenAt := time.Time{}
+	result := runUnifiedMixed(ctx, schedulerPlan, source, func(assignment vuscheduler.Assignment, reporter vuscheduler.Reporter) vuscheduler.Worker {
+		user, createErr := s.newUnifiedMixedUser(job, req, runtimePlan, assignment, metrics, deadline)
 		if createErr != nil {
 			return &unifiedMixedErrorWorker{err: createErr}
 		}
@@ -686,11 +871,67 @@ func (s *Server) runUnifiedMixedJob(job *Job, req MixedStartRequest) {
 	}, vuscheduler.Options{
 		Tick: 100 * time.Millisecond,
 		Snapshot: func(snapshot vuscheduler.Snapshot) {
-			s.writeUnifiedMixedSummary(job, req, plan, vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{snapshot}}, metrics)
+			if !lastWrittenAt.IsZero() && snapshot.At.Sub(lastWrittenAt) < liveSummaryInterval {
+				return
+			}
+			lastWrittenAt = snapshot.At
+			s.writeUnifiedMixedSummary(job, req, plan, runtimePlan, agentValidity, vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{snapshot}}, metrics)
 		},
 	})
-	s.writeUnifiedMixedSummary(job, req, plan, result, metrics)
+	s.writeUnifiedMixedSummary(job, req, plan, runtimePlan, agentValidity, result, metrics)
+	writeUnifiedMixedJourneyDebug(job.OutputDir)
 	s.finishUnifiedMixedJob(job, &result, nil)
+}
+
+func writeUnifiedMixedJourneyDebug(outputDir string) {
+	entries, err := os.ReadDir(filepath.Join(outputDir, "users"))
+	if err != nil {
+		return
+	}
+	journeys := make([]any, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(outputDir, "users", entry.Name(), "journey_debug.json")
+		body, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var debug map[string]any
+		if json.Unmarshal(body, &debug) != nil {
+			continue
+		}
+		debug["user_job_id"] = entry.Name()
+		journeys = append(journeys, debug)
+	}
+	if len(journeys) == 0 {
+		return
+	}
+	writeJSONFile(filepath.Join(outputDir, "journey_debug.json"), map[string]any{
+		"kind":             "real_business_journey_debug_aggregate",
+		"generated_at":     time.Now().Format(time.RFC3339),
+		"diagnostic_scope": "all_virtual_users",
+		"journeys":         journeys,
+	})
+}
+
+func resolveMixedRuntimePlan(req MixedStartRequest) (loadplan.Plan, *workload.RuntimePlan, error) {
+	if req.WorkloadPlan != nil {
+		compiled, err := workload.Compile(*req.WorkloadPlan)
+		if err != nil {
+			return loadplan.Plan{}, nil, fmt.Errorf("invalid workload plan: %w", err)
+		}
+		return compiled.LoadPlan, &compiled, nil
+	}
+	if req.LoadPlan == nil {
+		return loadplan.Plan{}, nil, errors.New("workload_plan or load_plan is required")
+	}
+	plan, err := req.LoadPlan.Validated()
+	if err != nil {
+		return loadplan.Plan{}, nil, fmt.Errorf("invalid load plan: %w", err)
+	}
+	return plan, nil, nil
 }
 
 func validateUnifiedAgentShard(req MixedStartRequest, plan loadplan.Plan) error {
@@ -718,11 +959,19 @@ func (w *unifiedMixedErrorWorker) Initialize(context.Context) error { return w.e
 func (w *unifiedMixedErrorWorker) Iterate(context.Context) error    { return w.err }
 func (w *unifiedMixedErrorWorker) Cleanup(context.Context) error    { return nil }
 
-func (s *Server) writeUnifiedMixedSummary(job *Job, req MixedStartRequest, plan loadplan.Plan, result vuscheduler.Result, metrics *unifiedMixedMetrics) {
+func (s *Server) writeUnifiedMixedSummary(job *Job, req MixedStartRequest, plan loadplan.Plan, runtimePlan *workload.RuntimePlan, agentValidity agentcapacity.Assessment, result vuscheduler.Result, metrics *unifiedMixedMetrics) {
 	last := map[string]any{}
 	elapsedSec := 0
 	if len(result.Snapshots) > 1 {
 		elapsedSec = maxInt(0, int(result.Snapshots[len(result.Snapshots)-1].At.Sub(result.Snapshots[0].At).Seconds()))
+	}
+	if elapsedSec == 0 && job != nil {
+		job.mu.Lock()
+		startedAt := job.StartedAt
+		job.mu.Unlock()
+		if !startedAt.IsZero() {
+			elapsedSec = maxInt(0, int(time.Since(startedAt).Seconds()))
+		}
 	}
 	plannedSec := int(plan.PlannedDuration() / time.Second)
 	if len(result.Snapshots) > 0 {
@@ -741,6 +990,8 @@ func (s *Server) writeUnifiedMixedSummary(job *Job, req MixedStartRequest, plan 
 		}
 	}
 	attempts, scenarioSuccess, scenarioFail, actionMetrics, failureTop, businessSummary := metrics.snapshot()
+	// RetiredUsers 是调度器当前轮次已经退出的虚拟用户数，不能用累计场景次数替代。
+	doneUsers := maxInt(0, result.RetiredUsers-intFromAny(last["failed"]))
 	peakOnline, peakReady := 0, 0
 	for _, snapshot := range result.Snapshots {
 		peakOnline = maxInt(peakOnline, snapshot.Online)
@@ -801,7 +1052,7 @@ func (s *Server) writeUnifiedMixedSummary(job *Job, req MixedStartRequest, plan 
 			"pending":      maxInt(0, intFromAny(last["target_users"])-intFromAny(last["started"])),
 			"initializing": intFromAny(last["initializing"]), "ready": intFromAny(last["ready"]),
 			"online": intFromAny(last["online"]), "business_running": intFromAny(last["looping"]),
-			"cleanup": intFromAny(last["cleaning"]), "failed": intFromAny(last["failed"]),
+			"cleanup": intFromAny(last["cleaning"]), "done": doneUsers, "failed": intFromAny(last["failed"]),
 		},
 		"runtime":                 last,
 		"runtime_timeline":        result.Snapshots,
@@ -816,11 +1067,51 @@ func (s *Server) writeUnifiedMixedSummary(job *Job, req MixedStartRequest, plan 
 			"total_users": attempts, "completed_users": scenarioSuccess, "failed_users": scenarioFail,
 			"scenario_tps": scenarioTPS,
 		}},
-		"failure_top": failureTop,
-		"business":    businessSummary,
+		"failure_top":    failureTop,
+		"business":       businessSummary,
+		"agent_validity": agentValidity,
+	}
+	if runtimePlan != nil {
+		summary["workload_plan"] = runtimePlan.Workload
+		summary["runtime_plan"] = runtimePlan
+		totalRequests := int64(intFromAny(businessSummary["total_requests"]))
+		failedRequests := int64(intFromAny(businessSummary["failed_count"]))
+		stableSec := maxInt(0, elapsedSec-runtimePlan.Workload.Population.RampUpSec)
+		executionStatus := "completed"
+		if result.AssignmentErrs > 0 {
+			executionStatus = "failed"
+		}
+		assessmentOutput, assessmentErr := assessment.Evaluate(assessment.Input{
+			RunID: job.ID, ExecutionStatus: executionStatus, Workload: runtimePlan.Workload,
+			AgentValidities: []agentcapacity.Assessment{agentValidity}, PeakOnlineUsers: peakOnline,
+			StableDurationSec: stableSec, TotalRequests: totalRequests, FailedRequests: failedRequests,
+			ExpectedRequests: mixedRequestExpectsBusiness(req),
+			DataComplete:     true,
+		})
+		if assessmentErr == nil {
+			summary["result_summary"] = assessmentOutput.ResultSummary
+			summary["assessment"] = assessmentOutput.Assessment
+			writeJSONFile(filepath.Join(job.OutputDir, "result_summary.json"), assessmentOutput.ResultSummary)
+			writeJSONFile(filepath.Join(job.OutputDir, "assessment.json"), assessmentOutput.Assessment)
+		}
 	}
 	writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), summary)
 	writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+}
+
+func mixedRequestExpectsBusiness(req MixedStartRequest) bool {
+	if boolFromAny(req.Business["enabled"]) {
+		return true
+	}
+	for _, raw := range sliceFromAny(mapFromAny(req.RealBusiness)["scenarios"]) {
+		for _, step := range sliceFromAny(mapFromAny(raw)["steps"]) {
+			item := mapFromAny(step)
+			if boolFromAny(item["enabled"]) && stringFromAny(item["action"]) == "business_access" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) finishUnifiedMixedJob(job *Job, result *vuscheduler.Result, err error) {

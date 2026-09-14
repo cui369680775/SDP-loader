@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Once;
 use std::thread;
 use std::time::Duration;
 
@@ -121,6 +122,8 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
     let seed_loader_exe = runtime_bin(&root, "seed-loader.exe");
     let work_dir = root.join("result").join("remote-jobs");
     let bundle_dir = root.join("dist").join("quic-remote-bundle-linux-amd64");
+    let manager_data_dir = persistent_manager_data_dir(&root);
+    migrate_legacy_manager_data(&root, &manager_data_dir)?;
 
     let mut manager_running = is_port_open("127.0.0.1:18081");
     let mut agent_running = is_port_open("127.0.0.1:18080");
@@ -135,6 +138,22 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
         cmd.current_dir(&root)
             .arg("-port")
             .arg("18081")
+            .arg("-work-dir")
+            .arg(manager_data_dir.to_string_lossy().to_string())
+            .arg("-store")
+            .arg(
+                manager_data_dir
+                    .join("agents.json")
+                    .to_string_lossy()
+                    .to_string(),
+            )
+            .arg("-history-store")
+            .arg(
+                manager_data_dir
+                    .join("run-history.json")
+                    .to_string_lossy()
+                    .to_string(),
+            )
             .arg("-local-agent-bin")
             .arg(agent_exe.to_string_lossy().to_string())
             .arg("-local-loader-bin")
@@ -202,6 +221,40 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
     })
 }
 
+fn persistent_manager_data_dir(root: &Path) -> PathBuf {
+    manager_data_dir_from(
+        root,
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+    )
+}
+
+fn manager_data_dir_from(root: &Path, local_app_data: Option<PathBuf>) -> PathBuf {
+    local_app_data
+        .map(|base| base.join("SDPPerfLoad").join("manager-data"))
+        .unwrap_or_else(|| root.parent().unwrap_or(root).join("manager-data"))
+}
+
+fn migrate_legacy_manager_data(root: &Path, target_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(target_dir)
+        .map_err(|error| format!("create manager data directory failed: {error}"))?;
+    let legacy_dir = root.join("manager-data");
+    for name in ["agents.json", "run-history.json"] {
+        let source = legacy_dir.join(name);
+        let target = target_dir.join(name);
+        if source.exists() && !target.exists() {
+            fs::copy(&source, &target).map_err(|error| {
+                format!(
+                    "migrate {} to persistent manager data failed: {error}",
+                    name
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn restart_local_services() -> Result<EnsureServicesResp, String> {
     stop_process_by_listen_port(18080)?;
@@ -252,10 +305,7 @@ fn check_delivery_readiness() -> Result<DeliveryReadinessResp, String> {
 }
 
 #[tauri::command]
-fn write_download_file(filename: String, content: String) -> Result<String, String> {
-    let root = resolve_root_candidate()?;
-    let out_dir = root.join("result").join("exports");
-    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+fn save_download_file(filename: String, content: String) -> Result<Option<String>, String> {
     let safe_name = filename
         .chars()
         .map(|c| match c {
@@ -263,10 +313,51 @@ fn write_download_file(filename: String, content: String) -> Result<String, Stri
             _ => c,
         })
         .collect::<String>();
-    let path = out_dir.join(safe_name);
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.SaveFileDialog; $dialog.FileName = '{}'; $dialog.OverwritePrompt = $true; if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dialog.FileName) }} else {{ [Console]::Out.Write('{}') }}",
+        safe_name.replace('\\', "_").replace('\'', "_"),
+        SAVE_DIALOG_CANCELLED
+    );
+    let mut command = Command::new("powershell");
+    // 只加 CREATE_NO_WINDOW：不给这个控制台进程分配控制台窗口，导出时就不会闪一下黑框。
+    // 不能用 apply_hidden_process（含 DETACHED_PROCESS），那会连带把 WinForms 保存窗口一起藏掉，
+    // 也不能靠 -WindowStyle Hidden——那是进程起来之后再隐藏，闪屏已经发生了。
+    command.args(["-NoProfile", "-STA", "-Command", &script]);
+    apply_no_console_window(&mut command);
+    let output = command
+        .output()
+        .map_err(|e| format!("打开保存窗口失败: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "打开保存窗口失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if selected == SAVE_DIALOG_CANCELLED {
+        return Ok(None);
+    }
+    if selected.is_empty() {
+        // 对话框没返回任何结果：不能当成「用户取消」静默吞掉，否则导出看起来毫无反应。
+        return Err("保存窗口没有返回结果，导出未完成".to_string());
+    }
+    let path = PathBuf::from(selected);
     fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().to_string())
+    Ok(Some(path.to_string_lossy().to_string()))
 }
+
+/// 用户在保存对话框里点了取消时 PowerShell 回传的标记，用来和「对话框根本没起来」区分开。
+const SAVE_DIALOG_CANCELLED: &str = "__QUIC_LOADER_SAVE_CANCELLED__";
+
+#[cfg(target_os = "windows")]
+fn apply_no_console_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW：只影响控制台窗口，进程自己创建的 GUI 窗口照常显示。
+    cmd.creation_flags(0x0800_0000);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_no_console_window(_cmd: &mut Command) {}
 
 #[tauri::command]
 fn read_csv_preview(csv_path: String) -> Result<CsvPreviewResp, String> {
@@ -275,7 +366,11 @@ fn read_csv_preview(csv_path: String) -> Result<CsvPreviewResp, String> {
         .map_err(|e| format!("读取 CSV 失败: {} ({})", path.to_string_lossy(), e))?;
     let mut row_count = 0usize;
     let mut non_empty = 0usize;
-    for line in content.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+    for line in content
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+    {
         if line.trim().is_empty() {
             continue;
         }
@@ -521,11 +616,27 @@ fn stop_local_runtime_on_exit() {
 
     if is_port_open("127.0.0.1:18081") {
         let _ = http_post_status("127.0.0.1", 18081, "/api/local-runtime/stop");
-        let _ = wait_port_closed("127.0.0.1:18081", 20, 100);
+        // The stop endpoint shuts down the Manager after replying. Keep the
+        // fallback wait short so a slow/half-closed socket cannot hold the
+        // desktop process open after its window has already been hidden.
+        let _ = wait_port_closed("127.0.0.1:18081", 8, 50);
     }
 
     stop_runtime_pid_if_matches_port(&root, "agent.pid", 18080);
     stop_runtime_pid_if_matches_port(&root, "manager.pid", 18081);
+}
+
+static EXIT_CLEANUP_STARTED: Once = Once::new();
+
+fn schedule_local_runtime_cleanup(window: tauri::Window) {
+    EXIT_CLEANUP_STARTED.call_once(|| {
+        let _ = thread::Builder::new()
+            .name("local-runtime-cleanup".to_string())
+            .spawn(move || {
+                stop_local_runtime_on_exit();
+                let _ = window.destroy();
+            });
+    });
 }
 
 fn stop_runtime_pid_if_matches_port(root: &Path, filename: &str, port: u16) {
@@ -556,7 +667,7 @@ fn http_post_status(host: &str, port: u16, path: &str) -> Result<u16, String> {
     let mut stream =
         TcpStream::connect((host, port)).map_err(|e| format!("connect failed: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(Duration::from_millis(750)))
         .map_err(|e| format!("set timeout failed: {e}"))?;
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -662,11 +773,40 @@ fn get_listening_pid(port: u16) -> Result<Option<u32>, String> {
     Ok(None)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::manager_data_dir_from;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn manager_data_uses_local_app_data_outside_release_directory() {
+        let root = Path::new(r"D:\release\desktop-windows-amd64");
+        let local_app_data = PathBuf::from(r"C:\Users\tester\AppData\Local");
+
+        assert_eq!(
+            manager_data_dir_from(root, Some(local_app_data.clone())),
+            local_app_data.join("SDPPerfLoad").join("manager-data")
+        );
+    }
+
+    #[test]
+    fn manager_data_falls_back_to_release_parent() {
+        let root = Path::new(r"D:\release\desktop-windows-amd64");
+
+        assert_eq!(
+            manager_data_dir_from(root, None),
+            PathBuf::from(r"D:\release\manager-data")
+        );
+    }
+}
+
 fn main() {
     tauri::Builder::default()
-        .on_window_event(|_window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                stop_local_runtime_on_exit();
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+                schedule_local_runtime_cleanup(window.clone());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -675,7 +815,7 @@ fn main() {
             restart_local_services,
             diagnose_local_services,
             check_delivery_readiness,
-            write_download_file,
+            save_download_file,
             read_csv_preview
         ])
         .run(tauri::generate_context!())

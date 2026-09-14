@@ -6,8 +6,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInstallScriptIncludesNetworkDependencyInstall(t *testing.T) {
@@ -22,20 +24,13 @@ func TestInstallScriptIncludesNetworkDependencyInstall(t *testing.T) {
 	}
 	script := rec.Body.String()
 	for _, want := range []string{
-		"detect_pkg_manager()",
-		"install_network_tools()",
-		"apt-get install -y iproute2 wireguard-tools",
-		"dnf install -y iproute wireguard-tools",
-		"yum install -y iproute wireguard-tools",
-		"install_bundled_wireguard_rpm()",
-		"/api/bundle/linux-rpms/$rpm_name",
-		"wireguard-tools-1.0.20210914-1.el8.x86_64.rpm",
-		"/api/bundle/manifest",
-		"/opt/quic-remote/manifest.json",
-		"No supported package manager found",
-		"ExecStart=/opt/quic-remote/quic-remote-agent",
-		"-business-loader-bin /opt/quic-remote/business-loader",
-		"Registering agent to manager: http://manager.local:18081",
+		"MANAGER_URL='http://manager.local:18081'",
+		"quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader manifest.json install-agent.sh SHA256SUMS",
+		"/api/bundle/$file",
+		"/api/bundle/iperf3",
+		"exec bash ./install-agent.sh",
+		"--manager-url \"$MANAGER_URL\"",
+		"--mode \"${SDP_AGENT_MODE:-reverse}\"",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("install script missing %q\nscript:\n%s", want, script)
@@ -46,23 +41,171 @@ func TestInstallScriptIncludesNetworkDependencyInstall(t *testing.T) {
 	}
 }
 
-func TestBundleRevisionMarksOlderAgentForUpdate(t *testing.T) {
+func TestAgentInstallerVerifiesOnlyInstalledBundleFiles(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	if strings.Contains(script, "sha256sum -c SHA256SUMS") {
+		t.Fatal("Agent installer must not verify unrelated Manager/RPM entries from the full bundle checksum file")
+	}
+	for _, want := range []string{
+		"AGENT_BUNDLE_FILES=(quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader install-agent.sh manifest.json)",
+		"verify_bundle_file \"$file\"",
+		"verify_bundle_file iperf3",
+		"SHA256SUMS is missing required Agent file",
+		"Agent service restarted; waiting for local health...",
+		"grep -q '^Local health:   ok'",
+		"Agent service did not become healthy within 20 seconds.",
+		"journalctl -u sdp-perf-agent -n 50 --no-pager",
+		"Agent installed and healthy.",
+		"cleanup_managed_categraf()",
+		"$INSTALL_DIR/remote-jobs/categraf",
+		"pgrep -f --",
+		"KillMode=control-group",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("Agent installer checksum scope missing %q", want)
+		}
+	}
+}
+
+func TestBundleRevisionTracksOnlyInstalledAgentRuntime(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "build-linux-bundle.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	for _, want := range []string{
+		`$revisionFileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "agentctl", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")`,
+		`$revisionFileNames += "iperf3"`,
+		`foreach ($name in ($revisionFileNames | Sort-Object))`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("Agent runtime revision scope missing %q", want)
+		}
+	}
+}
+
+func TestAgentVersionMarksOlderAgentForUpdate(t *testing.T) {
 	bundleDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), []byte(`{"bundle_revision":"new-build"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	server := &Server{bundleDir: bundleDir}
 
-	older := Agent{BundleRevision: "old-build"}
+	older := Agent{Version: "0.4.48", BundleRevision: "current-build"}
 	server.applyBundleUpdateState(&older)
 	if !older.UpdateAvailable {
 		t.Fatal("expected older bundle revision to require an update")
 	}
+	legacy := Agent{Version: "0.6.0", BundleRevision: "current-build"}
+	server.applyBundleUpdateState(&legacy)
+	if !legacy.UpdateAvailable {
+		t.Fatalf("expected previous release version 0.6.0 to require update to %s", expectedLocalAgentVersion)
+	}
 
-	current := Agent{BundleRevision: "new-build"}
+	current := Agent{Version: expectedLocalAgentVersion, BundleRevision: "different-build"}
 	server.applyBundleUpdateState(&current)
 	if current.UpdateAvailable {
-		t.Fatal("expected matching bundle revision to be current")
+		t.Fatal("expected matching semantic version with a different build revision to remain current")
+	}
+	if current.BundleMismatch {
+		t.Fatal("expected build revision not to affect semantic version update state")
+	}
+
+	versionParts := strings.Split(expectedLocalAgentVersion, ".")
+	patchVersion, err := strconv.Atoi(versionParts[len(versionParts)-1])
+	if err != nil {
+		t.Fatalf("invalid expected Agent version %q: %v", expectedLocalAgentVersion, err)
+	}
+	versionParts[len(versionParts)-1] = strconv.Itoa(patchVersion + 1)
+	newer := Agent{Version: strings.Join(versionParts, "."), BundleRevision: "older-build"}
+	server.applyBundleUpdateState(&newer)
+	if newer.UpdateAvailable {
+		t.Fatal("expected a newer Agent version to remain current regardless of bundle revision")
+	}
+	if newer.BundleMismatch {
+		t.Fatal("expected a newer Agent version not to be blocked by revision diagnostics")
+	}
+}
+
+func TestAgentVersionAtLeastAcceptsVPrefixAndMissingPatch(t *testing.T) {
+	cases := []struct {
+		actual   string
+		expected string
+		want     bool
+	}{
+		{actual: "v0.5.43", expected: "0.5.43", want: true},
+		{actual: "0.5.43.1", expected: "0.5.43", want: true},
+		{actual: "0.5.43.999", expected: "0.5.43.1", want: true},
+		{actual: "0.5.43", expected: "0.5.43.1", want: true},
+		{actual: "0.5.42", expected: "0.5.43", want: false},
+	}
+	for _, tc := range cases {
+		if got := agentVersionAtLeast(tc.actual, tc.expected); got != tc.want {
+			t.Errorf("agentVersionAtLeast(%q, %q) = %v, want %v", tc.actual, tc.expected, got, tc.want)
+		}
+	}
+}
+
+func TestProbeAgentHealthKeepsOnlineDuringTransientRestart(t *testing.T) {
+	requestCount := 0
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		if requestCount == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","version":"0.5.44"}`))
+			return
+		}
+		http.Error(w, "restarting", http.StatusServiceUnavailable)
+	}))
+	defer remote.Close()
+
+	server := &Server{bundleDir: t.TempDir()}
+	agent := Agent{ID: "agent-1", BaseURL: remote.URL, Status: "online"}
+	agent = server.probeAgentHealth(agent)
+	if agent.Status != "online" || agent.HealthFailures != 0 {
+		t.Fatalf("initial health = %+v", agent)
+	}
+	agent = server.probeAgentHealth(agent)
+	if agent.Status != "online" || agent.HealthFailures != 1 {
+		t.Fatalf("first transient failure = %+v", agent)
+	}
+	agent = server.probeAgentHealth(agent)
+	if agent.Status != "online" || agent.HealthFailures != 2 {
+		t.Fatalf("second transient failure = %+v", agent)
+	}
+	agent = server.probeAgentHealth(agent)
+	if agent.Status != "offline" || agent.HealthFailures != 3 {
+		t.Fatalf("third failure should mark offline = %+v", agent)
+	}
+}
+
+func TestProbeReverseAgentHealthAllowsLongPollMargin(t *testing.T) {
+	server := &Server{reverseSessions: map[string]*reverseSession{
+		"agent-1": {ID: "session-1", LastSeen: time.Now().Add(-60 * time.Second)},
+	}}
+	agent := server.probeAgentHealth(Agent{ID: "agent-1", BaseURL: "reverse://agent-1", Transport: "reverse"})
+	if agent.Status != "online" {
+		t.Fatalf("reverse Agent inside heartbeat margin marked %q: %s", agent.Status, agent.LastError)
+	}
+	server.reverseSessions["agent-1"].LastSeen = time.Now().Add(-reverseSessionStaleAfter - time.Second)
+	agent = server.probeAgentHealth(agent)
+	if agent.Status != "offline" {
+		t.Fatalf("stale reverse Agent marked %q", agent.Status)
+	}
+}
+
+func TestAgentHealthClientDisablesKeepAlive(t *testing.T) {
+	client := newAgentHealthClient()
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("health client transport = %T, want *http.Transport", client.Transport)
+	}
+	if !transport.DisableKeepAlives {
+		t.Fatal("health probes must not retain idle connections across polling cycles")
 	}
 }
 
@@ -79,6 +222,25 @@ func TestSelfUpdateConnectionDropIsAccepted(t *testing.T) {
 	}
 	if isSelfUpdateConnectionDrop(errors.New("dial tcp 127.0.0.1:25131: connect: connection refused")) {
 		t.Fatalf("connection refused before update should not be treated as accepted")
+	}
+	for _, err := range []error{
+		errors.New(`Post "http://127.0.0.1:25131/api/self/update": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`),
+		errors.New("i/o timeout while submitting self update"),
+	} {
+		if !isSelfUpdateRequestTimeout(err) {
+			t.Fatalf("expected update timeout to be classified: %v", err)
+		}
+		if isSelfUpdateConnectionDrop(err) {
+			t.Fatalf("request timeout must not be treated as an accepted restart: %v", err)
+		}
+	}
+}
+
+func TestManagerPublicURLForAgentPrefersExplicitURL(t *testing.T) {
+	server := &Server{publicURL: "https://manager.example.com:8443/"}
+	got := server.managerPublicURLForAgent(Agent{Host: "192.168.91.201", BaseURL: "http://192.168.91.201:18080"}, "127.0.0.1:18081")
+	if got != "https://manager.example.com:8443" {
+		t.Fatalf("manager public URL = %q, want explicit URL", got)
 	}
 }
 
@@ -110,6 +272,51 @@ func TestAgentUpdateRejectsMissingRequiredBundleFiles(t *testing.T) {
 	}
 }
 
+func TestAgentUpdatePreflightMustConfirmReachableCurrentBundle(t *testing.T) {
+	bundleDir := t.TempDir()
+	for _, name := range []string{"quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader"} {
+		if err := os.WriteFile(filepath.Join(bundleDir, name), []byte(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), []byte(`{"bundle_revision":"release-revision"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{}
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/self/update/preflight":
+			_, _ = w.Write([]byte(`{"reachable":true,"bundle_version":"` + expectedLocalAgentVersion + `","bundle_revision":"release-revision"}`))
+		case "/api/self/update":
+			_, _ = w.Write([]byte(`{"job_id":"self-update-1","status":"running"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remote.Close()
+
+	server := &Server{agents: map[string]Agent{"agent-1": {ID: "agent-1", BaseURL: remote.URL}}, bundleDir: bundleDir}
+	req := httptest.NewRequest(http.MethodPost, "http://manager.local:18081/api/agent/update", strings.NewReader(`{"id":"agent-1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Host = "manager.local:18081"
+	rec := httptest.NewRecorder()
+
+	server.handleAgentUpdate(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(paths) != 2 || paths[0] != "/api/self/update/preflight" || paths[1] != "/api/self/update" {
+		t.Fatalf("unexpected agent update request sequence: %v", paths)
+	}
+	for _, want := range []string{`"expected_version":"` + expectedLocalAgentVersion + `"`, `"expected_bundle_revision":"release-revision"`} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("response missing %s: %s", want, rec.Body.String())
+		}
+	}
+}
+
 func TestBundleFilePathFindsPortableDistBundle(t *testing.T) {
 	root := t.TempDir()
 	bundleDir := filepath.Join(root, "dist", "quic-remote-bundle-linux-amd64")
@@ -131,6 +338,72 @@ func TestBundleFilePathFindsPortableDistBundle(t *testing.T) {
 	}
 }
 
+func TestBundledCategrafArchiveNeverFallsBackToNetwork(t *testing.T) {
+	// findBundleFile also probes dist/quic-remote-bundle-linux-amd64 relative to
+	// the working directory, so without an isolated cwd this test finds the real
+	// repository asset and the "missing asset" case never triggers.
+	t.Chdir(t.TempDir())
+	bundleDir := t.TempDir()
+	server := &Server{bundleDir: bundleDir}
+	if _, _, err := server.ensureBundledCategrafArchive("amd64"); err == nil || !strings.Contains(err.Error(), "missing assets/") {
+		t.Fatalf("missing offline Categraf asset should fail locally, got %v", err)
+	}
+	assetDir := filepath.Join(bundleDir, "assets")
+	if err := os.MkdirAll(assetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetDir, categrafArchives["amd64"].name), []byte("not the approved archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := server.ensureBundledCategrafArchive("amd64"); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("invalid offline Categraf asset should fail checksum validation, got %v", err)
+	}
+}
+
+func TestTargetHasCategrafReleaseSkipsRedundantArchiveShipping(t *testing.T) {
+	spec := categrafArchives["amd64"]
+	fingerprint := spec.sha256[:12]
+
+	cases := []struct {
+		name   string
+		target Agent
+		want   bool
+	}{
+		{
+			name:   "matching fingerprint skips the archive",
+			target: Agent{CategrafFingerprint: fingerprint},
+			want:   true,
+		},
+		{
+			name:   "uppercase fingerprint still matches",
+			target: Agent{CategrafFingerprint: strings.ToUpper(fingerprint)},
+			want:   true,
+		},
+		{
+			name:   "older Agent reporting no fingerprint still receives the archive",
+			target: Agent{},
+			want:   false,
+		},
+		{
+			name:   "different release receives the archive",
+			target: Agent{CategrafFingerprint: "0123456789ab"},
+			want:   false,
+		},
+		{
+			name:   "a path without a fingerprint is not enough to skip",
+			target: Agent{CategrafPath: "/usr/local/bin/categraf"},
+			want:   false,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := targetHasCategrafRelease(testCase.target, spec); got != testCase.want {
+				t.Fatalf("targetHasCategrafRelease = %v, want %v", got, testCase.want)
+			}
+		})
+	}
+}
+
 func TestSanitizeAgentForResponseRemovesSSHSecrets(t *testing.T) {
 	agent := Agent{
 		ID:            "http://127.0.0.1:20080",
@@ -148,6 +421,25 @@ func TestSanitizeAgentForResponseRemovesSSHSecrets(t *testing.T) {
 	}
 	if got.SSHHost != agent.SSHHost || got.SSHUser != agent.SSHUser {
 		t.Fatalf("expected non-sensitive SSH metadata to remain")
+	}
+}
+
+func TestAgentPolicyUpdatesRolesAndLabels(t *testing.T) {
+	server := &Server{
+		agents:    map[string]Agent{"agt-1": {ID: "agt-1", BaseURL: "http://127.0.0.1:18080"}},
+		storePath: filepath.Join(t.TempDir(), "agents.json"),
+		bundleDir: t.TempDir(),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/agent/policy", strings.NewReader(`{"id":"agt-1","allowed_roles":["monitor_collector","network_server"],"labels":{"zone":"shanghai-a"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	server.handleAgentPolicy(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("policy update HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	got := server.agents["agt-1"]
+	if len(got.AllowedRoles) != 2 || got.Labels["zone"] != "shanghai-a" {
+		t.Fatalf("unexpected policy: %+v", got)
 	}
 }
 
@@ -173,6 +465,7 @@ func TestNormalizeSSHInstallDir(t *testing.T) {
 		{name: "home var child", raw: "$HOME/quic-remote", want: "/home/xindun/quic-remote"},
 		{name: "braced home var child", raw: "${HOME}/quic-remote", want: "/home/xindun/quic-remote"},
 		{name: "relative child", raw: "quic-remote", want: "/home/xindun/quic-remote"},
+		{name: "root level absolute preserved", raw: "/quic-remote", want: "/quic-remote"},
 		{name: "absolute preserved", raw: "/data/quic-remote", want: "/data/quic-remote"},
 	}
 	for _, tc := range cases {

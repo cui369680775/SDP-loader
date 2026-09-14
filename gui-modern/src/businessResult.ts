@@ -40,6 +40,9 @@ export type BusinessTrendPoint = {
   p99Ms: number;
   uploadMbps: number;
   downloadMbps: number;
+  sentBytes: number;
+  receivedBytes: number;
+  concurrency: number;
   maxConnections: number;
   newConnectionsPerSec: number;
 };
@@ -84,6 +87,27 @@ function bytesToMbps(bytes: number, seconds: number): number {
 
 function groupBytes(summary: any, field: "sent_bytes" | "received_bytes"): number {
   return (Object.values(summary?.business_interfaces || {}) as any[]).reduce((acc: number, item: any) => acc + numberValue(item?.[field]), 0);
+}
+
+/** 运行态快照使用 Go 默认字段名，兼容已存历史中的小写字段。 */
+function businessRuntimeCounts(summary: any) {
+  const timeline = Array.isArray(summary?.runtime_timeline) ? summary.runtime_timeline : [];
+  const latest = summary?.runtime || timeline[timeline.length - 1] || {};
+  return {
+    target: numberValue(latest?.target ?? latest?.Target),
+    started: numberValue(latest?.started ?? latest?.Started),
+    online: numberValue(latest?.online ?? latest?.Online)
+  };
+}
+
+function effectiveBusinessConcurrency(summary: any): number {
+  const runtime = businessRuntimeCounts(summary);
+  return numberValue(summary?.online_effective_current)
+    || numberValue(summary?.active_workers)
+    || numberValue(summary?.configured_concurrency)
+    || runtime.online
+    || runtime.started
+    || runtime.target;
 }
 
 function effectiveRps(summary: any): number {
@@ -153,13 +177,14 @@ export function businessGroupRows(groups: Record<string, any> | undefined, prefi
 }
 
 export function buildBusinessTrendPoint(summary: any, at = new Date().toISOString()): BusinessTrendPoint | null {
-  if (!summary || typeof summary !== "object") return null;
-  const interfaceRows = businessGroupRows(summary.business_interfaces, "interface", elapsedSec(summary));
-  const avgMs = weightedAverageLatency(interfaceRows);
-  const maxP95 = interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0);
-  const maxP99 = interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0);
-  const capacity = summary.capacity || {};
-  return {
+	if (!summary || typeof summary !== "object") return null;
+	const interfaceRows = businessGroupRows(summary.business_interfaces, "interface", elapsedSec(summary));
+	const avgMs = weightedAverageLatency(interfaceRows) || displayLatencyValue(summary?.latency_success?.avg_ms ?? summary?.latency_all_timed?.avg_ms);
+	const maxP95 = interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0);
+	const maxP99 = interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0);
+	const capacity = summary.capacity || {};
+	const concurrency = effectiveBusinessConcurrency(summary);
+	return {
     at,
     total: numberValue(summary.total_requests),
     success: numberValue(summary.successful_count),
@@ -170,6 +195,9 @@ export function buildBusinessTrendPoint(summary: any, at = new Date().toISOStrin
     p99Ms: maxP99,
     uploadMbps: effectiveMbps(summary, "business_upload_mbps", "sent_bytes"),
     downloadMbps: effectiveMbps(summary, "business_download_mbps", "received_bytes"),
+    sentBytes: groupBytes(summary, "sent_bytes"),
+    receivedBytes: groupBytes(summary, "received_bytes"),
+		concurrency,
     maxConnections: numberValue(capacity.max_business_tcp_tls_connections),
     newConnectionsPerSec: numberValue(capacity.new_business_connections_per_sec)
   };
@@ -178,10 +206,17 @@ export function buildBusinessTrendPoint(summary: any, at = new Date().toISOStrin
 export function appendBusinessTrendPoint(existing: BusinessTrendPoint[], point: BusinessTrendPoint | null): BusinessTrendPoint[] {
   if (!point) return existing;
   const prev = existing[existing.length - 1];
-  if (prev && prev.total === point.total && prev.success === point.success && prev.fail === point.fail && prev.rps === point.rps) {
+  if (prev && prev.total === point.total && prev.success === point.success && prev.fail === point.fail) {
     return existing;
   }
-  return [...existing, point].slice(-2000);
+  if (!prev) return [point];
+  const elapsed = Math.max(0.001, (new Date(point.at).getTime() - new Date(prev.at).getTime()) / 1000);
+  return [...existing, {
+    ...point,
+    rps: Math.max(0, point.total - prev.total) / elapsed,
+    uploadMbps: bytesToMbps(Math.max(0, point.sentBytes - prev.sentBytes), elapsed),
+    downloadMbps: bytesToMbps(Math.max(0, point.receivedBytes - prev.receivedBytes), elapsed)
+  }].slice(-2000);
 }
 
 export function businessAgentRows(jobs: Array<{ agentId: string; label: string; status: string; concurrency: number; summary?: any; error?: string }>): BusinessAgentRow[] {
@@ -203,7 +238,7 @@ export function businessAgentRows(jobs: Array<{ agentId: string; label: string; 
       fail,
       successRate: total > 0 ? success / total : 0,
       rps: effectiveRps(summary),
-      avgMs: weightedAverageLatency(interfaceRows),
+      avgMs: weightedAverageLatency(interfaceRows) || displayLatencyValue(summary?.latency_success?.avg_ms ?? summary?.latency_all_timed?.avg_ms),
       p95Ms: interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p95Ms || 0)), 0),
       p99Ms: interfaceRows.reduce((acc, item) => Math.max(acc, Number(item.p99Ms || 0)), 0),
       uploadMbps: effectiveMbps(summary, "business_upload_mbps", "sent_bytes"),
@@ -233,12 +268,14 @@ export function businessFailureRows(summary: any): BusinessFailureRow[] {
 export function businessOverview(summary: any) {
   const total = numberValue(summary?.total_requests);
   const success = numberValue(summary?.successful_count);
+  const interfaceRows = businessGroupRows(summary?.business_interfaces, "overview", elapsedSec(summary));
   return {
     total,
     success,
     fail: numberValue(summary?.failed_count),
     successRate: numberValue(summary?.success_rate) || (total > 0 ? success / total : 0),
     rps: effectiveRps(summary),
+    avgMs: weightedAverageLatency(interfaceRows) || displayLatencyValue(summary?.latency_success?.avg_ms ?? summary?.latency_all_timed?.avg_ms),
     uploadMbps: effectiveMbps(summary, "business_upload_mbps", "sent_bytes"),
     downloadMbps: effectiveMbps(summary, "business_download_mbps", "received_bytes"),
     wgTxMbps: numberValue(summary?.wireguard_tx_mbps),
@@ -255,6 +292,10 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
   const merged: any = {
     kind: "business",
     elapsed_sec: mode === "sequential" ? valid.reduce((acc, item) => acc + Number(item.elapsed_sec || 0), 0) : Math.max(...valid.map((item) => Number(item.elapsed_sec || 0))),
+		planned_duration_sec: mode === "sequential" ? valid.reduce((acc, item) => acc + Number(item.planned_duration_sec || 0), 0) : Math.max(...valid.map((item) => Number(item.planned_duration_sec || 0))),
+		configured_concurrency: 0,
+		active_workers: 0,
+		online_effective_current: 0,
     total_requests: 0,
     successful_count: 0,
     failed_count: 0,
@@ -277,6 +318,10 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
     failure_samples: []
   };
   for (const summary of valid) {
+		const runtime = businessRuntimeCounts(summary);
+		merged.configured_concurrency += numberValue(summary.configured_concurrency) || numberValue(summary.worker_count) || runtime.target;
+		merged.active_workers += numberValue(summary.active_workers) || runtime.started;
+		merged.online_effective_current += numberValue(summary.online_effective_current) || runtime.online;
     merged.total_requests += numberValue(summary.total_requests);
     merged.successful_count += numberValue(summary.successful_count);
     merged.failed_count += numberValue(summary.failed_count);
@@ -298,6 +343,10 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
       merged.error_counter[key] = (merged.error_counter[key] || 0) + numberValue(count);
     }
     merged.failure_samples.push(...(summary.failure_samples || []));
+    if (Array.isArray(summary.client_audit_records)) {
+      if (!merged.client_audit_records) merged.client_audit_records = [];
+      merged.client_audit_records.push(...summary.client_audit_records);
+    }
     if (mode === "sequential") {
       merged.business_phases.push({
         name: summary.phase_name || summary.name || `阶段${merged.business_phases.length + 1}`,

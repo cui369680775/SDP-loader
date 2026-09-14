@@ -23,7 +23,11 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 		failureLimit:   cfg.FailureSampleLimit,
 		failureSamples: make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),
 	}
-	result := BusinessRunResult{}
+	result := BusinessRunResult{metricState: newBusinessMetricAccumulator()}
+	timeline, err := newBusinessTimelineWriter(cfg.OutputDir)
+	if err != nil {
+		result.timelineErr = err
+	}
 	if cfg.WGInterface != "" {
 		if start, err := readWGInterfaceStats(cfg.WGInterface); err == nil {
 			result.WGStart = start
@@ -35,7 +39,6 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 	runStartedAt := time.Now()
 	deadline := runStartedAt.Add(cfg.Duration)
 	metricsCh := make(chan BusinessMetric, 4096)
-	var metrics []BusinessMetric
 	var collect sync.WaitGroup
 	collect.Add(1)
 	go func() {
@@ -43,7 +46,10 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 		ticker := time.NewTicker(time.Duration(maxInt(1, cfg.CollectIntervalSec)) * time.Second)
 		defer ticker.Stop()
 		for metric := range metricsCh {
-			metrics = append(metrics, metric)
+			result.metricState.add(metric)
+			if err := timeline.write(metric); err != nil && result.timelineErr == nil {
+				result.timelineErr = err
+			}
 		Drain:
 			for {
 				select {
@@ -51,14 +57,17 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 					if !ok {
 						return
 					}
-					metrics = append(metrics, extra)
+					result.metricState.add(extra)
+					if err := timeline.write(extra); err != nil && result.timelineErr == nil {
+						result.timelineErr = err
+					}
 				default:
 					break Drain
 				}
 			}
 			select {
 			case <-ticker.C:
-				writeLiveBusinessSummary(cfg, result, metrics, stats, runStartedAt, time.Now())
+				writeLiveBusinessSummary(cfg, result, result.metricState, stats, runStartedAt, time.Now())
 			default:
 			}
 		}
@@ -113,6 +122,9 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 	workers.Wait()
 	close(metricsCh)
 	collect.Wait()
+	if err := timeline.close(); result.timelineErr == nil {
+		result.timelineErr = err
+	}
 
 	if cfg.WGInterface != "" {
 		if end, err := readWGInterfaceStats(cfg.WGInterface); err == nil {
@@ -127,7 +139,6 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 			result.FailureSample = append(result.FailureSample, sample)
 		}
 	}
-	result.Metrics = metrics
 	result.Capacity = BusinessCapacitySummary{
 		MaxVirtualUsers:              int64(cfg.Concurrency),
 		MaxBusinessUsers:             atomic.LoadInt64(&stats.maxUsers),
@@ -137,12 +148,12 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 	return result
 }
 
-func writeLiveBusinessSummary(cfg BusinessConfig, base BusinessRunResult, metrics []BusinessMetric, stats *runtimeStats, start, now time.Time) {
-	if cfg.OutputDir == "" || len(metrics) == 0 {
+func writeLiveBusinessSummary(cfg BusinessConfig, base BusinessRunResult, metrics *businessMetricAccumulator, stats *runtimeStats, start, now time.Time) {
+	if cfg.OutputDir == "" || metrics.snapshot().scenarioAll.Total == 0 {
 		return
 	}
 	snapshot := BusinessRunResult{
-		Metrics:      append([]BusinessMetric(nil), metrics...),
+		metricState:  metrics,
 		WGStart:      base.WGStart,
 		WGEnd:        base.WGEnd,
 		WGStatsError: base.WGStatsError,

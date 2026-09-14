@@ -1,0 +1,40 @@
+{
+  "total_steps": 300,
+  "successful_steps": 297,
+  "failed_steps": 3,
+  "overall_rps": 25,
+  "overall_avg_ms": 42.3,
+  "overall_p95_ms": 88,
+  "overall_p99_ms": 126,
+  "steps": {
+    "login": {
+      "count": 100,
+      "success": 99,
+      "fail": 1,
+      "rps": 8.33,
+      "avg_ms": 51,
+      "p95_ms": 96,
+      "p99_ms": 132
+    },
+    "access_policy": {
+      "count": 200,
+      "success": 198,
+      "fail": 2,
+      "rps": 16.67,
+      "avg_ms": 37.95,
+      "p95_ms": 80,
+      "p99_ms": 120
+    }
+  },
+  "failure_samples": [
+    {
+      "at": "2026-08-04T04:00:10Z",
+      "user": "user-0042",
+      "scenario": "active-users",
+      "interface": "login",
+      "status_code": 503,
+      "error_type": "http_status",
+      "error_msg": "service unavailable"
+    }
+  ]
+}

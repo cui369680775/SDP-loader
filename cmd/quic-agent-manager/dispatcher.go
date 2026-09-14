@@ -1,0 +1,151 @@
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"quic-loader/internal/agentgateway"
+)
+
+type dispatchedAgentResponse struct {
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
+}
+
+func (s *Server) dispatchAgentRequest(agent Agent, method, requestPath string, headers map[string]string, body []byte, timeout time.Duration) (dispatchedAgentResponse, error) {
+	if strings.EqualFold(agent.Transport, "reverse") || strings.HasPrefix(strings.ToLower(agent.BaseURL), "reverse://") {
+		return s.dispatchReverseRequest(agent, method, requestPath, headers, body, timeout)
+	}
+	return dispatchDirectRequest(agent, method, requestPath, headers, body, timeout)
+}
+
+func (s *Server) dispatchReverseRequest(agent Agent, method, requestPath string, headers map[string]string, body []byte, timeout time.Duration) (dispatchedAgentResponse, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	s.mu.Lock()
+	session := s.reverseSessions[agent.ID]
+	supportsTextBody := session != nil && session.SupportsTextBody
+	s.mu.Unlock()
+	// A reverse Agent does not send a poll heartbeat while it is executing a
+	// queued command. Keep the session usable during long-running workload or
+	// monitoring commands; the command timeout remains the hard upper bound.
+	if session == nil || time.Since(session.LastSeen) > 3*time.Minute {
+		return dispatchedAgentResponse{}, fmt.Errorf("reverse Agent %s is not connected", agent.ID)
+	}
+	commandID := randomReverseID("command")
+	responseChannel := make(chan agentgateway.CommandResult, 1)
+	s.mu.Lock()
+	s.reversePending[commandID] = responseChannel
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.reversePending, commandID)
+		s.mu.Unlock()
+	}()
+	command := agentgateway.Command{
+		ID:        commandID,
+		Method:    method,
+		Path:      requestPath,
+		Headers:   headers,
+		ExpiresAt: deadline,
+		IdemKey:   commandID,
+	}
+	if supportsTextBody && utf8.Valid(body) {
+		command.BodyText = string(body)
+	} else {
+		command.Body = body
+	}
+	queueTimer := time.NewTimer(time.Until(deadline))
+	defer queueTimer.Stop()
+	select {
+	case session.Commands <- command:
+	case <-queueTimer.C:
+		return dispatchedAgentResponse{}, fmt.Errorf("timed out queueing command for reverse Agent %s", agent.ID)
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return dispatchedAgentResponse{}, fmt.Errorf("timed out waiting for reverse Agent %s", agent.ID)
+	}
+	resultTimer := time.NewTimer(remaining)
+	defer resultTimer.Stop()
+	select {
+	case result := <-responseChannel:
+		resultBody := result.Payload()
+		if result.Error != "" {
+			return dispatchedAgentResponse{StatusCode: result.StatusCode, Headers: http.Header(result.Headers), Body: resultBody}, fmt.Errorf("reverse Agent %s command failed: %s", agent.ID, result.Error)
+		}
+		return dispatchedAgentResponse{StatusCode: result.StatusCode, Headers: http.Header(result.Headers), Body: resultBody}, nil
+	case <-resultTimer.C:
+		return dispatchedAgentResponse{}, fmt.Errorf("timed out waiting for reverse Agent %s", agent.ID)
+	}
+}
+
+func dispatchDirectRequest(agent Agent, method, requestPath string, headers map[string]string, body []byte, timeout time.Duration) (dispatchedAgentResponse, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	target := strings.TrimRight(agent.BaseURL, "/") + requestPath
+	request, err := http.NewRequest(method, target, bytes.NewReader(body))
+	if err != nil {
+		return dispatchedAgentResponse{}, err
+	}
+	for key, value := range headers {
+		if strings.EqualFold(key, "host") || strings.EqualFold(key, "origin") {
+			continue
+		}
+		request.Header.Set(key, value)
+	}
+	if strings.TrimSpace(agent.AuthToken) != "" {
+		request.Header.Set("X-Agent-Token", strings.TrimSpace(agent.AuthToken))
+	}
+	client := &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} //nolint:gosec // Existing internal test Agent compatibility.
+	response, err := client.Do(request)
+	if err != nil {
+		return dispatchedAgentResponse{}, err
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		return dispatchedAgentResponse{}, err
+	}
+	if response.StatusCode == http.StatusBadRequest && strings.HasPrefix(strings.ToLower(target), "http://") && strings.Contains(string(data), "Client sent an HTTP request to an HTTPS server") {
+		parsed, parseErr := url.Parse(target)
+		if parseErr == nil {
+			parsed.Scheme = "https"
+			agent.BaseURL = strings.TrimSuffix(parsed.String(), requestPath)
+			return dispatchDirectRequest(agent, method, requestPath, headers, body, timeout)
+		}
+	}
+	return dispatchedAgentResponse{StatusCode: response.StatusCode, Headers: response.Header.Clone(), Body: data}, nil
+}
+
+func (s *Server) findAgentByTarget(targetURL string) (Agent, string, bool) {
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		return Agent{}, "", false
+	}
+	requestPath := parsed.RequestURI()
+	if requestPath == "" {
+		requestPath = "/"
+	}
+	normalized := strings.TrimRight(targetURL, "/")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, agent := range s.agents {
+		baseURL := strings.TrimRight(agent.BaseURL, "/")
+		if normalized == baseURL || strings.HasPrefix(normalized, baseURL+"/") {
+			return agent, requestPath, true
+		}
+	}
+	return Agent{BaseURL: parsed.Scheme + "://" + parsed.Host}, requestPath, true
+}

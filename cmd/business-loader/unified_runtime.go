@@ -59,10 +59,14 @@ func (w *businessUnifiedWorker) Iterate(context.Context) error {
 func (w *businessUnifiedWorker) Cleanup(context.Context) error { return nil }
 
 func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile BusinessScenarioFile, contexts []UserContext) BusinessRunResult {
-	result := BusinessRunResult{}
+	result := BusinessRunResult{metricState: newBusinessMetricAccumulator()}
 	if err := validateUnifiedBusinessCapacity(plan, contexts); err != nil {
 		result.WGStatsError = err.Error()
 		return result
+	}
+	timelineWriter, err := newBusinessTimelineWriter(cfg.OutputDir)
+	if err != nil {
+		result.timelineErr = err
 	}
 	stats := &runtimeStats{
 		failureLimit:   cfg.FailureSampleLimit,
@@ -71,14 +75,13 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 	metricsCh := make(chan BusinessMetric, 4096)
 	var collector sync.WaitGroup
 	collector.Add(1)
-	metrics := make([]BusinessMetric, 0, plan.PeakConcurrency()*2)
-	var metricsMu sync.Mutex
 	go func() {
 		defer collector.Done()
 		for metric := range metricsCh {
-			metricsMu.Lock()
-			metrics = append(metrics, metric)
-			metricsMu.Unlock()
+			result.metricState.add(metric)
+			if err := timelineWriter.write(metric); err != nil && result.timelineErr == nil {
+				result.timelineErr = err
+			}
 		}
 	}()
 
@@ -87,11 +90,15 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 	if len(scenarios) == 0 {
 		close(metricsCh)
 		collector.Wait()
+		if closeErr := timelineWriter.close(); result.timelineErr == nil {
+			result.timelineErr = closeErr
+		}
 		close(stats.failureSamples)
 		result.WGStatsError = "no enabled business scenario"
 		return result
 	}
 	client := newBusinessHTTPClient(cfg, stats)
+	runStartedAt := time.Now()
 	source := &businessAssignmentSource{contexts: contexts}
 	factory := func(assignment vuscheduler.Assignment, _ vuscheduler.Reporter) vuscheduler.Worker {
 		return &businessUnifiedWorker{
@@ -107,6 +114,8 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 	}
 	runtimeSnapshots := make([]vuscheduler.Snapshot, 0, 600)
 	var runtimeMu sync.Mutex
+	lastLiveSummaryAt := time.Time{}
+	liveSummaryInterval := time.Duration(maxInt(1, cfg.CollectIntervalSec)) * time.Second
 	writeRuntime := func(snapshot vuscheduler.Snapshot) {
 		runtimeMu.Lock()
 		runtimeSnapshots = append(runtimeSnapshots, snapshot)
@@ -119,18 +128,37 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 			_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "scheduler_runtime.json"), map[string]any{
 				"load_model": plan.Model, "planned_duration_sec": int(plan.PlannedDuration() / time.Second), "runtime_timeline": timeline, "runtime": snapshot,
 			})
+			// The status endpoint prefers live_summary.json.  Unified scheduling used
+			// to emit only scheduler_runtime.json, so a running business job exposed no
+			// samples or elapsed time to the GUI until it had already finished.
+			if lastLiveSummaryAt.IsZero() || snapshot.At.Sub(lastLiveSummaryAt) >= liveSummaryInterval {
+				liveResult := BusinessRunResult{
+					metricState:     result.metricState,
+					RuntimeTimeline: timeline,
+					Capacity: BusinessCapacitySummary{
+						MaxVirtualUsers:              int64(plan.PeakConcurrency()),
+						MaxBusinessUsers:             atomic.LoadInt64(&stats.maxUsers),
+						MaxBusinessTCPTLSConnections: atomic.LoadInt64(&stats.maxConn),
+						NewBusinessConnections:       atomic.LoadInt64(&stats.newConn),
+					},
+				}
+				_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "live_summary.json"), buildBusinessSummary(cfg, liveResult, runStartedAt, snapshot.At))
+				lastLiveSummaryAt = snapshot.At
+			}
 		}
 	}
 	schedulerResult := runUnifiedBusinessPlan(context.Background(), plan, source, factory, vuscheduler.Options{Tick: 10 * time.Millisecond, Snapshot: writeRuntime})
 	close(metricsCh)
 	collector.Wait()
+	if err := timelineWriter.close(); result.timelineErr == nil {
+		result.timelineErr = err
+	}
 	close(stats.failureSamples)
 	for sample := range stats.failureSamples {
 		if len(result.FailureSample) < cfg.FailureSampleLimit {
 			result.FailureSample = append(result.FailureSample, sample)
 		}
 	}
-	result.Metrics = metrics
 	result.RuntimeTimeline = schedulerResult.Snapshots
 	result.Capacity = BusinessCapacitySummary{
 		MaxVirtualUsers:              int64(plan.PeakConcurrency()),

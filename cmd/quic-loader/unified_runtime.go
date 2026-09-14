@@ -73,12 +73,11 @@ func (w *controlUnifiedWorker) Iterate(context.Context) error {
 		return fmt.Errorf("control HTTP client is not initialized")
 	}
 	ok, vars := runScenario(w.cfg, w.user, client, w.steps, "统一调度", w.keyManager, w.workerPair, nil, w.metrics, false)
-	if w.contextWriter != nil && hasUsableWireGuardContext(vars) {
+	if w.contextWriter != nil && ok {
 		writeSuccessfulUserContext(w.contextWriter, w.user, vars, w.cfg)
 	}
 	// A scenario failure is measured by runScenario. Retiring this virtual user
 	// would silently reduce configured concurrency after transient service errors.
-	_ = ok
 	return nil
 }
 
@@ -89,22 +88,27 @@ func (w *controlUnifiedWorker) Cleanup(context.Context) error {
 	return nil
 }
 
-func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStartedAt time.Time) []StepMetric {
+func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStartedAt time.Time) loadRunResult {
+	metrics := newLoadMetricAccumulator(cfg, runStartedAt)
+	result := loadRunResult{metrics: metrics}
 	if err := validateUnifiedControlCapacity(plan, users); err != nil {
 		fmt.Fprintf(os.Stderr, "unified control load rejected: %v\n", err)
-		return nil
+		return result
+	}
+	timeline, err := newStepTimelineWriter(cfg.OutputDir)
+	if err != nil {
+		result.timelineErr = err
 	}
 	metricsCh := make(chan StepMetric, 4096)
 	var collector sync.WaitGroup
 	collector.Add(1)
-	metrics := make([]StepMetric, 0, plan.PeakConcurrency()*2)
-	var metricsMu sync.Mutex
 	go func() {
 		defer collector.Done()
 		for metric := range metricsCh {
-			metricsMu.Lock()
-			metrics = append(metrics, metric)
-			metricsMu.Unlock()
+			metrics.add(metric)
+			if err := timeline.write(metric); err != nil && result.timelineErr == nil {
+				result.timelineErr = err
+			}
 		}
 	}()
 
@@ -121,10 +125,7 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 				case <-stopLive:
 					return
 				case now := <-ticker.C:
-					metricsMu.Lock()
-					snapshot := append([]StepMetric(nil), metrics...)
-					metricsMu.Unlock()
-					_ = writeLiveSummary(cfg.OutputDir, buildSummary(cfg, runStartedAt, now, snapshot))
+					_ = writeLiveSummary(cfg.OutputDir, buildSummaryFromSnapshot(cfg, runStartedAt, now, metrics.snapshot()))
 				}
 			}
 		}()
@@ -134,8 +135,11 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 	if err != nil {
 		close(metricsCh)
 		collector.Wait()
+		if closeErr := timeline.close(); result.timelineErr == nil {
+			result.timelineErr = closeErr
+		}
 		fmt.Fprintf(os.Stderr, "create unified user context output failed: %v\n", err)
-		return nil
+		return result
 	}
 	defer contextWriter.Close()
 
@@ -180,11 +184,13 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 	liveWriter.Wait()
 	close(metricsCh)
 	collector.Wait()
+	if err := timeline.close(); result.timelineErr == nil {
+		result.timelineErr = err
+	}
 	if sharedTransport != nil {
 		_ = sharedTransport.Close()
 	}
-	_ = runStartedAt
-	return metrics
+	return result
 }
 
 func runUnifiedMixedPlan(ctx context.Context, plan loadplan.Plan, source vuscheduler.AssignmentSource, factory vuscheduler.Factory, opts vuscheduler.Options) vuscheduler.Result {

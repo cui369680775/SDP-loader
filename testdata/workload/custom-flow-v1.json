@@ -1,0 +1,40 @@
+{
+  "schema_version": "sdp-workload/v1",
+  "id": "custom-online-behaviors",
+  "name": "在线用户自定义行为",
+  "kind": "custom",
+  "inputs": {
+    "user_data_ref": "samples/users_base_info.csv"
+  },
+  "population": {
+    "target_online_users": 1000,
+    "ramp_up_sec": 300,
+    "hold_sec": 3600
+  },
+  "behaviors": [
+    {
+      "id": "business-access",
+      "name": "授权业务访问",
+      "active_ratio": 0.2,
+      "flow_ref": "business-default",
+      "mode": "interval",
+      "interval_sec": 30
+    },
+    {
+      "id": "reconnect-cycle",
+      "name": "客户端重连流程",
+      "active_users": 20,
+      "flow_ref": "client-reconnect",
+      "mode": "continuous"
+    }
+  ],
+  "agent_policy": {
+    "allocation": "manual",
+    "selected_agent_ids": ["agent-201", "agent-202"]
+  },
+  "acceptance_policy": {
+    "min_online_ratio": 0.95,
+    "min_stable_sec": 300,
+    "max_error_rate": 0.02
+  }
+}

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -68,16 +70,15 @@ func TestRunBusinessLoadSequenceExtractsAndUsesBusinessVariables(t *testing.T) {
 		FailureSampleLimit: 10,
 	}
 	result := runBusinessLoad(cfg, scenarios, []UserContext{{User: "sdp001", CSV: map[string]string{}, Control: map[string]string{}, Business: map[string]string{}}})
-	if len(result.Metrics) == 0 {
+	metrics := result.metricState.snapshot().scenarioAll
+	if metrics.Total == 0 {
 		t.Fatal("expected metrics")
 	}
 	if !sawToken {
 		t.Fatal("business request did not receive token extracted from upstream interface")
 	}
-	for _, metric := range result.Metrics {
-		if !metric.Success {
-			t.Fatalf("unexpected failed metric: %+v", metric)
-		}
+	if metrics.Fail != 0 {
+		t.Fatalf("unexpected failed metrics: %+v", metrics)
 	}
 }
 
@@ -106,6 +107,20 @@ func TestBuildBusinessSummaryGroupsScenarioAndInterface(t *testing.T) {
 	}
 }
 
+func TestBuildBusinessSummaryRoundsPositiveSubMillisecondAverageUp(t *testing.T) {
+	start := time.Now()
+	summary := buildBusinessSummary(BusinessConfig{}, BusinessRunResult{
+		Metrics: []BusinessMetric{
+			{At: start, Scenario: "S", Interface: "A", Success: true, LatencyMs: 0},
+			{At: start, Scenario: "S", Interface: "A", Success: true, LatencyMs: 1},
+			{At: start, Scenario: "S", Interface: "A", Success: true, LatencyMs: 0},
+		},
+	}, start, start.Add(time.Second))
+	if summary.LatencySuccess.AvgMs != 1 || summary.Interfaces["A"].AvgMs != 1 {
+		t.Fatalf("positive sub-millisecond average must display as 1ms: %+v", summary)
+	}
+}
+
 func TestRunBusinessLoadIterationsRunsFixedScenarioCount(t *testing.T) {
 	var hits int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +142,7 @@ func TestRunBusinessLoadIterationsRunsFixedScenarioCount(t *testing.T) {
 		FailureSampleLimit: 10,
 	}
 	result := runBusinessLoad(cfg, scenarios, []UserContext{{User: "sdp001", CSV: map[string]string{}, Control: map[string]string{}, Business: map[string]string{}}})
-	if got := len(result.Metrics); got != 3 {
+	if got := result.metricState.snapshot().scenarioAll.Total; got != 3 {
 		t.Fatalf("metrics = %d, want one scenario per worker", got)
 	}
 	if hits != 3 {
@@ -153,7 +168,47 @@ func TestRunBusinessLoadUnifiedPlanRepeatsPinnedContext(t *testing.T) {
 	}
 	cfg := BusinessConfig{LoadPlan: &plan, Timeout: time.Second, KeepAlive: true, FailureSampleLimit: 10}
 	result := runBusinessLoad(cfg, scenarios, []UserContext{{User: "sdp001", CSV: map[string]string{}, Control: map[string]string{}, Business: map[string]string{}}})
-	if len(result.Metrics) < 2 || hits < 2 {
-		t.Fatalf("unified plan should repeat the pinned user, metrics=%d hits=%d", len(result.Metrics), hits)
+	metricCount := result.metricState.snapshot().scenarioAll.Total
+	if metricCount < 2 || hits < 2 {
+		t.Fatalf("unified plan should repeat the pinned user, metrics=%d hits=%d", metricCount, hits)
+	}
+}
+
+func TestRunBusinessLoadUnifiedPlanWritesLiveSummary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	scenarios := BusinessScenarioFile{
+		Interfaces: []BusinessInterface{{ID: "one", Name: "One", Kind: "api", Method: "GET", URL: server.URL}},
+		Scenarios:  []BusinessScenario{{ID: "s1", Name: "业务链路", Mode: "sequence", Steps: []BusinessScenarioStep{{InterfaceID: "one"}}}},
+	}
+	plan, err := (loadplan.Plan{Model: loadplan.ModelFixed, Stages: []loadplan.Stage{{ID: "fixed", TargetConcurrency: 1, Hold: 1100 * time.Millisecond}}}).Validated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputDir := t.TempDir()
+	result := runBusinessLoad(BusinessConfig{
+		LoadPlan:           &plan,
+		OutputDir:          outputDir,
+		CollectIntervalSec: 1,
+		Timeout:            time.Second,
+		KeepAlive:          true,
+		FailureSampleLimit: 10,
+	}, scenarios, []UserContext{{User: "sdp001", CSV: map[string]string{}, Control: map[string]string{}, Business: map[string]string{}}})
+	if result.metricState.snapshot().scenarioAll.Total == 0 {
+		t.Fatal("expected unified plan metrics")
+	}
+	data, err := os.ReadFile(filepath.Join(outputDir, "live_summary.json"))
+	if err != nil {
+		t.Fatalf("live summary was not written: %v", err)
+	}
+	var summary BusinessSummary
+	if err := json.Unmarshal(data, &summary); err != nil {
+		t.Fatalf("decode live summary: %v", err)
+	}
+	if summary.PlannedDurationSec != 1 || summary.TotalRequests == 0 || summary.ElapsedSec <= 0 {
+		t.Fatalf("unexpected live summary: %+v", summary)
 	}
 }

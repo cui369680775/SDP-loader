@@ -1,0 +1,203 @@
+import { describe, expect, it } from "vitest";
+import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTransientAgentPollingError, normalizePrecheckConcurrency, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming } from "./runJob";
+
+describe("normalizePrecheckConcurrency", () => {
+  it("keeps executor input valid when the precheck is disabled or misconfigured", () => {
+    expect(normalizePrecheckConcurrency(0)).toBe(1);
+    expect(normalizePrecheckConcurrency(-3)).toBe(1);
+    expect(normalizePrecheckConcurrency(undefined)).toBe(1);
+    expect(normalizePrecheckConcurrency(12.9)).toBe(12);
+  });
+});
+
+describe("splitConcurrency", () => {
+  it("keeps the requested total when a weighted share rounds to zero", () => {
+    expect(splitConcurrency(1, [50, 50])).toEqual([1, 0]);
+    expect(splitConcurrency(3, [50, 50])).toEqual([2, 1]);
+  });
+});
+
+describe("splitRpsByClientCount", () => {
+  it("keeps total RPS as a cross-Agent budget", () => {
+    expect(splitRpsByClientCount(10, [1, 3])).toEqual([2.5, 7.5]);
+    expect(splitRpsByClientCount(10, [1, 0])).toEqual([10, 0]);
+  });
+
+  it("does not invent traffic when the configured target is unlimited", () => {
+    expect(splitRpsByClientCount(0, [2, 2])).toEqual([0, 0]);
+  });
+});
+
+describe("agentCanRunLoad", () => {
+  it("keeps legacy Agents without an explicit role policy eligible", () => {
+    expect(agentCanRunLoad({})).toBe(true);
+    expect(agentCanRunLoad({ allowed_roles: [] })).toBe(true);
+  });
+
+  it("allows load_generator Agents", () => {
+    expect(agentCanRunLoad({ allowed_roles: ["load_generator", "monitor_collector"] })).toBe(true);
+  });
+
+  it("excludes Agents explicitly limited to monitoring", () => {
+    expect(agentCanRunLoad({ allowed_roles: ["monitor_collector"] })).toBe(false);
+  });
+});
+
+describe("findWireGuardObserveJob", () => {
+  it("keeps observation results bound to their parent client-pool task", () => {
+    const observations = [
+      { agentId: "agent-1", parentJobId: "pool-old", label: "Agent 1", baseUrl: "http://agent-1", jobId: "observe-old", status: "done" },
+      { agentId: "agent-1", parentJobId: "pool-current", label: "Agent 1", baseUrl: "http://agent-1", jobId: "observe-current", status: "running" }
+    ];
+
+    expect(findWireGuardObserveJob(observations, { agentId: "agent-1", jobId: "pool-current" })?.jobId).toBe("observe-current");
+    expect(findWireGuardObserveJob(observations, { agentId: "agent-1", jobId: "pool-missing" })).toBeUndefined();
+  });
+});
+
+describe("realBusinessDeadlineBudget", () => {
+  it("keeps enough time for tunnel readiness and result polling", () => {
+    expect(realBusinessDeadlineBudget({
+      plannedDurationSec: 9,
+      remotePullSec: 5,
+      needsTunnel: true,
+      requestTimeoutSec: 30,
+      readyTimeoutSec: 30
+    })).toEqual({
+      plannedDurationSec: 9,
+      initializationGraceSec: 35,
+      pullGraceSec: 30,
+      totalSec: 74
+    });
+  });
+
+  it("does not add initialization time when no client or Ready action is configured", () => {
+    expect(realBusinessDeadlineBudget({
+      plannedDurationSec: 9,
+      remotePullSec: 5,
+      needsTunnel: false,
+      requestTimeoutSec: 30,
+      readyTimeoutSec: 30
+    }).initializationGraceSec).toBe(0);
+  });
+
+  it("honors a longer configured Ready timeout", () => {
+    expect(realBusinessDeadlineBudget({
+      plannedDurationSec: 9,
+      remotePullSec: 2,
+      needsTunnel: true,
+      requestTimeoutSec: 10,
+      readyTimeoutSec: 45
+    })).toMatchObject({ initializationGraceSec: 50, pullGraceSec: 30, totalSec: 89 });
+  });
+});
+
+describe("summarizeJobTiming", () => {
+  it("advances elapsed time for a running job", () => {
+    const jobs = [{ status: "running", startedAt: "2026-08-17T00:00:00.000Z", durationSec: 60 }];
+
+    expect(summarizeJobTiming(jobs, Date.parse("2026-08-17T00:00:12.900Z"))).toEqual({
+      elapsedSec: 12,
+      plannedSec: 60,
+      remainingSec: 48,
+      running: true
+    });
+  });
+
+  it("freezes terminal elapsed time at the Agent finish timestamp", () => {
+    const jobs = [{
+      status: "done",
+      startedAt: "2026-08-17T00:00:00.000Z",
+      finishedAt: "2026-08-17T00:00:37.000Z",
+      durationSec: 60
+    }];
+
+    expect(summarizeJobTiming(jobs, Date.parse("2026-08-17T01:00:00.000Z"))).toEqual({
+      elapsedSec: 37,
+      plannedSec: 60,
+      remainingSec: 0,
+      running: false
+    });
+  });
+});
+
+describe("guardWireGuardLoadCompletion", () => {
+  const job = {
+    strategy: "wireguard_namespace",
+    loadMode: true,
+    durationSec: 60,
+    startedAt: "2026-08-17T00:00:00.000Z"
+  };
+
+  it("keeps an early done status running until the configured duration is reached", () => {
+    expect(guardWireGuardLoadCompletion(
+      job,
+      "done",
+      { elapsed_sec: 1 },
+      "2026-08-17T00:00:01.000Z",
+      Date.parse("2026-08-17T00:00:01.000Z")
+    )).toEqual({ status: "running" });
+  });
+
+  it("accepts done after the configured duration", () => {
+    expect(guardWireGuardLoadCompletion(
+      job,
+      "done",
+      { elapsed_sec: 60 },
+      "2026-08-17T00:01:00.000Z",
+      Date.parse("2026-08-17T00:01:00.000Z")
+    )).toEqual({ status: "done" });
+  });
+
+  it("accepts a stale done response only after the configured wall-clock duration", () => {
+    expect(guardWireGuardLoadCompletion(
+      job,
+      "done",
+      { elapsed_sec: 1 },
+      "2026-08-17T00:00:01.000Z",
+      Date.parse("2026-08-17T00:01:00.000Z")
+    )).toMatchObject({ status: "done", acceptedAfterDeadline: true });
+  });
+
+  it("does not alter validation or failure terminal states", () => {
+    expect(guardWireGuardLoadCompletion({ ...job, loadMode: false }, "done")).toEqual({ status: "done" });
+    expect(guardWireGuardLoadCompletion(job, "failed")).toEqual({ status: "failed" });
+  });
+
+  it("keeps done running when the Agent provides no duration evidence yet", () => {
+    expect(guardWireGuardLoadCompletion({ ...job, startedAt: undefined }, "done")).toEqual({ status: "running" });
+  });
+});
+
+describe("isTransientAgentPollingError", () => {
+  it("recognizes reverse Agent transport interruptions", () => {
+    expect(isTransientAgentPollingError(new Error("HTTP 502, timed out waiting for reverse Agent agt-1"))).toBe(true);
+    expect(isTransientAgentPollingError("reverse Agent agt-1 is not connected")).toBe(true);
+  });
+
+  it("does not hide task-level API failures", () => {
+    expect(isTransientAgentPollingError(new Error("HTTP 400: invalid scenario"))).toBe(false);
+    expect(isTransientAgentPollingError(new Error("HTTP 404: job not found"))).toBe(false);
+    expect(isTransientAgentPollingError(new Error("reverse Agent agt-1 command failed: invalid scenario"))).toBe(false);
+  });
+});
+
+describe("phaseFromJobsDuringPoll", () => {
+  const doneJob = {
+    agentId: "agent-1",
+    label: "Agent 1",
+    baseUrl: "http://agent-1",
+    jobId: "job-1",
+    status: "done",
+    concurrency: 1
+  };
+
+  it("keeps a terminal poll snapshot running when the phase is still active", () => {
+    expect(phaseFromJobsDuringPoll([doneJob], true)).toBe("running");
+  });
+
+  it("uses the normal terminal phase when the poll should complete", () => {
+    expect(phaseFromJobsDuringPoll([doneJob], false)).toBe("done");
+    expect(phaseFromJobsDuringPoll([], true)).toBe("idle");
+  });
+});

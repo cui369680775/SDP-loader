@@ -119,8 +119,9 @@ func TestBuildIperf3IntervalSummaryUDPKeepsMissingReceiverStatsEmpty(t *testing.
 	if summary["sent_mbps"] != 95.51 {
 		t.Fatalf("sent_mbps = %v", summary["sent_mbps"])
 	}
-	if summary["received_mbps"] != 95.51 {
-		t.Fatalf("received_mbps = %v", summary["received_mbps"])
+	// interval 的 sum 只有本端发送侧数据，接收速率要等 end 块里的 sum_received。
+	if _, ok := summary["received_mbps"]; ok {
+		t.Fatalf("received_mbps should be omitted for sender-only interval: %v", summary)
 	}
 	if _, ok := summary["jitter_ms"]; ok {
 		t.Fatalf("jitter_ms should be omitted for sender-only interval: %v", summary)
@@ -130,6 +131,25 @@ func TestBuildIperf3IntervalSummaryUDPKeepsMissingReceiverStatsEmpty(t *testing.
 	}
 	if _, ok := summary["loss_percent"]; ok {
 		t.Fatalf("loss_percent should be omitted for sender-only interval: %v", summary)
+	}
+}
+
+func TestBuildIperf3IntervalSummaryReportsReceiverWhenPresent(t *testing.T) {
+	summary := buildIperf3IntervalSummary(map[string]any{
+		"sum":          map[string]any{"bits_per_second": float64(95510000)},
+		"sum_received": map[string]any{"bits_per_second": float64(90030000)},
+	}, TunnelStartRequest{
+		Server:      "192.168.91.203",
+		Port:        5201,
+		Protocol:    "udp",
+		DurationSec: 30,
+	})
+
+	if summary["sent_mbps"] != 95.51 {
+		t.Fatalf("sent_mbps = %v", summary["sent_mbps"])
+	}
+	if summary["received_mbps"] != 90.03 {
+		t.Fatalf("received_mbps = %v", summary["received_mbps"])
 	}
 }
 
@@ -189,8 +209,9 @@ func TestParseIperf3StreamSummaryUsesLatestIntervalBeforeEnd(t *testing.T) {
 	if summary["sent_mbps"] != 250.0 {
 		t.Fatalf("sent_mbps = %v", summary["sent_mbps"])
 	}
-	if summary["received_mbps"] != 250.0 {
-		t.Fatalf("received_mbps = %v", summary["received_mbps"])
+	// interval 只有发送侧数据，不能把它当接收速率上报。
+	if _, ok := summary["received_mbps"]; ok {
+		t.Fatalf("received_mbps should be absent for interval summary: %v", summary)
 	}
 }
 
@@ -213,6 +234,81 @@ func TestParseIperf3StreamSummaryUsesEndWhenPresent(t *testing.T) {
 	}
 	if summary["received_mbps"] != 101.5 {
 		t.Fatalf("received_mbps = %v", summary["received_mbps"])
+	}
+}
+
+func TestParseIperf3StreamSummaryReturnsErrorEvent(t *testing.T) {
+	raw := []byte(`{"event":"error","data":"unable to connect to server: Connection refused"}
+{"event":"end","data":{}}`)
+
+	summary := parseIperf3SummaryBytes(raw, TunnelStartRequest{
+		Server:      "192.168.91.202",
+		Port:        5201,
+		Protocol:    "tcp",
+		DurationSec: 30,
+	})
+
+	if summary["error"] != "unable to connect to server: Connection refused" {
+		t.Fatalf("error = %v", summary["error"])
+	}
+}
+
+func TestEnrichTunnelFailurePreservesValidCompletion(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{"event":"start","data":{}}
+{"event":"end","data":{"sum_sent":{"bits_per_second":104000000},"sum_received":{"bits_per_second":101500000}}}`
+	if err := os.WriteFile(filepath.Join(dir, "iperf3.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job := &Job{
+		Status:    "done",
+		ExitCode:  0,
+		OutputDir: dir,
+		TunnelReq: TunnelStartRequest{Server: "192.168.91.202", Port: 5201, Protocol: "tcp", DurationSec: 30},
+	}
+
+	(&Server{}).enrichTunnelFailure(job)
+
+	if job.Status != "done" || job.ExitCode != 0 || job.Error != "" {
+		t.Fatalf("valid completion changed to status=%q exit=%d error=%q", job.Status, job.ExitCode, job.Error)
+	}
+}
+
+func TestEnrichTunnelFailureRejectsIncompleteCompletion(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    string
+		writeFile  bool
+		errorMatch string
+	}{
+		{name: "summary error", content: `{"event":"start","data":{}}
+{"event":"error","data":"connection refused"}`, writeFile: true, errorMatch: "connection refused"},
+		{name: "partial summary", content: `{"event":"start","data":{}}
+{"event":"interval","data":{"sum":{"bits_per_second":100000000}}}`, writeFile: true, errorMatch: "without a final summary"},
+		{name: "missing summary", errorMatch: "without a readable summary"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.writeFile {
+				if err := os.WriteFile(filepath.Join(dir, "iperf3.json"), []byte(tt.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			job := &Job{
+				Status:    "done",
+				ExitCode:  0,
+				OutputDir: dir,
+				TunnelReq: TunnelStartRequest{Server: "192.168.91.202", Port: 5201, Protocol: "tcp", DurationSec: 30},
+			}
+
+			(&Server{}).enrichTunnelFailure(job)
+
+			if job.Status != "failed" || job.ExitCode != 1 || !strings.Contains(job.Error, tt.errorMatch) {
+				t.Fatalf("status=%q exit=%d error=%q, want failed/1 containing %q", job.Status, job.ExitCode, job.Error, tt.errorMatch)
+			}
+		})
 	}
 }
 

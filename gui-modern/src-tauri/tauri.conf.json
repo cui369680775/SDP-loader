@@ -1,10 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SDP压测工具",
-  "version": "0.1.0",
+  "version": "3.0.1",
   "identifier": "com.trusfort.quicloader",
   "build": {
     "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
     "devUrl": "http://localhost:5178",
     "frontendDist": "../dist"
   },

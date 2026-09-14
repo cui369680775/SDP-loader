@@ -290,7 +290,7 @@ func (s *Server) runUnifiedWireGuardClientsBusinessJob(job *Job, scenarioPath st
 	}
 	job.mu.Lock()
 	job.FinishedAt = time.Now()
-	if mixedJobStopping(job) {
+	if job.Status == "stopping" || job.StopReason != "" {
 		job.Status = "stopped"
 		job.ExitCode = 130
 	} else if failed > 0 || result.AssignmentErrs > 0 {

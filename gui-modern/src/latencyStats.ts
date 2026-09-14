@@ -26,11 +26,26 @@ export function percentileFromHistogram(histogram: LatencyHistogram | undefined,
   const rank = Math.max(1, Math.ceil(total * percentile));
   let seen = 0;
   for (const bucket of histogram.buckets) { seen += normalizeNumber(bucket.count); if (seen >= rank) return normalizeNumber(bucket.le); }
+  if (normalizeNumber(histogram.overflowCount) > 0) return Number.POSITIVE_INFINITY;
   return histogram.buckets.length ? normalizeNumber(histogram.buckets[histogram.buckets.length - 1].le) : 0;
 }
 
 export function latencyStatsFromHistogram(basis: LatencyStats["basis"], histogram: LatencyHistogram | undefined, avgMs = 0): LatencyStats {
   if (!histogram) return emptyLatencyStats(basis);
-  const samples = histogram.buckets.reduce((sum, item) => sum + normalizeNumber(item.count), 0) + normalizeNumber(histogram.overflowCount);
-  return { basis, samples, avgMs: normalizeNumber(avgMs), p50Ms: percentileFromHistogram(histogram, .5), p90Ms: percentileFromHistogram(histogram, .9), p95Ms: percentileFromHistogram(histogram, .95), p99Ms: percentileFromHistogram(histogram, .99), maxMs: histogram.overflowCount > 0 ? Number.POSITIVE_INFINITY : percentileFromHistogram(histogram, 1) };
+  const overflowCount = normalizeNumber(histogram.overflowCount);
+  const bucketCounts = histogram.buckets.map((item) => normalizeNumber(item.count));
+  const samples = bucketCounts.reduce((sum, count) => sum + count, 0) + overflowCount;
+  if (samples <= 0) return emptyLatencyStats(basis);
+  const ranks = [.5, .9, .95, .99].map((percentile) => Math.max(1, Math.ceil(samples * percentile)));
+  const values: Array<number | undefined> = [undefined, undefined, undefined, undefined];
+  let seen = 0;
+  for (let index = 0; index < histogram.buckets.length; index += 1) {
+    seen += bucketCounts[index];
+    for (let rankIndex = 0; rankIndex < ranks.length; rankIndex += 1) {
+      if (values[rankIndex] === undefined && seen >= ranks[rankIndex]) values[rankIndex] = normalizeNumber(histogram.buckets[index].le);
+    }
+  }
+  const fallback = overflowCount > 0 ? Number.POSITIVE_INFINITY : (histogram.buckets.length ? normalizeNumber(histogram.buckets[histogram.buckets.length - 1].le) : 0);
+  const resolved = values.map((value) => value === undefined ? fallback : value);
+  return { basis, samples, avgMs: normalizeNumber(avgMs), p50Ms: resolved[0], p90Ms: resolved[1], p95Ms: resolved[2], p99Ms: resolved[3], maxMs: overflowCount > 0 ? Number.POSITIVE_INFINITY : fallback };
 }

@@ -2,6 +2,7 @@
 dist/
 results/
 result/
+output/
 remote-jobs/
 manager-data/
 manager-data-*/
@@ -18,6 +19,7 @@ gui-modern/.vite/
 gui-modern/dev-*.log
 gui-modern/*.log
 gui-modern/.playwright-cli/
+.playwright-cli/
 gui-modern/.tmp-*/
 gui-modern/output/
 gui-modern/public/build-info.json
@@ -33,6 +35,7 @@ target/
 # Caches
 .gocache/
 _gocache/
+__pycache__/
 
 # Vendored source snapshots
 tools/iperf3/src/
@@ -42,3 +45,4 @@ tools/iperf3/src/
 *.tmp-*
 *.go.[0-9]*
 *.previous.ico
+enrollment-token.txt

@@ -1,0 +1,23 @@
+{
+  "schema_version": "sdp-workload/v1",
+  "id": "online-1000",
+  "name": "1000 在线用户",
+  "kind": "online",
+  "inputs": {
+    "user_data_ref": "samples/users_base_info.csv"
+  },
+  "population": {
+    "target_online_users": 1000,
+    "ramp_up_sec": 300,
+    "hold_sec": 28800
+  },
+  "behaviors": [],
+  "agent_policy": {
+    "allocation": "auto"
+  },
+  "acceptance_policy": {
+    "min_online_ratio": 0.95,
+    "min_stable_sec": 300,
+    "max_error_rate": 0.01
+  }
+}

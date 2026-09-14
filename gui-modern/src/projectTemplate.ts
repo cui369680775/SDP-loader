@@ -37,6 +37,17 @@ export function parseProjectTemplate(raw: unknown): AppModel {
     tunnel: { ...DEFAULT_MODEL.tunnel, ...(appModel.tunnel || {}) },
     business: { ...DEFAULT_MODEL.business, ...(appModel.business || {}) },
     composite: { ...DEFAULT_MODEL.composite, ...(appModel.composite || {}) },
-    wireguardClientSim: { ...DEFAULT_MODEL.wireguardClientSim, ...(appModel.wireguardClientSim || {}) }
+	monitoring: { ...DEFAULT_MODEL.monitoring, ...(appModel.monitoring || {}) },
+	wireguardClientSim: {
+		...DEFAULT_MODEL.wireguardClientSim,
+		...(appModel.wireguardClientSim || {}),
+		clientBusiness: appModel.wireguardClientSim?.clientBusiness || {
+			...appModel.business,
+			interfaces: [...(appModel.business?.interfaces || DEFAULT_MODEL.business.interfaces)],
+			scenarios: [...(appModel.business?.scenarios || DEFAULT_MODEL.business.scenarios)],
+			selectedScenarioIds: [...(appModel.business?.selectedScenarioIds || DEFAULT_MODEL.business.selectedScenarioIds || [])],
+			scenarioOrder: [...(appModel.business?.scenarioOrder || DEFAULT_MODEL.business.scenarioOrder || [])]
+		}
+	}
   };
 }

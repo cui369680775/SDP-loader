@@ -13,6 +13,8 @@ export interface Agent {
   bundle_revision?: string;
   bundle_built_at?: string;
   update_available?: boolean;
+  bundle_mismatch?: boolean;
+  bundle_mismatch_reason?: string;
   auth_token?: string;
   iperf3_available?: boolean;
   iperf3_version?: string;
@@ -27,10 +29,15 @@ export interface Agent {
   uptime_sec?: number;
   mem_alloc_mb?: number;
   mem_sys_mb?: number;
+  host_metrics?: { cpu_count?: number; load_1?: number; memory_total_bytes?: number; memory_available_bytes?: number; fd_limit?: number; fd_used?: number; namespace_supported?: boolean };
+  capacity?: { status?: "valid" | "degraded" | "invalid"; suggested_max_online_users?: number; headroom_users?: number; reasons?: string[] };
+  agent_validity?: { status?: "valid" | "degraded" | "invalid"; suggested_max_online_users?: number; headroom_users?: number; reasons?: string[] };
   jobs_total?: number;
   jobs_running?: number;
   business_loader?: boolean;
   business_loader_path?: string;
+  namespace_business_pool?: boolean;
+  client_runtime?: string;
   wg_loader?: boolean;
   wg_loader_path?: string;
   mixed_journey?: boolean;
@@ -46,12 +53,27 @@ export interface Agent {
   ssh_user?: string;
   ssh_auto_reconnect?: boolean;
   remote_agent_url?: string;
+  capabilities?: string[];
+  capability_status?: Record<string, { available?: boolean; path?: string; version?: string; error?: string; [key: string]: unknown }>;
+  resource_categraf_managed?: boolean;
+  categraf_available?: boolean;
+  categraf_path?: string;
+  categraf_error?: string;
+  allowed_roles?: string[];
+  labels?: Record<string, string>;
+  session_id?: string;
+  session_generation?: number;
 }
 
 export interface AgentUpdateResponse {
   job_id?: string;
   status?: string;
   command?: string;
+  expected_version?: string;
+  expected_bundle_revision?: string;
+  manager_url?: string;
+  message?: string;
+  preflight?: string;
 }
 
 export interface SSHManagedAgentRequest {
@@ -82,15 +104,38 @@ export interface SSHManagedAgentResponse {
   message?: string;
 }
 
+export type CategrafDeployment = {
+  id: string;
+  monitor_run_id: string;
+  coordinator_agent_id: string;
+  target_agent_id: string;
+  node_id: string;
+  remote_dir?: string;
+  cleanup_on_stop: boolean;
+  started_at?: string;
+  status: string;
+  error?: string;
+  log_tail?: string;
+};
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
 function trimBaseUrl(value: string): string {
   return value.replace(/\/+$/, "");
 }
 
-async function fetchWithContext(url: string, init?: RequestInit): Promise<Response> {
+async function fetchWithContext(url: string, init: RequestInit = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<Response> {
+  const controller = init.signal ? undefined : new AbortController();
+  const timeout = controller ? globalThis.setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
-    return await fetch(url, init);
+    return await fetch(url, controller ? { ...init, signal: controller.signal } : init);
   } catch (error) {
+    if (controller?.signal.aborted) {
+      throw new Error(`网络请求超时（${Math.round(timeoutMs / 1000)} 秒）：${url}`);
+    }
     throw new Error(`网络请求失败：${url}。请确认 quic-agent-manager 已启动，且当前桌面端可访问。原始错误：${(error as Error).message}`);
+  } finally {
+    if (timeout) globalThis.clearTimeout(timeout);
   }
 }
 
@@ -120,7 +165,7 @@ export async function refreshAgents(managerBase: string): Promise<void> {
   if (!resp.ok) throw new Error(`Agent 状态刷新失败: HTTP ${resp.status} | ${await resp.text()}`);
 }
 
-export async function proxyAgentRequest(managerBase: string, baseUrl: string, path: string, method = "GET", body?: unknown): Promise<unknown> {
+export async function proxyAgentRequest(managerBase: string, baseUrl: string, path: string, method = "GET", body?: unknown, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<unknown> {
   const target = `${trimBaseUrl(baseUrl)}${path}`;
   const proxyUrl = `${trimBaseUrl(managerBase)}/api/agent/proxy`;
   const resp = await fetchWithContext(proxyUrl, {
@@ -132,7 +177,7 @@ export async function proxyAgentRequest(managerBase: string, baseUrl: string, pa
       headers: body === undefined ? {} : { "Content-Type": "application/json" },
       body: body === undefined ? "" : JSON.stringify(body)
     })
-  });
+  }, timeoutMs);
   const text = await resp.text();
   let parsed: unknown = text;
   try {
@@ -147,15 +192,26 @@ export async function proxyAgentRequest(managerBase: string, baseUrl: string, pa
   return parsed;
 }
 
+export function explainAgentProxyError(error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error || "未知错误");
+  if (/HTTP 401|agent token required or invalid/i.test(detail)) {
+    return "Agent Token 校验失败：Manager 保存的 Token 与节点当前 Token 不一致。请在该节点“更多 -> 修改 Token”中录入当前 Token 后重试。";
+  }
+  return detail;
+}
+
 export async function registerAgent(managerBase: string, baseUrl: string, name: string, authToken = ""): Promise<void> {
   const normalized = trimBaseUrl(baseUrl.trim());
   const parsed = new URL(normalized);
+  const defaultNameHost = parsed.hostname.replace(/^jmeter-/i, "") || "local";
+  const displayName = name.trim() || `sdp-agent-${defaultNameHost}`;
   const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       id: `${parsed.hostname}:${parsed.port || (parsed.protocol === "https:" ? "443" : "80")}`,
-      name: name.trim() || parsed.hostname,
+      name: displayName,
+      display_name: displayName,
       host: parsed.hostname,
       agent_port: Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80)),
       base_url: normalized,
@@ -186,7 +242,7 @@ export async function renameAgent(managerBase: string, agent: Pick<Agent, "id" |
 
 export async function updateAgent(managerBase: string, agent: Pick<Agent, "id" | "base_url">): Promise<AgentUpdateResponse> {
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 12_000);
+  const timeout = globalThis.setTimeout(() => controller.abort(), 45_000);
   try {
     const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/update`, {
       method: "POST",
@@ -205,12 +261,101 @@ export async function updateAgent(managerBase: string, agent: Pick<Agent, "id" |
     return parsed;
   } catch (error) {
     if (controller.signal.aborted) {
-      throw new Error("Agent 更新请求在 12 秒内未被 Manager 确认，请检查 Agent 诊断或重新执行更新。");
+      throw new Error("Agent 更新请求在 45 秒内未被 Manager 确认，请检查 Agent 诊断或重新执行更新。");
     }
     throw error;
   } finally {
-    window.clearTimeout(timeout);
+    globalThis.clearTimeout(timeout);
   }
+}
+
+export async function updateAgentAuthToken(managerBase: string, agent: Pick<Agent, "id" | "base_url">, authToken: string): Promise<{ ok?: boolean; message?: string }> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/auth-token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: agent.id, base_url: agent.base_url, auth_token: authToken.trim() })
+  });
+  const text = await resp.text();
+  if (!resp.ok) throw new Error(`Agent Token 更新失败: HTTP ${resp.status} | ${text}`);
+  try {
+    return JSON.parse(text) as { ok?: boolean; message?: string };
+  } catch {
+    return { ok: true, message: text };
+  }
+}
+
+export async function resetReverseAgentCredential(managerBase: string, agentId: string): Promise<{ message?: string }> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/reverse-credential/reset`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: agentId })
+  });
+  const text = await resp.text();
+  if (!resp.ok) throw new Error(`恢复反向连接失败: HTTP ${resp.status} | ${text}`);
+  try {
+    return JSON.parse(text) as { message?: string };
+  } catch {
+    return {};
+  }
+}
+
+export async function updateAgentPolicy(managerBase: string, agentId: string, allowedRoles: string[], labels: Record<string, string>): Promise<Agent | undefined> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/policy`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: agentId, allowed_roles: allowedRoles, labels })
+  });
+  if (!resp.ok) throw new Error(`Agent 用途策略更新失败: HTTP ${resp.status} | ${await resp.text()}`);
+  const data = await resp.json() as { agent?: Agent };
+  return data.agent;
+}
+
+export async function deployOfficialCategraf(managerBase: string, payload: {
+  coordinator_agent_id: string;
+  monitor_run_id: string;
+  receiver_url: string;
+  target_agent_ids: string[];
+  node_ids: Record<string, string>;
+  install_dir?: string;
+  cleanup_on_stop: boolean;
+}): Promise<{ version: string; archive_sha256: string; deployments: CategrafDeployment[] }> {
+  const controller = new AbortController();
+  const timeout = globalThis.setTimeout(() => controller.abort(), 105_000);
+  try {
+    const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/monitor/categraf/deploy`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: controller.signal
+    });
+    if (!resp.ok) throw new Error(`Categraf 部署失败: HTTP ${resp.status} | ${await resp.text()}`);
+    return resp.json();
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("Categraf 部署等待超过 105 秒；请检查 Agent 反向通道、GitHub 下载连通性和目标节点磁盘空间");
+    throw error;
+  } finally {
+    globalThis.clearTimeout(timeout);
+  }
+}
+
+export async function stopOfficialCategraf(managerBase: string, deploymentIds: string[], cleanup?: boolean): Promise<{ deployments: CategrafDeployment[] }> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/monitor/categraf/stop`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deployment_ids: deploymentIds, cleanup })
+  });
+  if (!resp.ok) throw new Error(`Categraf 停止失败: HTTP ${resp.status} | ${await resp.text()}`);
+  return resp.json();
+}
+
+export async function stopOfficialCategrafByRun(managerBase: string, monitorRunId: string, cleanup?: boolean): Promise<{ deployments: CategrafDeployment[] }> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/monitor/categraf/stop-by-run`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ monitor_run_id: monitorRunId, cleanup })
+  });
+  if (!resp.ok) throw new Error(`Categraf 停止失败: HTTP ${resp.status} | ${await resp.text()}`);
+  return resp.json();
+}
+
+export async function fetchOfficialCategrafStatus(managerBase: string, deploymentIds: string[]): Promise<{ deployments: CategrafDeployment[] }> {
+  const query = deploymentIds.map((id) => `id=${encodeURIComponent(id)}`).join("&");
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/monitor/categraf/status?${query}`, { method: "GET" });
+  if (!resp.ok) throw new Error(`Categraf 状态查询失败: HTTP ${resp.status} | ${await resp.text()}`);
+  return resp.json();
 }
 
 export async function testSSHManagedAgent(managerBase: string, req: SSHManagedAgentRequest): Promise<{ ok?: boolean; output?: string }> {
@@ -271,7 +416,7 @@ export async function ensureLocalAgent(managerBase: string): Promise<{ base_url?
   return resp.json();
 }
 
-export async function fetchBundleInfo(managerBase: string): Promise<{ curl_command?: string; secure_curl_command?: string }> {
+export async function fetchBundleInfo(managerBase: string): Promise<{ curl_command?: string; secure_curl_command?: string; enrollment_token?: string }> {
   const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/bundle/info`);
   if (!resp.ok) throw new Error(`安装命令获取失败: HTTP ${resp.status} | ${await resp.text()}`);
   return resp.json();

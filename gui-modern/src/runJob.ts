@@ -51,11 +51,13 @@ export type BusinessExecutionJob = {
   startedAt?: string;
   finishedAt?: string;
   durationSec?: number;
+  loadMode?: boolean;
   phaseName?: string;
   phaseId?: string;
   outputDir?: string;
   command?: string;
   error?: string;
+  statusSyncFailures?: number;
   summary?: any;
 };
 
@@ -66,6 +68,8 @@ export type WireGuardClientsExecutionJob = {
   baseUrl: string;
   jobId: string;
   status: string;
+	startedAt?: string;
+	finishedAt?: string;
   plannedClients?: number;
   contextStart?: number;
   contextEnd?: number;
@@ -76,10 +80,35 @@ export type WireGuardClientsExecutionJob = {
   summary?: any;
 };
 
+export type WireGuardObserveExecutionJob = {
+  agentId: string;
+  parentJobId: string;
+  label: string;
+  baseUrl: string;
+  jobId: string;
+  status: string;
+  startedAt?: string;
+  finishedAt?: string;
+  summary?: any;
+};
+
+export function findWireGuardObserveJob(
+  observations: readonly WireGuardObserveExecutionJob[],
+  clientJob: Pick<WireGuardClientsExecutionJob, "agentId" | "jobId">
+): WireGuardObserveExecutionJob | undefined {
+  return observations.find((observeJob) => (
+    observeJob.agentId === clientJob.agentId && observeJob.parentJobId === clientJob.jobId
+  ));
+}
+
 export type RunPhase = "idle" | "starting" | "running" | "stopping" | "done" | "failed" | "stopped";
 
 export function clampPercent(value: number): number {
   return Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+}
+
+export function normalizePrecheckConcurrency(value: unknown): number {
+  return Math.max(1, Math.floor(Number(value) || 1));
 }
 
 export function splitConcurrency(total: number, weights: number[]): number[] {
@@ -98,7 +127,9 @@ export function splitConcurrency(total: number, weights: number[]): number[] {
         remain -= 1;
       }
     });
-  return base.map((item) => Math.max(1, item));
+  // The total is a hard cap. Agents whose weighted share rounds to zero must
+  // remain idle instead of creating an extra user and inflating concurrency.
+  return base;
 }
 
 export function splitConcurrencyExactly(total: number, weights: number[]): number[] {
@@ -120,12 +151,153 @@ export function splitConcurrencyExactly(total: number, weights: number[]): numbe
   return base;
 }
 
+export function splitRpsByClientCount(totalRps: number, clientCounts: number[]): number[] {
+  if (!clientCounts.length) return [];
+  const safeRps = Math.max(0, Number(totalRps) || 0);
+  const safeCounts = clientCounts.map((count) => Math.max(0, Number(count) || 0));
+  const totalClients = safeCounts.reduce((sum, count) => sum + count, 0);
+  if (totalClients <= 0 || safeRps <= 0) return safeCounts.map(() => 0);
+  return safeCounts.map((count) => safeRps * count / totalClients);
+}
+
 export function buildAgentPlanRequests(plan: UnifiedLoadPlan, agents: AgentAllocation[]): AgentPlanRequest[] {
   return partitionPlanForAgents(plan, agents);
 }
 
 export function isTerminalJobStatus(status: string): boolean {
   return ["done", "failed", "stopped"].includes(status);
+}
+
+export function agentCanRunLoad(agent: { allowed_roles?: string[] }): boolean {
+  const roles = Array.isArray(agent.allowed_roles)
+    ? agent.allowed_roles.map((role) => String(role || "").trim().toLowerCase()).filter(Boolean)
+    : [];
+  // Empty roles preserve compatibility with Agents registered before role
+  // policy was introduced. An explicit policy must opt into load generation.
+  return roles.length === 0 || roles.includes("load_generator");
+}
+
+export function agentLoadRoleReason(agent: { allowed_roles?: string[] }): string {
+  return agentCanRunLoad(agent)
+    ? ""
+    : "该 Agent 已明确限制为非压测用途（缺少 load_generator 角色）";
+}
+
+export function guardWireGuardLoadCompletion(
+  job: Pick<BusinessExecutionJob, "strategy" | "loadMode" | "durationSec" | "startedAt">,
+  status: string,
+  summary?: any,
+  finishedAt?: string,
+  nowMs = Date.now()
+): { status: string; error?: string; completedAt?: string; acceptedAfterDeadline?: boolean } {
+  const normalizedStatus = String(status || "").trim().toLowerCase();
+  if (job.strategy !== "wireguard_namespace" || job.loadMode !== true || normalizedStatus !== "done") {
+    return { status };
+  }
+
+  const plannedDurationSec = Number(job.durationSec || summary?.planned_duration_sec || 0);
+  if (!Number.isFinite(plannedDurationSec) || plannedDurationSec <= 0) {
+    return { status };
+  }
+
+  const startedMs = Date.parse(String(job.startedAt || ""));
+  const reportedFinishedAt = finishedAt || summary?.finished_at;
+  const endedMs = reportedFinishedAt ? Date.parse(String(reportedFinishedAt)) : nowMs;
+  const timestampElapsedMs = Number.isFinite(startedMs) && Number.isFinite(endedMs)
+    ? Math.max(0, endedMs - startedMs)
+    : 0;
+  const reportedElapsedMs = Number(summary?.elapsed_sec) * 1000;
+  const elapsedMs = Math.max(timestampElapsedMs, Number.isFinite(reportedElapsedMs) ? Math.max(0, reportedElapsedMs) : 0);
+  if (!Number.isFinite(startedMs) && !Number.isFinite(reportedElapsedMs)) {
+    // Agent 没有提供开始时间或 elapsed 时，不能把一次误报 done 当成失败。
+    // 先保持运行态，后续轮询仍有机会拿到完整的运行证据。
+    return { status: "running" };
+  }
+
+  // 一秒容差覆盖轮询间隔和时钟偏差，但不会接受只执行首轮请求的旧状态。
+  if (elapsedMs + 1000 >= plannedDurationSec * 1000) {
+    return { status };
+  }
+
+  // 某些旧 Agent 会在首轮请求完成后永久保留 done。前端必须等到本次
+  // 配置时长真正走完后才放行这个终态，否则任务会在启动后立即结束。
+  const wallElapsedMs = Number.isFinite(startedMs) ? Math.max(0, nowMs - startedMs) : 0;
+  if (wallElapsedMs + 1000 >= plannedDurationSec * 1000) {
+    return { status, completedAt: new Date(nowMs).toISOString(), acceptedAfterDeadline: true };
+  }
+
+  // namespace 压测可能在首轮请求完成时短暂报告 done。这里必须继续轮询，
+  // 否则前端会立即清理计时器并把本次 60 秒压测写成一条错误终态记录。
+  return { status: "running" };
+}
+
+export type RealBusinessDeadlineBudgetInput = {
+  plannedDurationSec: number;
+  remotePullSec: number;
+  needsTunnel: boolean;
+  requestTimeoutSec?: number;
+  readyTimeoutSec?: number;
+};
+
+export type RealBusinessDeadlineBudget = {
+  plannedDurationSec: number;
+  initializationGraceSec: number;
+  pullGraceSec: number;
+  totalSec: number;
+};
+
+export function realBusinessDeadlineBudget(input: RealBusinessDeadlineBudgetInput): RealBusinessDeadlineBudget {
+  const plannedDurationSec = Math.max(1, Number(input.plannedDurationSec) || 0);
+  const remotePullSec = Math.max(1, Number(input.remotePullSec) || 0);
+  const requestTimeoutSec = Math.max(1, Number(input.requestTimeoutSec) || 30);
+  const readyTimeoutSec = Math.max(requestTimeoutSec, Number(input.readyTimeoutSec) || 0);
+  const initializationGraceSec = input.needsTunnel
+    ? Math.max(35, requestTimeoutSec + 5, readyTimeoutSec + 5)
+    : 0;
+  const pullGraceSec = Math.max(30, remotePullSec * 3);
+
+  return {
+    plannedDurationSec,
+    initializationGraceSec,
+    pullGraceSec,
+    totalSec: plannedDurationSec + initializationGraceSec + pullGraceSec
+  };
+}
+
+export function summarizeJobTiming(
+  jobs: Array<{ status: string; startedAt?: string; finishedAt?: string; durationSec?: number }>,
+  nowMs = Date.now()
+): { elapsedSec: number; plannedSec: number; remainingSec: number; running: boolean } {
+  if (!jobs.length) return { elapsedSec: 0, plannedSec: 0, remainingSec: 0, running: false };
+  const runningJobs = jobs.filter((job) => !isTerminalJobStatus(job.status));
+  const source = runningJobs.length ? runningJobs : jobs;
+  const plannedSec = Math.max(0, ...source.map((job) => Number(job.durationSec || 0)));
+  const elapsedSec = Math.max(0, ...source.map((job) => {
+    if (isTerminalJobStatus(job.status) && !job.finishedAt) return plannedSec;
+    const startMs = new Date(job.startedAt || "").getTime();
+    const endMs = job.finishedAt ? new Date(job.finishedAt).getTime() : nowMs;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return 0;
+    return Math.floor((endMs - startMs) / 1000);
+  }));
+  return {
+    elapsedSec,
+    plannedSec,
+    remainingSec: runningJobs.length && plannedSec > 0 ? Math.max(0, plannedSec - elapsedSec) : 0,
+    running: runningJobs.length > 0
+  };
+}
+
+export function isTransientAgentPollingError(error: unknown): boolean {
+  const detail = String(error instanceof Error ? error.message : error || "").toLowerCase();
+  return [
+    "http 502",
+    "timed out waiting for reverse agent",
+    "timed out queueing command for reverse agent",
+    "reverse agent session heartbeat timed out",
+    "is not connected",
+    "failed to fetch",
+    "network request failed"
+  ].some((marker) => detail.includes(marker));
 }
 
 export function phaseFromJobs(jobs: ExecutionJob[]): RunPhase {
@@ -135,6 +307,13 @@ export function phaseFromJobs(jobs: ExecutionJob[]): RunPhase {
   if (jobs.every((job) => job.status === "done")) return "done";
   if (jobs.some((job) => job.status === "stopping")) return "stopping";
   return "running";
+}
+
+export function phaseFromJobsDuringPoll(jobs: ExecutionJob[], holdTerminalPhase: boolean): RunPhase {
+  if (holdTerminalPhase && jobs.length && jobs.every((job) => isTerminalJobStatus(job.status))) {
+    return "running";
+  }
+  return phaseFromJobs(jobs);
 }
 
 export type LogPollingPolicy = {

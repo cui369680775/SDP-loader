@@ -6,16 +6,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"quic-loader/internal/clientruntime"
 )
 
 func TestBuildWireGuardClientInstancesFromContexts(t *testing.T) {
 	dir := t.TempDir()
 	contextPath := filepath.Join(dir, "user_contexts.jsonl")
-	content := `{"username":"alice","devId":"dev-1","wireguard":{"private_key":"priv1","public_key":"pub1","peer_public_key":"peer1","endpoint":"192.168.91.249:60002","address":"10.11.112.136","allowed_ips":"10.255.255.1/32,192.0.2.10/32","mtu":"1420"}}` + "\n" +
+	content := `{"username":"alice","devId":"dev-1","wireguard":{"private_key":"priv1","public_key":"pub1","peer_public_key":"peer1","endpoint":"192.168.91.249:60002","address":"10.11.112.136","allowed_ips":"10.255.255.1/32,192.0.2.10/32","mtu":"1420","dns":"10.255.255.53,10.255.255.54"}}` + "\n" +
 		`{"username":"bob","devId":"dev-2","wireguard":{"private_key":"priv2","peer_public_key":"peer2","endpoint":"192.168.91.249:60002","address":"10.11.112.137/32","allowed_ips":"10.255.255.1/32","mtu":"1380"}}` + "\n"
 	if err := os.WriteFile(contextPath, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
@@ -49,12 +52,53 @@ func TestBuildWireGuardClientInstancesFromContexts(t *testing.T) {
 	if instances[1].Address != "10.11.112.137/32" {
 		t.Fatalf("expected existing cidr to be preserved, got %q", instances[1].Address)
 	}
+	if instances[0].DNS != "10.255.255.53,10.255.255.54" {
+		t.Fatalf("unexpected DNS: %q", instances[0].DNS)
+	}
 	keyBytes, err := os.ReadFile(instances[0].PrivateKeyFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.TrimSpace(string(keyBytes)) != "priv1" {
 		t.Fatalf("unexpected private key file content: %q", string(keyBytes))
+	}
+}
+
+func TestWireGuardNamespaceResolverContent(t *testing.T) {
+	content, err := wireGuardNamespaceResolverContent(`["10.255.255.53", "fd00::53", "10.255.255.53"]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content != "nameserver 10.255.255.53\nnameserver fd00::53\n" {
+		t.Fatalf("unexpected resolver content: %q", content)
+	}
+	if _, err := wireGuardNamespaceResolverContent("not-a-dns-server"); err == nil {
+		t.Fatal("expected invalid DNS to fail")
+	}
+}
+
+func TestBuildWireGuardClientInstancesPreservesUserContextUserField(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	content := `{"user":"alice","csv":{"username":"alice"},"wireguard":{"private_key":"priv1","endpoint":"192.168.91.249:60002","address":"10.11.112.136","allowed_ips":"10.255.255.1/32"}}` + "\n"
+	if err := os.WriteFile(contextPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances, err := buildWireGuardClientInstances(contexts, WireGuardClientsStartRequest{
+		ClientCount:              1,
+		NamespacePrefix:          "sdp-client",
+		WireGuardInterfacePrefix: "wg-sdp",
+		CleanupPolicy:            "manual",
+	}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instances[0].Username != "alice" {
+		t.Fatalf("username = %q, want alice", instances[0].Username)
 	}
 }
 
@@ -294,14 +338,31 @@ func TestWireGuardTokenKeepaliveWorkersAreBounded(t *testing.T) {
 	}
 }
 
-func TestNamespaceBusinessWorkerPoolIsBounded(t *testing.T) {
-	cases := []struct{ clients, want int }{
-		{0, 0}, {1, 4}, {999, 4}, {1000, 5}, {10000, 50}, {50000, 64},
+func TestNamespaceBusinessWorkerPoolHonorsConfiguredParallelism(t *testing.T) {
+	cases := []struct{ clients, configured, want int }{
+		{0, 64, 0}, {1, 64, 1}, {500, 64, 64}, {500, 1, 1}, {500, 0, 4}, {500, 100, 100}, {500, 128, 128}, {500, 256, 128},
 	}
 	for _, tc := range cases {
-		if got := namespaceBusinessWorkerCount(tc.clients); got != tc.want {
-			t.Errorf("workers(%d)=%d, want %d", tc.clients, got, tc.want)
+		if got := namespaceBusinessWorkerCount(tc.clients, tc.configured); got != tc.want {
+			t.Errorf("workers(%d,%d)=%d, want %d", tc.clients, tc.configured, got, tc.want)
 		}
+	}
+}
+
+func TestFinishNamespaceBusinessJobDoesNotDeadlockOnCompletion(t *testing.T) {
+	job := &Job{ID: "business-finish", Status: "running", ExitCode: -1, OutputDir: t.TempDir()}
+	done := make(chan struct{})
+	go func() {
+		(&Server{}).finishNamespaceBusinessJob(job, time.Now().Add(-time.Second), clientruntime.Snapshot{}, clientruntime.Snapshot{}, nil, 0, 0, 0, 0, nil, nil)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("namespace business completion deadlocked while finalizing job status")
+	}
+	if job.Status != "failed" || job.ExitCode != 1 {
+		t.Fatalf("unexpected completed job state: status=%s exit=%d", job.Status, job.ExitCode)
 	}
 }
 
@@ -320,13 +381,16 @@ func TestNamespaceBusinessRenderValidationAndExtractors(t *testing.T) {
 	}
 }
 
-func TestWireGuardObserveSummaryIsAggregateAndTokenFree(t *testing.T) {
+func TestWireGuardObserveSummaryHasPerClientCountersAndNoTokens(t *testing.T) {
 	started := time.Now().Add(-time.Minute)
-	keepalive := &wireGuardTokenKeepaliveStats{Clients: 2, Workers: 8, Interval: 20 * time.Second, StartedAt: started, Attempts: 3, Succeeded: 2, Failed: 1}
-	summary := wireGuardObserveSummary(started, []WireGuardClientInstance{{Index: 1}, {Index: 2}}, []WireGuardClientHealth{
+	keepalive := &wireGuardTokenKeepaliveStats{Clients: 2, Workers: 8, Interval: 20 * time.Second, StartedAt: started, Attempts: 3, Succeeded: 2, Failed: 1, byNS: map[string]*wireGuardTokenClientKeepaliveStats{}}
+	keepalive.record("sdp-client-001", time.Now(), nil)
+	keepalive.record("sdp-client-002", time.Now(), errors.New("refresh failed"))
+	health := []WireGuardClientHealth{
 		{Index: 1, Namespace: "sdp-client-001", Username: "alice", Ready: true},
 		{Index: 2, Namespace: "sdp-client-002", Username: "bob", Ready: false, Error: "handshake stale"},
-	}, 10, keepalive)
+	}
+	summary := wireGuardObserveSummary(started, []WireGuardClientInstance{{Index: 1}, {Index: 2}}, health, health, 2, 2, 2, 10, keepalive)
 	if got := intFromAny(summary["ready"]); got != 1 {
 		t.Fatalf("ready=%d, want 1", got)
 	}
@@ -336,12 +400,58 @@ func TestWireGuardObserveSummaryIsAggregateAndTokenFree(t *testing.T) {
 	if got := len(summary["failure_samples"].([]map[string]any)); got != 1 {
 		t.Fatalf("failure samples=%d, want 1", got)
 	}
+	if got := stringFromAny(summary["health_mode"]); got != "full" {
+		t.Fatalf("health mode=%q, want full", got)
+	}
+	tokenKeepalive := mapFromAny(summary["token_keepalive"])
+	byNamespace := mapFromAny(tokenKeepalive["by_namespace"])
+	if got := intFromAny(mapFromAny(byNamespace["sdp-client-001"])["succeeded"]); got != 1 {
+		t.Fatalf("client succeeded=%d, want 1", got)
+	}
+	if got := intFromAny(mapFromAny(byNamespace["sdp-client-002"])["failed"]); got != 1 {
+		t.Fatalf("client failed=%d, want 1", got)
+	}
 	encoded, err := json.Marshal(summary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(encoded), "access_token") || strings.Contains(string(encoded), `"token":"`) {
 		t.Fatalf("observe summary must not expose tokens: %s", encoded)
+	}
+}
+
+func TestWireGuardObserveHealthSamplingRotatesAndCapsAutomaticSize(t *testing.T) {
+	instances := make([]WireGuardClientInstance, 150)
+	for i := range instances {
+		instances[i].Index = i + 1
+	}
+	if got := wireGuardObserveHealthSampleSize(len(instances), 0); got != 64 {
+		t.Fatalf("automatic sample size=%d, want 64", got)
+	}
+	first, next := wireGuardObserveHealthSample(instances, 0, 64)
+	second, _ := wireGuardObserveHealthSample(instances, next, 64)
+	if len(first) != 64 || len(second) != 64 {
+		t.Fatalf("sample sizes=%d/%d, want 64/64", len(first), len(second))
+	}
+	if first[0].Index != 1 || first[63].Index != 64 || second[0].Index != 65 {
+		t.Fatalf("unexpected rotation: first=%d..%d second=%d", first[0].Index, first[63].Index, second[0].Index)
+	}
+	if got := wireGuardObserveHealthSampleSize(80, 0); got != 80 {
+		t.Fatalf("small pools should use full health scan, got %d", got)
+	}
+}
+
+func TestWireGuardTokenKeepaliveLagUsesAverageAndPreservesEvidence(t *testing.T) {
+	keepalive := &wireGuardTokenKeepaliveStats{Attempts: 4, LagMillis: 100, LagMaxMillis: 70, byNS: map[string]*wireGuardTokenClientKeepaliveStats{}}
+	snapshot := keepalive.snapshot()
+	if got := numberFromAny(snapshot["schedule_lag_ms"]); got != 25 {
+		t.Fatalf("schedule_lag_ms = %v, want average 25", got)
+	}
+	if got := intFromAny(snapshot["schedule_lag_max_ms"]); got != 70 {
+		t.Fatalf("schedule_lag_max_ms = %d, want 70", got)
+	}
+	if got := intFromAny(snapshot["schedule_lag_total_ms"]); got != 100 {
+		t.Fatalf("schedule_lag_total_ms = %d, want 100", got)
 	}
 }
 
@@ -407,6 +517,9 @@ func TestResolveWireGuardClientsJobRecoversFromDisk(t *testing.T) {
 }
 
 func TestWireGuardClientsCleanupRecoversJobFromDisk(t *testing.T) {
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("requires Linux ip command to verify namespace cleanup")
+	}
 	workDir := t.TempDir()
 	outputDir := filepath.Join(workDir, "wg-clients-cleanup", "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -427,6 +540,17 @@ func TestWireGuardClientsCleanupRecoversJobFromDisk(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		OK            bool `json:"ok"`
+		Requested     int  `json:"requested"`
+		AlreadyAbsent int  `json:"already_absent"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.OK || response.Requested != 1 || response.AlreadyAbsent != 1 {
+		t.Fatalf("unexpected cleanup response: %s", rec.Body.String())
 	}
 	job := server.jobs["wg-clients-cleanup"]
 	if job == nil {
@@ -501,6 +625,23 @@ func TestParseWireGuardTokenContextFallsBackToCSVControllerFields(t *testing.T) 
 	}
 	if ctx.Host != "192.168.91.243" || ctx.Port != "60041" {
 		t.Fatalf("unexpected fallback controller: %+v", ctx)
+	}
+}
+
+func TestExpiredTokenRefreshErrorIsTerminal(t *testing.T) {
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("business code=1121B3044-1112B0103 msg=登录过期，请重新登录"), true},
+		{errors.New("token expired"), true},
+		{errors.New("HTTP 502: upstream unavailable"), false},
+		{nil, false},
+	}
+	for _, tc := range cases {
+		if got := isExpiredTokenRefreshError(tc.err); got != tc.want {
+			t.Fatalf("isExpiredTokenRefreshError(%v)=%v, want %v", tc.err, got, tc.want)
+		}
 	}
 }
 
@@ -623,5 +764,240 @@ func TestApplyWireGuardDumpHealthReportsObservedPeerMismatch(t *testing.T) {
 	}
 	if len(health.Warnings) == 0 || !strings.Contains(strings.Join(health.Warnings, "\n"), "peer 未匹配") {
 		t.Fatalf("expected peer mismatch warning, got %#v", health.Warnings)
+	}
+}
+
+func TestResolveWireGuardStatusJobReportsRestartInsteadOfLookingForClients(t *testing.T) {
+	dir := t.TempDir()
+	jobID := "wg-business-20260727-180213-35196"
+	outputDir := filepath.Join(dir, jobID, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{workDir: dir, jobs: map[string]*Job{}}
+	job, err := s.resolveWireGuardStatusJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Kind != "wireguard_business" || job.Status != "failed" {
+		t.Fatalf("unexpected recovered job: %+v", job)
+	}
+	if !strings.Contains(job.Error, "Agent restarted") || strings.Contains(job.Error, "clients.json") {
+		t.Fatalf("restart error should be explicit, got %q", job.Error)
+	}
+}
+
+func TestResolveWireGuardStatusJobRecoversCompletedBusinessSummary(t *testing.T) {
+	dir := t.TempDir()
+	jobID := "wg-business-20260727-180213-35196"
+	outputDir := filepath.Join(dir, jobID, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outputDir, "summary.json"), []byte(`{"wireguard_clients_business":{"failed":0}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{workDir: dir, jobs: map[string]*Job{}}
+	job, err := s.resolveWireGuardStatusJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Kind != "wireguard_business" || job.Status != "done" || job.ExitCode != 0 {
+		t.Fatalf("unexpected recovered completed job: %+v", job)
+	}
+}
+
+func TestWireGuardBusinessWorkersAreBounded(t *testing.T) {
+	if got := wireGuardBusinessWorkers(1500, 0); got != defaultWireGuardBusinessWorkers {
+		t.Fatalf("default workers = %d, want %d", got, defaultWireGuardBusinessWorkers)
+	}
+	if got := wireGuardBusinessWorkers(1500, 1500); got != maxWireGuardBusinessWorkers {
+		t.Fatalf("workers = %d, want %d", got, maxWireGuardBusinessWorkers)
+	}
+	if got := wireGuardBusinessWorkers(3, 16); got != 3 {
+		t.Fatalf("workers = %d, want 3", got)
+	}
+	if got := wireGuardBusinessPlannedDurationSec("10s", 1000, 4); got != 2500 {
+		t.Fatalf("planned duration = %d, want 2500", got)
+	}
+	if got := wireGuardBusinessPlannedDurationSec("invalid", 3, 2); got != 2 {
+		t.Fatalf("fallback planned duration = %d, want 2", got)
+	}
+}
+
+func TestNamespaceBusinessWorkerCountUsesSafeDefaultAnd128Cap(t *testing.T) {
+	cases := []struct {
+		clients, configured, want int
+	}{
+		{0, 128, 0},
+		{1, 128, 1},
+		{500, 64, 64},
+		{500, 1, 1},
+		{500, 0, defaultWireGuardBusinessWorkers},
+		{500, 100, 100},
+		{500, 128, 128},
+		{500, 256, 128},
+	}
+	for _, tc := range cases {
+		if got := namespaceBusinessWorkerCount(tc.clients, tc.configured); got != tc.want {
+			t.Errorf("workers(%d,%d)=%d, want %d", tc.clients, tc.configured, got, tc.want)
+		}
+	}
+}
+
+func TestQueueDelayMillisUsesMicrosecondPrecision(t *testing.T) {
+	if got := queueDelayMillis(2500, 2); got != 1.25 {
+		t.Fatalf("queue delay average=%v, want 1.25ms", got)
+	}
+	if got := queueDelayMillis(2500, 0); got != 0 {
+		t.Fatalf("empty queue delay=%v, want 0", got)
+	}
+}
+
+func TestWriteWireGuardClientProgressUsesLatestCapacityReadyCount(t *testing.T) {
+	dir := t.TempDir()
+	writeWireGuardClientProgress(dir, 2, []WireGuardClientInstance{{Index: 1}, {Index: 2}}, 0, "", "manual", []map[string]any{
+		{"planned_clients": 2, "created_clients": 2, "ready_clients": 2},
+	})
+	summary := readSummaryMap(filepath.Join(dir, "live_summary.json"))
+	if got := intFromAny(summary["ready_clients"]); got != 2 {
+		t.Fatalf("ready_clients = %d, want 2", got)
+	}
+}
+
+func TestBuildWireGuardClientInstancesWithWeakNetwork(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	content := ""
+	for i := 1; i <= 10; i++ {
+		content += `{"username":"u` + string(rune('0'+i)) + `","devId":"dev","wireguard":{"private_key":"priv` + string(rune('0'+i)) + `","endpoint":"192.168.1.1:51820","address":"10.0.0.` + string(rune('0'+i)) + `/32","allowed_ips":"10.0.0.0/24"}}` + "\n"
+	}
+	if err := os.WriteFile(contextPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := WireGuardClientsStartRequest{
+		ClientCount:              10,
+		NamespacePrefix:          "sdp-client",
+		WireGuardInterfacePrefix: "wg-sdp",
+		WeakNetworkRatio:         0.3, // 30% weak network
+		WeakNetworkDelayMs:       50,
+		WeakNetworkJitterMs:      15,
+		WeakNetworkLossPercent:   2.5,
+		WeakNetworkRateKbps:      800,
+	}
+	instances, err := buildWireGuardClientInstances(contexts, req, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instances) != 10 {
+		t.Fatalf("expected 10 instances, got %d", len(instances))
+	}
+	weakCount := 0
+	for _, inst := range instances {
+		if inst.WeakNetwork != nil && inst.WeakNetwork.Enabled {
+			weakCount++
+			if inst.WeakNetwork.DelayMs != 50 || inst.WeakNetwork.LossPercent != 2.5 {
+				t.Fatalf("unexpected weak profile in instance: %+v", inst.WeakNetwork)
+			}
+		}
+	}
+	if weakCount == 0 || weakCount > 6 {
+		t.Fatalf("expected around 3 weak network instances for ratio 0.3, got %d", weakCount)
+	}
+}
+
+func TestBuildNetemTcCommand(t *testing.T) {
+	profile := &WeakNetworkProfile{
+		Enabled:     true,
+		DelayMs:     60,
+		JitterMs:    20,
+		LossPercent: 3.5,
+		RateKbps:    1000,
+	}
+	cmd := buildNetemTcCommand("sdp-ns-1", "wg0", profile)
+	expected := "ip netns exec sdp-ns-1 tc qdisc add dev wg0 root netem delay 60ms 20ms loss 3.50% rate 1000kbit"
+	if strings.Join(cmd, " ") != expected {
+		t.Fatalf("expected %q, got %q", expected, strings.Join(cmd, " "))
+	}
+}
+
+func TestCreateWireGuardClientInstanceAppliesTcNetem(t *testing.T) {
+	oldFn := commandOutputWithTimeoutFn
+	defer func() { commandOutputWithTimeoutFn = oldFn }()
+
+	var executedCommands []string
+	commandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+		cmdStr := name + " " + strings.Join(args, " ")
+		executedCommands = append(executedCommands, cmdStr)
+		return "", nil
+	}
+
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "wg0.conf")
+	if err := os.WriteFile(confPath, []byte("[Interface]\nPrivateKey = testkey\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	inst := WireGuardClientInstance{
+		Index:          1,
+		Namespace:      "sdp-test-ns",
+		Interface:      "wg-test",
+		PrivateKeyFile: confPath,
+		WeakNetwork: &WeakNetworkProfile{
+			Enabled:     true,
+			DelayMs:     50,
+			JitterMs:    10,
+			LossPercent: 2.0,
+			RateKbps:    1000,
+		},
+	}
+
+	job := &Job{ID: "test-job", OutputDir: dir}
+	err := createWireGuardClientInstance(job, inst, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var foundTc bool
+	expectedTc := "ip netns exec sdp-test-ns tc qdisc add dev wg-test root netem delay 50ms 10ms loss 2.00% rate 1000kbit"
+	for _, cmd := range executedCommands {
+		if cmd == expectedTc {
+			foundTc = true
+			break
+		}
+	}
+	if !foundTc {
+		t.Fatalf("tc netem command was not executed! Executed commands: %v", executedCommands)
+	}
+}
+
+func TestNamespaceBusinessAuditRecordIncludesComplianceFields(t *testing.T) {
+	record := namespaceBusinessAuditRecord(namespaceBusinessMetric{
+		ClientIdx:       3,
+		Namespace:       "sdp-client-003",
+		User:            "alice",
+		Scenario:        "连通与策略验收巡检",
+		Interface:       "反向越权阻断探测",
+		Target:          "https://forbidden.example.test/health",
+		Audit:           true,
+		AuditTargetType: "blocked",
+		AuditExpected:   "应阻断（401/403/404/502/503/504）",
+		Success:         true,
+		StatusCode:      403,
+		LatencyMs:       12,
+	})
+
+	if record["passed"] != true || record["audit"] != true {
+		t.Fatalf("audit pass flags = %#v", record)
+	}
+	if record["http_status"] != 403 || record["status"] != "HTTP 403" {
+		t.Fatalf("audit HTTP status = %#v", record)
+	}
+	if record["target_type"] != "blocked" || record["url"] != "https://forbidden.example.test/health" {
+		t.Fatalf("audit target fields = %#v", record)
 	}
 }

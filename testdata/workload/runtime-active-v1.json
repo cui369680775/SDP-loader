@@ -1,0 +1,60 @@
+{
+  "schema_version": "sdp-runtime/v1",
+  "workload": {
+    "schema_version": "sdp-workload/v1",
+    "id": "active-1000-200",
+    "name": "1000 在线用户，其中 200 活跃",
+    "kind": "active",
+    "inputs": {
+      "user_data_ref": "samples/users_base_info.csv"
+    },
+    "population": {
+      "target_online_users": 1000,
+      "ramp_up_sec": 300,
+      "hold_sec": 7200
+    },
+    "behaviors": [
+      {
+        "id": "oa-access",
+        "name": "OA 访问",
+        "active_users": 200,
+        "flow_ref": "business-oa",
+        "mode": "interval",
+        "interval_sec": 30
+      }
+    ],
+    "agent_policy": {
+      "allocation": "auto"
+    },
+    "acceptance_policy": {
+      "min_online_ratio": 0.95,
+      "min_stable_sec": 300,
+      "max_error_rate": 0.01
+    }
+  },
+  "load_plan": {
+    "model": "fixed",
+    "stages": [
+      {
+        "id": "fixed",
+        "name": "固定并发",
+        "target_concurrency": 1000,
+        "transition_sec": 300,
+        "hold_sec": 7200
+      }
+    ]
+  },
+  "behavior_allocations": [
+    {
+      "id": "oa-access",
+      "name": "OA 访问",
+      "flow_ref": "business-oa",
+      "mode": "interval",
+      "interval_sec": 30,
+      "user_start": 0,
+      "user_count": 200
+    }
+  ],
+  "online_only_users": 800,
+  "summary": "1000 个在线用户，300 秒达到目标，稳定 7200 秒；200 个用户每 30 秒执行 OA 访问；800 个用户仅保持在线"
+}

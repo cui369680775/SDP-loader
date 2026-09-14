@@ -1,0 +1,2084 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Alert, Button, Card, Checkbox, Collapse, DatePicker, Dropdown, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Radio, Segmented, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Tree, Typography, message } from "antd";
+import dayjs, { type Dayjs } from "dayjs";
+import ReactECharts from "echarts-for-react";
+import { ApiOutlined, ApartmentOutlined, BarChartOutlined, ClearOutlined, CloudServerOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, FundProjectionScreenOutlined, HistoryOutlined, MonitorOutlined, ReloadOutlined, RocketOutlined, StopOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { Resizable } from "react-resizable";
+import "react-resizable/css/styles.css";
+import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
+import { loadModel, saveModel } from "./storage";
+import type { JmxImportPreview } from "./jmx_import_v2";
+import { parseJmxPreviewV2 } from "./jmx_import_v2";
+import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
+import { explainBusinessError } from "./businessErrorHints";
+import { downloadText } from "./download";
+import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
+import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
+import { constrainMonitoringSnapshot, mergeMonitoringSnapshot } from "./monitoringClient";
+import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
+import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
+import { buildResultNodes } from "./resultTree";
+import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
+import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob, type WireGuardObserveExecutionJob } from "./runJob";
+import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
+import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
+import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
+import { compileRealBusinessJourneySteps, defaultRealBusinessJourney, journeyModeFor, normalizeRealBusinessJourney, realBusinessJourneyFor } from "./realBusinessJourney";
+import { aggregateTunnelTransfer, buildTunnelSampleRows, normalizeTunnelSummary, type TunnelSampleRecord, type TunnelSummary } from "./tunnelResult";
+import { LoadPlanEditor } from "./loadPlanEditor";
+import { validateBusinessConfiguration, validateBusinessInterfaceUrl } from "./businessValidation";
+import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadPlan, type UnifiedLoadStage } from "./loadModel";
+import { buildProjectTemplate } from "./projectTemplate";
+import { parseControlTimelineCsv, mergeControlTrendSeries } from "./timelineParser";
+import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, businessFailureRows, businessGroupRows, businessOverview, mergeBusinessSummaries, type BusinessTrendPoint } from "./businessResult";
+import { constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, type WorkloadPlan } from "./workloadPlan";
+import { WorkloadSceneEditor } from "./WorkloadSceneEditor";
+import { DEFAULT_WIREGUARD_TOKEN_REFRESH_SEC, wireGuardObserveIntervals } from "./clientRuntime";
+import { ActionBar, AutoGrid, Field, FieldGrid, KeyValueList, MetricGrid, MetricTile, Section, Stack, Toolbar } from "./ui/Layout";
+import { actionCol, dataTable, nameCol, numCol, tagCol } from "./ui/table";
+import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
+import { CapacityPlannerCard } from "./CapacityPlannerCard";
+import { KernelDiagnosticsCard } from "./KernelDiagnosticsCard";
+import { AutoHuntingCard } from "./AutoHuntingCard";
+import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, MonitoringSource } from "./monitoringTypes";
+import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
+import { semanticVersionAtLeast } from "./version";
+import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
+import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
+
+import {
+  WIREGUARD_CONTEXT_MAX_AGE_MS,
+  CLIENT_BUSINESS_PARALLELISM_DEFAULT,
+  CLIENT_BUSINESS_PARALLELISM_MAX,
+  Sider,
+  Content,
+  BUSINESS_CONTENT_TYPE_OPTIONS,
+  inferBusinessContentType,
+  businessHeadersForContentType,
+  Title,
+  Text,
+  SEED_AUTH_TIME_FORMAT,
+  parseSeedAuthTime,
+  formatSeedAuthTime,
+  FLOW_NODE_KIND_LABELS,
+  FLOW_SCOPE_LABELS,
+  FLOW_SCOPE_OPTIONS,
+  flowScopeLabel,
+  FLOW_NODE_KIND_OPTIONS,
+  FLOW_BRANCH_KEY_PREFIX,
+  monitoringNodeSource,
+  monitoringRunSource,
+  normalizedMonitoringNodes,
+  publicMonitoringNodes,
+  flowBranchTreeKey,
+  flowTreeData,
+  flowExpandableNodeIDs,
+  updateFlowNode,
+  removeFlowNode,
+  findFlowNode,
+  insertFlowNodeAfter,
+  appendFlowNode,
+  nextFlowNodeID,
+  flowNodeKeepsSelection,
+  moveFlowNode,
+  relocateFlowNode,
+  FlowConfigEditor,
+  ResizableHeaderCell,
+  HelpTip,
+  SectionTitle,
+  RunDomainLabel,
+  requestUrlFromFailureSample,
+  compactMixedFailureSamples,
+  mixedJobErrorDetail,
+  APP_VERSION_LABEL,
+  DEFAULT_USERS_CSV_PATH,
+  DEFAULT_PUBLIC_KEY,
+  DEFAULT_WIREGUARD_PEER_PUBLIC_KEY,
+  DEFAULT_SEED_ADMIN_BASE_URL,
+  CSV_CACHE_KEY,
+  HISTORY_BASELINE_KEY,
+  reportDomainFromResultSubView,
+  reportDomainFromHistoryRecord,
+  loadCsvCache,
+  extractCsvDeviceFingerprints,
+  remoteJobFailureDetail,
+  move,
+  ensureDesktopLocalServices,
+  checkDesktopDeliveryReadiness,
+  readDesktopCsvPreview,
+  fileNameFromPath,
+  displayPath,
+  createWireGuardRunFields,
+  debugPayloadForDisplay,
+  normalizeImported,
+  shortTime,
+  fixedNumber,
+  latencyText,
+  normalizeBusinessP95ForDisplay,
+  deltaNumber,
+  signedNumber,
+  roundNumber,
+  mixedReadyDiagnostics,
+  secondsBetween,
+  formatDurationSec,
+  jobsTimingTile,
+  valueWithDelta,
+  latencyPercentileText,
+  agentHostName,
+  categrafReceiverUrlForCoordinator,
+  resolvedCategrafReceiverUrl,
+  categrafReceiverEndpoint,
+  knownAgentForCategrafReceiver,
+  normalizeLegacyAgentLabel,
+  agentDisplayName,
+  agentCanCollect,
+  agentCategrafOptionLabel,
+  tokenKeepaliveRepresentativeError,
+  agentResourceText,
+  newSSHAgentForm,
+  agentStatusTag,
+  capabilityTag,
+  RUNTIME_STATUS_LABELS,
+  runtimeStatusTag,
+  MONITORING_STATE_LABELS,
+  monitoringStateTag,
+  isMonitoringTerminalState,
+  REAL_BUSINESS_STEP_TYPE_LABELS,
+  REAL_BUSINESS_ACTION_LABELS,
+  REAL_BUSINESS_ACTION_OPTIONS,
+  realBusinessAssetOptionKey,
+  REAL_BUSINESS_STEP_TYPE_OPTIONS,
+  REAL_BUSINESS_JOURNEY_MODE_OPTIONS,
+  REAL_BUSINESS_PHASE_OPTIONS,
+  REAL_BUSINESS_RUN_MODE_OPTIONS,
+  REAL_BUSINESS_FAILURE_POLICY_OPTIONS,
+  REAL_BUSINESS_RETRY_BACKOFF_OPTIONS,
+  CLIENT_ACTION_OPTIONS,
+  realBusinessPhaseOptionsForStep,
+  realBusinessStageForAction,
+  normalizeRealBusinessStepForType,
+  realBusinessStepTypeColor,
+  newRealBusinessStep,
+  newRealBusinessAssetStep,
+  REAL_BUSINESS_DEFAULT_INPUTS,
+  REAL_BUSINESS_DEFAULT_OUTPUTS,
+  inferControlActionFromAsset,
+  uniqueRealBusinessVars,
+  effectiveRealBusinessInputs,
+  effectiveRealBusinessOutputs,
+  controlScenarioOutputVars,
+  controlStepAssetOutputVars,
+  businessStepAssetOutputVars,
+  realBusinessAssetOutputVars,
+  effectiveRealBusinessOutputsWithAssets,
+  analyzeRealBusinessScenarioDependencies,
+  agentVersionAtLeast,
+  agentVersionState,
+  agentUpdateState,
+  agentBuildRevisionLabel,
+  hasRealBusinessAgentCapability,
+  validateWireGuardContextContent,
+  wireGuardValue,
+  splitWireGuardAllowedIps,
+  splitWireGuardContextLines,
+  mergeWireGuardContextContents,
+  sliceWireGuardContextContent,
+  summarizeWireGuardContextContent,
+  extractBusinessTargetHosts,
+  normalizeWireGuardAllowedIp,
+  csvCell,
+  markdownCell,
+  markdownTable,
+  historyAgentLabels,
+  historyWireGuardCounts,
+  historyTunnelMetrics,
+  buildHistoryCompareRow,
+  buildHistoryCompareCsv,
+  buildHistoryCompareMarkdown,
+  parseObjectText,
+  safeUrlHostname,
+  tunnelAddressForAgent,
+  businessMissingVarHint,
+  parseCsvLine,
+  percentileValue,
+  inspectCsvContent,
+  csvUsernameFromLine,
+  buildCsvContentShards,
+  controlLatencyChartOption,
+  controlThroughputChartOption,
+  tunnelThroughputChartOption,
+  formatTunnelRate,
+  formatByteVolume,
+  formatCompactCount,
+  formatExactCount,
+  tunnelLossChartOption,
+  tunnelTcpReliabilityChartOption,
+  businessThroughputChartOption,
+  businessLatencyTrendChartOption,
+  businessTrafficTrendChartOption,
+  realBusinessStageCapacityChartOption,
+  wireGuardBusinessLatencyTrendChartOption,
+  realBusinessStageQualityChartOption,
+  realBusinessBottleneckChartOption,
+  realBusinessScenarioAttributionChartOption,
+  buildBusinessLoadPhases,
+  agentLoadPlan,
+  agentLoadPlanDurationSec,
+  buildControlLoadPhasesPreview,
+  type ViewKey,
+  type MonitoringRunEntry,
+  type NavKey,
+  type ResultSubView,
+  type SpecialtyReportDomain,
+  type RunDomain,
+  type ControlWorkStep,
+  type BusinessWorkStep,
+  type ClientWorkStep,
+  type TunnelWorkStep,
+  type CompositeWorkStep,
+  type AssetMode,
+  type BuildInfo,
+  type RemoteStartResponse,
+  type RemoteStatusResponse,
+  type RemoteJobFileResponse,
+  type DebugResult,
+  type BusinessDebugResult,
+  type BusinessLoadPhase,
+  type ReadinessRow,
+  type TunnelSampleRow,
+  type WireGuardClientHealthRow,
+  type DebugStepView,
+  type SSHAgentForm,
+  type RealBusinessAssetKind,
+  type RealBusinessFlowAssetOption,
+  type WireGuardContextStats,
+  type HistoryCompareRow,
+  type CsvShardInfo,
+} from "./AppShellJmxV5Shared";
+
+type AppShellJmxV5BaseFutureDependencies = {
+  patchModel: (next: AppModel) => void;
+  selectedAgents: Agent[];
+  csvVariableNames: string[];
+  phaseFromAllJobs: (quicJobs: ExecutionJob[], tunnels: TunnelExecutionJob[]) => RunPhase;
+};
+export function useAppShellJmxV5BaseController(baseFutureDependencies: { current: AppShellJmxV5BaseFutureDependencies }) {
+  const [model, setModel] = useState<AppModel>(() => loadModel());
+	const [wireGuardClientPagination, setWireGuardClientPagination] = useState({ current: 1, pageSize: 20 });
+  const [view, setView] = useState<ViewKey>("environment");
+  const [runDomain, setRunDomain] = useState<RunDomain>("control");
+  const [controlWorkStep, setControlWorkStep] = useState<ControlWorkStep>("execution");
+  const [businessWorkStep, setBusinessWorkStep] = useState<BusinessWorkStep>("interfaces");
+  const [clientWorkStep, setClientWorkStep] = useState<ClientWorkStep>("context");
+  const [tunnelWorkStep, setTunnelWorkStep] = useState<TunnelWorkStep>("topology");
+  const [compositeWorkStep, setCompositeWorkStep] = useState<CompositeWorkStep>("scenario");
+  const [assetMode, setAssetMode] = useState<AssetMode>("none");
+  const [editingControlFlowScenarioId, setEditingControlFlowScenarioId] = useState("");
+  const [editingBusinessFlowScenarioId, setEditingBusinessFlowScenarioId] = useState("");
+  const [controlVariableFlowScenarioId, setControlVariableFlowScenarioId] = useState("");
+  const [businessVariableFlowScenarioId, setBusinessVariableFlowScenarioId] = useState("");
+  const [newScenarioName, setNewScenarioName] = useState("");
+  const [newStepTemplateId, setNewStepTemplateId] = useState("");
+  const [runOrder, setRunOrder] = useState<string[]>(model.scenarios.map((s) => s.id));
+  const [runEnabled, setRunEnabled] = useState<Record<string, boolean>>(() => Object.fromEntries(model.scenarios.map((s) => [s.id, false])));
+  const [executedControlScenarioIds, setExecutedControlScenarioIds] = useState<string[]>([]);
+  const [rows, setRows] = useState<ResultRow[]>([]);
+  const [summaryRaw, setSummaryRaw] = useState<any>(null);
+  const [runAssessment, setRunAssessment] = useState<any>(null);
+  const [mixedLogDetailMode, setMixedLogDetailMode] = useState<boolean>(() => false);
+  const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null);
+  const [preview, setPreview] = useState<JmxImportPreview | null>(null);
+  const [previewFileName, setPreviewFileName] = useState("");
+  const [reportPreviewHtml, setReportPreviewHtml] = useState("");
+  const [running, setRunning] = useState(false);
+  const [runPhase, setRunPhase] = useState<RunPhase>("idle");
+  const [execLog, setExecLog] = useState<string[]>([]);
+  const [seedRunning, setSeedRunning] = useState(false);
+  const [seedPhase, setSeedPhase] = useState<RunPhase>("idle");
+  const [seedLog, setSeedLog] = useState<string[]>([]);
+  const [seedJobId, setSeedJobId] = useState("");
+  const [seedAgentBaseUrl, setSeedAgentBaseUrl] = useState("");
+  const [seedSummaryRaw, setSeedSummaryRaw] = useState<any>(null);
+  const [seedOutputDir, setSeedOutputDir] = useState("");
+  const [seedError, setSeedError] = useState("");
+  const [remoteJobId, setRemoteJobId] = useState("");
+  const [remoteStatus, setRemoteStatus] = useState("");
+  const [resultSource, setResultSource] = useState("");
+  const [csvContent, setCsvContent] = useState("");
+  const [csvName, setCsvName] = useState("");
+  const [csvSource, setCsvSource] = useState("");
+  const [csvPathPreview, setCsvPathPreview] = useState<{ path: string; content: string; rowCount: number; error?: string } | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [liveClockTick, setLiveClockTick] = useState(Date.now());
+  const [targetDuration, setTargetDuration] = useState(0);
+  const [editingTemplate, setEditingTemplate] = useState<InterfaceTemplate | null>(null);
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [agentPolicyTarget, setAgentPolicyTarget] = useState<Agent | null>(null);
+  const [agentPolicyRoles, setAgentPolicyRoles] = useState<string[]>([]);
+  const [agentPolicyLabels, setAgentPolicyLabels] = useState("{}");
+  const [agentPolicySaving, setAgentPolicySaving] = useState(false);
+  const [controlDebugTarget, setControlDebugTarget] = useState<InterfaceTemplate | null>(null);
+  const [debugResult, setDebugResult] = useState<DebugResult>(null);
+  const [debugLoading, setDebugLoading] = useState(false);
+  const [stepConfigOpen, setStepConfigOpen] = useState(false);
+  const [editingStepIndex, setEditingStepIndex] = useState(-1);
+  const [editingStepDraft, setEditingStepDraft] = useState<ScenarioStep | null>(null);
+  const [bindingSource, setBindingSource] = useState("");
+  const [bindingTarget, setBindingTarget] = useState("");
+  const [resultFocusLabel, setResultFocusLabel] = useState("");
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const wireGuardAgentSelectionInitializedRef = useRef(false);
+  const [executionJobs, setExecutionJobs] = useState<ExecutionJob[]>([]);
+  const [tunnelJobs, setTunnelJobs] = useState<TunnelExecutionJob[]>([]);
+  const [tunnelSummaries, setTunnelSummaries] = useState<TunnelSummary[]>([]);
+  const [tunnelSamples, setTunnelSamples] = useState<TunnelSampleRow[]>([]);
+  const [showTunnelResourceTrends, setShowTunnelResourceTrends] = useState(true);
+  const [monitoringSnapshot, setMonitoringSnapshot] = useState<MonitoringSnapshot | null>(null);
+	const monitoringSnapshotRef = useRef<MonitoringSnapshot | null>(null);
+	const updateMonitoringSnapshot = (snapshot: MonitoringSnapshot | null) => {
+		monitoringSnapshotRef.current = snapshot;
+		setMonitoringSnapshot(snapshot);
+	};
+  const [monitoringRuns, setMonitoringRuns] = useState<MonitoringRunEntry[]>([]);
+  const [monitoringRunsLoading, setMonitoringRunsLoading] = useState(false);
+  const [monitoringRunsError, setMonitoringRunsError] = useState("");
+  const [monitoringRunId, setMonitoringRunId] = useState("");
+  const [monitoringAgentBaseUrl, setMonitoringAgentBaseUrl] = useState("");
+  const [categrafDeployments, setCategrafDeployments] = useState<CategrafDeployment[]>([]);
+  const monitoringHistorySummary = (snapshot = monitoringSnapshot) => snapshot ? ({
+    monitorRunId: snapshot.monitor_run_id,
+    source: snapshot.source,
+    state: snapshot.state,
+    coverage: snapshot.coverage,
+    lastSampleAt: snapshot.last_sample_at,
+    gaps: (snapshot.gaps || []).slice(-20).map(({ node_id, metric, reason }) => ({ node_id, metric, reason })),
+    alerts: (snapshot.alerts || []).slice(-20).map(({ node_id, metric, threshold, value }) => ({ node_id, metric, threshold, value }))
+  }) : undefined;
+  const monitoringHistorySnapshot = (snapshot = monitoringSnapshot) => snapshot ? ({
+    ...snapshot,
+    series: (snapshot.series || []).map((series) => ({ ...series, points: (series.points || []).slice(-720) })),
+    gaps: (snapshot.gaps || []).slice(-100),
+    alerts: (snapshot.alerts || []).slice(-100)
+  }) : undefined;
+  const monitoringForDomain = (domain: "control" | "business" | "wireguard" | "tunnel" | "composite") => {
+		const historyRecord = history.find((record) => record.id === activeHistoryId);
+		const historyDomain = historyRecord?.domain;
+		if (historyDomain && historyDomain !== domain) return null;
+		if (!historyDomain && runDomain !== domain) return null;
+		if (historyRecord?.monitoringSnapshot) return historyRecord.monitoringSnapshot;
+		const resultHistoryId = historyRecord?.id || activeHistoryId;
+		const liveMonitoringBelongsToResult = Boolean(resultHistoryId && (
+			monitoringRuntimeRef.current.historyId === resultHistoryId
+			|| monitoringSnapshot?.test_run_id === resultHistoryId
+		));
+		return liveMonitoringBelongsToResult ? monitoringSnapshot : null;
+  };
+  /**
+   * Export reports combine every domain's data (control/business/tunnel/wireguard)
+   * into one document, so there's no single domain to gate on like the live
+   * ResourceCorrelationPanel does via monitoringForDomain(). Instead this only
+   * checks that the monitoring snapshot actually belongs to the result being
+   * exported (matching history record, or a live run tied to the same historyId),
+   * so a stale monitoring run from an unrelated test doesn't leak into the report.
+   */
+  const resolveReportMonitoringSnapshot = (): MonitoringSnapshot | null => {
+		const historyRecord = history.find((record) => record.id === activeHistoryId);
+		if (historyRecord) return historyRecord.monitoringSnapshot || null;
+		const resultHistoryId = activeHistoryId;
+		const liveMonitoringBelongsToResult = !resultHistoryId || Boolean(
+			monitoringRuntimeRef.current.historyId === resultHistoryId
+			|| monitoringSnapshot?.test_run_id === resultHistoryId
+		);
+		return liveMonitoringBelongsToResult ? monitoringSnapshot : null;
+  };
+  const monitoringServiceNodes = useMemo(() => normalizedMonitoringNodes(model.monitoring), [model.monitoring]);
+  const selectedMonitoringNodeIds = useMemo(() => (
+    (model.monitoring.selectedNodeIds || []).filter((id) => monitoringServiceNodes.some((node) => node.node_id === id))
+  ), [model.monitoring.selectedNodeIds, monitoringServiceNodes]);
+  const monitoringServiceOptions = useMemo(() => monitoringServiceNodes.map((node) => {
+    const agent = node.categraf_agent_id ? agents.find((item) => item.id === node.categraf_agent_id) : undefined;
+    const source = monitoringNodeSource(node, model.monitoring.source);
+    const collector = source === "categraf"
+      ? (agent ? agentDisplayName(agent) : node.categraf_agent_id || "未选择采集端")
+      : (node.label_value || node.selector || node.prometheus_url || model.monitoring.prometheusUrl || "由协调 Agent 查询");
+    return {
+      value: node.node_id,
+      label: `${node.display_name || node.node_id}（${source === "categraf" ? "Categraf 部署" : "Prometheus 查询"} / ${collector}）`
+    };
+  }), [agents, model.monitoring.prometheusUrl, model.monitoring.source, monitoringServiceNodes]);
+  const [monitoringLoading, setMonitoringLoading] = useState(false);
+  const [monitoringVerification, setMonitoringVerification] = useState<{ status: "idle" | "checking" | "success" | "failed"; detail: string; checkedAt?: string }>({ status: "idle", detail: "尚未验证" });
+  const monitoringAutoManagedRef = useRef(false);
+  const monitoringSawWorkloadRef = useRef(false);
+  const monitoringWorkloadActiveRef = useRef(false);
+  const monitoringStartTimerRef = useRef<number | null>(null);
+  const monitoringStartPromiseRef = useRef<Promise<unknown> | null>(null);
+  const monitoringPollInFlightRef = useRef(false);
+  const monitoringRuntimeRef = useRef<{ runId: string; agentBaseUrl: string; historyId: string; nodeIds: string[]; deployments: CategrafDeployment[] }>({ runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [] });
+  const clearMonitoringRuntime = () => {
+    setMonitoringRunId("");
+    setMonitoringAgentBaseUrl("");
+    monitoringRuntimeRef.current = { runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [] };
+    monitoringSawWorkloadRef.current = false;
+  };
+  const tunnelRunTokenRef = useRef(0);
+  const tunnelTerminalHandledTokenRef = useRef(0);
+  const [tunnelRunning, setTunnelRunning] = useState(false);
+  const [tunnelPhase, setTunnelPhase] = useState<RunPhase>("idle");
+  const [tunnelLog, setTunnelLog] = useState<string[]>([]);
+  const [businessJobs, setBusinessJobs] = useState<BusinessExecutionJob[]>([]);
+  const [businessSummaryRaw, setBusinessSummaryRaw] = useState<any>(null);
+  const [businessTrendPoints, setBusinessTrendPoints] = useState<BusinessTrendPoint[]>([]);
+  const [businessRunning, setBusinessRunning] = useState(false);
+  const [businessPhase, setBusinessPhase] = useState<RunPhase>("idle");
+  const [businessLog, setBusinessLog] = useState<string[]>([]);
+  const [businessJobId, setBusinessJobId] = useState("");
+  const [wireGuardClientsJobs, setWireGuardClientsJobs] = useState<WireGuardClientsExecutionJob[]>([]);
+  const [wireGuardClientEvidenceRows, setWireGuardClientEvidenceRows] = useState<WireGuardClientHealthRow[]>([]);
+  const [wireGuardClientsRunning, setWireGuardClientsRunning] = useState(false);
+  const [wireGuardClientsPhase, setWireGuardClientsPhase] = useState<RunPhase>("idle");
+  const [wireGuardClientsLog, setWireGuardClientsLog] = useState<string[]>([]);
+	const [wireGuardObserveJobs, setWireGuardObserveJobs] = useState<WireGuardObserveExecutionJob[]>([]);
+	const [wireGuardObserveRunning, setWireGuardObserveRunning] = useState(false);
+  const [compositeRunning, setCompositeRunning] = useState(false);
+  const [compositePhase, setCompositePhase] = useState<RunPhase>("idle");
+  const [compositeLog, setCompositeLog] = useState<string[]>([]);
+  const [editingBusinessInterface, setEditingBusinessInterface] = useState<BusinessInterface | null>(null);
+  const [businessInterfaceModalOpen, setBusinessInterfaceModalOpen] = useState(false);
+  const [businessDebugTarget, setBusinessDebugTarget] = useState<BusinessInterface | null>(null);
+  const [businessDebugContextIds, setBusinessDebugContextIds] = useState<string[]>([]);
+  const [businessDebugResult, setBusinessDebugResult] = useState<BusinessDebugResult>(null);
+  const [businessDebugLoading, setBusinessDebugLoading] = useState(false);
+  const [selectedRealBusinessFlowNode, setSelectedRealBusinessFlowNode] = useState("");
+  const [businessContextGenerating, setBusinessContextGenerating] = useState(false);
+  const [wireGuardContextTarget, setWireGuardContextTarget] = useState(1);
+  const [wireGuardContextGenerating, setWireGuardContextGenerating] = useState(false);
+  const [history, setHistory] = useState<RunHistoryRecord[]>([]);
+  const [historySource, setHistorySource] = useState<"manager" | "local">("local");
+  const [historyKeyword, setHistoryKeyword] = useState("");
+  const [historyStatusFilter, setHistoryStatusFilter] = useState("all");
+  const [historyModeFilter, setHistoryModeFilter] = useState("all");
+  const [historyDomainFilter, setHistoryDomainFilter] = useState("all");
+  const [historyRangeFilter, setHistoryRangeFilter] = useState("all");
+  const [historyCompareIds, setHistoryCompareIds] = useState<string[]>([]);
+  const [historyBaselineId, setHistoryBaselineId] = useState(() => localStorage.getItem(HISTORY_BASELINE_KEY) || "");
+  const [activeHistoryId, setActiveHistoryId] = useState("");
+  const [trendPoints, setTrendPoints] = useState<TrendPoint[]>([]);
+  const [resultSubView, setResultSubView] = useState<ResultSubView>("scenario");
+  const [reportScope, setReportScope] = useState<ReportScope>("specialty");
+  const [reportDomainSelection, setReportDomainSelection] = useState<SpecialtyReportDomain>("control");
+  const [controlResultColumnWidths, setControlResultColumnWidths] = useState<Record<string, number>>({ level: 100, label: 260, scenarioName: 180, samples: 100, success: 100, fail: 100, errorRate: 110, tps: 120, avgMs: 120, p95: 140, p99: 140 });
+  const [agentBaseUrl, setAgentBaseUrl] = useState("");
+  const [agentName, setAgentName] = useState("");
+  const [agentToken, setAgentToken] = useState("");
+  const [sshManagedEnabled, setSshManagedEnabled] = useState(false);
+  const [sshAgentForms, setSshAgentForms] = useState<SSHAgentForm[]>(() => [newSSHAgentForm()]);
+  const [sshAgentLoading, setSshAgentLoading] = useState(false);
+  const [controlInterfacePageSize, setControlInterfacePageSize] = useState(20);
+  const [deployLoading, setDeployLoading] = useState(false);
+  const [deployModalOpen, setDeployModalOpen] = useState(false);
+  const [deployForm, setDeployForm] = useState({ host: "", user: "root", password: "" });
+  const [runtimeCheckLoading, setRuntimeCheckLoading] = useState(false);
+  const [agentsRefreshing, setAgentsRefreshing] = useState(false);
+  const summaryInputRef = useRef<HTMLInputElement>(null);
+  const jmxInputRef = useRef<HTMLInputElement>(null);
+  const csvInputRef = useRef<HTMLInputElement>(null);
+  const businessContextInputRef = useRef<HTMLInputElement>(null);
+  const seedPollTimerRef = useRef<number | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const tunnelPollTimerRef = useRef<number | null>(null);
+  const businessPollTimerRef = useRef<number | null>(null);
+  const wireGuardClientsPollTimerRef = useRef<number | null>(null);
+  const wireGuardObservePollTimerRef = useRef<number | null>(null);
+  const agentTimerRef = useRef<number | null>(null);
+  const agentFetchInFlightRef = useRef(false);
+  const agentListLoadedRef = useRef(false);
+  const finalPullTimersRef = useRef<number[]>([]);
+  const executionJobsRef = useRef<ExecutionJob[]>([]);
+  const tunnelJobsRef = useRef<TunnelExecutionJob[]>([]);
+  const businessJobsRef = useRef<BusinessExecutionJob[]>([]);
+  const businessRunGenerationRef = useRef(0);
+  const wireGuardClientsJobsRef = useRef<WireGuardClientsExecutionJob[]>([]);
+  const compositeRunningRef = useRef(false);
+  const businessStopRequestedRef = useRef(false);
+  const controlStopRequestedRef = useRef(false);
+  const businessAutoStoppedRef = useRef(false);
+  const businessTrendPointsRef = useRef<BusinessTrendPoint[]>([]);
+  const tunnelServerJobsRef = useRef<TunnelExecutionJob[]>([]);
+  const tunnelSamplesRef = useRef<TunnelSampleRow[]>([]);
+  const trendPointsRef = useRef<TrendPoint[]>([]);
+  const activeHistoryIdRef = useRef("");
+  const lastExecutionStatusKeyRef = useRef("");
+  const lastTunnelStatusKeyRef = useRef("");
+  const completionNoticeRef = useRef<Record<string, string>>({});
+  const lastTunnelSummaryKeyRef = useRef("");
+  const lastWireGuardClientsLogKeyRef = useRef<Record<string, string>>({});
+  const wireGuardObserveAutoStartedRef = useRef(false);
+  const autoBusinessStartedRef = useRef(false);
+  const managerBase = (model.run.remoteUrl || "http://127.0.0.1:18081").replace(/\/+$/, "");
+  const activeEnvironment = model.environment;
+  const environmentController = `${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.controllerPort}`;
+  const csvInputSummary = (preferredPath = "") => {
+    const input = getEffectiveCsvInput(preferredPath);
+    const rows = input.content ? Math.max(0, input.content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((line) => line.trim()).length - 1) : 0;
+    const sourceText = input.source === "seed-data" ? "铺底数据" : input.source === "uploaded" ? "上传CSV" : "执行端路径";
+    return `${input.displayName || "未选择"} / ${sourceText}${rows ? ` / ${rows}行用户` : ""}`;
+  };
+
+  const patchSeedData = (patch: Partial<AppModel["seedData"]>) => {
+    baseFutureDependencies.current.patchModel({ ...model, seedData: { ...model.seedData, ...patch } });
+  };
+  const patchEnvironment = (patch: Partial<AppModel["environment"]>) => {
+    baseFutureDependencies.current.patchModel({ ...model, environment: { ...model.environment, ...patch } });
+  };
+  const clearUploadedCsvCache = (notify = false) => {
+    if (!csvContent && !csvName) return;
+    setCsvContent("");
+    setCsvName("");
+    setCsvSource("");
+    localStorage.removeItem(CSV_CACHE_KEY);
+    if (notify) {
+      message.info("已切换为执行端路径读取 CSV，压测时会重新读取路径文件");
+    }
+  };
+  const updateEnvironmentCsvPath = (csvPath: string) => {
+    clearUploadedCsvCache(Boolean(csvPath));
+    patchEnvironment({ csvPath });
+  };
+  const getCachedCsv = () => {
+    return { content: csvContent, name: csvName, source: csvSource };
+  };
+  const getEffectiveCsvInput = (preferredPath = "") => {
+    const cached = getCachedCsv();
+    const path = preferredPath || activeEnvironment.csvPath || model.run.csvPath;
+    const previewContent = csvPathPreview?.content && !csvPathPreview.error ? csvPathPreview.content : "";
+    const content = csvContent || cached.content || previewContent;
+    const name = csvName || cached.name || (previewContent ? fileNameFromPath(csvPathPreview?.path || path) : "");
+    return {
+      content,
+      name,
+      path: content ? "" : path,
+      displayName: name || fileNameFromPath(path),
+      source: content ? (cached.source || (previewContent ? "desktop-path" : "uploaded")) : "path"
+    };
+  };
+  const isLocalAgentTarget = (baseUrl = "") => {
+    const host = safeUrlHostname(baseUrl || "http://127.0.0.1:18080").toLowerCase();
+    return !host || host === "127.0.0.1" || host === "localhost" || host === "::1";
+  };
+  const csvPathForAgentTarget = (csvPath: string, targetBaseUrl = "http://127.0.0.1:18080") => {
+    if ((csvContent || csvPathPreview?.content || "").trim()) return csvPath;
+    if (isLocalAgentTarget(targetBaseUrl) && csvPathPreview?.path && !csvPathPreview.error) {
+      return csvPathPreview.path;
+    }
+    return csvPath;
+  };
+  const applyEnvironmentToExecution = () => {
+    baseFutureDependencies.current.patchModel({
+      ...model,
+      environment: {
+        ...model.environment,
+        variables: {
+          ...model.environment.variables,
+          IP: activeEnvironment.controllerHost,
+          ControllerPort: String(activeEnvironment.controllerPort)
+        }
+      },
+      run: {
+        ...model.run,
+        host: activeEnvironment.controllerHost,
+        port: activeEnvironment.controllerPort,
+        csvPath: activeEnvironment.csvPath,
+        insecure: activeEnvironment.tlsInsecure,
+        remoteEnabled: model.run.remoteEnabled,
+        remotePullSec: model.run.remotePullSec
+      }
+    });
+    message.success("已将当前测试环境应用到执行配置");
+  };
+
+  const applyEnvironmentToSeedData = () => {
+    patchSeedData({ adminBaseUrl: environmentController });
+    message.success("已使用当前测试环境控制层地址作为管理平台地址");
+  };
+
+  const seedPlanPreview = () => {
+    const seed = model.seedData;
+    const targetAgent = agents.find((agent) => agent.id === seed.agentId);
+    return {
+      execution: seed.executionMode === "agent"
+        ? `指定 Agent: ${targetAgent?.label || targetAgent?.name || seed.agentId || "未选择"}`
+        : "本地托管 Agent",
+      auth: seed.authMode === "token" ? "Bearer Token 复用" : "账号密码获取 token",
+      adminBaseUrl: seed.adminBaseUrl,
+      userGroup: seed.createUserGroup ? `${seed.userGroupNamePrefix}{timestamp}` : (seed.userGroupId || "使用已有用户组"),
+      users: {
+        count: seed.userCount,
+        username: `${seed.usernamePrefix}{1..${seed.userCount}}`,
+        deptId: seed.deptId,
+        password: seed.userPassword ? "[已配置]" : "[未配置]"
+      },
+      apps: {
+        count: seed.appCount,
+        types: seed.appTypes,
+        name: `${seed.appNamePrefix}{type}{index}`,
+        target: {
+          ip: seed.targetIp,
+          domain: seed.targetDomain,
+          portRange: `${seed.targetPortStart}-${seed.targetPortEnd}`
+        }
+      },
+      appAccount: seed.bindAppAccount ? {
+        username: seed.appAccountUsername,
+        password: seed.appAccountPassword ? "[已配置]" : "[未配置]"
+      } : "不绑定应用账号",
+      authorization: seed.authorizeApps ? {
+        enabled: true,
+        validStart: seed.authValidStart || "执行当天 00:00:00",
+        validEnd: seed.authValidEnd || "长期有效"
+      } : "不自动授权用户访问应用"
+    };
+  };
+
+  const createSeedLoaderConfig = () => {
+    const seed = model.seedData;
+    return {
+      admin_base_url: seed.adminBaseUrl.trim(),
+      auth_mode: seed.authMode,
+      admin_username: seed.adminUsername.trim(),
+      admin_password: seed.adminPassword,
+      oauth_basic: seed.oauthBasic.trim(),
+      login_random_str: seed.loginRandomStr.trim(),
+      login_code: seed.loginCode.trim(),
+      captcha_token: seed.captchaToken.trim(),
+      access_token: seed.accessToken.trim(),
+      insecure_tls: activeEnvironment.tlsInsecure,
+      cleanup_before_create: seed.cleanupBeforeCreate,
+      cleanup_only: false,
+      cleanup_devices: seed.cleanupDevices,
+      cleanup_device_fps: extractCsvDeviceFingerprints(csvContent),
+      create_user_group: seed.createUserGroup,
+      user_group_name_prefix: seed.userGroupNamePrefix.trim(),
+      dept_id: seed.deptId.trim(),
+      user_group_id: seed.userGroupId.trim(),
+      user_count: seed.userCount,
+      username_prefix: seed.usernamePrefix.trim(),
+      user_password: seed.userPassword,
+      app_count: seed.appCount,
+      app_name_prefix: seed.appNamePrefix.trim(),
+      app_types: seed.appTypes,
+      target_ip: seed.targetIp.trim(),
+      target_domain: seed.targetDomain.trim(),
+      target_port_start: seed.targetPortStart,
+      target_port_end: seed.targetPortEnd,
+      app_center_id: seed.appCenterId.trim(),
+      app_label_id: seed.appLabelId.trim(),
+      gateway_vip: seed.gatewayVip.trim(),
+      app_account_username: seed.appAccountUsername.trim(),
+      app_account_password: seed.appAccountPassword,
+      bind_app_account: seed.bindAppAccount,
+      authorize_apps: seed.authorizeApps,
+      auth_valid_start: seed.authValidStart.trim(),
+      auth_valid_end: seed.authValidEnd.trim()
+    };
+  };
+
+  const validateSeedData = () => {
+    const seed = model.seedData;
+    if (seed.executionMode === "agent" && !seed.agentId.trim()) {
+      throw new Error("指定 Agent 执行时，请先选择一个在线 Agent");
+    }
+    if (!seed.adminBaseUrl.trim()) throw new Error("请填写管理平台地址");
+    if (seed.authMode === "password" && (!seed.adminUsername.trim() || !seed.adminPassword)) {
+      throw new Error("账号密码登录需要填写管理员账号和密码");
+    }
+    if (seed.authMode === "token" && !seed.accessToken.trim()) {
+      throw new Error("Bearer Token 复用需要粘贴 access_token");
+    }
+    if (!seed.createUserGroup && !seed.userGroupId.trim()) {
+      throw new Error("不创建用户组时，需要填写已有用户组ID");
+    }
+    if (!seed.appTypes.length) throw new Error("请至少选择一种应用类型");
+    if (seed.appTypes.length > 0 && !seed.targetIp.trim()) {
+      throw new Error("创建应用时，请填写应用目标起始IP");
+    }
+    if (seed.bindAppAccount && !seed.appAccountUsername.trim()) {
+      throw new Error("创建应用账号绑定时，请填写应用账号");
+    }
+    if (seed.targetPortEnd < seed.targetPortStart) throw new Error("结束端口不能小于起始端口");
+  };
+
+  const validateSeedCleanup = () => {
+    const seed = model.seedData;
+    if (seed.executionMode === "agent" && !seed.agentId.trim()) {
+      throw new Error("指定 Agent 执行时，请先选择一个在线 Agent");
+    }
+    if (!seed.adminBaseUrl.trim()) throw new Error("请填写管理平台地址");
+    if (seed.authMode === "password" && (!seed.adminUsername.trim() || !seed.adminPassword)) {
+      throw new Error("账号密码登录需要填写管理员账号和密码");
+    }
+    if (seed.authMode === "token" && !seed.accessToken.trim()) {
+      throw new Error("Bearer Token 复用需要粘贴 access_token");
+    }
+    if (!seed.userGroupNamePrefix.trim() && !seed.appNamePrefix.trim() && !seed.usernamePrefix.trim()) {
+      throw new Error("请至少保留一个用户组、应用或用户名清理前缀");
+    }
+  };
+
+  const stopSeedPolling = () => {
+    if (seedPollTimerRef.current) {
+      window.clearInterval(seedPollTimerRef.current);
+      seedPollTimerRef.current = null;
+    }
+  };
+
+  const pollSeedJob = async (baseUrl: string, jobId: string) => {
+    const status = await proxyAgent(baseUrl, `/api/seed/${jobId}/status?log_tail=240`) as RemoteStatusResponse;
+    setSeedLog(String(status.logs || "").split("\n").filter(Boolean).slice(-240));
+    setSeedOutputDir(status.output_dir || "");
+    if (status.summary) setSeedSummaryRaw(status.summary);
+    if (isTerminalJobStatus(status.status)) {
+      stopSeedPolling();
+      setSeedRunning(false);
+      setSeedPhase(status.status === "done" ? "done" : "failed");
+      if (status.status === "done") {
+        message.success(status.summary?.config?.cleanup_only ? "铺底资产清理完成" : "铺底数据创建完成");
+      } else {
+        message.error(status.error || "铺底数据创建失败，请查看日志和 summary");
+      }
+    } else {
+      setSeedPhase("running");
+    }
+    return status;
+  };
+
+  const resolveSeedExecutionTarget = async () => {
+    if (model.seedData.executionMode === "agent") {
+      await refreshAgents(managerBase);
+      const latestAgents = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
+      setAgents(latestAgents);
+      const target = latestAgents.find((agent) => agent.id === model.seedData.agentId);
+      if (!target?.base_url) throw new Error("未找到铺底任务选择的 Agent，请刷新后重新选择");
+      if (target.status !== "online") throw new Error(`选择的 Agent 当前不是在线状态: ${target.status || "未知"}`);
+      return target.base_url;
+    }
+    const ensured = await ensureManagedLocalAgent();
+    return ensured.base_url || "http://127.0.0.1:18080";
+  };
+
+  const stopSeedDataJob = async () => {
+    if (!seedJobId || !seedAgentBaseUrl) return;
+    stopSeedPolling();
+    setSeedPhase("stopping");
+    try {
+      await proxyAgent(seedAgentBaseUrl, `/api/seed/${seedJobId}/stop`, "POST");
+      await pollSeedJob(seedAgentBaseUrl, seedJobId);
+      message.success("已发送停止铺底任务请求");
+    } catch (error) {
+      setSeedRunning(false);
+      setSeedPhase("failed");
+      message.error(`停止铺底任务失败: ${(error as Error).message}`);
+    }
+  };
+
+  const seedSummaryUsersCsv = () => {
+    const users = Array.isArray(seedSummaryRaw?.users) ? seedSummaryRaw.users : [];
+    if (!users.length) return "";
+    const cfg = seedSummaryRaw?.config || createSeedLoaderConfig();
+    const headers = [
+      "username",
+      "ipPrivate",
+      "NginxIP",
+      "acePort",
+      "ipPublic",
+      "agentVersion",
+      "devId",
+      "osVersion",
+      "osName",
+      "os",
+      "devType",
+      "devName",
+      "brand",
+      "isRoot",
+      "mac",
+      "authType",
+      "isSecondAuth",
+      "code",
+      "cpuArchitecture",
+      "brandName",
+      "brandModel",
+      "osTypeDetails"
+    ];
+    const csvEscape = (value: any) => {
+      const text = String(value ?? "");
+      return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
+    };
+    const rows = users.map((user: any, index: number) => {
+      const username = String(user.username || "");
+      const row: Record<string, any> = {
+        username,
+        ipPrivate: `172.16.${Math.floor(index / 240)}.${10 + (index % 240)}`,
+        NginxIP: "",
+        acePort: "",
+        ipPublic: "1.203.158.118",
+        agentVersion: activeEnvironment.variables.agentVersion || "V6.2.6_1",
+        devId: String(user.dev_id || user.devId || `seed-${username || index + 1}`),
+        osVersion: "Windows 11 专业版",
+        osName: "Windows",
+        os: "windows",
+        devType: "1",
+        devName: `seed-${index + 1}`,
+        brand: "Windows 11 专业版",
+        isRoot: "0",
+        mac: String(user.mac || `02:00:${(index + 1).toString(16).padStart(2, "0")}:00:00:01`),
+        authType: activeEnvironment.variables.authType || "password",
+        isSecondAuth: "false",
+        code: cfg.user_password || model.seedData.userPassword,
+        cpuArchitecture: "amd64",
+        brandName: "Windows",
+        brandModel: "Windows",
+        osTypeDetails: activeEnvironment.variables.osTypeDetails || "Windows"
+      };
+      return headers.map((header) => csvEscape(row[header])).join(",");
+    });
+    return [headers.join(","), ...rows].join("\n");
+  };
+
+  const applySeedUsersToEnvironment = () => {
+    const csv = seedSummaryUsersCsv();
+    if (!csv) {
+      message.warning("当前铺底结果没有可应用的用户 CSV");
+      return;
+    }
+    const name = `seed-users-${new Date().toISOString().replace(/[:.]/g, "-")}.csv`;
+    setCsvContent(csv);
+    setCsvName(name);
+    setCsvSource("seed-data");
+    localStorage.setItem(CSV_CACHE_KEY, JSON.stringify({ name, content: csv, updatedAt: Date.now(), source: "seed-data" }));
+    baseFutureDependencies.current.patchModel({
+      ...model,
+      environment: {
+        ...model.environment,
+        csvPath: name,
+        defaultPassword: model.seedData.userPassword,
+        variables: {
+          ...model.environment.variables,
+          password: model.seedData.userPassword,
+          code: model.seedData.userPassword,
+          authType: model.environment.variables.authType || "password",
+          agentVersion: model.environment.variables.agentVersion || "V6.2.6_1",
+          osTypeDetails: model.environment.variables.osTypeDetails || "Windows"
+        }
+      },
+      run: {
+        ...model.run,
+        csvPath: name
+      }
+    });
+    message.success("已将铺底用户 CSV 应用到测试环境，接口调试会使用这些用户数据");
+  };
+
+  const startSeedDataJob = async (mode: "create" | "cleanup" = "create") => {
+    if (mode === "cleanup") {
+      const confirmed = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: "确认清理铺底资产？",
+          okText: "确认清理",
+          okButtonProps: { danger: true },
+          cancelText: "取消",
+          content: (
+            <Space direction="vertical">
+              <Text>将按当前前缀清理管理平台中的测试用户组、测试应用和测试用户。</Text>
+              <Text type="secondary">用户组前缀: {model.seedData.userGroupNamePrefix || "-"}</Text>
+              <Text type="secondary">应用前缀: {model.seedData.appNamePrefix || "-"}</Text>
+              <Text type="secondary">用户名前缀: {model.seedData.usernamePrefix || "-"}</Text>
+            </Space>
+          ),
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false)
+        });
+      });
+      if (!confirmed) return;
+    }
+    try {
+      if (mode === "cleanup") {
+        validateSeedCleanup();
+      } else {
+        validateSeedData();
+      }
+    } catch (error) {
+      message.error((error as Error).message);
+      return;
+    }
+    if (mode === "create") {
+      const seed = model.seedData;
+      const targetAgent = agents.find((agent) => agent.id === seed.agentId);
+      const confirmed = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: "确认执行铺底任务？",
+          okText: "确认执行",
+          cancelText: "取消",
+          content: (
+            <Space direction="vertical">
+              <Text>将按当前配置在管理平台创建测试用户、测试应用，并按配置完成场景组和授权。</Text>
+              <Text type="secondary">管理平台: {seed.adminBaseUrl || "-"}</Text>
+              <Text type="secondary">执行端: {seed.executionMode === "agent" ? (targetAgent?.label || targetAgent?.name || seed.agentId || "-") : "本地托管 Agent"}</Text>
+              <Text type="secondary">用户: {seed.usernamePrefix}{`1..${seed.userCount}`}，默认密码: {seed.userPassword ? "已填写" : "未填写"}</Text>
+              <Text type="secondary">应用: {seed.appNamePrefix || "-"}，数量: {seed.appCount}，类型: {seed.appTypes.join(", ") || "-"}</Text>
+              <Text type="secondary">用户组: {seed.createUserGroup ? `${seed.userGroupNamePrefix || "未命名"}{timestamp}` : (seed.userGroupId || "不创建/未指定")}</Text>
+              <Text type="secondary">授权: {seed.authorizeApps ? "自动授权用户/用户组访问本次应用" : "不自动授权"}</Text>
+            </Space>
+          ),
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false)
+        });
+      });
+      if (!confirmed) return;
+    }
+    stopSeedPolling();
+    setSeedRunning(true);
+    setSeedPhase("starting");
+    setSeedJobId("");
+    setSeedOutputDir("");
+    setSeedSummaryRaw(null);
+    setSeedError("");
+    setSeedLog([`正在准备执行端并提交${mode === "cleanup" ? "清理任务" : "铺底任务"}...`]);
+    try {
+      const targetBaseUrl = await resolveSeedExecutionTarget();
+      setSeedAgentBaseUrl(targetBaseUrl);
+      const config = createSeedLoaderConfig();
+      const payload = {
+        config_name: "seed-config.json",
+        config_content: stringifyPretty(mode === "cleanup" ? { ...config, cleanup_only: true, cleanup_before_create: true } : config),
+        pull_interval_sec: 1
+      };
+      const started = await proxyAgent(targetBaseUrl, "/api/seed/start", "POST", payload) as RemoteStartResponse;
+      if (!started.job_id) throw new Error("执行端未返回铺底任务ID");
+      setSeedJobId(started.job_id);
+      setSeedPhase("running");
+      setSeedLog((prev) => [...prev, `${mode === "cleanup" ? "清理任务" : "铺底任务"}已启动: ${started.job_id}`, started.command || ""].filter(Boolean).slice(-240));
+      const firstStatus = await pollSeedJob(targetBaseUrl, started.job_id);
+      if (!isTerminalJobStatus(firstStatus.status)) {
+        seedPollTimerRef.current = window.setInterval(() => {
+          pollSeedJob(targetBaseUrl, started.job_id).catch((error) => {
+            stopSeedPolling();
+            setSeedRunning(false);
+            setSeedPhase("failed");
+            setSeedError((error as Error).message);
+            setSeedLog((prev) => [...prev, `轮询铺底任务失败: ${(error as Error).message}`].slice(-240));
+          });
+        }, 1000);
+      }
+    } catch (error) {
+      stopSeedPolling();
+      setSeedRunning(false);
+      setSeedPhase("failed");
+      setSeedError((error as Error).message);
+      setSeedLog((prev) => [...prev, `启动铺底任务失败: ${(error as Error).message}`].slice(-240));
+      message.error(`启动铺底任务失败: ${(error as Error).message}`);
+    }
+  };
+
+  const ensureManagedLocalAgent = async () => {
+    await ensureDesktopLocalServices();
+    return ensureLocalAgent(managerBase);
+  };
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const cached = loadCsvCache();
+      if (cached.content || cached.name) {
+        setCsvContent(cached.content);
+        setCsvName(cached.name);
+        setCsvSource(cached.source);
+      }
+      setHistory(listRunHistory());
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    fetch("./build-info.json", { cache: "no-store" })
+      .then((response) => response.ok ? response.json() : null)
+      .then((info) => {
+        if (info) setBuildInfo(info);
+      })
+      .catch(() => {
+        setBuildInfo(null);
+      });
+  }, []);
+
+  useEffect(() => {
+    const csvPath = (activeEnvironment.csvPath || model.run.csvPath || "").trim();
+    if (csvContent.trim() || !csvPath) {
+      setCsvPathPreview(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      readDesktopCsvPreview(csvPath)
+        .then((preview) => {
+          if (cancelled) return;
+          if (preview?.content) {
+            setCsvPathPreview({
+              path: preview.path || csvPath,
+              content: preview.content,
+              rowCount: Number(preview.row_count || 0)
+            });
+          } else {
+            setCsvPathPreview(null);
+          }
+        })
+        .catch((error) => {
+          if (!cancelled) {
+            setCsvPathPreview({ path: csvPath, content: "", rowCount: 0, error: (error as Error).message || String(error) });
+          }
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeEnvironment.csvPath, model.run.csvPath, csvContent]);
+
+  useEffect(() => {
+    const scenarioIds = model.scenarios.map((scenario) => scenario.id);
+    setRunOrder((prev) => {
+      const next = [...prev.filter((id) => scenarioIds.includes(id)), ...scenarioIds.filter((id) => !prev.includes(id))];
+      return next.length === prev.length && next.every((id, index) => id === prev[index]) ? prev : next;
+    });
+    setRunEnabled((prev) => {
+      let changed = Object.keys(prev).some((id) => !scenarioIds.includes(id));
+      const next: Record<string, boolean> = {};
+      scenarioIds.forEach((id) => {
+        if (Object.prototype.hasOwnProperty.call(prev, id)) {
+          next[id] = prev[id];
+        } else {
+          next[id] = false;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [model.scenarios]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      ensureDesktopLocalServices()
+        .catch((error) => {
+          message.warning((error as Error).message);
+        });
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (view === "agents" || view === "monitoring" || (view === "run" && (runDomain === "env" || model.run.remoteEnabled)) || (view === "seed" && model.seedData.executionMode === "agent")) {
+      fetchAgents();
+      if (!agentTimerRef.current) {
+        agentTimerRef.current = window.setInterval(fetchAgents, 5000);
+      }
+    } else {
+      if (agentTimerRef.current) {
+        window.clearInterval(agentTimerRef.current);
+        agentTimerRef.current = null;
+      }
+    }
+  }, [view, runDomain, model.run.remoteEnabled, model.run.remoteUrl, model.seedData.executionMode]);
+
+  const fetchAgents = async () => {
+    if (agentFetchInFlightRef.current) return;
+    agentFetchInFlightRef.current = true;
+    setAgentsRefreshing(true);
+    try {
+      if (!agentListLoadedRef.current) {
+        const listed = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
+        setAgents(listed);
+        agentListLoadedRef.current = true;
+      }
+      await refreshAgents(managerBase);
+      const latest = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
+      setAgents(latest);
+    } catch {
+      // ignore
+    } finally {
+      setAgentsRefreshing(false);
+      agentFetchInFlightRef.current = false;
+    }
+  };
+
+  const proxyAgent = async (baseUrl: string, path: string, method = "GET", body?: any, timeoutMs?: number) => {
+    return proxyAgentRequest(managerBase, baseUrl, path, method, body, timeoutMs);
+  };
+
+  const monitoringCoordinator = (preferredAgentIds: string[] = []) => {
+    const configured = agents.find((agent) => agent.id === model.monitoring.coordinatorAgentId);
+    const usable = (agent?: Agent) => Boolean(agent && agent.status === "online" && agentVersionAtLeast(agent.version || "", EXPECTED_AGENT_VERSION));
+    if (usable(configured)) return configured!;
+    const preferred = preferredAgentIds.map((id) => agents.find((agent) => agent.id === id)).find(usable);
+    if (preferred) return preferred;
+    const selected = baseFutureDependencies.current.selectedAgents.find(usable);
+    if (selected) return selected;
+    return agents.find(usable) || null;
+  };
+
+  const refreshMonitoringRuns = async () => {
+    const candidates = agents.filter((agent) => agent.status === "online" && agent.base_url);
+    if (!candidates.length) {
+      setMonitoringRuns([]);
+      setMonitoringRunsError("没有可查询的在线 Agent；请先刷新终端状态。");
+      return;
+    }
+    setMonitoringRunsLoading(true);
+    try {
+      const responses = await Promise.allSettled(candidates.map(async (agent) => {
+        const result = await proxyAgent(agent.base_url, "/api/monitor/runs", "GET", undefined, 10_000) as { runs?: MonitoringSnapshot[] };
+        return (Array.isArray(result?.runs) ? result.runs : []).map((run) => ({
+          ...run,
+          coordinator_agent_id: agent.id,
+          coordinator_agent_name: agentDisplayName(agent),
+          coordinator_base_url: agent.base_url
+        }));
+      }));
+      const flattened = responses.flatMap((response) => response.status === "fulfilled" ? response.value : []).sort((a, b) => Date.parse(b.started_at || "") - Date.parse(a.started_at || ""));
+      setMonitoringRuns(flattened);
+      const failedCount = responses.filter((response) => response.status === "rejected").length;
+      setMonitoringRunsError(failedCount ? `${failedCount} 个 Agent 的监控任务列表无法查询，可能需要更新 Agent。` : "");
+    } catch (error) {
+      setMonitoringRunsError(`监控任务列表刷新失败：${(error as Error).message}`);
+    } finally {
+      setMonitoringRunsLoading(false);
+    }
+  };
+
+  const startMonitoringRun = async (nodeIds?: string[], historyId = activeHistoryIdRef.current) => {
+    if (!model.monitoring.enabled) {
+      message.warning("请先在资源监控配置中启用监控");
+      return false;
+    }
+    const configuredNodes = normalizedMonitoringNodes(model.monitoring);
+    const requestedNodeIds = nodeIds ?? configuredNodes.map((node) => node.node_id);
+    const requestedNodeIdSet = new Set(requestedNodeIds);
+    const monitoringNodes = configuredNodes.filter((node) => requestedNodeIdSet.has(node.node_id));
+    if (!monitoringNodes.length) {
+      message.error("请至少配置一个被测服务节点");
+      return false;
+    }
+    const prometheusNodes = monitoringNodes.filter((node) => node.source === "prometheus");
+    const categrafNodes = monitoringNodes.filter((node) => node.source === "categraf");
+    const coordinator = monitoringCoordinator(categrafNodes.map((node) => node.categraf_agent_id?.trim()).filter(Boolean) as string[]);
+    if (!coordinator) {
+      message.error(`没有可用的监控执行 Agent，请在终端管理中确保至少一个 Agent 在线并升级到 ${EXPECTED_AGENT_VERSION}`);
+      return false;
+    }
+    if (coordinator.status !== "online") {
+      message.error(`监控协调 Agent ${agentDisplayName(coordinator)} 当前不在线，请刷新终端状态并确认 Agent 服务已启动`);
+      return false;
+    }
+    if (!agentVersionAtLeast(coordinator.version || "", EXPECTED_AGENT_VERSION)) {
+      message.error(`资源监控协调 Agent 必须更新到 ${EXPECTED_AGENT_VERSION}；当前 ${agentDisplayName(coordinator)} 为 ${coordinator.version || "未知"}。旧版仍使用范围查询，可能产生错误曲线和采集缺口。`);
+      return false;
+    }
+    const runSource = monitoringRunSource(monitoringNodes, model.monitoring.source);
+    const nodesWithoutPrometheusUrl = prometheusNodes.filter((node) => !node.prometheus_url?.trim());
+    if (prometheusNodes.length && !model.monitoring.prometheusUrl.trim() && nodesWithoutPrometheusUrl.length) {
+      message.error(`请为 Prometheus 服务节点填写地址：${nodesWithoutPrometheusUrl.map((node) => node.display_name || node.node_id).join("、")}`);
+      return false;
+    }
+    const categrafNodeIds: Record<string, string> = {};
+    if (categrafNodes.length) {
+      for (const node of categrafNodes) {
+        const targetAgentID = node.categraf_agent_id?.trim();
+        if (!targetAgentID) {
+          message.error(`请为 Categraf 服务节点 ${node.display_name || node.node_id} 选择采集端`);
+          return false;
+        }
+        const targetAgent = agents.find((agent) => agent.id === targetAgentID);
+        if (!targetAgent) {
+          message.error(`Categraf 采集端 ${targetAgentID} 已不在 Agent 列表中，请刷新终端状态后重新选择`);
+          return false;
+        }
+        const targetIsReverse = targetAgent.transport === "reverse" || String(targetAgent.base_url || "").toLowerCase().startsWith("reverse://");
+        if (targetIsReverse && targetAgent.status !== "online") {
+          message.error(`Categraf 采集端 ${agentDisplayName(targetAgent)} 的反向连接未建立，请确认节点 Agent 在线后重试`);
+          return false;
+        }
+        if (categrafNodeIds[targetAgentID]) {
+          message.error(`采集端 ${targetAgentID} 已关联多个服务节点；每个 Categraf 采集端一次只能对应一个服务节点`);
+          return false;
+        }
+        categrafNodeIds[targetAgentID] = node.node_id;
+      }
+    }
+    const categrafReceiverUrl = resolvedCategrafReceiverUrl(coordinator, model.monitoring.categrafReceiverUrl, Object.keys(categrafNodeIds));
+    if (categrafNodes.length && !categrafReceiverUrl) {
+      message.error(`系统无法推导 Categraf 回传地址；请在终端管理中为 Agent ${agentDisplayName(coordinator)} 配置被测服务可访问的主机地址`);
+      return false;
+    }
+    if (categrafNodes.length && model.monitoring.categrafReceiverUrl.trim()) {
+      const receiverAgent = knownAgentForCategrafReceiver(categrafReceiverUrl, agents);
+      if (receiverAgent && receiverAgent.id !== coordinator.id) {
+        message.error(`Categraf 回传地址指向 ${agentDisplayName(receiverAgent)}，但监控运行实际创建在 ${agentDisplayName(coordinator)}；请清空回传地址，或改为协调 Agent 的可达地址后重试`);
+        return false;
+      }
+    }
+    setMonitoringLoading(true);
+    let deployments: CategrafDeployment[] = [];
+    try {
+      updateMonitoringSnapshot(null);
+      const result: any = await proxyAgent(coordinator.base_url, "/api/monitor/runs/start", "POST", {
+		test_run_id: historyId || `test-${Date.now()}`,
+        source: runSource,
+        interval_sec: model.monitoring.intervalSec,
+        baseline_sec: model.monitoring.baselineSec,
+        tail_sec: model.monitoring.tailSec,
+        prometheus: { url: model.monitoring.prometheusUrl, bearer_token: model.monitoring.prometheusBearerToken, insecure_tls: model.monitoring.prometheusInsecureTLS },
+        nodes: monitoringNodes
+      });
+      const snapshot = result.snapshot || result;
+		updateMonitoringSnapshot(snapshot);
+      setMonitoringRunId(snapshot.monitor_run_id || "");
+      setMonitoringAgentBaseUrl(coordinator.base_url);
+      monitoringRuntimeRef.current = { runId: snapshot.monitor_run_id || "", agentBaseUrl: coordinator.base_url, historyId, nodeIds: monitoringNodes.map((node) => node.node_id), deployments: [] };
+      if (categrafNodes.length) {
+        const targetAgentIds = Object.keys(categrafNodeIds);
+        const deployed = await deployOfficialCategraf(managerBase, {
+          coordinator_agent_id: coordinator.id,
+          monitor_run_id: snapshot.monitor_run_id,
+          receiver_url: categrafReceiverUrl,
+          target_agent_ids: targetAgentIds,
+          node_ids: categrafNodeIds,
+          install_dir: model.monitoring.categrafInstallDir.trim(),
+          cleanup_on_stop: model.monitoring.categrafCleanupOnStop
+        });
+        deployments = deployed.deployments || [];
+        setCategrafDeployments(deployments);
+        monitoringRuntimeRef.current.deployments = deployments;
+        const failed = deployments.filter((item) => item.status === "failed");
+        if (failed.length) throw new Error(`Categraf 部署失败: ${failed.map((item) => `${item.target_agent_id}: ${item.error || item.status}`).join("；")}`);
+      }
+      message.success("资源监控已启动");
+      return { snapshot: snapshot as MonitoringSnapshot, deployments };
+    } catch (error) {
+      const detail = (error as Error).message;
+		// A multi-node deployment may have started earlier collectors before a
+		// later node failed. Stop those collectors before abandoning the run;
+      // otherwise they keep retrying remote-write against a run that no longer
+      // has a usable GUI owner and produce misleading 404 log noise.
+      const startedDeploymentIds = deployments.map((item) => item.id).filter(Boolean);
+      if (startedDeploymentIds.length) {
+        await stopOfficialCategraf(managerBase, startedDeploymentIds, model.monitoring.categrafCleanupOnStop).catch(() => undefined);
+      }
+      const failedRunId = monitoringRuntimeRef.current.runId;
+      let monitoringStopError: unknown;
+      if (failedRunId && coordinator?.base_url) {
+        try {
+          await stopMonitoringAtAgent(coordinator.base_url, failedRunId);
+        } catch (cleanupError) {
+          monitoringStopError = cleanupError;
+        }
+      }
+      updateMonitoringSnapshot({
+        monitor_run_id: "",
+        state: "failed",
+        source: runSource,
+        interval_sec: model.monitoring.intervalSec,
+        started_at: new Date().toISOString(),
+        coverage: { expected: monitoringNodes.length, reporting: 0 },
+        nodes: publicMonitoringNodes(monitoringNodes),
+        series: [],
+        gaps: [],
+        alerts: [],
+        error: detail
+      });
+      // A start can fail after the Agent has already created the run (for
+      // example, when Categraf deployment fails).
+      // Release the GUI owner only after the remote run was stopped; otherwise
+      // the next workload is blocked by a terminal, stale run.
+      if (failedRunId && !monitoringStopError) clearMonitoringRuntime();
+      message.error(`资源监控启动失败: ${detail}`);
+      return false;
+    } finally {
+      setMonitoringLoading(false);
+    }
+  };
+
+  const ensureMonitoringForWorkload = async (historyId = activeHistoryIdRef.current, requestedNodeIds = selectedMonitoringNodeIds) => {
+    const activeMonitor = monitoringRuntimeRef.current.runId !== "";
+    if (!model.monitoring.enabled) return true;
+    if (activeMonitor) {
+      if (historyId && monitoringRuntimeRef.current.historyId && monitoringRuntimeRef.current.historyId !== historyId) {
+        message.error("上一专项的资源监控仍在运行或归档中，请等待完成后再启动新专项");
+        return false;
+      }
+      return true;
+    }
+    const workloadNodeIds = [...requestedNodeIds];
+    if (!workloadNodeIds.length) {
+      message.error("资源监控已启用，请在本专项执行前选择至少一个需要启动监控的被测服务");
+      return Boolean(model.monitoring.continueOnFailure);
+    }
+    const startDelaySec = Math.max(0, Number(model.monitoring.startDelaySec) || 0);
+    monitoringWorkloadActiveRef.current = true;
+    monitoringAutoManagedRef.current = true;
+    monitoringSawWorkloadRef.current = false;
+    if (startDelaySec === 0) {
+      const started = await startMonitoringRun(workloadNodeIds, historyId);
+      if (started) return true;
+      monitoringWorkloadActiveRef.current = false;
+      monitoringAutoManagedRef.current = false;
+      return Boolean(model.monitoring.continueOnFailure);
+    }
+    if (monitoringStartTimerRef.current !== null) window.clearTimeout(monitoringStartTimerRef.current);
+    monitoringStartTimerRef.current = window.setTimeout(() => {
+      monitoringStartTimerRef.current = null;
+      if (!monitoringWorkloadActiveRef.current) return;
+      const startPromise = startMonitoringRun(workloadNodeIds, historyId);
+      monitoringStartPromiseRef.current = startPromise;
+      startPromise.then((started) => {
+        if (!started) message.error("资源监控启动失败；本次压测未关联资源数据");
+      }).finally(() => {
+        if (monitoringStartPromiseRef.current === startPromise) monitoringStartPromiseRef.current = null;
+      });
+    }, startDelaySec * 1000);
+    return true;
+  };
+
+  const refreshMonitoringRun = async () => {
+    if (!monitoringRunId || !monitoringAgentBaseUrl || monitoringPollInFlightRef.current) return;
+    monitoringPollInFlightRef.current = true;
+    setMonitoringLoading(true);
+    try {
+      if (categrafDeployments.some((item) => !["stopped", "failed"].includes(item.status))) {
+        const deploymentStatus = await fetchOfficialCategrafStatus(managerBase, categrafDeployments.map((item) => item.id));
+        const latestDeployments = deploymentStatus.deployments || [];
+        setCategrafDeployments(latestDeployments);
+        monitoringRuntimeRef.current.deployments = latestDeployments;
+        const failed = latestDeployments.filter((item) => item.status === "failed");
+        if (failed.length) {
+          throw new Error(`Categraf 采集进程失败: ${failed.map((item) => `${item.node_id || item.target_agent_id}: ${item.error || item.log_tail || "进程已退出"}`).join("；")}`);
+        }
+      }
+      // Poll incrementally once we have a cursor from a previous response: the
+      // Agent's per-series point history has no upper bound on its own size
+      // (each poll used to re-fetch the full series every time), and that full
+      // response is proxied through the reverse command channel's fixed-size
+      // ceiling. `since` keeps each response small regardless of how long the
+      // run has been going; mergeMonitoringSnapshot folds the new points into
+      // what's already rendered instead of replacing it.
+      const since = monitoringSnapshotRef.current?.cursor;
+      const snapshot = await proxyAgent(monitoringAgentBaseUrl, `/api/monitor/runs/${encodeURIComponent(monitoringRunId)}/snapshot${since ? `?since=${encodeURIComponent(since)}` : ""}`, "GET", undefined, 10_000) as MonitoringSnapshot;
+		updateMonitoringSnapshot(mergeMonitoringSnapshot(monitoringSnapshotRef.current, snapshot));
+    } catch (error) {
+      const detail = (error as Error).message;
+      if (/monitor run not found/i.test(detail)) {
+		updateMonitoringSnapshot(null);
+        clearMonitoringRuntime();
+        monitoringAutoManagedRef.current = false;
+        return;
+      }
+      // Reverse Agents may be busy finishing another command while this poll
+      // arrives. Keep the last good snapshot and retry on the next interval.
+      if (!/not connected|timed out|timeout|超时|HTTP 502|gateway timeout|connection reset|EOF/i.test(detail)) {
+        message.warning(`资源监控暂时无法刷新: ${detail}`);
+      }
+    } finally {
+      monitoringPollInFlightRef.current = false;
+      setMonitoringLoading(false);
+    }
+  };
+
+  const verifyMonitoringConfiguration = async () => {
+    if (!model.monitoring.enabled) {
+      message.warning("请先启用资源监控");
+      return;
+    }
+    const active = monitoringRunId && monitoringAgentBaseUrl && !["completed", "partial", "failed"].includes(monitoringSnapshot?.state || "");
+    setMonitoringVerification({ status: "checking", detail: active ? "正在读取当前监控运行的最新样本…" : "正在启动临时监控并等待首个有效样本…" });
+    try {
+      const started = active ? { snapshot: monitoringSnapshot!, deployments: categrafDeployments } : await startMonitoringRun();
+      if (!started) {
+        const recordedError = monitoringSnapshotRef.current?.error?.trim();
+        throw new Error(recordedError || "监控启动失败；请查看上方提示并检查配置和 Agent 连通性");
+      }
+      const monitorID = active ? monitoringRunId : started.snapshot.monitor_run_id;
+      const agentURL = active ? monitoringAgentBaseUrl : monitoringRuntimeRef.current.agentBaseUrl || monitoringCoordinator()?.base_url || "";
+      const deadline = Date.now() + Math.max(10_000, model.monitoring.intervalSec * 3_000);
+      // Seed from whatever is already rendered (active run) so this loop's
+      // merges don't discard history the same way refreshMonitoringRun's would
+      // -- see mergeMonitoringSnapshot for why series need point-level merging
+      // rather than wholesale replacement.
+      let latest: MonitoringSnapshot | null = active ? monitoringSnapshotRef.current : null;
+      let latestDeployments = categrafDeployments;
+      while (Date.now() < deadline && monitorID && agentURL) {
+        if (latestDeployments.some((item) => !["stopped", "failed"].includes(item.status))) {
+          const deploymentStatus = await fetchOfficialCategrafStatus(managerBase, latestDeployments.map((item) => item.id));
+          latestDeployments = deploymentStatus.deployments || [];
+          setCategrafDeployments(latestDeployments);
+          monitoringRuntimeRef.current.deployments = latestDeployments;
+          const failed = latestDeployments.filter((item) => item.status === "failed");
+          if (failed.length) {
+            throw new Error(`Categraf 采集进程失败: ${failed.map((item) => `${item.node_id || item.target_agent_id}: ${item.error || item.log_tail || "进程已退出"}`).join("；")}`);
+          }
+        }
+        const fetched = await proxyAgent(agentURL, `/api/monitor/runs/${encodeURIComponent(monitorID)}/snapshot${latest?.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`, "GET", undefined, 10_000) as MonitoringSnapshot;
+        latest = mergeMonitoringSnapshot(latest, fetched);
+		updateMonitoringSnapshot(latest);
+        if (latest.coverage.expected > 0 && latest.coverage.reporting >= latest.coverage.expected) break;
+        const remainingSec = Math.max(0, Math.ceil((deadline - Date.now()) / 1_000));
+        setMonitoringVerification({ status: "checking", detail: `等待资源样本回传：${latest.coverage.reporting}/${latest.coverage.expected || model.monitoring.nodes.length} 个节点，最多还等待 ${remainingSec} 秒` });
+        await new Promise((resolve) => window.setTimeout(resolve, 1_000));
+      }
+      if (!latest || latest.coverage.reporting < latest.coverage.expected) {
+        const deploymentHint = latestDeployments.map((item) => item.log_tail).filter(Boolean).join("\n");
+        const suffix = deploymentHint ? `；Categraf 日志：${deploymentHint.slice(-800)}` : "";
+        throw new Error(`仅 ${latest?.coverage.reporting || 0}/${latest?.coverage.expected || model.monitoring.nodes.length} 个节点返回样本${suffix}`);
+      }
+      const detail = `${latest.source} 已验证：${latest.coverage.reporting}/${latest.coverage.expected} 个节点已回传资源样本`;
+      setMonitoringVerification({ status: "success", detail, checkedAt: new Date().toISOString() });
+      message.success(detail);
+      if (!active) {
+        if (started.deployments.length) await stopOfficialCategraf(managerBase, started.deployments.map((item) => item.id), model.monitoring.categrafCleanupOnStop);
+        const stopped = await stopMonitoringAtAgent(agentURL, monitorID);
+		updateMonitoringSnapshot(stopped);
+        setCategrafDeployments([]);
+		updateMonitoringSnapshot(null);
+        clearMonitoringRuntime();
+      }
+    } catch (error) {
+      const rawDetail = (error as Error).message || String(error);
+      const detail = /not connected|reverse agent/i.test(rawDetail)
+        ? "协调 Agent 的反向连接已断开，请在终端管理中刷新 Agent 状态并确认节点在线后重试。"
+        : /timeout|超时/i.test(rawDetail)
+          ? "协调 Agent 请求超时，请确认 Manager 到 Agent 的网络链路正常后重试。"
+          : rawDetail;
+      setMonitoringVerification({ status: "failed", detail, checkedAt: new Date().toISOString() });
+      message.error(`资源监控验证失败: ${detail}`);
+      if (!active && monitoringRuntimeRef.current.runId && monitoringRuntimeRef.current.agentBaseUrl) {
+        try {
+          await finalizeMonitoringForWorkload();
+        } catch {
+          // Keep the runtime owner when the remote stop cannot be confirmed;
+          // the next workload must remain blocked until it can be archived.
+        }
+      }
+    }
+  };
+
+  const stopMonitoringAtAgent = async (agentURL: string, runID: string): Promise<MonitoringSnapshot> => {
+    const path = `/api/monitor/runs/${encodeURIComponent(runID)}/stop`;
+    const stop = () => proxyAgent(agentURL, path, "POST") as Promise<MonitoringSnapshot>;
+    try {
+      return await stop();
+    } catch (firstError) {
+      // 代理到 Agent 的连接偶发 EOF 时，停止操作可能已在远端完成；重试并以终态快照兜底。
+      await new Promise((resolve) => window.setTimeout(resolve, 800));
+      try {
+        return await stop();
+      } catch (retryError) {
+        try {
+          const snapshot = await proxyAgent(agentURL, `/api/monitor/runs/${encodeURIComponent(runID)}/snapshot`) as MonitoringSnapshot;
+          if (["completed", "partial", "failed"].includes(snapshot.state)) return snapshot;
+        } catch {
+          // 保留停止请求的原始上下文，由下方统一报告。
+        }
+        throw new Error(`监控停止请求失败：${(retryError as Error).message || (firstError as Error).message}`);
+      }
+    }
+  };
+
+  const finalizeMonitoringForWorkload = async (expectedHistoryId?: string): Promise<MonitoringSnapshot | null> => {
+    if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
+    monitoringWorkloadActiveRef.current = false;
+    if (monitoringStartTimerRef.current !== null) {
+      window.clearTimeout(monitoringStartTimerRef.current);
+      monitoringStartTimerRef.current = null;
+    }
+    const pendingStart = monitoringStartPromiseRef.current;
+    if (pendingStart) await pendingStart;
+    if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
+    const runtime = monitoringRuntimeRef.current;
+    if (!runtime.runId || !runtime.agentBaseUrl) {
+      clearMonitoringRuntime();
+      return null;
+    }
+    if (runtime.deployments.some((item) => !["stopped", "failed"].includes(item.status))) {
+      const stopped = await stopOfficialCategraf(managerBase, runtime.deployments.map((item) => item.id), model.monitoring.categrafCleanupOnStop);
+      if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
+      setCategrafDeployments(stopped.deployments || []);
+    }
+    const stoppedSnapshot = await stopMonitoringAtAgent(runtime.agentBaseUrl, runtime.runId);
+    if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
+    if (runtime.historyId && stoppedSnapshot.test_run_id && stoppedSnapshot.test_run_id !== runtime.historyId) {
+      throw new Error(`监控任务归属不一致：期望 ${runtime.historyId}，实际 ${stoppedSnapshot.test_run_id}`);
+    }
+    const snapshot = constrainMonitoringSnapshot(stoppedSnapshot, runtime.nodeIds);
+		updateMonitoringSnapshot(snapshot);
+    const monitoringHistoryId = runtime.historyId;
+    clearMonitoringRuntime();
+    if (monitoringHistoryId) {
+      const updated = updateRunHistory(monitoringHistoryId, { monitoring: monitoringHistorySummary(snapshot), monitoringSnapshot: monitoringHistorySnapshot(snapshot) });
+      if (updated) upsertManagerHistory(managerBase, updated).catch(() => undefined);
+      setHistory(listRunHistory());
+    }
+    return snapshot;
+  };
+
+  const stopMonitoringTask = async (task: MonitoringRunEntry) => {
+    setMonitoringRunsLoading(true);
+    let collectorWarning = "";
+    try {
+      const runtime = monitoringRuntimeRef.current;
+      if (runtime.runId === task.monitor_run_id && runtime.agentBaseUrl === task.coordinator_base_url) {
+        const stopped = await finalizeMonitoringForWorkload();
+        if (!stopped) throw new Error("当前监控运行未找到本地归属，无法安全归档");
+      } else {
+        try {
+          const stoppedCollectors = await stopOfficialCategrafByRun(managerBase, task.monitor_run_id, model.monitoring.categrafCleanupOnStop);
+          const failedCollectors = (stoppedCollectors.deployments || []).filter((item) => item.status === "failed");
+          if (failedCollectors.length) {
+            collectorWarning = `Categraf 仍有 ${failedCollectors.length} 个实例未确认停止`;
+          }
+        } catch (error) {
+          collectorWarning = `Categraf 回收失败：${(error as Error).message}`;
+        }
+        const stopped = await stopMonitoringAtAgent(task.coordinator_base_url, task.monitor_run_id);
+        if (!isMonitoringTerminalState(stopped.state)) throw new Error(`远端返回非终态：${stopped.state || "未知"}`);
+      }
+      await refreshMonitoringRuns();
+      if (collectorWarning) message.warning(`监控任务已归档，但${collectorWarning}`);
+      else message.success("监控任务已停止并归档");
+    } catch (error) {
+      message.error(`监控任务停止失败：${(error as Error).message}`);
+      await refreshMonitoringRuns().catch(() => undefined);
+    } finally {
+      setMonitoringRunsLoading(false);
+    }
+  };
+
+  const clearMonitoringLocalState = (task?: MonitoringRunEntry) => {
+    const runtime = monitoringRuntimeRef.current;
+    if (task && runtime.runId !== task.monitor_run_id) return;
+    if (task && !isMonitoringTerminalState(task.state)) {
+      message.warning("远端监控仍未结束，请先执行“停止并归档”");
+      return;
+    }
+    clearMonitoringRuntime();
+    updateMonitoringSnapshot(null);
+    setCategrafDeployments([]);
+    setMonitoringVerification({ status: "idle", detail: "尚未验证" });
+    message.success("本地监控状态已初始化");
+  };
+
+  const initializeMonitoringLocalState = () => {
+    Modal.confirm({
+      title: "初始化本地监控状态？",
+      content: "此操作只清理当前 GUI 保存的监控引用，不会停止 Agent 上的远端任务。请仅在确认远端任务已停止或任务列表无法查询时使用。",
+      okText: "初始化",
+      cancelText: "取消",
+      onOk: () => clearMonitoringLocalState()
+    });
+  };
+
+  const stopMonitoringRun = async () => {
+    setMonitoringLoading(true);
+    try {
+      const snapshot = await finalizeMonitoringForWorkload();
+      if (snapshot) message.success("资源监控已归档");
+    } catch (error) {
+      message.error(`资源监控停止失败: ${(error as Error).message}`);
+    } finally {
+      setMonitoringLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (view !== "monitoring") return;
+    refreshMonitoringRuns().catch(() => undefined);
+  }, [agents, model.monitoring.coordinatorAgentId, view]);
+
+  useEffect(() => {
+    if (!monitoringRunId || !monitoringAgentBaseUrl) return;
+    const active = running || businessRunning || tunnelRunning || compositeRunning || wireGuardClientsRunning;
+    if (active) monitoringSawWorkloadRef.current = true;
+    const terminal = monitoringSnapshot?.state === "completed" || monitoringSnapshot?.state === "partial" || monitoringSnapshot?.state === "failed";
+    if (terminal) return;
+		const timer = window.setInterval(() => { refreshMonitoringRun().catch(() => undefined); }, Math.max(1, Number(model.run.remotePullSec || 1)) * 1000);
+		return () => window.clearInterval(timer);
+	}, [businessRunning, compositeRunning, monitoringAgentBaseUrl, monitoringRunId, monitoringSnapshot?.state, model.run.remotePullSec, running, tunnelRunning, wireGuardClientsRunning]);
+
+  const businessJobApiPath = (job: BusinessExecutionJob, action: "status" | "stop") => (
+    job.strategy === "wireguard_namespace"
+      ? `/api/wireguard/clients/${job.jobId}/${action}`
+      : `/api/business/${job.jobId}/${action}`
+  );
+
+  const probeAgentOnline = async (baseUrl: string): Promise<boolean> => {
+    try {
+      await proxyAgent(baseUrl, "/health");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const formatAgentRequestError = (messageText: string, targetLabel?: string) => {
+    const prefix = targetLabel ? `${targetLabel}: ` : "";
+    if (messageText.includes("iperf3 unavailable") || messageText.includes("exec: \"iperf3\"") || messageText.includes("executable file not found")) {
+      return `${prefix}执行端未找到可用 iperf3。请确认 Agent 安装包已内置 iperf3，或系统 PATH 中存在 iperf3；生产压测建议使用已更新的远程 Linux Agent。原始错误: ${messageText}`;
+    }
+    return `${prefix}${messageText}`;
+  };
+
+  const fetchAgentHealth = async (baseUrl: string): Promise<Record<string, any>> => {
+    const health = await proxyAgent(baseUrl, "/health");
+    return typeof health === "object" && health ? health as Record<string, any> : {};
+  };
+
+  const hydrateWireGuardBusinessHistory = async (record: RunHistoryRecord): Promise<RunHistoryRecord> => {
+    if (record.domain !== "wireguard" || !record.businessJobs?.length || record.businessSummary) return record;
+    const businessJobs = await Promise.all(record.businessJobs.map(async (job) => {
+      try {
+        const data = await proxyAgent(job.baseUrl, `${businessJobApiPath(job, "status")}?log_tail=0`) as RemoteStatusResponse;
+        return {
+          ...job,
+          status: data.status || job.status,
+          startedAt: job.startedAt || data.started_at,
+          finishedAt: data.finished_at || job.finishedAt,
+          error: data.error || job.error || "",
+          summary: data.summary || job.summary
+        };
+      } catch {
+        return job;
+      }
+    }));
+    const summaries = businessJobs.map((job) => job.summary).filter(Boolean);
+    if (!summaries.length) return { ...record, businessJobs };
+    const phaseGroups = new Map<string, any[]>();
+    businessJobs.forEach((job) => {
+      if (!job.summary) return;
+      const phaseName = job.phaseName || (job.label.includes("/") ? job.label.split("/").slice(1).join("/") : "");
+      phaseGroups.set(phaseName || "__parallel__", [...(phaseGroups.get(phaseName || "__parallel__") || []), phaseName ? { ...job.summary, phase_name: phaseName } : job.summary]);
+    });
+    const phaseSummaries = [...phaseGroups.entries()]
+      .map(([phaseName, items]) => {
+        const merged = mergeBusinessSummaries(items, "parallel");
+        return phaseName && merged ? { ...merged, phase_name: phaseName } : merged;
+      })
+      .filter(Boolean);
+    const businessSummary = phaseSummaries.length > 1
+      ? mergeBusinessSummaries(phaseSummaries, "sequential")
+      : (phaseSummaries[0] || null);
+    if (!businessSummary) return { ...record, businessJobs };
+    const updated = {
+      ...record,
+      status: phaseFromJobs(businessJobs),
+      businessJobs,
+      businessSummary,
+      finishedAt: record.finishedAt || (businessJobs.every((job) => isTerminalJobStatus(job.status)) ? new Date().toISOString() : undefined),
+      updatedAt: new Date().toISOString()
+    };
+    saveRunHistory(updated);
+    await upsertManagerHistory(managerBase, updated).catch(() => undefined);
+    return updated;
+  };
+
+  const refreshHistory = async () => {
+    try {
+      const records = await listManagerHistory<RunHistoryRecord>(managerBase);
+      const reconciled = await Promise.all(records.map(async (record) => {
+        const hydrated = await hydrateWireGuardBusinessHistory(record);
+        if (hydrated !== record) record = hydrated;
+        if (record.domain !== "tunnel" || !record.tunnelJobs?.length || !["running", "starting", "stopping"].includes(record.status)) return record;
+        const tunnelJobs = await Promise.all(record.tunnelJobs.map(async (job) => {
+          try {
+            const data = await proxyAgent(job.baseUrl, `/api/tunnel/iperf3/${job.jobId}/status?log_tail=0`) as RemoteStatusResponse;
+            return { ...job, status: data.status || job.status, startedAt: job.startedAt || data.started_at, finishedAt: data.finished_at || job.finishedAt, error: data.error || job.error || "", summary: data.summary || job.summary };
+          } catch {
+            return job;
+          }
+        }));
+        const status = baseFutureDependencies.current.phaseFromAllJobs([], tunnelJobs);
+        if (!tunnelJobs.every((job) => isTerminalJobStatus(job.status))) return { ...record, tunnelJobs };
+        const updated = { ...record, status, tunnelJobs, finishedAt: record.finishedAt || new Date().toISOString(), updatedAt: new Date().toISOString() };
+        saveRunHistory(updated);
+        await upsertManagerHistory(managerBase, updated).catch(() => undefined);
+        return updated;
+      }));
+      reconciled.forEach((record) => saveRunHistory(record));
+      setHistory(reconciled);
+      setHistorySource("manager");
+    } catch {
+      setHistory(listRunHistory());
+      setHistorySource("local");
+    }
+  };
+
+  useEffect(() => {
+    if (view === "history") {
+      refreshHistory().catch(() => undefined);
+    }
+  }, [view, managerBase]);
+
+  const persistHistoryRecord = async (record: RunHistoryRecord) => {
+    saveRunHistory(record);
+    try {
+      await upsertManagerHistory(managerBase, record);
+      setHistorySource("manager");
+    } catch {
+      setHistorySource("local");
+    }
+    setHistory(listRunHistory());
+  };
+
+  const deployAgent = async () => {
+    setDeployLoading(true);
+    try {
+      const resp = await fetch(`${managerBase}/api/agent/deploy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(deployForm)
+      });
+      if (resp.ok) {
+        message.success("部署指令已发送，请在 Agent 列表查看状态");
+        setDeployModalOpen(false);
+      } else {
+        const text = await resp.text();
+        message.error(`部署失败: ${text}`);
+      }
+    } catch (e) {
+      message.error(`网络错误: ${(e as Error).message}`);
+    } finally {
+      setDeployLoading(false);
+    }
+  };
+
+  const showInstallCommand = async () => {
+    let command = "curl -fsSL http://<manager-ip>:18081/api/bundle/install.sh | sudo env SDP_AGENT_ENROLLMENT_TOKEN='<token>' bash";
+    let enrollmentToken = "";
+    try {
+      const data = await fetchBundleInfo(managerBase);
+      command = String(data?.curl_command || data?.secure_curl_command || command);
+      enrollmentToken = String(data?.enrollment_token || "");
+    } catch {
+      // keep fallback template
+    }
+    Modal.info({
+      title: "Agent手册",
+      width: 720,
+      content: (
+        <pre style={{ background: "#f5f5f5", padding: 12, borderRadius: 4, whiteSpace: "pre-wrap" }}>
+          {`# 安装/更新 Agent
+# 当前 GUI 期望 Agent 版本: ${EXPECTED_AGENT_VERSION}
+# 如果列表中显示“旧版/未知/需升级”，请重新执行下面命令。
+# 安装脚本会自动检测并尝试安装 iproute2/iproute 与 wireguard-tools，用于多 WireGuard 客户端 namespace 验证。
+# 正式 systemd 服务名为 sdp-perf-agent.service；quic-remote-agent 是二进制名，不是服务名。
+# Manager 已自动生成本机 enrollment token，下面命令已带上该 token，可直接复制执行；
+# 该 token 相当于 Agent 的入网凭证，请勿泄露给非授权人员。当前 token: ${enrollmentToken || "(获取中，可点击“复制安装/更新命令”重试)"}
+${command}
+
+# 查看状态
+sudo systemctl status sdp-perf-agent --no-pager
+curl -fsS http://127.0.0.1:18080/health
+
+# 启动/停止/重启/开机自启
+sudo systemctl start sdp-perf-agent
+sudo systemctl stop sdp-perf-agent
+sudo systemctl restart sdp-perf-agent
+sudo systemctl enable sdp-perf-agent
+
+# 查看日志
+sudo journalctl -u sdp-perf-agent -n 200 --no-pager
+sudo journalctl -u sdp-perf-agent -f
+
+# 反向连接恢复
+# GUI 退出时本地 Manager 会停止；GUI 重新打开后会自动启动 Manager。
+# 保持 sdp-perf-agent 运行即可自动重连，不需要重装 Agent。
+# 若日志显示 "invalid Agent credential" 或页面持续离线：
+# 在终端管理中，对该离线反向 Agent 点击“恢复连接”并确认。
+# 此操作只清除 Manager 侧的过期凭据；Agent 下次轮询会自动领取新凭据，无需重新提供 enrollment token。
+#
+# 若该 Agent 记录已被从终端管理中删除（不再是“已知但离线”，而是“未知”），
+# 则无法用“恢复连接”找回；必须使用上面带 enrollment token 的安装命令重新入网。
+
+# WireGuard / namespace 依赖
+# 新版本安装脚本会自动尝试安装 iproute2/iproute 与 wireguard-tools。
+# 如果 Agent 健康检查显示“多WG验证”未就绪，可手工执行：
+# CentOS/RHEL:
+sudo yum install -y iproute wireguard-tools
+# Ubuntu/Debian:
+sudo apt-get update && sudo apt-get install -y iproute2 wireguard-tools
+
+# WireGuard 隧道链路测试依赖
+# 新版本 Agent 安装包会优先携带 /opt/quic-remote/iperf3。
+# 如果 Agent 健康检查显示 iperf3 不可用，可用系统包安装：
+# CentOS/RHEL:
+sudo yum install -y iperf3
+# Ubuntu/Debian:
+sudo apt-get update && sudo apt-get install -y iperf3
+
+# 启动 iperf3 服务端示例
+iperf3 -s -p 5201
+
+# 手工验证 UDP 打流示例
+iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 5201 -t 30
+
+# 卸载
+sudo systemctl disable --now sdp-perf-agent
+sudo rm -f /etc/systemd/system/sdp-perf-agent.service
+sudo systemctl daemon-reload
+sudo rm -rf /opt/quic-remote
+sudo rm -rf /etc/sdp-perf-agent`}
+        </pre>
+      )
+    });
+  };
+
+  const debugTemplate = async (template: InterfaceTemplate, scenario?: ScenarioModel, stepIndex?: number) => {
+    setDebugLoading(true);
+    try {
+      const effectiveCsvPath = activeEnvironment.csvPath.trim() || model.run.csvPath.trim();
+      const sourceScenario = scenario;
+      let debugSteps: ScenarioStep[] = [{ templateId: template.id, alias: `${template.id}_debug`, dependsOn: [], variableBindings: [] }];
+      let hint = "接口库单接口调试：仅执行当前接口。";
+      if (sourceScenario) {
+        const idx = typeof stepIndex === "number" ? stepIndex : sourceScenario.steps.findIndex((step) => step.templateId === template.id);
+        if (idx >= 0) {
+          debugSteps = sourceScenario.steps.slice(0, idx + 1);
+          const priorVars: string[] = [];
+          debugSteps = debugSteps.map((step) => {
+            const tpl = model.templates.find((item) => item.id === step.templateId);
+            const inferred = tpl ? inferBindingsForTemplate(tpl, priorVars) : [];
+            const existing = step.variableBindings || [];
+            const merged = [...existing];
+            for (const binding of inferred) {
+              if (!merged.some((item) => item.from === binding.from && item.to === binding.to)) {
+                merged.push(binding);
+              }
+            }
+            (tpl?.extractors || []).forEach((extractor) => priorVars.push(`${step.alias}.${extractor.key}`));
+            return { ...step, variableBindings: merged };
+          });
+          hint = idx > 0
+            ? `顺序调试：已按场景"${sourceScenario.name}"从第 1 步执行到当前步骤。`
+            : `顺序调试：当前接口是场景"${sourceScenario.name}"的第 1 步。`;
+        }
+      }
+      const resolvedVars = new Set(
+        debugSteps.flatMap((step) => {
+          const tpl = model.templates.find((item) => item.id === step.templateId);
+          return tpl?.extractors.map((item) => item.key) || [];
+        })
+      );
+      const csvKeys = new Set(baseFutureDependencies.current.csvVariableNames.map((item) => item.toLowerCase()));
+      const runtimeVars = new Set([...BUILTIN_VARIABLES, ...Object.keys(activeEnvironment.variables || {})]);
+      const missingRefs = extractTemplateRefs(template.bodyTemplate).filter((name) => !resolvedVars.has(name) && !csvKeys.has(name.toLowerCase()) && !runtimeVars.has(name));
+      if (missingRefs.length) {
+        hint += ` 未覆盖变量: ${missingRefs.join(", ")}。如仍返回参数错误，需要先补充上游接口或变量绑定。`;
+      }
+      const stepViews: DebugStepView[] = debugSteps.map((step) => {
+        const tpl = model.templates.find((item) => item.id === step.templateId);
+        return {
+          alias: step.alias,
+          templateId: step.templateId,
+          name: tpl?.name || step.templateId,
+          method: tpl?.method || "POST",
+          path: tpl?.path || "",
+          bodyTemplate: tpl?.bodyTemplate || "",
+          dependsOn: [...(step.dependsOn || [])],
+          variableBindings: [...(step.variableBindings || [])]
+        };
+      });
+      const scenarioName = `debug_${Date.now()}`;
+      const effectivePublicKey = model.run.publicKey?.trim() || DEFAULT_PUBLIC_KEY;
+      const configuredCsv = getEffectiveCsvInput(effectiveCsvPath);
+      const effectiveCsv = configuredCsv.content.trim() || configuredCsv.path.trim()
+        ? configuredCsv
+        : { ...configuredCsv, content: CONTROL_DEBUG_FALLBACK_CSV, path: "", displayName: "control-debug-anonymous.csv", source: "debug-fallback" };
+      if (effectiveCsv.source === "debug-fallback") {
+        hint += " 未配置 CSV，使用匿名调试数据；模板引用的用户变量将为空。";
+      }
+      const payload = {
+        host: activeEnvironment.controllerHost || model.run.host,
+        port: activeEnvironment.controllerPort || model.run.port,
+        public_key: effectivePublicKey,
+        ...createWireGuardRunFields(model),
+        username: "",
+        duration: "1s",
+        iterations: 1,
+        concurrency: 1,
+        timeout: `${model.run.timeoutSec}s`,
+        mode: model.run.mode,
+        scenario: "full",
+        insecure: model.run.insecure || activeEnvironment.tlsInsecure,
+        precheck: false,
+        precheck_target: 1,
+        precheck_concurrency: 1,
+        access_policy_rps: 0,
+        pull_interval_sec: 1,
+        csv_content: effectiveCsv.content,
+        csv_name: effectiveCsv.displayName,
+        csv_path: csvPathForAgentTarget(effectiveCsv.path),
+        scenario_content: buildDebugScenarioContent(model, debugSteps, scenarioName),
+        scenario_name: "scenario.debug.json"
+      };
+      const ensuredData = await ensureManagedLocalAgent();
+      const localBaseUrl = ensuredData.base_url || "http://127.0.0.1:18080";
+      let parsed: any;
+      try {
+        parsed = await proxyAgent(localBaseUrl, "/api/run/start", "POST", payload);
+      } catch (e) {
+        setDebugResult({
+          status: 500,
+          data: {
+            hint,
+            steps_meta: stepViews,
+            request: debugPayloadForDisplay(payload),
+            error: (e as Error).message
+          },
+          time: new Date().toLocaleTimeString()
+        });
+        return;
+      }
+      const started = parsed as RemoteStartResponse;
+      let finalStatus: RemoteStatusResponse | null = null;
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
+        let statusParsed: any = null;
+        try {
+          statusParsed = await proxyAgent(localBaseUrl, `/api/run/${started.job_id}/status`);
+        } catch {
+          statusParsed = null;
+        }
+        if (statusParsed && typeof statusParsed === "object") {
+          finalStatus = statusParsed as RemoteStatusResponse;
+          if (finalStatus.status === "done" || finalStatus.status === "failed" || finalStatus.status === "stopped") {
+            break;
+          }
+        }
+      }
+      const debugLogs = trimPolledLogs(finalStatus?.logs);
+      const debugLogMap = parseDebugLogs(debugLogs);
+      const loginStep = stepViews.find((step) => step.templateId === "login" || step.name === "login" || step.alias.toLowerCase().includes("login"));
+      const loginDetail = loginStep ? debugLogMap.get(loginStep.alias) : undefined;
+      const loginRequest = String(loginDetail?.request || "");
+      const preTicketEmpty = Boolean(loginStep && /"preTicket"\s*:\s*""/.test(loginRequest));
+      const preTicketExtracted = debugLogs.includes("extract preTicket=");
+      setDebugResult({
+        status: finalStatus?.status === "done" ? 200 : finalStatus?.exit_code || 500,
+        data: {
+          hint,
+          validation: loginStep ? {
+            preTicketExtracted,
+            preTicketEmpty,
+            message: preTicketEmpty
+              ? "login 请求中的 preTicket 为空，请检查 mfa 响应是否提取到 preTicket，以及 login 步骤是否存在 preTicket 变量绑定。"
+              : "login 请求中的 preTicket 已填充。"
+          } : null,
+          local_agent: localBaseUrl,
+          executed_steps: debugSteps.map((step) => step.alias || step.templateId),
+          steps_meta: stepViews,
+          request: debugPayloadForDisplay(payload),
+          start: started,
+          status: finalStatus
+        },
+        time: new Date().toLocaleTimeString()
+      });
+    } catch (err) {
+      setDebugResult({
+        status: 500,
+        data: { error: (err as Error).message, steps_meta: [] },
+        time: new Date().toLocaleTimeString()
+      });
+      message.error("调试请求失败: " + (err as Error).message);
+    } finally {
+      setDebugLoading(false);
+    }
+  };
+
+  const exportProject = () => {
+    downloadText(`sdp-perfload-project-${new Date().getTime()}.json`, JSON.stringify(buildProjectTemplate(model), null, 2), "application/json");
+  };
+
+
+  return {
+    model, setModel, wireGuardClientPagination, setWireGuardClientPagination, view,
+    setView, runDomain, setRunDomain, controlWorkStep, setControlWorkStep,
+    businessWorkStep, setBusinessWorkStep, clientWorkStep, setClientWorkStep, tunnelWorkStep,
+    setTunnelWorkStep, compositeWorkStep, setCompositeWorkStep, assetMode, setAssetMode,
+    editingControlFlowScenarioId, setEditingControlFlowScenarioId, editingBusinessFlowScenarioId, setEditingBusinessFlowScenarioId, controlVariableFlowScenarioId,
+    setControlVariableFlowScenarioId, businessVariableFlowScenarioId, setBusinessVariableFlowScenarioId, newScenarioName, setNewScenarioName,
+    newStepTemplateId, setNewStepTemplateId, runOrder, setRunOrder, runEnabled,
+    setRunEnabled, executedControlScenarioIds, setExecutedControlScenarioIds, rows, setRows,
+    summaryRaw, setSummaryRaw, runAssessment, setRunAssessment, mixedLogDetailMode,
+    setMixedLogDetailMode, buildInfo, setBuildInfo, preview, setPreview,
+    previewFileName, setPreviewFileName, reportPreviewHtml, setReportPreviewHtml, running,
+    setRunning, runPhase, setRunPhase, execLog, setExecLog,
+    seedRunning, setSeedRunning, seedPhase, setSeedPhase, seedLog,
+    setSeedLog, seedJobId, setSeedJobId, seedAgentBaseUrl, setSeedAgentBaseUrl,
+    seedSummaryRaw, setSeedSummaryRaw, seedOutputDir, setSeedOutputDir, seedError,
+    setSeedError, remoteJobId, setRemoteJobId, remoteStatus, setRemoteStatus,
+    resultSource, setResultSource, csvContent, setCsvContent, csvName,
+    setCsvName, csvSource, setCsvSource, csvPathPreview, setCsvPathPreview,
+    elapsedSec, setElapsedSec, liveClockTick, setLiveClockTick, targetDuration,
+    setTargetDuration, editingTemplate, setEditingTemplate, templateModalOpen, setTemplateModalOpen,
+    agentPolicyTarget, setAgentPolicyTarget, agentPolicyRoles, setAgentPolicyRoles, agentPolicyLabels,
+    setAgentPolicyLabels, agentPolicySaving, setAgentPolicySaving, controlDebugTarget, setControlDebugTarget,
+    debugResult, setDebugResult, debugLoading, setDebugLoading, stepConfigOpen,
+    setStepConfigOpen, editingStepIndex, setEditingStepIndex, editingStepDraft, setEditingStepDraft,
+    bindingSource, setBindingSource, bindingTarget, setBindingTarget, resultFocusLabel,
+    setResultFocusLabel, agents, setAgents, wireGuardAgentSelectionInitializedRef, executionJobs,
+    setExecutionJobs, tunnelJobs, setTunnelJobs, tunnelSummaries, setTunnelSummaries,
+    tunnelSamples, setTunnelSamples, showTunnelResourceTrends, setShowTunnelResourceTrends, monitoringSnapshot,
+    setMonitoringSnapshot, monitoringSnapshotRef, updateMonitoringSnapshot, monitoringRuns, setMonitoringRuns,
+    monitoringRunsLoading, setMonitoringRunsLoading, monitoringRunsError, setMonitoringRunsError, monitoringRunId,
+    setMonitoringRunId, monitoringAgentBaseUrl, setMonitoringAgentBaseUrl, categrafDeployments, setCategrafDeployments,
+    monitoringHistorySummary, monitoringHistorySnapshot, monitoringForDomain, resolveReportMonitoringSnapshot, monitoringServiceNodes,
+    selectedMonitoringNodeIds, monitoringServiceOptions, monitoringLoading, setMonitoringLoading, monitoringVerification,
+    setMonitoringVerification, monitoringAutoManagedRef, monitoringSawWorkloadRef, monitoringWorkloadActiveRef, monitoringStartTimerRef,
+    monitoringStartPromiseRef, monitoringPollInFlightRef, monitoringRuntimeRef, clearMonitoringRuntime, tunnelRunTokenRef,
+    tunnelTerminalHandledTokenRef, tunnelRunning, setTunnelRunning, tunnelPhase, setTunnelPhase,
+    tunnelLog, setTunnelLog, businessJobs, setBusinessJobs, businessSummaryRaw,
+    setBusinessSummaryRaw, businessTrendPoints, setBusinessTrendPoints, businessRunning, setBusinessRunning,
+    businessPhase, setBusinessPhase, businessLog, setBusinessLog, businessJobId,
+    setBusinessJobId, wireGuardClientsJobs, setWireGuardClientsJobs, wireGuardClientEvidenceRows, setWireGuardClientEvidenceRows,
+    wireGuardClientsRunning, setWireGuardClientsRunning, wireGuardClientsPhase, setWireGuardClientsPhase, wireGuardClientsLog,
+    setWireGuardClientsLog, wireGuardObserveJobs, setWireGuardObserveJobs, wireGuardObserveRunning, setWireGuardObserveRunning,
+    compositeRunning, setCompositeRunning, compositePhase, setCompositePhase, compositeLog,
+    setCompositeLog, editingBusinessInterface, setEditingBusinessInterface, businessInterfaceModalOpen, setBusinessInterfaceModalOpen,
+    businessDebugTarget, setBusinessDebugTarget, businessDebugContextIds, setBusinessDebugContextIds, businessDebugResult,
+    setBusinessDebugResult, businessDebugLoading, setBusinessDebugLoading, selectedRealBusinessFlowNode, setSelectedRealBusinessFlowNode,
+    businessContextGenerating, setBusinessContextGenerating, wireGuardContextTarget, setWireGuardContextTarget, wireGuardContextGenerating,
+    setWireGuardContextGenerating, history, setHistory, historySource, setHistorySource,
+    historyKeyword, setHistoryKeyword, historyStatusFilter, setHistoryStatusFilter, historyModeFilter,
+    setHistoryModeFilter, historyDomainFilter, setHistoryDomainFilter, historyRangeFilter, setHistoryRangeFilter,
+    historyCompareIds, setHistoryCompareIds, historyBaselineId, setHistoryBaselineId, activeHistoryId,
+    setActiveHistoryId, trendPoints, setTrendPoints, resultSubView, setResultSubView,
+    reportScope, setReportScope, reportDomainSelection, setReportDomainSelection, controlResultColumnWidths,
+    setControlResultColumnWidths, agentBaseUrl, setAgentBaseUrl, agentName, setAgentName,
+    agentToken, setAgentToken, sshManagedEnabled, setSshManagedEnabled, sshAgentForms,
+    setSshAgentForms, sshAgentLoading, setSshAgentLoading, controlInterfacePageSize, setControlInterfacePageSize,
+    deployLoading, setDeployLoading, deployModalOpen, setDeployModalOpen, deployForm,
+    setDeployForm, runtimeCheckLoading, setRuntimeCheckLoading, agentsRefreshing, setAgentsRefreshing,
+    summaryInputRef, jmxInputRef, csvInputRef, businessContextInputRef, seedPollTimerRef,
+    pollTimerRef, tunnelPollTimerRef, businessPollTimerRef, wireGuardClientsPollTimerRef, wireGuardObservePollTimerRef,
+    agentTimerRef, agentFetchInFlightRef, agentListLoadedRef, finalPullTimersRef, executionJobsRef,
+    tunnelJobsRef, businessJobsRef, businessRunGenerationRef, wireGuardClientsJobsRef, compositeRunningRef,
+    businessStopRequestedRef, controlStopRequestedRef, businessAutoStoppedRef, businessTrendPointsRef, tunnelServerJobsRef,
+    tunnelSamplesRef, trendPointsRef, activeHistoryIdRef, lastExecutionStatusKeyRef, lastTunnelStatusKeyRef,
+    completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,
+    managerBase, activeEnvironment, environmentController, csvInputSummary, patchSeedData,
+    patchEnvironment, clearUploadedCsvCache, updateEnvironmentCsvPath, getCachedCsv, getEffectiveCsvInput,
+    isLocalAgentTarget, csvPathForAgentTarget, applyEnvironmentToExecution, applyEnvironmentToSeedData, seedPlanPreview,
+    createSeedLoaderConfig, validateSeedData, validateSeedCleanup, stopSeedPolling, pollSeedJob,
+    resolveSeedExecutionTarget, stopSeedDataJob, seedSummaryUsersCsv, applySeedUsersToEnvironment, startSeedDataJob,
+    ensureManagedLocalAgent, fetchAgents, proxyAgent, monitoringCoordinator, refreshMonitoringRuns,
+    startMonitoringRun, ensureMonitoringForWorkload, refreshMonitoringRun, verifyMonitoringConfiguration, stopMonitoringAtAgent,
+    finalizeMonitoringForWorkload, stopMonitoringTask, clearMonitoringLocalState, initializeMonitoringLocalState, stopMonitoringRun,
+    businessJobApiPath, probeAgentOnline, formatAgentRequestError, fetchAgentHealth, hydrateWireGuardBusinessHistory,
+    refreshHistory, persistHistoryRecord, deployAgent, showInstallCommand, debugTemplate,
+    exportProject,
+  };
+}
+
+export type AppShellJmxV5BaseControllerValue = ReturnType<typeof useAppShellJmxV5BaseController>;

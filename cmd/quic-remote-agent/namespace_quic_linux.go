@@ -15,8 +15,8 @@ import (
 )
 
 // namespaceQUICDo sends one HTTP/3 request from a client's network namespace.
-// A transport is deliberately scoped to this call: a QUIC UDP socket created in
-// one namespace must never be shared with another namespace.
+// It is reserved for control-plane calls such as refreshToken. A QUIC UDP socket
+// created in one namespace must never be shared with another namespace.
 func namespaceQUICDo(namespace, method, target string, headers map[string]string, body []byte, insecureTLS bool, timeout time.Duration) ([]byte, int, http.Header, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second

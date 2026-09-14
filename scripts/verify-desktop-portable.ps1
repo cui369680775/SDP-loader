@@ -60,6 +60,8 @@ foreach ($item in @(
   "dist\quic-remote-bundle-linux-amd64\quic-loader",
   "dist\quic-remote-bundle-linux-amd64\business-loader",
   "dist\quic-remote-bundle-linux-amd64\seed-loader",
+  "dist\quic-remote-bundle-linux-amd64\assets\categraf-v0.5.17-linux-amd64.tar.gz",
+  "dist\quic-remote-bundle-linux-amd64\assets\categraf-v0.5.17-linux-arm64.tar.gz",
   "dist\quic-remote-bundle-linux-amd64\manifest.json",
   "README.txt",
   "release-manifest.json"

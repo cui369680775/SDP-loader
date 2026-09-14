@@ -1,6 +1,8 @@
 import { DEFAULT_MODEL, JMX_DEFAULT_TEMPLATES } from "./defaults_jmx";
 import type { AppModel } from "./types";
 import { normalizeLoadModel, normalizeUnifiedLoadPlan } from "./loadModel";
+import { migrateLegacyWorkloadPlan, validateWorkloadPlan } from "./workloadPlan";
+import { deriveRealBusinessJourney, normalizeRealBusinessJourney } from "./realBusinessJourney";
 
 const KEY = "quic-loader-modern-model-v1";
 
@@ -63,9 +65,8 @@ function mergeDefaultTemplateExtractors(templates: AppModel["templates"] | undef
 
 function normalizeRealBusinessScenarios(scenarios: any[] | undefined): AppModel["realBusiness"]["scenarios"] {
   const source = scenarios?.length ? scenarios : DEFAULT_MODEL.realBusiness.scenarios;
-  return source.map((scenario: any) => ({
-    ...scenario,
-    steps: (scenario.steps || []).map((step: any, index: number) => {
+  return source.map((scenario: any) => {
+    const steps = (scenario.steps || []).map((step: any, index: number) => {
       const action = step.action || "login";
       const defaults = realBusinessStepDefaults(action, step.type);
       return {
@@ -84,9 +85,14 @@ function normalizeRealBusinessScenarios(scenarios: any[] | undefined): AppModel[
         retryPolicy: step.retryPolicy || step.retry_policy || defaults.retryPolicy,
         config: step.config || {}
       };
-    }),
-    flow: normalizeRealBusinessFlow(scenario.flow)
-  }));
+    });
+    const flow = normalizeRealBusinessFlow(scenario.flow);
+    const legacyScenario = { ...scenario, steps, flow };
+    return {
+      ...legacyScenario,
+      ...(scenario.journey ? { journey: normalizeRealBusinessJourney(scenario.journey, deriveRealBusinessJourney(legacyScenario)) } : {})
+    };
+  });
 }
 
 function normalizeRealBusinessFlow(node: any): any | undefined {
@@ -119,8 +125,16 @@ function normalizeRealBusinessFlow(node: any): any | undefined {
 export function loadModel(): AppModel {
   try {
     const raw = localStorage.getItem(KEY);
-    if (!raw) return { ...DEFAULT_MODEL, templates: mergeDefaultTemplateExtractors(DEFAULT_MODEL.templates) };
+    if (!raw) {
+      const base = { ...DEFAULT_MODEL, templates: mergeDefaultTemplateExtractors(DEFAULT_MODEL.templates) };
+      const migrated = migrateLegacyWorkloadPlan(base);
+      return { ...base, workloadPlan: migrated.plan, workloadMigrationWarnings: migrated.warnings };
+    }
     const parsed = JSON.parse(raw) as AppModel;
+    const hasPendingLegacyMigration = Boolean(parsed.workloadMigrationWarnings?.length) || parsed.workloadPlan?.id === "migrated-legacy-workload";
+    const migratedWorkload = parsed.workloadPlan && !hasPendingLegacyMigration
+      ? { plan: validateWorkloadPlan(parsed.workloadPlan), warnings: [] }
+      : migrateLegacyWorkloadPlan(parsed);
     const normalizedSeedData = { ...DEFAULT_MODEL.seedData, ...(parsed.seedData || {}) };
     if ((normalizedSeedData as any).authMode === "cookie") {
       normalizedSeedData.authMode = "token";
@@ -138,12 +152,25 @@ export function loadModel(): AppModel {
     run.csvPath = normalizeCsvPath(run.csvPath);
     const environment = { ...DEFAULT_MODEL.environment, ...(parsed.environment || {}) };
     environment.csvPath = normalizeCsvPath(environment.csvPath);
+    const monitoring = { ...DEFAULT_MODEL.monitoring, ...(parsed.monitoring || {}), prometheusBearerToken: "" };
+    monitoring.nodes = Array.isArray((parsed.monitoring || {}).nodes)
+      ? (parsed.monitoring || {}).nodes.map((node: any) => ({ ...node, prometheus_bearer_token: "" }))
+      : [];
+    monitoring.selectedNodeIds = Array.isArray((parsed.monitoring || {}).selectedNodeIds)
+      ? (parsed.monitoring || {}).selectedNodeIds
+      : (Array.isArray((parsed.monitoring || {}).nodes) ? (parsed.monitoring || {}).nodes.map((node: any) => String(node?.node_id || "")).filter(Boolean) : []);
+    const persistedClientSim = (parsed.wireguardClientSim || {}) as any;
+    const clientBusinessRunMode = persistedClientSim.businessRunMode
+      || (persistedClientSim.businessExecutionMode === "continuous" ? "load" : DEFAULT_MODEL.wireguardClientSim.businessRunMode);
     return {
       ...DEFAULT_MODEL,
       ...parsed,
       seedData: normalizedSeedData,
       templates: mergeDefaultTemplateExtractors(parsed.templates),
       environment,
+      monitoring,
+      workloadPlan: migratedWorkload.plan,
+      workloadMigrationWarnings: migratedWorkload.warnings,
       run,
       tunnel: { ...DEFAULT_MODEL.tunnel, ...(parsed.tunnel || {}) },
       business: { ...DEFAULT_MODEL.business, ...(parsed.business || {}), loadProfile: normalizeLoadModel((parsed.business as any)?.loadProfile), loadPlan: normalizeUnifiedLoadPlan((parsed.business as any)?.loadPlan || parsed.business, (DEFAULT_MODEL.business as any).loadPlan) },
@@ -170,15 +197,26 @@ export function loadModel(): AppModel {
       },
       wireguardClientSim: {
         ...DEFAULT_MODEL.wireguardClientSim,
-        ...(parsed.wireguardClientSim || {}),
+        ...persistedClientSim,
+		businessRunMode: clientBusinessRunMode,
+		clientBusiness: (parsed.wireguardClientSim as any)?.clientBusiness || {
+			...parsed.business,
+			interfaces: [...(parsed.business?.interfaces || DEFAULT_MODEL.business.interfaces)],
+			scenarios: [...(parsed.business?.scenarios || DEFAULT_MODEL.business.scenarios)],
+			selectedScenarioIds: [...(parsed.business?.selectedScenarioIds || DEFAULT_MODEL.business.selectedScenarioIds || [])],
+			scenarioOrder: [...(parsed.business?.scenarioOrder || DEFAULT_MODEL.business.scenarioOrder || [])]
+		},
         unifiedLoadPlan: normalizeUnifiedLoadPlan(
           (parsed.wireguardClientSim as any)?.unifiedLoadPlan || parsed.wireguardClientSim,
           (DEFAULT_MODEL.wireguardClientSim as any).unifiedLoadPlan
         )
       }
     };
-  } catch {
-    return { ...DEFAULT_MODEL, templates: mergeDefaultTemplateExtractors(DEFAULT_MODEL.templates) };
+  } catch (error) {
+    console.warn("无法读取已保存的测试配置，将使用默认配置", error);
+    const base = { ...DEFAULT_MODEL, templates: mergeDefaultTemplateExtractors(DEFAULT_MODEL.templates) };
+    const migrated = migrateLegacyWorkloadPlan(base);
+    return { ...base, workloadPlan: migrated.plan, workloadMigrationWarnings: migrated.warnings };
   }
 }
 
@@ -188,8 +226,14 @@ export function serializePersistedModel(model: AppModel): AppModel {
     ["warmupSec", "steadySec", "cooldownSec", "threeStagePhases", "stepStartConcurrency", "stepMaxConcurrency", "stepSize", "stepDurationSec", "executionLog", "logs", "summary", "result", "failureSamples", "contextContent"].forEach((key) => delete next[key]);
     return next;
   };
+  const migratedWorkload = model.workloadPlan
+    ? { plan: validateWorkloadPlan(model.workloadPlan), warnings: model.workloadMigrationWarnings || [] }
+    : migrateLegacyWorkloadPlan(model);
   return {
     ...model,
+    workloadPlan: migratedWorkload.plan,
+    workloadMigrationWarnings: migratedWorkload.warnings,
+    monitoring: { ...model.monitoring, prometheusBearerToken: "", nodes: model.monitoring.nodes.map((node) => ({ ...node, prometheus_bearer_token: "" })) },
     run: {
       ...stripLegacyLoadFields(model.run as any),
       loadProfile: model.run.loadPlan?.model || normalizeLoadModel(model.run.loadProfile),
@@ -219,13 +263,16 @@ function compactPersistedModel(model: AppModel): AppModel {
     templates: persisted.templates,
     scenarios: persisted.scenarios,
     activeScenarioId: persisted.activeScenarioId,
+    monitoring: persisted.monitoring,
     run: persisted.run,
     tunnel: persisted.tunnel,
     business: persisted.business,
     composite: persisted.composite,
     realBusiness: persisted.realBusiness,
     mixedScenario: persisted.mixedScenario,
-    wireguardClientSim: persisted.wireguardClientSim
+    wireguardClientSim: persisted.wireguardClientSim,
+    workloadPlan: persisted.workloadPlan,
+    workloadMigrationWarnings: persisted.workloadMigrationWarnings
   };
 }
 
@@ -234,11 +281,14 @@ export function saveModel(model: AppModel): void {
   try {
     localStorage.setItem(KEY, JSON.stringify(persisted));
   } catch (error) {
-    if (!(error instanceof DOMException) || error.name !== "QuotaExceededError") return;
+    if (!(error instanceof DOMException) || error.name !== "QuotaExceededError") {
+      console.warn("测试配置持久化失败", error);
+      return;
+    }
     try {
       localStorage.setItem(KEY, JSON.stringify(compactPersistedModel(model)));
-    } catch {
-      // Persistence is optional; a full browser storage must not interrupt a run.
+    } catch (compactError) {
+      console.warn("压缩后的测试配置仍无法持久化", compactError);
     }
   }
 }

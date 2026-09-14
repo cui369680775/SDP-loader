@@ -26,6 +26,8 @@ export interface ScenarioModel {
 
 export type WireGuardKeyStrategy = "static" | "per_user" | "per_worker";
 import type { LoadModel, LegacyLoadModel, LoadStage, UnifiedLoadPlan } from "./loadModel";
+import type { MonitoringConfig } from "./monitoringTypes";
+import type { WorkloadPlan } from "./workloadPlan";
 
 // Legacy values remain readable for persisted configurations only. New writes use LoadModel.
 export type LoadProfile = LoadModel | LegacyLoadModel;
@@ -140,6 +142,7 @@ export interface TunnelTestConfig {
   enabled: boolean;
   autoServerEnabled?: boolean;
   serverAgentId?: string;
+  clientAgentIds?: string[];
   protocol: "tcp" | "udp";
   server: string;
   port: number;
@@ -158,12 +161,16 @@ export interface BusinessInterface {
   headers: Record<string, string>;
   cookies?: Record<string, string>;
   body: string;
+  content_type?: "json" | "form-urlencoded" | "text" | "none";
   timeoutSec?: number;
   validation?: {
     status_codes?: number[];
     contains?: string[];
     json_equals?: Record<string, string>;
   };
+  audit?: boolean;
+  audit_target_type?: "allowed" | "blocked";
+  audit_expected?: string;
   extractors?: Array<{ name: string; from: "json" | "header" | "body"; path: string }>;
   upload?: {
     field_name?: string;
@@ -221,6 +228,7 @@ export interface BusinessTestConfig {
   wireguardInterface: string;
   contextPath: string;
   contextContent?: string;
+  contextUpdatedAt?: string;
   autoStartAfterControl?: boolean;
   selectedScenarioIds?: string[];
   scenarioOrder?: string[];
@@ -261,6 +269,7 @@ export type RealBusinessStepType = RealBusinessActionType;
 export type RealBusinessLifecyclePhase = "init" | "online" | "business" | "cleanup";
 export type RealBusinessRunMode = "once" | "wait_until" | "interval" | "continuous" | "on_exit" | "delay";
 export type RealBusinessJourneyMode = "long_lived" | "transactional" | "hybrid";
+export type RealBusinessBusinessMode = "once" | "continuous" | "interval";
 export type RealBusinessFailurePolicy = "stop_user" | "continue" | "mark_failed_continue" | "retry_then_stop" | "retry_then_continue";
 export type RealBusinessRetryBackoff = "fixed" | "linear" | "exponential";
 export type RealBusinessLoadProfile = LoadModel | LegacyLoadModel;
@@ -281,6 +290,28 @@ export type RealBusinessStepAction =
   | "wait"
   | "cleanup_client"
   | "custom";
+
+export interface RealBusinessJourneyConfig {
+  schemaVersion: 1;
+  controlScenarioId: string;
+  client: {
+    enabled: boolean;
+    readyTimeoutSec: number;
+  };
+  business: {
+    enabled: boolean;
+    scenarioId: string;
+    mode: RealBusinessBusinessMode;
+    intervalSec: number;
+  };
+  onlineMaintenance: {
+    refreshTokenEnabled: boolean;
+    refreshTokenIntervalSec: number;
+    appListEnabled: boolean;
+    appListIntervalSec: number;
+  };
+  logoutEnabled: boolean;
+}
 
 export interface RealBusinessActionSchedule {
   intervalSec?: number;
@@ -374,6 +405,9 @@ export interface RealBusinessScenario {
   enabled: boolean;
   mode?: RealBusinessJourneyMode;
   steps: RealBusinessScenarioStep[];
+  // New real-business scenarios use this compact journey model. flow/steps
+  // remain readable for legacy configurations and are compiled at the edge.
+  journey?: RealBusinessJourneyConfig;
   flow?: RealBusinessFlowNode;
 }
 
@@ -477,6 +511,9 @@ export interface RealBusinessConfig {
 
 export interface MixedScenarioConfig {
   enabled: boolean;
+  onlineUsers?: number;
+  activeUsers?: number;
+  refreshIntervalSec?: number;
   journeyType: MixedJourneyType;
   concurrency: number;
   rampUpSec: number;
@@ -519,9 +556,13 @@ export interface WireGuardClientSimConfig {
   mode: "existing_tunnel" | "bind_ip_pool" | "namespace_validation" | "managed_namespace";
   clientCount: number;
   executionClientCount: number;
+  /** By default every configured execution client sends business requests in each load phase. */
+  businessFullCoverage?: boolean;
   businessExecutionMode?: "continuous" | "interval";
   businessIntervalSec?: number;
   businessDurationSec?: number;
+  /** 单个客户端创建节点内，同时验证的客户端数量上限。 */
+  businessClientParallelism?: number;
   tokenRefreshSec?: number;
 	capacityEnabled?: boolean;
 	capacityInitialClients?: number;
@@ -529,6 +570,12 @@ export interface WireGuardClientSimConfig {
 	capacityHoldSec?: number;
 	capacityMinReadyRate?: number;
 	capacityMaxFailureRate?: number;
+	weakNetworkEnabled?: boolean;
+	weakNetworkRatio?: number;
+	weakNetworkDelayMs?: number;
+	weakNetworkJitterMs?: number;
+	weakNetworkLossPercent?: number;
+	weakNetworkRateKbps?: number;
   namespacePrefix: string;
   sourceIpPool: string;
   wireguardInterfacePrefix: string;
@@ -538,6 +585,24 @@ export interface WireGuardClientSimConfig {
   selectedAgentIds?: string[];
   agentWeights?: Record<string, number>;
   businessScenarioIds?: string[];
+	/** Independent business-access configuration used only by the client pool. */
+	clientBusiness?: BusinessTestConfig;
+  /** 客户端业务执行模式：validation(连通性与策略验收) | load(真实多客户端压测) */
+  businessRunMode?: "validation" | "load";
+  /** 验收模式：正向放行探测 URL（期望访问成功，如 http://oa.internal/api/ping） */
+  probeAllowedUrl?: string;
+  /** 验收模式：反向阻断探测 URL（期望拦截/403/拒绝，如 http://forbidden.internal/） */
+  probeBlockedUrl?: string;
+  /** 验收模式：探测超时时间（秒，默认 3s） */
+  probeTimeoutSec?: number;
+  /** 压测模式：持续压测时长（秒，默认 60s） */
+  loadDurationSec?: number;
+  /** 压测模式：目标总 RPS（默认 0，即全速并发或按并发控制） */
+  loadTargetRps?: number;
+  /** 每个 namespace 在一次业务验证中执行的访问轮次。 */
+  businessValidationRounds?: number;
+  /** 客户端专项用于生成 WireGuard 上下文的控制器场景 ID。 */
+  contextControlScenarioId?: string;
   /** Legacy persisted field. Client lifecycle execution no longer reads a load plan. */
   unifiedLoadPlan?: UnifiedLoadPlan;
 }
@@ -587,6 +652,9 @@ export interface AppModel {
   realBusiness: RealBusinessConfig;
   mixedScenario: MixedScenarioConfig;
   wireguardClientSim: WireGuardClientSimConfig;
+  monitoring: MonitoringConfig;
+  workloadPlan?: WorkloadPlan;
+  workloadMigrationWarnings?: string[];
 }
 
 export type { AgentAllocation, AgentPlan, AgentPlanRequest, ErrorStats, LatencyHistogram, LatencyStats, LoadGoal, LoadModel, LoadStage, ResultDimensions, ResultNode, ResultNodeLevel, ResultSeries, TelemetryPolicy, TpsConstraint, UnifiedLoadPlan, UnifiedLoadStage } from './loadModel';

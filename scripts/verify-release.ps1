@@ -11,7 +11,19 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $gui = Join-Path $root "gui-modern"
-$expectedAgentVersion = "0.4.48"
+$releaseVersionPath = Join-Path $root "release-version.json"
+if (-not (Test-Path $releaseVersionPath)) {
+  throw "Release version source not found: $releaseVersionPath"
+}
+$expectedAgentVersion = [string](([System.IO.File]::ReadAllText($releaseVersionPath) | ConvertFrom-Json).agent_version)
+if ($expectedAgentVersion -notmatch '^\d+\.\d+\.\d+$') {
+  throw "release-version.json agent_version must be a semantic version, got: $expectedAgentVersion"
+}
+$guiPackagePath = Join-Path $gui "package.json"
+$expectedGuiVersion = [string](([System.IO.File]::ReadAllText($guiPackagePath) | ConvertFrom-Json).version)
+if ($expectedGuiVersion -notmatch '^\d+\.\d+\.\d+$') {
+  throw "gui-modern/package.json version must be a semantic version, got: $expectedGuiVersion"
+}
 $goCache = Join-Path $root ".gocache"
 [void](New-Item -ItemType Directory -Path $goCache -Force)
 $env:GOCACHE = $goCache
@@ -19,6 +31,21 @@ $env:GOCACHE = $goCache
 function Step($name) {
   Write-Host ""
   Write-Host "== $name =="
+}
+
+function Get-FrontendAppSource {
+  $paths = @(
+    (Join-Path $gui "src\AppShellJmxV5.tsx"),
+    (Join-Path $gui "src\AppShellJmxV5.split-recovered.tsx"),
+    (Join-Path $gui "src\AppShellJmxV5Legacy.tsx"),
+    (Join-Path $gui "src\AppShellJmxV5Controller.tsx"),
+    (Join-Path $gui "src\AppShellJmxV5Layout.tsx"),
+    (Join-Path $gui "src\AppShellJmxV5ContentA.tsx"),
+    (Join-Path $gui "src\AppShellJmxV5ContentB.tsx"),
+    (Join-Path $gui "src\AppShellJmxV5ContentC.tsx"),
+    (Join-Path $gui "src\AppShellJmxV5Overlays.tsx")
+  ) | Where-Object { Test-Path $_ }
+  return ($paths | ForEach-Object { [System.IO.File]::ReadAllText($_) }) -join "`n"
 }
 
 function Assert-FrontendEntry {
@@ -33,6 +60,7 @@ function Assert-FrontendEntry {
   if (-not (Select-String -LiteralPath $main -SimpleMatch "AppShellJmxV5" -Quiet)) {
     throw "src\main.tsx is not using AppShellJmxV5. Desktop will start an old UI."
   }
+  $appSource = Get-FrontendAppSource
   foreach ($marker in @(
     "/api/tunnel/iperf3/start",
     "/api/tunnel/iperf3/server/start",
@@ -50,15 +78,15 @@ function Assert-FrontendEntry {
     "jumpToReadinessTarget",
     "HISTORY_BASELINE_KEY",
     "history-summary-grid",
-    "设基线",
-    "导出对比Markdown",
-    "导出Markdown",
-    "复制Markdown",
+    "setHistoryBaseline",
+    "exportHistoryCompareMarkdown",
+    "exportMarkdownReport",
+    "copyMarkdownReport",
     "report-summary-grid",
     "打印/PDF"
   )) {
-    if (-not (Select-String -LiteralPath $app -SimpleMatch $marker -Quiet)) {
-      throw "AppShellJmxV5.tsx missing required marker: $marker"
+    if (-not $appSource.Contains($marker)) {
+      throw "Active AppShell source missing required marker: $marker"
     }
   }
   $reportExport = Join-Path $gui "src\reportExport.ts"
@@ -88,21 +116,25 @@ function Assert-FrontendEntry {
 
 function Assert-AgentSelfRegistration {
   $agentMain = Join-Path $root "cmd\quic-remote-agent\main.go"
+  $agentStartup = Join-Path $root "cmd\quic-remote-agent\startup.go"
+  $agentSource = (Get-Content -Raw -LiteralPath $agentMain) + "`n" + (Get-Content -Raw -LiteralPath $agentStartup)
   foreach ($marker in @(
     '"manager-url"',
     "startManagerRegistrationLoop",
-    "/api/agent/register"
+    "/api/agent/register",
+    "startReverseSession"
   )) {
-    if (-not (Select-String -LiteralPath $agentMain -SimpleMatch $marker -Quiet)) {
+    if (-not $agentSource.Contains($marker)) {
       throw "quic-remote-agent missing self-registration marker: $marker"
     }
   }
 
   $managerMain = Join-Path $root "cmd\quic-agent-manager\main.go"
   foreach ($marker in @(
-    '-manager-url http://%s',
-    '-public-url http://${AGENT_HOST}:18080',
-    'go s.refreshHealthOnce()'
+    'install-agent.sh',
+    'agentctl',
+    'SDP_AGENT_MODE',
+    '/api/agent/session/poll'
   )) {
     if (-not (Select-String -LiteralPath $managerMain -SimpleMatch $marker -Quiet)) {
       throw "quic-agent-manager install script missing auto-register marker: $marker"
@@ -112,15 +144,24 @@ function Assert-AgentSelfRegistration {
 }
 
 function Assert-AgentVersionSource {
-  $agentMain = Join-Path $root "cmd\quic-remote-agent\main.go"
-  if (-not (Select-String -LiteralPath $agentMain -SimpleMatch "const agentVersion = `"$expectedAgentVersion`"" -Quiet)) {
-    throw "quic-remote-agent source version is not $expectedAgentVersion."
+  $bindings = @(
+    (Join-Path $root "cmd\quic-remote-agent\version_generated.go"),
+    (Join-Path $root "cmd\quic-agent-manager\version_generated.go"),
+    (Join-Path $gui "src\releaseVersion.generated.ts")
+  )
+  foreach ($binding in $bindings) {
+    if (-not (Test-Path $binding) -or -not ((Get-Content -Raw -LiteralPath $binding) -match [regex]::Escape($expectedAgentVersion))) {
+      throw "version binding is missing or stale: $binding (expected $expectedAgentVersion)"
+    }
   }
-  $app = Join-Path $gui "src\AppShellJmxV5.tsx"
-  if (-not (Select-String -LiteralPath $app -SimpleMatch "EXPECTED_AGENT_VERSION = `"$expectedAgentVersion`"" -Quiet)) {
-    throw "frontend EXPECTED_AGENT_VERSION is not $expectedAgentVersion."
+  $appSource = Get-FrontendAppSource
+  if (-not $appSource.Contains('from "./releaseVersion.generated"')) {
+    throw "frontend does not import the generated release version."
   }
-  Write-Host "[OK] Agent version source and frontend expected version are aligned: $expectedAgentVersion."
+  if (-not (Select-String -LiteralPath (Join-Path $gui "src\releaseVersion.generated.ts") -SimpleMatch "APP_VERSION_LABEL = `"v$expectedGuiVersion`"" -Quiet)) {
+    throw "frontend GUI version binding is stale; expected v$expectedGuiVersion."
+  }
+  Write-Host "[OK] Agent, Manager, and frontend use release-version.json: $expectedAgentVersion."
 }
 
 function Assert-SeedLoaderSafety {
@@ -149,7 +190,10 @@ function Assert-BundleManifest {
     throw "bundle manifest not found: $ManifestPath"
   }
   $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
-  $names = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager")
+  if ([string]$manifest.agent_version -ne $expectedAgentVersion) {
+    throw "bundle manifest agent_version is $($manifest.agent_version), expected $expectedAgentVersion"
+  }
+  $names = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh")
   if ($manifest.iperf3_bundled -eq $true) {
     $names += "iperf3"
   }
@@ -166,6 +210,10 @@ function Assert-BundleManifest {
     if ($actual -ne $expected) {
       throw "bundle hash mismatch for $name. manifest=$expected actual=$actual"
     }
+  }
+  $bundleDir = Split-Path -Parent $ManifestPath
+  if (-not (Test-Path -LiteralPath (Join-Path $bundleDir "SHA256SUMS"))) {
+    throw "bundle SHA256SUMS not found: $bundleDir"
   }
   Write-Host "[OK] Linux bundle manifest hashes match bundle binaries."
 }
@@ -186,6 +234,9 @@ function Assert-ManagerBundleInfo {
   if (-not $info.bundle_manifest -or -not $info.bundle_manifest.files) {
     throw "manager bundle info has empty manifest. Restart manager after rebuilding bundle."
   }
+  if ([string]$info.bundle_version -ne $expectedAgentVersion -or [string]$info.bundle_manifest.agent_version -ne $expectedAgentVersion) {
+    throw "manager bundle version mismatch. bundle_version=$($info.bundle_version), manifest.agent_version=$($info.bundle_manifest.agent_version), expected=$expectedAgentVersion"
+  }
   $agentHash = [string]$info.bundle_manifest.files.'quic-remote-agent'.sha256
   if ([string]::IsNullOrWhiteSpace($agentHash)) {
     throw "manager bundle info missing quic-remote-agent hash."
@@ -204,6 +255,8 @@ function Assert-PortableDesktopPackage {
     "sdp_perfload.exe",
     "tools\quic-agent-manager.exe",
     "tools\quic-remote-agent.exe",
+    "tools\agentctl.exe",
+    "tools\sdp-perf.exe",
     "tools\quic-loader.exe",
     "tools\business-loader.exe",
     "tools\seed-loader.exe",
@@ -219,6 +272,13 @@ function Assert-PortableDesktopPackage {
     if (-not (Test-Path $path)) {
       throw "portable desktop package missing: $path"
     }
+  }
+  $releaseManifest = Get-Content -Raw -LiteralPath (Join-Path $portableDir "release-manifest.json") | ConvertFrom-Json
+  if ([string]$releaseManifest.expected_agent_version -ne $expectedAgentVersion) {
+    throw "portable release manifest expected_agent_version is $($releaseManifest.expected_agent_version), expected $expectedAgentVersion"
+  }
+  if ([string]$releaseManifest.expected_gui_version -ne $expectedGuiVersion) {
+    throw "portable release manifest expected_gui_version is $($releaseManifest.expected_gui_version), expected $expectedGuiVersion"
   }
   Write-Host "[OK] Portable desktop package layout is valid: $portableDir"
 }
@@ -278,18 +338,22 @@ $winOut = Join-Path $root "dist\windows-amd64"
 [void](New-Item -ItemType Directory -Path $winOut -Force)
 Push-Location $root
 try {
-  & $GoExe build -buildvcs=false -o (Join-Path $winOut "quic-loader.exe") ./cmd/quic-loader
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $winOut "quic-loader.exe") ./cmd/quic-loader
   if ($LASTEXITCODE -ne 0) { throw "go build quic-loader failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $winOut "business-loader.exe") ./cmd/business-loader
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $winOut "business-loader.exe") ./cmd/business-loader
   if ($LASTEXITCODE -ne 0) { throw "go build business-loader failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $winOut "seed-loader.exe") ./cmd/seed-loader
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $winOut "seed-loader.exe") ./cmd/seed-loader
   if ($LASTEXITCODE -ne 0) { throw "go build seed-loader failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $winOut "wg-loader.exe") ./cmd/wg-loader
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $winOut "wg-loader.exe") ./cmd/wg-loader
   if ($LASTEXITCODE -ne 0) { throw "go build wg-loader failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $winOut "quic-remote-agent.exe") ./cmd/quic-remote-agent
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $winOut "quic-remote-agent.exe") ./cmd/quic-remote-agent
   if ($LASTEXITCODE -ne 0) { throw "go build quic-remote-agent failed with exit code $LASTEXITCODE" }
-  & $GoExe build -buildvcs=false -o (Join-Path $winOut "quic-agent-manager.exe") ./cmd/quic-agent-manager
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $winOut "quic-agent-manager.exe") ./cmd/quic-agent-manager
   if ($LASTEXITCODE -ne 0) { throw "go build quic-agent-manager failed with exit code $LASTEXITCODE" }
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $winOut "agentctl.exe") ./cmd/agentctl
+  if ($LASTEXITCODE -ne 0) { throw "go build agentctl failed with exit code $LASTEXITCODE" }
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $winOut "sdp-perf.exe") ./cmd/sdp-perf
+  if ($LASTEXITCODE -ne 0) { throw "go build sdp-perf failed with exit code $LASTEXITCODE" }
   $winIperfDir = Join-Path $root "tools\iperf3\windows-amd64"
   $winIperf = Join-Path $winIperfDir "iperf3.exe"
   if (Test-Path $winIperf) {

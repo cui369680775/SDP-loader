@@ -84,3 +84,46 @@ func TestRunBusinessDebugExecutesUpstreamUntilTarget(t *testing.T) {
 		t.Fatal("target interface did not receive upstream token")
 	}
 }
+
+func TestRunBusinessDebugAllowsAnonymousSingleInterface(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	scenarios := BusinessScenarioFile{
+		Interfaces: []BusinessInterface{{
+			ID:     "health",
+			Name:   "Health",
+			Kind:   "api",
+			Method: "GET",
+			URL:    server.URL,
+		}},
+		Scenarios: []BusinessScenario{{
+			ID:    "business-debug-scenario",
+			Name:  "Single interface debug",
+			Mode:  "sequence",
+			Steps: []BusinessScenarioStep{{InterfaceID: "health"}},
+		}},
+	}
+	cfg := BusinessConfig{
+		Duration:           time.Second,
+		Concurrency:        1,
+		Timeout:            2 * time.Second,
+		KeepAlive:          true,
+		FailureSampleLimit: 10,
+		DebugInterfaceID:   "health",
+		DebugScenarioID:    "business-debug-scenario",
+	}
+
+	summary, err := runBusinessDebug(cfg, scenarios, anonymousBusinessContexts(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !summary.Success || len(summary.Steps) != 1 {
+		t.Fatalf("expected anonymous single-interface debug success: %+v", summary)
+	}
+	if summary.User != "anonymous-1" {
+		t.Fatalf("expected anonymous debug user, got %q", summary.User)
+	}
+}

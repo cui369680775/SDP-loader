@@ -1,4 +1,4 @@
-import type { AppModel, ScenarioModel, ScenarioStep, ThreeStagePhaseConfig } from "./types";
+import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, RealBusinessFlowNode, ScenarioModel, ScenarioStep, ThreeStagePhaseConfig } from "./types";
 import { normalizeLoadModel } from "./loadModel";
 
 const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
@@ -13,7 +13,7 @@ export function asJsonBody(bodyTemplate: string): any {
 
 export function extractTemplateRefs(bodyTemplate: string): string[] {
   const refs = new Set<string>();
-  const re = /\$\{([A-Za-z0-9_]+)\}/g;
+  const re = /\$\{([A-Za-z0-9_.-]+)\}/g;
   let m: RegExpExecArray | null = re.exec(bodyTemplate || "");
   while (m) {
     if (m[1]) refs.add(m[1]);
@@ -51,6 +51,72 @@ export function buildDebugScenarioContent(model: AppModel, steps: ScenarioStep[]
   return JSON.stringify(payload, null, 2);
 }
 
+export const CONTROL_DEBUG_FALLBACK_CSV = "username\nanonymous-debug\n";
+
+export function buildBusinessInterfaceDebugScenarioContent(iface: BusinessInterface, upstreamInterfaces: BusinessInterface[] = []): string {
+  const selected = [...upstreamInterfaces, iface].filter((item, index, all) => item.id && all.findIndex((candidate) => candidate.id === item.id) === index);
+  return JSON.stringify({
+    interfaces: selected,
+    scenarios: [{
+      id: "business-debug-scenario",
+      name: "业务接口单次调试",
+      mode: "sequence",
+      weight: 1,
+      think_ms: 0,
+      steps: selected.map((item) => ({ interface_id: item.id, enabled: true }))
+    }]
+  }, null, 2);
+}
+
+function controlFlowSteps(root: RealBusinessFlowNode | undefined): ScenarioStep[] {
+  if (!root) return [];
+  const steps: ScenarioStep[] = [];
+  const visit = (node: RealBusinessFlowNode) => {
+    if (node.enabled === false) return;
+    if (node.kind === "action" && node.action && typeof node.action === "object" && "interface_id" in node.action) {
+      const templateId = String(node.action.interface_id || "").trim();
+      if (templateId) {
+        steps.push({
+          templateId,
+          alias: node.name?.trim() || templateId,
+          dependsOn: [],
+          variableBindings: []
+        });
+      }
+    }
+    (node.children || []).forEach(visit);
+    (node.elseChildren || []).forEach(visit);
+    (node.branches || []).forEach((branch) => (branch.children || []).forEach(visit));
+  };
+  visit(root);
+  return steps;
+}
+
+export function effectiveControlScenarioSteps(scenario: ScenarioModel): ScenarioStep[] {
+  return scenario.flow ? controlFlowSteps(scenario.flow) : (scenario.steps || []);
+}
+
+function businessFlowSteps(root: RealBusinessFlowNode | undefined): BusinessScenarioStep[] {
+  if (!root) return [];
+  const steps: BusinessScenarioStep[] = [];
+  const visit = (node: RealBusinessFlowNode) => {
+    if (node.enabled === false) return;
+    if (node.kind === "action" && node.action && typeof node.action === "object" && "interface_id" in node.action) {
+      const interfaceID = String(node.action.interface_id || "").trim();
+      if (interfaceID) steps.push({ interface_id: interfaceID, enabled: true });
+    }
+    (node.children || []).forEach(visit);
+    (node.elseChildren || []).forEach(visit);
+    (node.branches || []).forEach((branch) => (branch.children || []).forEach(visit));
+  };
+  visit(root);
+  return steps;
+}
+
+export function effectiveBusinessScenarioSteps(scenario: BusinessScenario): BusinessScenarioStep[] {
+  return scenario.flow ? businessFlowSteps(scenario.flow) : (scenario.steps || []);
+}
+
 export function buildScenarioContent(model: AppModel, runOrder: string[], runEnabled: Record<string, boolean>, options: { includePhases?: boolean } = {}): string {
   const selectedIds = runOrder.filter((id) => runEnabled[id]);
   const selectedScenarios = selectedIds.map((id) => model.scenarios.find((s) => s.id === id)).filter((x): x is ScenarioModel => Boolean(x));
@@ -68,7 +134,7 @@ export function buildScenarioContent(model: AppModel, runOrder: string[], runEna
   const scenarios = allScenarios.map((sc) => ({
     name: sc.id,
     ...(sc.flow ? { flow: sc.flow } : {}),
-    steps: sc.steps.map((s) => ({
+    steps: effectiveControlScenarioSteps(sc).map((s) => ({
       interface: s.templateId,
       alias: s.alias,
       dependsOn: s.dependsOn,

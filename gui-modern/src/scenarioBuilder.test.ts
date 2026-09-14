@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_MODEL } from "./defaults_jmx";
-import { buildScenarioContent } from "./scenarioBuilder";
+import { buildBusinessInterfaceDebugScenarioContent, buildDebugScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, buildScenarioContent, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps } from "./scenarioBuilder";
 
 describe("buildScenarioContent", () => {
   it("includes a control scenario flow when configured", () => {
@@ -18,5 +18,123 @@ describe("buildScenarioContent", () => {
     const payload = JSON.parse(buildScenarioContent(model, [scenario.id], { [scenario.id]: true }));
 
     expect(payload.scenarios[0].flow).toEqual(scenario.flow);
+  });
+
+  it("compiles interface actions from a flow-only control scenario", () => {
+    const scenario = {
+      id: "flow-only",
+      name: "仅流程控制场景",
+      steps: [],
+      flow: {
+        id: "flow-only-root", name: "流程", kind: "sequence" as const, enabled: true, scope: "user" as const,
+        children: [{ id: "flow-only-action", name: "认证", kind: "action" as const, enabled: true, scope: "user" as const, action: { interface_id: "authInfo" } }]
+      }
+    };
+    const model = { ...DEFAULT_MODEL, scenarios: [scenario], activeScenarioId: scenario.id };
+
+    const payload = JSON.parse(buildScenarioContent(model, [scenario.id], { [scenario.id]: true }));
+
+    expect(payload.scenarios[0].steps).toEqual([{
+      interface: "authInfo",
+      alias: "认证",
+      dependsOn: [],
+      variableBindings: []
+    }]);
+  });
+
+  it("uses flow actions instead of stale legacy control steps", () => {
+    const scenario = {
+      id: "flow-authoritative",
+      name: "流程优先",
+      steps: [{ templateId: "old", alias: "旧步骤", dependsOn: [], variableBindings: [] }],
+      flow: {
+        id: "flow-authoritative-root", name: "流程", kind: "sequence" as const, enabled: true, scope: "user" as const,
+        children: [{ id: "flow-authoritative-action", name: "新接口", kind: "action" as const, enabled: true, scope: "user" as const, action: { interface_id: "new" } }]
+      }
+    };
+
+    expect(effectiveControlScenarioSteps(scenario).map((step) => step.templateId)).toEqual(["new"]);
+  });
+
+  it("derives business variable-flow steps from nested flow actions", () => {
+    const scenario = {
+      id: "business-flow",
+      name: "业务流程",
+      mode: "sequence" as const,
+      weight: 100,
+      steps: [{ interface_id: "stale", enabled: true }],
+      flow: {
+        id: "business-flow-root", name: "流程", kind: "sequence" as const, enabled: true, scope: "user" as const,
+        children: [{
+          id: "business-flow-loop", name: "循环", kind: "loop" as const, enabled: true, scope: "user" as const,
+          loop: { count: 2 },
+          children: [{ id: "business-flow-action", name: "接口", kind: "action" as const, enabled: true, scope: "user" as const, action: { interface_id: "new" } }]
+        }]
+      }
+    };
+
+    expect(effectiveBusinessScenarioSteps(scenario).map((step) => step.interface_id)).toEqual(["new"]);
+  });
+});
+
+describe("interface library debug payloads", () => {
+  it("builds a business debug scenario containing only the selected interface", () => {
+    const iface = {
+      id: "login",
+      name: "登录",
+      kind: "http" as const,
+      method: "POST" as const,
+      url: "https://example.test/login",
+      headers: {},
+      cookies: {},
+      body: "",
+      timeoutSec: 10,
+      validation: { status_codes: [200] },
+      extractors: [],
+      download: { save_body: false },
+      upload: {}
+    };
+
+    const payload = JSON.parse(buildBusinessInterfaceDebugScenarioContent(iface));
+
+    expect(payload.interfaces).toEqual([iface]);
+    expect(payload.scenarios[0].steps).toEqual([{ interface_id: "login", enabled: true }]);
+  });
+
+  it("builds an ordered business debug chain when upstream interfaces are selected", () => {
+    const iface = {
+      id: "base",
+      name: "基础接口",
+      kind: "http" as const,
+      method: "GET" as const,
+      url: "https://example.test/base",
+      headers: {},
+      cookies: {},
+      body: "",
+      timeoutSec: 10,
+      validation: { status_codes: [200] },
+      extractors: [],
+      download: { save_body: false },
+      upload: {}
+    };
+    const login = { ...iface, id: "login", name: "登录" };
+    const profile = { ...iface, id: "profile", name: "个人信息" };
+    const payload = JSON.parse(buildBusinessInterfaceDebugScenarioContent(profile, [login]));
+    expect(payload.interfaces.map((item: { id: string }) => item.id)).toEqual(["login", "profile"]);
+    expect(payload.scenarios[0].steps.map((item: { interface_id: string }) => item.interface_id)).toEqual(["login", "profile"]);
+  });
+
+  it("supports a one-step control debug scenario with anonymous fallback CSV", () => {
+    const step = { templateId: "health", alias: "health_debug", dependsOn: [], variableBindings: [] };
+    const model = {
+      ...DEFAULT_MODEL,
+      templates: [{ id: "health", name: "健康检查", method: "GET" as const, path: "/health", bodyTemplate: "", extractors: [] }]
+    };
+
+    const payload = JSON.parse(buildDebugScenarioContent(model, [step], "debug_health"));
+
+    expect(payload.scenarios[0].steps).toHaveLength(1);
+    expect(payload.scenarios[0].steps[0].interface).toBe("health");
+    expect(CONTROL_DEBUG_FALLBACK_CSV).toBe("username\nanonymous-debug\n");
   });
 });

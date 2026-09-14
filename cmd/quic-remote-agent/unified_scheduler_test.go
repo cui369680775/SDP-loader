@@ -3,19 +3,82 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"quic-loader/internal/agentcapacity"
 	"quic-loader/internal/loadplan"
 	"quic-loader/internal/vuscheduler"
+	"quic-loader/internal/workload"
 )
 
 type unifiedFakeSource struct {
 	assignments []vuscheduler.Assignment
 	next        int
+}
+
+func TestUnifiedMixedInitializationGraceUsesReadyTimeout(t *testing.T) {
+	if got := unifiedMixedInitializationGrace(MixedStartRequest{WireGuard: map[string]any{"ready_timeout": "15s"}}); got != 20*time.Second {
+		t.Fatalf("initialization grace=%s want 20s", got)
+	}
+	if got := unifiedMixedInitializationGrace(MixedStartRequest{}); got != 35*time.Second {
+		t.Fatalf("default initialization grace=%s want 35s", got)
+	}
+}
+
+func TestUnifiedMixedSchedulerPlanAddsInitializationGraceToRuntimeOnly(t *testing.T) {
+	planned, err := (loadplan.Plan{Model: loadplan.ModelFixed, Stages: []loadplan.Stage{{ID: "fixed", TargetConcurrency: 2, Hold: 8 * time.Second}}}).Validated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimePlan := unifiedMixedSchedulerPlan(planned, MixedStartRequest{})
+	if runtimePlan.PlannedDuration() != 43*time.Second || planned.PlannedDuration() != 8*time.Second {
+		t.Fatalf("runtime plan duration=%s original=%s", runtimePlan.PlannedDuration(), planned.PlannedDuration())
+	}
+}
+
+func TestWriteUnifiedMixedJourneyDebugAggregatesUserEvidence(t *testing.T) {
+	dir := t.TempDir()
+	users := filepath.Join(dir, "users", "user-000001")
+	if err := os.MkdirAll(users, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONFile(filepath.Join(users, "journey_debug.json"), map[string]any{"steps": []any{map[string]any{"action": "business_access"}}})
+	writeUnifiedMixedJourneyDebug(dir)
+	body, err := os.ReadFile(filepath.Join(dir, "journey_debug.json"))
+	if err != nil {
+		t.Fatalf("aggregate debug should be written: %v", err)
+	}
+	var debug map[string]any
+	if err := json.Unmarshal(body, &debug); err != nil {
+		t.Fatal(err)
+	}
+	if stringFromAny(debug["kind"]) != "real_business_journey_debug_aggregate" || len(sliceFromAny(debug["journeys"])) != 1 {
+		t.Fatalf("unexpected aggregate debug: %+v", debug)
+	}
+}
+
+func TestResolveMixedRuntimePlanPrefersStandardWorkload(t *testing.T) {
+	activeUsers := 2
+	req := MixedStartRequest{WorkloadPlan: &workload.Plan{
+		SchemaVersion: "sdp-workload/v1", ID: "active", Name: "active", Kind: workload.KindActive,
+		Inputs:      workload.Inputs{UserDataRef: "users.csv"},
+		Population:  workload.PopulationPlan{TargetOnlineUsers: 10, RampUpSec: 2, HoldSec: 30},
+		Behaviors:   []workload.BehaviorPlan{{ID: "flow", Name: "业务", ActiveUsers: &activeUsers, FlowRef: "flow", Mode: workload.BehaviorInterval, IntervalSec: 5}},
+		AgentPolicy: workload.AgentPolicy{Allocation: workload.AllocationAuto},
+		Acceptance:  workload.AcceptancePolicy{MinOnlineRatio: 0.95, MinStableSec: 10, MaxErrorRate: 0.01},
+	}}
+	plan, runtimePlan, err := resolveMixedRuntimePlan(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.PeakConcurrency() != 10 || runtimePlan == nil || runtimePlan.OnlineOnlyUsers != 8 {
+		t.Fatalf("unexpected compiled runtime plan: plan=%+v runtime=%+v", plan, runtimePlan)
+	}
 }
 
 func (s *unifiedFakeSource) Next() (vuscheduler.Assignment, error) {
@@ -156,6 +219,43 @@ func TestUnifiedMixedMetricsExposeBusinessResultWithoutPerRequestLogs(t *testing
 	}
 }
 
+func TestUnifiedMixedMetricsRetainBoundedBusinessFailureSamples(t *testing.T) {
+	metrics := newUnifiedMixedMetrics()
+	samples := make([]any, 0, unifiedMixedFailureSampleLimit+2)
+	for i := 0; i < unifiedMixedFailureSampleLimit+2; i++ {
+		samples = append(samples, map[string]any{
+			"user":        fmt.Sprintf("user-%03d", i),
+			"namespace":   fmt.Sprintf("ns-%03d", i),
+			"scenario":    "visit-app",
+			"interface":   "app-home",
+			"url":         "https://example.test/app",
+			"status_code": 0,
+			"error_type":  "transport",
+			"error_msg":   "context deadline exceeded",
+			"request":     "GET /app",
+			"response":    "",
+		})
+	}
+	samples = append(samples, samples[0])
+	metrics.recordBusiness(map[string]any{
+		"total_requests":  len(samples),
+		"failed_count":    len(samples),
+		"failure_samples": samples,
+		"business_interfaces": map[string]any{
+			"app-home": map[string]any{"count": len(samples), "fail": len(samples)},
+		},
+	})
+	_, _, _, _, _, business := metrics.snapshot()
+	got := sliceFromAny(business["failure_samples"])
+	if len(got) != unifiedMixedFailureSampleLimit {
+		t.Fatalf("failure samples=%d want %d", len(got), unifiedMixedFailureSampleLimit)
+	}
+	first := mapFromAny(got[0])
+	if stringFromAny(first["user"]) != "user-000" || stringFromAny(first["error_msg"]) != "context deadline exceeded" {
+		t.Fatalf("failure sample fields were not retained: %+v", first)
+	}
+}
+
 func TestUnifiedMixedSummaryReportsUsersPendingStart(t *testing.T) {
 	plan, err := (loadplan.Plan{Model: loadplan.ModelFixed, Stages: []loadplan.Stage{{
 		ID: "fixed", TargetConcurrency: 10, Hold: time.Second,
@@ -168,7 +268,7 @@ func TestUnifiedMixedSummaryReportsUsersPendingStart(t *testing.T) {
 	result := vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{{
 		At: time.Now(), StageID: "fixed", Target: 10, Started: 6, Initializing: 2, Ready: 4,
 	}}}
-	(&Server{}).writeUnifiedMixedSummary(job, MixedStartRequest{}, plan, result, newUnifiedMixedMetrics())
+	(&Server{}).writeUnifiedMixedSummary(job, MixedStartRequest{}, plan, nil, agentcapacity.Assessment{}, result, newUnifiedMixedMetrics())
 	data, err := os.ReadFile(filepath.Join(dir, "live_summary.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -180,6 +280,43 @@ func TestUnifiedMixedSummaryReportsUsersPendingStart(t *testing.T) {
 	states := mapFromAny(summary["user_states"])
 	if got := intFromAny(states["pending"]); got != 4 {
 		t.Fatalf("pending users=%d want 4, states=%+v", got, states)
+	}
+}
+
+func TestUnifiedMixedLiveSummaryUsesJobStartTime(t *testing.T) {
+	plan, err := (loadplan.Plan{Model: loadplan.ModelFixed, Stages: []loadplan.Stage{{
+		ID: "fixed", TargetConcurrency: 1, Hold: 30 * time.Second,
+	}}}).Validated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	job := &Job{ID: "live-summary", OutputDir: dir, StartedAt: time.Now().Add(-3 * time.Second)}
+	result := vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{{
+		At: time.Now(), StageID: "fixed", Target: 1, Started: 1, Ready: 1, Online: 1,
+	}}}
+	(&Server{}).writeUnifiedMixedSummary(job, MixedStartRequest{}, plan, nil, agentcapacity.Assessment{}, result, newUnifiedMixedMetrics())
+	data, err := os.ReadFile(filepath.Join(dir, "live_summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(data, &summary); err != nil {
+		t.Fatal(err)
+	}
+	if got := intFromAny(summary["elapsed_sec"]); got < 2 {
+		t.Fatalf("live elapsed_sec=%d want at least 2 seconds", got)
+	}
+}
+
+func TestMixedRequestExpectsBusiness(t *testing.T) {
+	if !mixedRequestExpectsBusiness(MixedStartRequest{Business: map[string]any{"enabled": true}}) {
+		t.Fatal("enabled business request should be required")
+	}
+	if mixedRequestExpectsBusiness(MixedStartRequest{RealBusiness: map[string]any{
+		"scenarios": []any{map[string]any{"steps": []any{map[string]any{"enabled": true, "action": "login"}}}},
+	}}) {
+		t.Fatal("login-only scenario should not require business requests")
 	}
 }
 

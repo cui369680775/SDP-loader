@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"quic-loader/internal/loadplan"
@@ -78,6 +79,9 @@ type Result struct {
 	RetiredUsers   int
 	PeakTarget     int
 	AssignmentErrs int
+	Iterations     int64
+	IterationTime  time.Duration
+	CleanupErrors  int64
 	Snapshots      []Snapshot
 }
 
@@ -85,31 +89,45 @@ type runningUser struct {
 	assignment Assignment
 	worker     Worker
 	cancel     context.CancelFunc
-	state      UserState
+	state      atomic.Value
+}
+
+func (u *runningUser) setState(state UserState) { u.state.Store(state) }
+
+func (u *runningUser) currentState() UserState {
+	value, _ := u.state.Load().(UserState)
+	return value
 }
 
 type runtime struct {
-	mu        sync.Mutex
-	users     map[int]*runningUser
-	result    Result
-	snapshots []Snapshot
-	workers   sync.WaitGroup
+	mu            sync.Mutex
+	users         map[int]*runningUser
+	result        Result
+	snapshots     []Snapshot
+	workers       sync.WaitGroup
+	iterations    atomic.Int64
+	iterationTime atomic.Int64
+	cleanupErrors atomic.Int64
 }
 
 type reporter struct {
 	runtime *runtime
-	userID  int
+	user    *runningUser
 }
 
 func (r reporter) State(state UserState) {
-	r.runtime.mu.Lock()
-	defer r.runtime.mu.Unlock()
-	if user, ok := r.runtime.users[r.userID]; ok {
-		user.state = state
+	if r.user != nil {
+		r.user.setState(state)
 	}
 }
 
-func (reporter) Iteration(IterationResult) {}
+func (r reporter) Iteration(result IterationResult) {
+	if r.runtime == nil {
+		return
+	}
+	r.runtime.iterations.Add(1)
+	r.runtime.iterationTime.Add(result.Duration.Nanoseconds())
+}
 
 func Run(ctx context.Context, plan loadplan.Plan, assignments AssignmentSource, factory Factory, opts Options) Result {
 	if ctx == nil {
@@ -146,7 +164,7 @@ func Run(ctx context.Context, plan loadplan.Plan, assignments AssignmentSource, 
 		retire := make([]*runningUser, 0, maxInt(toRetire, 0))
 		if toRetire > 0 {
 			for _, user := range rt.users {
-				if user.state == StateCleanup || user.state == StateDone {
+				if user.currentState() == StateCleanup || user.currentState() == StateDone {
 					continue
 				}
 				retire = append(retire, user)
@@ -157,15 +175,19 @@ func Run(ctx context.Context, plan loadplan.Plan, assignments AssignmentSource, 
 		}
 		rt.mu.Unlock()
 
+		retiredAssignments := make([]Assignment, 0, len(retire))
+		rt.mu.Lock()
 		for _, user := range retire {
-			rt.mu.Lock()
-			if current, ok := rt.users[user.assignment.UserID]; ok && current.state != StateCleanup {
-				current.state = StateCleanup
+			if current, ok := rt.users[user.assignment.UserID]; ok && current.currentState() != StateCleanup {
+				current.setState(StateCleanup)
 				current.cancel()
-				assignments.Retire(current.assignment)
+				retiredAssignments = append(retiredAssignments, current.assignment)
 				rt.result.RetiredUsers++
 			}
-			rt.mu.Unlock()
+		}
+		rt.mu.Unlock()
+		for _, assignment := range retiredAssignments {
+			assignments.Retire(assignment)
 		}
 
 		for i := 0; i < toStart; i++ {
@@ -202,8 +224,11 @@ func Run(ctx context.Context, plan loadplan.Plan, assignments AssignmentSource, 
 
 func startUser(ctx context.Context, rt *runtime, assignment Assignment, factory Factory, cleanupTimeout time.Duration) {
 	userCtx, cancel := context.WithCancel(ctx)
-	worker := factory(assignment, reporter{runtime: rt, userID: assignment.UserID})
-	entry := &runningUser{assignment: assignment, worker: worker, cancel: cancel, state: StateInitializing}
+	entry := &runningUser{assignment: assignment, cancel: cancel}
+	entry.setState(StateInitializing)
+	progress := reporter{runtime: rt, user: entry}
+	worker := factory(assignment, progress)
+	entry.worker = worker
 	rt.mu.Lock()
 	if _, exists := rt.users[assignment.UserID]; exists {
 		rt.mu.Unlock()
@@ -225,39 +250,46 @@ func startUser(ctx context.Context, rt *runtime, assignment Assignment, factory 
 		}()
 
 		if err := worker.Initialize(userCtx); err != nil {
-			setUserState(rt, assignment.UserID, StateFailed)
-			runCleanup(worker, cleanupTimeout)
+			entry.setState(StateFailed)
+			if err := runCleanup(worker, cleanupTimeout); err != nil {
+				rt.cleanupErrors.Add(1)
+			}
 			return
 		}
-		setUserState(rt, assignment.UserID, StateReady)
-		setUserState(rt, assignment.UserID, StateOnline)
+		entry.setState(StateReady)
+		entry.setState(StateOnline)
 		for {
 			select {
 			case <-userCtx.Done():
-				runCleanup(worker, cleanupTimeout)
-				setUserState(rt, assignment.UserID, StateDone)
+				if err := runCleanup(worker, cleanupTimeout); err != nil {
+					rt.cleanupErrors.Add(1)
+				}
+				entry.setState(StateDone)
 				return
 			default:
 			}
-			setUserState(rt, assignment.UserID, StateLooping)
+			entry.setState(StateLooping)
 			started := time.Now()
-			if err := worker.Iterate(userCtx); err != nil {
+			err := worker.Iterate(userCtx)
+			progress.Iteration(IterationResult{Success: err == nil, Duration: time.Since(started)})
+			if err != nil {
 				if userCtx.Err() == nil {
-					setUserState(rt, assignment.UserID, StateFailed)
+					entry.setState(StateFailed)
 				}
-				runCleanup(worker, cleanupTimeout)
+				if cleanupErr := runCleanup(worker, cleanupTimeout); cleanupErr != nil {
+					rt.cleanupErrors.Add(1)
+				}
 				return
 			}
-			setUserState(rt, assignment.UserID, StateOnline)
-			_ = started
+			entry.setState(StateOnline)
 		}
 	}()
 }
 
-func runCleanup(worker Worker, timeout time.Duration) {
+func runCleanup(worker Worker, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_ = worker.Cleanup(ctx)
+	return worker.Cleanup(ctx)
 }
 
 func stopUsers(rt *runtime) {
@@ -265,7 +297,7 @@ func stopUsers(rt *runtime) {
 	users := make([]*runningUser, 0, len(rt.users))
 	for _, user := range rt.users {
 		users = append(users, user)
-		user.state = StateCleanup
+		user.setState(StateCleanup)
 		user.cancel()
 	}
 	rt.mu.Unlock()
@@ -274,21 +306,13 @@ func stopUsers(rt *runtime) {
 	rt.workers.Wait()
 }
 
-func setUserState(rt *runtime, userID int, state UserState) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if user, ok := rt.users[userID]; ok {
-		user.state = state
-	}
-}
-
 func (rt *runtime) recordSnapshot(plan loadplan.Plan, elapsed time.Duration, at time.Time) Snapshot {
 	rt.mu.Lock()
 	stage, _ := plan.StageAt(elapsed)
 	snapshot := Snapshot{At: at, StageID: stage.ID, Target: plan.TargetAt(elapsed)}
 	for _, user := range rt.users {
 		snapshot.Started++
-		switch user.state {
+		switch user.currentState() {
 		case StateInitializing, StatePending:
 			snapshot.Initializing++
 		case StateReady:
@@ -317,6 +341,9 @@ func (rt *runtime) finish() Result {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	rt.result.Snapshots = append([]Snapshot(nil), rt.snapshots...)
+	rt.result.Iterations = rt.iterations.Load()
+	rt.result.IterationTime = time.Duration(rt.iterationTime.Load())
+	rt.result.CleanupErrors = rt.cleanupErrors.Load()
 	return rt.result
 }
 

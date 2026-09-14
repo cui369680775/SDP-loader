@@ -16,7 +16,7 @@ func TestBuildSummarySeparatesSuccessfulAndAllTimedLatency(t *testing.T) {
 	if summary.LatencySuccess.Samples != 2 || summary.LatencyAllTimed.Samples != 3 {
 		t.Fatalf("unexpected latency samples: success=%d all=%d", summary.LatencySuccess.Samples, summary.LatencyAllTimed.Samples)
 	}
-	if summary.LatencySuccess.P95Ms != 0 || summary.LatencyAllTimed.P95Ms != 20 {
+	if summary.LatencySuccess.P95Ms != 0 || summary.LatencyAllTimed.P95Ms != 30000 {
 		t.Fatalf("unexpected percentiles: success=%d all=%d", summary.LatencySuccess.P95Ms, summary.LatencyAllTimed.P95Ms)
 	}
 	if summary.OverallP95Ms != 0 || summary.OverallAvgMs != 15 {
