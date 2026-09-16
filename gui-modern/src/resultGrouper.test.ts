@@ -35,4 +35,37 @@ describe("scenario result grouping", () => {
     expect(tree[0].scenarioId).toBe("unmatched");
     expect(tree[0].children?.[0].label).toBe("其他接口");
   });
+
+  it("supports flow-tree based scenarios without explicit scenario.steps", () => {
+    const scenarios: ScenarioModel[] = [
+      {
+        id: "s1",
+        name: "登录流程",
+        steps: [],
+        flow: {
+          id: "root",
+          name: "开始",
+          kind: "sequence",
+          enabled: true,
+          children: [
+            {
+              id: "node1",
+              name: "登录节点",
+              kind: "action",
+              enabled: true,
+              action: {
+                interface_id: "login"
+              }
+            }
+          ]
+        }
+      } as any
+    ];
+    const tree = buildScenarioInterfaceResultTree([row("r1", "登录节点")], scenarios, ["s1"], { s1: true });
+
+    expect(tree).toHaveLength(1);
+    expect(tree[0].scenarioId).toBe("s1");
+    expect(tree[0].scenarioName).toBe("登录流程");
+    expect(tree[0].children?.[0].label).toBe("登录节点");
+  });
 });

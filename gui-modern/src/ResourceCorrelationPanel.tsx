@@ -62,9 +62,11 @@ function statusColor(state: MonitoringSnapshot["state"]): string {
 function formatValue(value: number | null | undefined, unit: string): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "-";
   if (unit === "percent") return `${value.toFixed(1)}%`;
-  if (unit === "bytes" || unit.toLowerCase().includes("byte") || unit === "B") {
+  const normalizedUnit = (unit || "").toLowerCase();
+  if (normalizedUnit === "bytes" || normalizedUnit.includes("byte") || unit === "B" || normalizedUnit === "kib" || normalizedUnit === "kb") {
+    const isKib = normalizedUnit === "kib" || normalizedUnit === "kb";
     const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let scaled = value;
+    let scaled = isKib ? value * 1024 : value;
     let index = 0;
     while (Math.abs(scaled) >= 1024 && index < units.length - 1) { scaled /= 1024; index += 1; }
     return `${scaled.toFixed(Math.abs(scaled) >= 100 ? 0 : 1)} ${units[index]}`;
@@ -132,10 +134,11 @@ function ResourcePanelCard({ panel, series, aggregation }: { panel: typeof RESOU
       const definition: { key: string; axis: number; color: string } = "axes" in chart
         ? metric as { key: string; axis: number; color: string }
         : { key: metric as string, axis: 0, color: chart.colors[index] };
+      const isMemMatch = (candidate: MonitoringSeries) => definition.key === "memory_available_bytes" && (candidate.metric === "mem_available" || candidate.metric === "memavailable" || candidate.metric === "node_memory_MemAvailable_bytes");
       const item = series.find((candidate) => candidate.metric === definition.key
         || candidate.metric.toLowerCase() === definition.key.toLowerCase()
-        || (definition.key === "memory_available_bytes" && (candidate.metric === "mem_available" || candidate.metric === "memavailable" || candidate.metric === "node_memory_MemAvailable_bytes")));
-      const unit = item?.unit || ("axes" in chart ? chart.axes[definition.axis].unit : chart.unit);
+        || isMemMatch(candidate));
+      const unit = item?.unit || (definition.key === "memory_available_bytes" ? "bytes" : undefined) || ("axes" in chart ? chart.axes[definition.axis].unit : chart.unit);
       return item ? [{ name: metricLabel[definition.key] || item.metric || definition.key, unit, color: definition.color, points: item.points, yAxisIndex: definition.axis }] : [];
     })
   }));

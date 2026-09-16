@@ -1,5 +1,6 @@
 import type { ResultRow, ScenarioModel } from "./types";
 import { aggregateResultRows } from "./resultParser";
+import { effectiveControlScenarioSteps } from "./scenarioBuilder";
 
 export type LayeredResultRow = ResultRow & {
   level: "overall" | "scenario" | "interface";
@@ -10,7 +11,16 @@ export type LayeredResultRow = ResultRow & {
 };
 
 function matchStepRow(stepAlias: string, templateId: string, rows: ResultRow[]): ResultRow | null {
-  return rows.find((row) => row.label === stepAlias) || rows.find((row) => row.label === templateId) || null;
+  const norm = (s: string) => s.trim().toLowerCase();
+  return (
+    rows.find((row) => row.label === stepAlias) ||
+    rows.find((row) => row.label === templateId) ||
+    rows.find((row) => row.key === stepAlias) ||
+    rows.find((row) => row.key === templateId) ||
+    rows.find((row) => norm(row.label) === norm(stepAlias)) ||
+    rows.find((row) => norm(row.label) === norm(templateId)) ||
+    null
+  );
 }
 
 export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioModel[], scenarioOrder: string[], enabled: Record<string, boolean>): LayeredResultRow[] {
@@ -25,13 +35,14 @@ export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioMod
 
   for (const scenario of selectedScenarios) {
     const interfaceRows: LayeredResultRow[] = [];
-    for (const step of scenario.steps) {
+    const steps = effectiveControlScenarioSteps(scenario);
+    for (const step of steps) {
       const row = matchStepRow(step.alias, step.templateId, rows);
       if (!row) continue;
       usedStepKeys.add(row.key);
       interfaceRows.push({
         ...row,
-        key: `${scenario.id}:${step.alias}`,
+        key: `${scenario.id}:${step.alias || step.templateId}`,
         label: step.alias || step.templateId,
         level: "interface",
         scenarioId: scenario.id,
