@@ -304,6 +304,7 @@ type AppShellJmxV5ExecutionControllerDependencies = Pick<
   | "monitoringAutoManagedRef"
   | "tunnelRunTokenRef"
   | "tunnelTerminalHandledTokenRef"
+  | "tunnelCompletionBehaviorRef"
   | "setTunnelRunning"
   | "tunnelRunning"
   | "setTunnelPhase"
@@ -443,7 +444,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setElapsedSec, setLiveClockTick, setTargetDuration, setExecutionJobs, executionJobs,
     setTunnelJobs, tunnelJobs, setTunnelSummaries, setTunnelSamples, setShowTunnelResourceTrends,
     monitoringSnapshotRef, updateMonitoringSnapshot, monitoringHistorySummary, monitoringHistorySnapshot, resolveReportMonitoringSnapshot,
-    selectedMonitoringNodeIds, monitoringAutoManagedRef, tunnelRunTokenRef, tunnelTerminalHandledTokenRef, setTunnelRunning,
+    selectedMonitoringNodeIds, monitoringAutoManagedRef, tunnelRunTokenRef, tunnelTerminalHandledTokenRef, tunnelCompletionBehaviorRef, setTunnelRunning,
     tunnelRunning, setTunnelPhase, setTunnelLog, setBusinessJobs, businessJobs,
     setBusinessSummaryRaw, businessSummaryRaw, setBusinessTrendPoints, businessTrendPoints, setBusinessRunning,
     businessRunning, setBusinessPhase, setBusinessLog, setBusinessJobId, wireGuardClientsJobs,
@@ -1002,18 +1003,20 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           setTunnelLog((prev) => [...prev, `[WARN] 停止隧道 Server 失败: ${(error as Error).message}`].slice(-200));
         });
       }
-      setView("result");
-      setResultSubView("tunnel");
-      if (nextJobs.every((job) => job.status === "failed")) {
-        const firstError = nextJobs.find((job) => job.error)?.error || "iperf3 Client 启动后立即结束，请检查 Server 地址、端口和网络连通性";
-        Modal.error({
-          title: "网络链路专项执行失败",
-          content: firstError,
-          okText: "查看失败结果",
-          onOk: () => { setView("result"); setResultSubView("tunnel"); }
-        });
-      } else {
-        showCompletionNotice("网络链路专项", nextJobs, "tunnel");
+      if (tunnelCompletionBehaviorRef.current === "result") {
+        setView("result");
+        setResultSubView("tunnel");
+        if (nextJobs.every((job) => job.status === "failed")) {
+          const firstError = nextJobs.find((job) => job.error)?.error || "iperf3 Client 启动后立即结束，请检查 Server 地址、端口和网络连通性";
+          Modal.error({
+            title: "网络链路专项执行失败",
+            content: firstError,
+            okText: "查看失败结果",
+            onOk: () => { setView("result"); setResultSubView("tunnel"); }
+          });
+        } else {
+          showCompletionNotice("网络链路专项", nextJobs, "tunnel");
+        }
       }
     }
   };
@@ -3289,21 +3292,22 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setResultSource("mixed");
   }, [executionJobs, summaryRaw]);
 
-  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}) => {
+  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay" } = {}) => {
     const tunnelConfig: TunnelTestConfig = { ...model.tunnel, ...overrides };
-    if (tunnelRunning) return;
+    if (tunnelRunning) return false;
     if (!tunnelConfig.enabled) {
       message.warning("请先开启网络链路专项开关");
-      return;
+      return false;
     }
     if (!tunnelConfig.autoServerEnabled && !tunnelConfig.server.trim()) {
       message.error("请填写 iperf3 Server 地址");
-      return;
+      return false;
     }
     if (tunnelConfig.port <= 0) {
       message.error("iperf3 端口必须大于 0");
-      return;
+      return false;
     }
+    tunnelCompletionBehaviorRef.current = options.completionBehavior || "result";
     const runToken = tunnelRunTokenRef.current + 1;
     tunnelRunTokenRef.current = runToken;
     tunnelTerminalHandledTokenRef.current = 0;
@@ -3331,7 +3335,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         setTunnelRunning(false);
         setTunnelPhase("failed");
       }
-      return;
+      return false;
     }
     try {
       const configuredClientIds = (tunnelConfig.clientAgentIds || []).filter(Boolean);
@@ -3466,8 +3470,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       }, Math.max(1, model.run.remotePullSec) * 1000);
       await pollTunnelJobs(jobs, "status", runToken);
       message.success("已启动网络链路专项");
+      return true;
     } catch (error) {
-      if (runToken !== tunnelRunTokenRef.current) return;
+      if (runToken !== tunnelRunTokenRef.current) return false;
       await stopTunnelServerJobs("启动失败回滚");
       try {
         await finalizeMonitoringForWorkload();
@@ -3486,6 +3491,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         : rawMessage;
       setTunnelLog((prev) => [...prev, `[ERR] 启动失败: ${friendlyMessage}`].slice(-200));
       message.error(friendlyMessage);
+      return false;
     }
   };
 

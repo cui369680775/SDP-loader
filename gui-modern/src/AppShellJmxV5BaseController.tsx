@@ -423,6 +423,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   };
   const tunnelRunTokenRef = useRef(0);
   const tunnelTerminalHandledTokenRef = useRef(0);
+  const tunnelCompletionBehaviorRef = useRef<"result" | "stay">("result");
   const [tunnelRunning, setTunnelRunning] = useState(false);
   const [tunnelPhase, setTunnelPhase] = useState<RunPhase>("idle");
   const [tunnelLog, setTunnelLog] = useState<string[]>([]);
@@ -2037,7 +2038,7 @@ sudo rm -rf /etc/sdp-perf-agent`}
     selectedMonitoringNodeIds, monitoringServiceOptions, monitoringLoading, setMonitoringLoading, monitoringVerification,
     setMonitoringVerification, monitoringAutoManagedRef, monitoringSawWorkloadRef, monitoringWorkloadActiveRef, monitoringStartTimerRef,
     monitoringStartPromiseRef, monitoringPollInFlightRef, monitoringRuntimeRef, clearMonitoringRuntime, tunnelRunTokenRef,
-    tunnelTerminalHandledTokenRef, tunnelRunning, setTunnelRunning, tunnelPhase, setTunnelPhase,
+    tunnelTerminalHandledTokenRef, tunnelCompletionBehaviorRef, tunnelRunning, setTunnelRunning, tunnelPhase, setTunnelPhase,
     tunnelLog, setTunnelLog, businessJobs, setBusinessJobs, businessSummaryRaw,
     setBusinessSummaryRaw, businessTrendPoints, setBusinessTrendPoints, businessRunning, setBusinessRunning,
     businessPhase, setBusinessPhase, businessLog, setBusinessLog, businessJobId,

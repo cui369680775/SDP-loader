@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateTunnelAcceptance, tunnelAcceptanceTarget } from "./acceptanceTask";
+import { evaluateTunnelAcceptance, nextTunnelPeakProbe, tunnelAcceptanceTarget } from "./acceptanceTask";
 
 describe("tunnel acceptance task", () => {
   it("uses the guarantee line, not the pressure line, as the pass target", () => {
@@ -50,5 +50,33 @@ describe("tunnel acceptance task", () => {
       rows: [{ jobId: "a", status: "failed", sentMbps: 650, receivedMbps: 630, final: true }]
     });
     expect(result.state).toBe("inconclusive");
+  });
+
+  it("raises the next peak-probe target after a clean pass", () => {
+    expect(nextTunnelPeakProbe({ currentTargetMbps: 800, currentState: "pass", ceilingMbps: 2200, resolutionMbps: 50 })).toMatchObject({
+      state: "continue",
+      nextTargetMbps: 1000,
+      verifiedMbps: 800
+    });
+  });
+
+  it("bisects after a failed peak-probe step and completes at resolution", () => {
+    expect(nextTunnelPeakProbe({ currentTargetMbps: 1400, currentState: "fail", previousPassedMbps: 1000, ceilingMbps: 2200, resolutionMbps: 50 })).toMatchObject({
+      state: "continue",
+      nextTargetMbps: 1200,
+      verifiedMbps: 1000
+    });
+    expect(nextTunnelPeakProbe({ currentTargetMbps: 1050, currentState: "fail", previousPassedMbps: 1000, ceilingMbps: 2200, resolutionMbps: 50 })).toMatchObject({
+      state: "complete",
+      verifiedMbps: 1000
+    });
+  });
+
+  it("keeps bisecting after a later passing step instead of returning to growth", () => {
+    expect(nextTunnelPeakProbe({ currentTargetMbps: 1200, currentState: "pass", previousPassedMbps: 1200, upperFailedMbps: 1400, ceilingMbps: 2200, resolutionMbps: 50 })).toMatchObject({
+      state: "continue",
+      nextTargetMbps: 1300,
+      verifiedMbps: 1200
+    });
   });
 });

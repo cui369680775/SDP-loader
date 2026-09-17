@@ -21,6 +21,13 @@ export type TunnelAcceptanceResult = {
   explanation: string;
 };
 
+export type TunnelPeakProbeDecision = {
+  state: "continue" | "complete" | "inconclusive";
+  nextTargetMbps?: number;
+  verifiedMbps?: number;
+  explanation: string;
+};
+
 function finiteNumber(value: unknown): number | undefined {
   const number = Number(value);
   return Number.isFinite(number) ? number : undefined;
@@ -42,10 +49,11 @@ export function tunnelAcceptanceTarget(profileId: SpecificationProfileId): numbe
 
 export function evaluateTunnelAcceptance(input: {
   profileId: SpecificationProfileId;
+  targetMbps?: number;
   phase: TunnelAcceptancePhase | string;
   rows: TunnelAcceptanceRow[];
 }): TunnelAcceptanceResult {
-  const targetMbps = tunnelAcceptanceTarget(input.profileId);
+  const targetMbps = Math.max(1, Number(input.targetMbps || tunnelAcceptanceTarget(input.profileId)));
   if (input.phase === "idle") {
     return { state: "not_measured", targetMbps, explanation: "尚未执行隧道吞吐验收。" };
   }
@@ -85,4 +93,59 @@ export function evaluateTunnelAcceptance(input: {
     return { state: "pass", targetMbps, actualMbps: rxMbps, txMbps, rxMbps, measurement: "delivered", explanation: "接收侧最终汇总达到规格保证线。" };
   }
   return { state: "fail", targetMbps, actualMbps: rxMbps, txMbps, rxMbps, measurement: "delivered", explanation: "接收侧最终汇总低于规格保证线。" };
+}
+
+function roundToResolution(value: number, resolutionMbps: number): number {
+  const resolution = Math.max(1, Math.floor(resolutionMbps));
+  return Math.max(resolution, Math.round(value / resolution) * resolution);
+}
+
+export function nextTunnelPeakProbe(input: {
+  currentTargetMbps: number;
+  currentState: TunnelAcceptanceResult["state"];
+  previousPassedMbps?: number;
+  upperFailedMbps?: number;
+  ceilingMbps: number;
+  resolutionMbps: number;
+}): TunnelPeakProbeDecision {
+  const current = Math.max(1, Number(input.currentTargetMbps));
+  const ceiling = Math.max(current, Number(input.ceilingMbps));
+  const resolution = Math.max(1, Math.floor(Number(input.resolutionMbps)));
+
+  if (input.currentState === "inconclusive" || input.currentState === "not_measured") {
+    return { state: "inconclusive", verifiedMbps: input.previousPassedMbps, explanation: "本档任务没有形成可靠结果，峰值探测已停止。" };
+  }
+  if (input.currentState !== "pass" && input.currentState !== "fail") {
+    return { state: "inconclusive", verifiedMbps: input.previousPassedMbps, explanation: "当前档任务尚未形成终态结果。" };
+  }
+  if (input.currentState === "pass") {
+    const upperFailed = input.upperFailedMbps;
+    if (upperFailed !== undefined) {
+      if (upperFailed - current <= resolution) {
+        return { state: "complete", verifiedMbps: current, explanation: `已收敛至 ${resolution} Mbps 分辨率。` };
+      }
+      const nextTargetMbps = Math.min(
+        upperFailed - resolution,
+        Math.max(current + resolution, roundToResolution((current + upperFailed) / 2, resolution))
+      );
+      return { state: "continue", nextTargetMbps, verifiedMbps: current, explanation: "本档达标，继续在已知边界内收敛。" };
+    }
+    if (current >= ceiling) {
+      return { state: "complete", verifiedMbps: current, explanation: "已达到设置的探测上限；实际峰值可能更高。" };
+    }
+    const increment = Math.max(resolution, current * 0.25);
+    const nextTargetMbps = Math.min(ceiling, Math.max(current + resolution, roundToResolution(current + increment, resolution)));
+    return { state: "continue", nextTargetMbps, verifiedMbps: current, explanation: "本档达标，继续提升目标吞吐。" };
+  }
+
+  const previousPassed = input.previousPassedMbps;
+  if (previousPassed === undefined) {
+    return { state: "complete", explanation: "起始档未达到目标，未取得可验证的峰值。" };
+  }
+  const upperFailed = Math.min(current, input.upperFailedMbps ?? current);
+  if (upperFailed - previousPassed <= resolution) {
+    return { state: "complete", verifiedMbps: previousPassed, explanation: `已收敛至 ${resolution} Mbps 分辨率。` };
+  }
+  const nextTargetMbps = Math.min(upperFailed - resolution, Math.max(previousPassed + resolution, roundToResolution((previousPassed + upperFailed) / 2, resolution)));
+  return { state: "continue", nextTargetMbps, verifiedMbps: previousPassed, explanation: "本档未达标，缩小范围继续收敛。" };
 }

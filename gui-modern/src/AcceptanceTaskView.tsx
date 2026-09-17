@@ -1,14 +1,24 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Button, Collapse, Input, InputNumber, Select, Segmented, Space, Steps, Table, Tag, Typography } from "antd";
 import { CheckCircleOutlined, CloudServerOutlined, ExperimentOutlined, SettingOutlined, StopOutlined } from "@ant-design/icons";
 import type { Agent } from "./managerClient";
 import type { TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, type SpecificationProfileId } from "./specification";
-import { evaluateTunnelAcceptance } from "./acceptanceTask";
+import { evaluateTunnelAcceptance, nextTunnelPeakProbe } from "./acceptanceTask";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 
 type ServerMode = "auto" | "custom";
+type AcceptanceMode = "guarantee" | "peak";
+type PeakProbeRecord = { targetMbps: number; actualMbps?: number; state: "pass" | "fail" | "inconclusive"; explanation: string };
+type PeakProbeState = {
+  status: "launching" | "awaiting" | "complete" | "inconclusive";
+  currentTargetMbps: number;
+  ceilingMbps: number;
+  resolutionMbps: number;
+  records: PeakProbeRecord[];
+  explanation: string;
+};
 
 function agentName(agent: Agent): string {
   return agent.display_name || agent.label || agent.name || agent.host || agent.base_url || agent.id;
@@ -20,6 +30,10 @@ function phaseLabel(phase: string): string {
 
 function stateLabel(state: string): string {
   return ({ not_measured: "未测", running: "执行中", pass: "达标", fail: "未达标", inconclusive: "无法判断" } as Record<string, string>)[state] || state;
+}
+
+function peakProbeLabel(state: PeakProbeState["status"]): string {
+  return ({ launching: "准备下一档", awaiting: "探测中", complete: "已收敛", inconclusive: "无法判断" } as Record<PeakProbeState["status"], string>)[state];
 }
 
 export function AcceptanceTaskView() {
@@ -44,8 +58,12 @@ export function AcceptanceTaskView() {
   const [protocol, setProtocol] = useState<"udp" | "tcp">(model.tunnel.protocol || "udp");
   const [durationSec, setDurationSec] = useState(Math.max(10, Number(model.tunnel.durationSec || 60)));
   const [parallel, setParallel] = useState(Math.max(1, Number(model.tunnel.parallel || 4)));
+  const [acceptanceMode, setAcceptanceMode] = useState<AcceptanceMode>("guarantee");
   const profile = specificationProfile(profileId);
   const targetMbps = profile.encryptedTrafficMinMbps;
+  const [peakCeilingMbps, setPeakCeilingMbps] = useState(() => Math.max(profile.encryptedTrafficPressureMbps || 0, targetMbps * 2));
+  const [peakResolutionMbps, setPeakResolutionMbps] = useState(50);
+  const [peakProbe, setPeakProbe] = useState<PeakProbeState | null>(null);
   const remote = Boolean(model.run.remoteEnabled);
   const configuredClientIds = [...new Set((model.tunnel.clientAgentIds?.length ? model.tunnel.clientAgentIds : model.run.selectedAgentIds || []).filter(Boolean))];
   const serverAgentId = serverMode === "auto" ? (model.tunnel.serverAgentId || "") : "";
@@ -54,13 +72,23 @@ export function AcceptanceTaskView() {
   const serverAgent = tunnelServerAgents.find((agent) => agent.id === serverAgentId && agent.status === "online");
   const customServer = model.tunnel.server.trim();
   const executionAgentCount = remote ? onlineClients.length : 1;
-  const perAgentTargetMbps = Math.ceil(targetMbps / Math.max(1, executionAgentCount));
+  const activeTargetMbps = acceptanceMode === "peak" && peakProbe ? peakProbe.currentTargetMbps : targetMbps;
+  const perAgentTargetMbps = Math.ceil(activeTargetMbps / Math.max(1, executionAgentCount));
+  const tunnelRows = (tunnelDisplayRows || []) as Array<{ jobId?: string; sentMbps?: unknown; receivedMbps?: unknown; status?: unknown; final?: boolean; error?: unknown }>;
 
   const taskResult = useMemo(() => evaluateTunnelAcceptance({
     profileId,
+    targetMbps: activeTargetMbps,
     phase: tunnelPhase,
-    rows: (tunnelDisplayRows || []) as Array<{ jobId?: string; sentMbps?: unknown; receivedMbps?: unknown; status?: unknown; final?: boolean; error?: unknown }>
-  }), [profileId, tunnelDisplayRows, tunnelPhase]);
+    rows: tunnelRows
+  }), [activeTargetMbps, profileId, tunnelPhase, tunnelRows]);
+
+  const peakMeasuredMbps = useMemo(() => Math.max(0, ...((peakProbe?.records || [])
+    .filter((record) => record.state === "pass")
+    .map((record) => Number(record.actualMbps || 0)))), [peakProbe]);
+  const peakVerifiedTargetMbps = useMemo(() => Math.max(0, ...((peakProbe?.records || [])
+    .filter((record) => record.state === "pass")
+    .map((record) => record.targetMbps))), [peakProbe]);
 
   const readiness = [
     { label: "执行端", ok: !remote || onlineClients.length > 0, detail: remote ? `${onlineClients.length} 个在线客户端 Agent` : "使用本机托管 Agent" },
@@ -76,10 +104,13 @@ export function AcceptanceTaskView() {
     {
       label: "测量口径",
       ok: true,
-      detail: `${protocol.toUpperCase()} 接收侧保证线 ${targetMbps} Mbps，稳定采样 ${durationSec}s${executionAgentCount > 1 ? `，${executionAgentCount} 个执行端各发约 ${perAgentTargetMbps} Mbps` : ""}`
+      detail: acceptanceMode === "peak"
+        ? `${protocol.toUpperCase()} 接收侧峰值探测，当前档 ${activeTargetMbps} Mbps，稳定采样 ${durationSec}s${executionAgentCount > 1 ? `，${executionAgentCount} 个执行端各发约 ${perAgentTargetMbps} Mbps` : ""}`
+        : `${protocol.toUpperCase()} 接收侧保证线 ${targetMbps} Mbps，稳定采样 ${durationSec}s${executionAgentCount > 1 ? `，${executionAgentCount} 个执行端各发约 ${perAgentTargetMbps} Mbps` : ""}`
     }
   ];
-  const canStart = !tunnelRunning && readiness.every((item) => item.ok);
+  const peakProbeActive = acceptanceMode === "peak" && (peakProbe?.status === "launching" || peakProbe?.status === "awaiting");
+  const canStart = !tunnelRunning && !peakProbeActive && readiness.every((item) => item.ok);
 
   const patchTunnel = (next: Partial<TunnelTestConfig>) => {
     const tunnel = { ...model.tunnel, ...next };
@@ -90,22 +121,82 @@ export function AcceptanceTaskView() {
     });
   };
 
+  const buildTunnelConfig = useCallback((totalTargetMbps: number): TunnelTestConfig => ({
+    ...model.tunnel,
+    enabled: true,
+    autoServerEnabled: serverMode === "auto",
+    protocol,
+    durationSec,
+    parallel,
+    bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
+    clientAgentIds: clientIds,
+    serverAgentId,
+    server: customServer
+  }), [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, parallel, protocol, serverAgentId, serverMode]);
+
   const startAcceptance = async () => {
-    const nextTunnel: TunnelTestConfig = {
-      ...model.tunnel,
-      enabled: true,
-      autoServerEnabled: serverMode === "auto",
-      protocol,
-      durationSec,
-      parallel,
-      bandwidth: protocol === "udp" ? `${perAgentTargetMbps}M` : model.tunnel.bandwidth,
-      clientAgentIds: clientIds,
-      serverAgentId,
-      server: customServer
-    };
+    const nextTunnel = buildTunnelConfig(targetMbps);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId }, tunnel: nextTunnel });
     await startTunnelTest(nextTunnel);
   };
+
+  const launchPeakStep = useCallback(async (nextTargetMbps: number) => {
+    const nextTunnel = buildTunnelConfig(nextTargetMbps);
+    patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId }, tunnel: nextTunnel });
+    const started = await startTunnelTest(nextTunnel, { completionBehavior: "stay" });
+    setPeakProbe((previous) => {
+      if (!previous || previous.currentTargetMbps !== nextTargetMbps || previous.status !== "launching") return previous;
+      return started
+        ? { ...previous, status: "awaiting", explanation: `正在以 ${nextTargetMbps} Mbps 目标吞吐稳定采样。` }
+        : { ...previous, status: "inconclusive", explanation: `无法启动 ${nextTargetMbps} Mbps 探测档。` };
+    });
+  }, [buildTunnelConfig, model, patchModel, profileId, startTunnelTest]);
+
+  const startPeakProbe = async () => {
+    const initial: PeakProbeState = {
+      status: "launching",
+      currentTargetMbps: targetMbps,
+      ceilingMbps: Math.max(targetMbps, peakCeilingMbps),
+      resolutionMbps: peakResolutionMbps,
+      records: [],
+      explanation: `从规格保证线 ${targetMbps} Mbps 开始探测。`
+    };
+    setPeakProbe(initial);
+    await launchPeakStep(initial.currentTargetMbps);
+  };
+
+  useEffect(() => {
+    if (!peakProbe || peakProbe.status !== "awaiting" || tunnelRunning || !["done", "failed", "stopped"].includes(tunnelPhase)) return;
+    const stepResult = evaluateTunnelAcceptance({
+      profileId,
+      targetMbps: peakProbe.currentTargetMbps,
+      phase: tunnelPhase,
+      rows: tunnelRows
+    });
+    const state: PeakProbeRecord["state"] = stepResult.state === "pass" || stepResult.state === "fail" ? stepResult.state : "inconclusive";
+    const records = [...peakProbe.records, {
+      targetMbps: peakProbe.currentTargetMbps,
+      actualMbps: stepResult.actualMbps,
+      state,
+      explanation: stepResult.explanation
+    }];
+    const previousPassedMbps = Math.max(...records.filter((record) => record.state === "pass").map((record) => record.targetMbps));
+    const upperFailedMbps = Math.min(...records.filter((record) => record.state === "fail").map((record) => record.targetMbps));
+    const decision = nextTunnelPeakProbe({
+      currentTargetMbps: peakProbe.currentTargetMbps,
+      currentState: state,
+      previousPassedMbps: Number.isFinite(previousPassedMbps) ? previousPassedMbps : undefined,
+      upperFailedMbps: Number.isFinite(upperFailedMbps) ? upperFailedMbps : undefined,
+      ceilingMbps: peakProbe.ceilingMbps,
+      resolutionMbps: peakProbe.resolutionMbps
+    });
+    if (decision.state === "continue" && decision.nextTargetMbps) {
+      setPeakProbe({ ...peakProbe, status: "launching", currentTargetMbps: decision.nextTargetMbps, records, explanation: decision.explanation });
+      void launchPeakStep(decision.nextTargetMbps);
+      return;
+    }
+    setPeakProbe({ ...peakProbe, status: decision.state === "complete" ? "complete" : "inconclusive", records, explanation: decision.explanation });
+  }, [launchPeakStep, peakProbe, profileId, tunnelPhase, tunnelRows, tunnelRunning]);
 
   const openAgentSetup = () => {
     setView("agents");
@@ -129,8 +220,10 @@ export function AcceptanceTaskView() {
       <Alert
         showIcon
         type="info"
-        message="隧道吞吐验收"
-        description="本任务验证规格保证线，并以 iperf3 接收侧最终汇总判定结果；它不把一次固定带宽测试冒充“最大值”。需要寻找峰值时，应使用独立的梯度探测任务。"
+        message={acceptanceMode === "peak" ? "隧道吞吐峰值探测" : "隧道吞吐验收"}
+        description={acceptanceMode === "peak"
+          ? "从规格保证线逐级加压；首次未达标后按设定分辨率收敛。结果表示当前测试路径和发压资源下已验证的最高接收吞吐。"
+          : "本任务验证规格保证线，并以 iperf3 接收侧最终汇总判定结果；它不把一次固定带宽测试冒充“最大值”。"}
       />
 
       <Section title="1. 选择要验证的目标" description="只选择产品规格，实际的 iperf3 参数由任务模板自动带出。">
@@ -143,18 +236,28 @@ export function AcceptanceTaskView() {
               onChange={(value) => {
                 const next = value as SpecificationProfileId;
                 setProfileId(next);
+                const nextProfile = specificationProfile(next);
+                setPeakCeilingMbps(Math.max(nextProfile.encryptedTrafficPressureMbps || 0, nextProfile.encryptedTrafficMinMbps * 2));
                 patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId: next } });
               }}
             />
           </Field>
-          <Field label="本任务目标">
-            <div className="acceptance-target-line">
-              <strong>{targetMbps} Mbps</strong>
-              <span>隧道内单方向加密吞吐保证线</span>
-              {profile.encryptedTrafficPressureMbps ? <Tag color="orange">压力线 {profile.encryptedTrafficPressureMbps} Mbps 另行验证</Tag> : null}
-            </div>
+          <Field label="任务类型">
+            <Segmented
+              block
+              value={acceptanceMode}
+              options={[{ label: "保证线验收", value: "guarantee" }, { label: "峰值探测", value: "peak" }]}
+              onChange={(value) => setAcceptanceMode(value as AcceptanceMode)}
+            />
           </Field>
         </FieldGrid>
+        <Field label="本任务目标">
+            <div className="acceptance-target-line">
+              <strong>{activeTargetMbps} Mbps</strong>
+              <span>{acceptanceMode === "peak" ? "当前峰值探测档" : "隧道内单方向加密吞吐保证线"}</span>
+              {acceptanceMode === "peak" ? <Tag color="orange">上限 {Math.max(targetMbps, peakCeilingMbps)} Mbps</Tag> : profile.encryptedTrafficPressureMbps ? <Tag color="orange">压力线 {profile.encryptedTrafficPressureMbps} Mbps 另行验证</Tag> : null}
+            </div>
+        </Field>
       </Section>
 
       <Section title="2. 确认测试路径" description="Server 地址必须命中 WireGuard 业务路由，不能用普通 Agent 管理地址代替；高级参数在下方折叠。">
@@ -201,29 +304,29 @@ export function AcceptanceTaskView() {
         </FieldGrid>
       </Section>
 
-      <Section title="3. 执行与结论" description="启动后自动完成预检、启动 Server、稳定采样和结果汇总。">
+      <Section title="3. 执行与结论" description={acceptanceMode === "peak" ? "自动逐级加压并在首次未达标后收敛；不需要手动组合多次任务。" : "启动后自动完成预检、启动 Server、稳定采样和结果汇总。"}>
         <Steps
           size="small"
           current={tunnelRunning ? 2 : taskResult.state === "pass" || taskResult.state === "fail" || taskResult.state === "inconclusive" ? 4 : 0}
           items={[{ title: "检查路径" }, { title: "启动 iperf3" }, { title: "稳定采样" }, { title: "整理证据" }]}
         />
         <MetricGrid className="acceptance-metric-grid">
-          <MetricTile label="规格目标" value={targetMbps} suffix="Mbps" />
+          <MetricTile label={acceptanceMode === "peak" ? "当前探测档" : "规格目标"} value={activeTargetMbps} suffix="Mbps" />
           <MetricTile label={taskResult.measurement === "offered" ? "当前发送" : "接收实测"} value={taskResult.actualMbps === undefined ? "-" : taskResult.actualMbps.toFixed(1)} suffix="Mbps" tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : "default"} footnote={taskResult.measurement === "offered" ? "运行中观测，不能作为验收结论" : "以最终接收侧汇总判定"} />
-          <MetricTile label="任务状态" value={stateLabel(taskResult.state)} tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "running" ? "warning" : "default"} />
+          <MetricTile label={acceptanceMode === "peak" ? "探测状态" : "任务状态"} value={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : stateLabel(taskResult.state)} tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "running" ? "warning" : "default"} />
           <MetricTile label="执行耗时" value={tunnelTiming?.value || "-"} footnote={tunnelTiming?.footnote} />
         </MetricGrid>
         <Alert
           showIcon
           type={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "inconclusive" ? "warning" : "info"}
-          message={taskResult.state === "not_measured" ? "准备开始" : stateLabel(taskResult.state)}
-          description={taskResult.explanation}
+          message={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : taskResult.state === "not_measured" ? "准备开始" : stateLabel(taskResult.state)}
+          description={acceptanceMode === "peak" && peakProbe ? peakProbe.explanation : taskResult.explanation}
         />
         <div className="acceptance-readiness-list">
           {readiness.map((item) => <div key={item.label} className="acceptance-readiness-row"><Tag color={item.ok ? "green" : "red"}>{item.ok ? "就绪" : "待处理"}</Tag><strong>{item.label}</strong><span>{item.detail}</span></div>)}
         </div>
         <Space wrap>
-          <Button type="primary" icon={<CheckCircleOutlined />} onClick={startAcceptance} loading={tunnelPhase === "starting"} disabled={!canStart}>开始隧道吞吐验收</Button>
+          <Button type="primary" icon={<CheckCircleOutlined />} onClick={acceptanceMode === "peak" ? startPeakProbe : startAcceptance} loading={tunnelPhase === "starting" || peakProbe?.status === "launching"} disabled={!canStart}>{acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收"}</Button>
           <Button danger icon={<StopOutlined />} onClick={stopTunnelTest} disabled={!tunnelRunning}>停止任务</Button>
           <Button icon={<CloudServerOutlined />} onClick={openTunnelResult} disabled={!tunnelJobs.length && !tunnelDisplayRows.length}>查看原始链路证据</Button>
           {!readiness.every((item) => item.ok) ? <Button type="link" icon={<SettingOutlined />} onClick={openAgentSetup}>去处理执行节点</Button> : null}
@@ -231,22 +334,57 @@ export function AcceptanceTaskView() {
         </Space>
       </Section>
 
+      {acceptanceMode === "peak" && peakProbe ? (
+        <Section title="峰值探测记录" description="结论取最高通过档的接收侧汇总；若达到探测上限，只能证明峰值不低于该值。">
+          <MetricGrid className="acceptance-metric-grid">
+            <MetricTile label="最高通过档" value={peakVerifiedTargetMbps || "-"} suffix="Mbps" />
+            <MetricTile label="最高接收实测" value={peakMeasuredMbps ? peakMeasuredMbps.toFixed(1) : "-"} suffix="Mbps" />
+            <MetricTile label="已完成档数" value={peakProbe.records.length} suffix="档" />
+            <MetricTile label="收敛分辨率" value={peakProbe.resolutionMbps} suffix="Mbps" />
+          </MetricGrid>
+          <Table
+            size="small"
+            pagination={false}
+            rowKey="targetMbps"
+            dataSource={peakProbe.records}
+            columns={[
+              { title: "目标档", dataIndex: "targetMbps", render: (value: number) => `${value} Mbps` },
+              { title: "接收实测", dataIndex: "actualMbps", render: (value?: number) => value === undefined ? "-" : `${value.toFixed(1)} Mbps` },
+              { title: "结论", dataIndex: "state", render: (value: string) => <Tag color={value === "pass" ? "green" : value === "fail" ? "orange" : "red"}>{stateLabel(value)}</Tag> },
+              { title: "说明", dataIndex: "explanation" }
+            ]}
+          />
+        </Section>
+      ) : null}
+
       <Collapse
         items={[{
           key: "advanced",
           label: "高级参数（通常不需要修改）",
           children: (
-            <FieldGrid columns={3} minColumnWidth={220}>
-              <Field label="传输协议" hint="UDP 更适合验证可控的规格吞吐线；TCP 用于观察拥塞控制下的表现。">
-                <Segmented block value={protocol} options={[{ label: "UDP（推荐）", value: "udp" }, { label: "TCP", value: "tcp" }]} onChange={(value) => setProtocol(value as "udp" | "tcp")} />
-              </Field>
-              <Field label="稳定采样时长">
-                <InputNumber min={10} max={3600} addonAfter="秒" style={{ width: "100%" }} value={durationSec} onChange={(value) => setDurationSec(Math.max(10, Number(value) || 60))} />
-              </Field>
-              <Field label="并行流数">
-                <InputNumber min={1} max={64} style={{ width: "100%" }} value={parallel} onChange={(value) => setParallel(Math.max(1, Number(value) || 1))} />
-              </Field>
-            </FieldGrid>
+            <>
+              <FieldGrid columns={3} minColumnWidth={220}>
+                <Field label="传输协议" hint="UDP 更适合验证可控的规格吞吐线；TCP 用于观察拥塞控制下的表现。">
+                  <Segmented block value={protocol} options={[{ label: "UDP（推荐）", value: "udp" }, { label: "TCP", value: "tcp" }]} onChange={(value) => setProtocol(value as "udp" | "tcp")} />
+                </Field>
+                <Field label="稳定采样时长">
+                  <InputNumber min={10} max={3600} addonAfter="秒" style={{ width: "100%" }} value={durationSec} onChange={(value) => setDurationSec(Math.max(10, Number(value) || 60))} />
+                </Field>
+                <Field label="并行流数">
+                  <InputNumber min={1} max={64} style={{ width: "100%" }} value={parallel} onChange={(value) => setParallel(Math.max(1, Number(value) || 1))} />
+                </Field>
+              </FieldGrid>
+              {acceptanceMode === "peak" ? (
+                <FieldGrid columns={2} minColumnWidth={220}>
+                  <Field label="峰值探测上限" hint="达到上限后任务结束；结果只证明峰值不低于此值。">
+                    <InputNumber min={targetMbps} max={100000} addonAfter="Mbps" style={{ width: "100%" }} value={peakCeilingMbps} onChange={(value) => setPeakCeilingMbps(Math.max(targetMbps, Number(value) || targetMbps))} />
+                  </Field>
+                  <Field label="收敛分辨率" hint="首次未达标后，以此精度确定最高通过档。">
+                    <InputNumber min={10} max={1000} step={10} addonAfter="Mbps" style={{ width: "100%" }} value={peakResolutionMbps} onChange={(value) => setPeakResolutionMbps(Math.max(10, Number(value) || 50))} />
+                  </Field>
+                </FieldGrid>
+              ) : null}
+            </>
           )
         }]}
       />

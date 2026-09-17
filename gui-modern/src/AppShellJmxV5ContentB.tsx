@@ -3434,7 +3434,7 @@ export function AppShellJmxV5ContentB() {
                       <ActionBar
                         primary={
                           <Space size={8}>
-                            <Button type="primary" onClick={() => confirmStartWithReadiness("网络链路专项", startTunnelTest)} loading={tunnelPhase === "starting"} disabled={tunnelRunning}>开始链路测试</Button>
+                            <Button type="primary" onClick={() => confirmStartWithReadiness("网络链路专项", async () => { await startTunnelTest(); })} loading={tunnelPhase === "starting"} disabled={tunnelRunning}>开始链路测试</Button>
                             <Button danger onClick={stopTunnelTest} loading={tunnelPhase === "stopping"} disabled={!tunnelRunning || tunnelPhase === "stopping"}>停止链路测试</Button>
                           </Space>
                         }
