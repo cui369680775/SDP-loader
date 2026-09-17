@@ -123,6 +123,37 @@ function effectiveMbps(summary: any, field: "business_upload_mbps" | "business_d
   return bytesToMbps(groupBytes(summary, byteField), elapsedSec(summary));
 }
 
+function connectionRateBuckets(capacity: any): Record<string, number> {
+  const raw = capacity?.new_business_connections_per_sec_buckets;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).map(([second, count]) => [second, numberValue(count)]));
+}
+
+function holdOpenConnectionWindows(capacity: any): any[] {
+  return Array.isArray(capacity?.hold_open_connection_windows)
+    ? capacity.hold_open_connection_windows.filter((item: any) => item && typeof item === "object")
+    : [];
+}
+
+function holdOpenConnectionPeak(windows: any[]): number {
+  const events = new Map<number, number>();
+  for (const window of windows) {
+    const started = numberValue(window?.started_at_unix_ms);
+    const ended = numberValue(window?.ended_at_unix_ms);
+    const connections = numberValue(window?.connections);
+    if (started <= 0 || ended <= started || connections <= 0) continue;
+    events.set(started, numberValue(events.get(started)) + connections);
+    events.set(ended, numberValue(events.get(ended)) - connections);
+  }
+  let active = 0;
+  let peak = 0;
+  for (const at of [...events.keys()].sort((left, right) => left - right)) {
+    active += numberValue(events.get(at));
+    peak = Math.max(peak, active);
+  }
+  return peak;
+}
+
 function readBusinessHistogram(raw: any, key: string) {
   const value = raw?.[key];
   if (!value || value.unit !== "ms" || !Array.isArray(value.buckets)) return undefined;
@@ -309,9 +340,14 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
       max_virtual_users: 0,
       max_business_users: 0,
       max_business_tcp_tls_connections: 0,
+		hold_open_connection_windows: [],
       new_business_connections: 0,
-      new_business_connections_per_sec: 0,
-      new_business_connections_per_sec_peak: 0
+		new_business_connections_per_sec: 0,
+		new_business_connections_per_sec_peak: 0,
+		new_business_connections_per_sec_buckets: {},
+		connection_mode: "request",
+		connection_peak_basis: "",
+		connection_rate_basis: ""
     },
     business_scenarios: {},
     business_interfaces: {},
@@ -337,7 +373,15 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
     merged.capacity.max_virtual_users += numberValue(cap.max_virtual_users);
     merged.capacity.max_business_users += numberValue(cap.max_business_users);
     merged.capacity.max_business_tcp_tls_connections += numberValue(cap.max_business_tcp_tls_connections);
+		merged.capacity.hold_open_connection_windows.push(...holdOpenConnectionWindows(cap));
     merged.capacity.new_business_connections += numberValue(cap.new_business_connections);
+		const buckets = connectionRateBuckets(cap);
+		for (const [second, count] of Object.entries(buckets)) {
+			merged.capacity.new_business_connections_per_sec_buckets[second] = numberValue(merged.capacity.new_business_connections_per_sec_buckets[second]) + count;
+		}
+		if (cap.connection_mode && cap.connection_mode !== "request") merged.capacity.connection_mode = cap.connection_mode;
+		if (cap.connection_peak_basis) merged.capacity.connection_peak_basis = cap.connection_peak_basis;
+		if (cap.connection_rate_basis) merged.capacity.connection_rate_basis = cap.connection_rate_basis;
     merged.capacity.new_business_connections_per_sec_peak = mode === "parallel"
       ? numberValue(merged.capacity.new_business_connections_per_sec_peak) + numberValue(cap.new_business_connections_per_sec_peak)
       : Math.max(numberValue(merged.capacity.new_business_connections_per_sec_peak), numberValue(cap.new_business_connections_per_sec_peak));
@@ -377,6 +421,14 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
       merged.business_rps = merged.total_requests / merged.elapsed_sec;
     }
   }
+	const mergedConnectionBuckets = connectionRateBuckets(merged.capacity);
+	if (Object.keys(mergedConnectionBuckets).length) {
+		merged.capacity.new_business_connections_per_sec_peak = Math.max(0, ...Object.values(mergedConnectionBuckets));
+	}
+	const heldConnectionPeak = holdOpenConnectionPeak(merged.capacity.hold_open_connection_windows);
+	if (heldConnectionPeak > 0) {
+		merged.capacity.max_business_tcp_tls_connections = heldConnectionPeak;
+	}
   stripBusinessMergeInternals(merged.business_scenarios);
   stripBusinessMergeInternals(merged.business_interfaces);
   merged.failure_samples = merged.failure_samples.slice(0, 100);

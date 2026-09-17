@@ -2187,7 +2187,7 @@ export function AppShellJmxV5ContentB() {
                         >
                           <Stack gap="sm">
                             <ActionBar
-                              primary={<Button type="primary" onClick={startWireGuardClientsBusiness} loading={businessRunning} disabled={!wireGuardClientsJobs.some((job) => job.status === "done") || businessRunning}>开始客户端业务验证</Button>}
+								primary={<Button type="primary" onClick={() => { void startWireGuardClientsBusiness(); }} loading={businessRunning} disabled={!wireGuardClientsJobs.some((job) => job.status === "done") || businessRunning}>开始客户端业务验证</Button>}
                               secondary={<Button danger onClick={stopBusinessTest} disabled={!businessRunning}>停止执行</Button>}
                               note={!wireGuardClientsJobs.some((job) => job.status === "done") ? <Text type="secondary">需先在「客户端池」步骤完成创建</Text> : null}
                             />
@@ -2337,7 +2337,7 @@ export function AppShellJmxV5ContentB() {
                             <ActionBar
                               primary={
                                 <Space size={8}>
-                                  <Button type="primary" onClick={() => confirmStartWithReadiness("客户端池创建", startWireGuardClients)} loading={wireGuardClientsPhase === "starting"} disabled={wireGuardClientsRunning}>创建客户端池</Button>
+                                  <Button type="primary" onClick={() => confirmStartWithReadiness("客户端池创建", async () => { await startWireGuardClients(); })} loading={wireGuardClientsPhase === "starting"} disabled={wireGuardClientsRunning}>创建客户端池</Button>
                                   <Button onClick={() => setClientWorkStep("business")} disabled={!wireGuardClientsJobs.some((job) => job.status === "done")}>下一步：池内业务执行</Button>
                                 </Space>
                               }
@@ -2579,7 +2579,7 @@ export function AppShellJmxV5ContentB() {
                       >
                         <Stack gap="sm">
 						  <Space wrap>
-							<Button type="primary" onClick={startWireGuardClientsBusiness} loading={businessRunning} disabled={!wireGuardClientsJobs.some((job) => job.status === "done") || businessRunning}>开始客户端业务验证</Button>
+							<Button type="primary" onClick={() => { void startWireGuardClientsBusiness(); }} loading={businessRunning} disabled={!wireGuardClientsJobs.some((job) => job.status === "done") || businessRunning}>开始客户端业务验证</Button>
 							<Button danger onClick={stopBusinessTest} disabled={!businessRunning}>停止执行</Button>
 						  </Space>
                           <Alert

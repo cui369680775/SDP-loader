@@ -104,9 +104,11 @@ type BusinessStartRequest struct {
 
 type WireGuardClientsBusinessStartRequest struct {
 	BusinessStartRequest
-	ClientCount       int `json:"client_count"`
-	ClientParallelism int `json:"client_parallelism"`
-	TokenRefreshSec   int `json:"token_refresh_sec"`
+	ClientCount          int    `json:"client_count"`
+	ClientParallelism    int    `json:"client_parallelism"`
+	TokenRefreshSec      int    `json:"token_refresh_sec"`
+	CapacityMode         string `json:"capacity_mode,omitempty"`
+	ConnectionsPerClient int    `json:"connections_per_client,omitempty"`
 }
 
 type WireGuardClientsObserveStartRequest struct {
@@ -6757,6 +6759,15 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	req.CapacityMode = strings.ToLower(strings.TrimSpace(req.CapacityMode))
+	if req.CapacityMode != "" && req.CapacityMode != "concurrent_connections" && req.CapacityMode != "new_connections" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "capacity_mode must be concurrent_connections or new_connections"})
+		return
+	}
+	if req.ConnectionsPerClient < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "connections_per_client must be >= 0"})
+		return
+	}
 	instances, err := readWireGuardClientInstances(parent.OutputDir)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -6802,7 +6813,11 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 
-	go s.runNamespaceWorkerPoolBusinessJob(job, scenarioPath, instances[:limit], contexts[:limit], req)
+	if req.CapacityMode != "" || req.ConnectionMode == "hold_open" {
+		go s.runWireGuardClientsBusinessJob(job, scenarioPath, instances[:limit], contexts[:limit], req)
+	} else {
+		go s.runNamespaceWorkerPoolBusinessJob(job, scenarioPath, instances[:limit], contexts[:limit], req)
+	}
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command, StartedAt: job.StartedAt.Format(time.RFC3339Nano)})
 }
 
@@ -8251,9 +8266,21 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 	var wg sync.WaitGroup
 	var activeClients int64
 	var completedClients int64
+	capacityRun := req.CapacityMode != "" || strings.EqualFold(businessReq.ConnectionMode, "hold_open")
 	workers := wireGuardBusinessWorkers(len(instances), req.ClientParallelism)
+	if capacityRun {
+		// Capacity evidence requires all namespaces to share the observation
+		// window; batching would understate the observed peak.
+		workers = len(instances)
+	}
 	plannedDurationSec := wireGuardBusinessPlannedDurationSec(businessReq.Duration, len(instances), workers)
-	appendJobLog(job, fmt.Sprintf("wireguard namespace business scheduled clients=%d workers=%d; full coverage runs in safe batches", len(instances), workers))
+	if capacityRun {
+		duration, _ := time.ParseDuration(businessReq.Duration)
+		plannedDurationSec = maxInt(1, int(duration.Seconds()))
+		appendJobLog(job, fmt.Sprintf("wireguard namespace capacity run scheduled clients=%d workers=%d connections_per_client=%d", len(instances), workers, maxInt(1, req.ConnectionsPerClient)))
+	} else {
+		appendJobLog(job, fmt.Sprintf("wireguard namespace business scheduled clients=%d workers=%d; full coverage runs in safe batches", len(instances), workers))
+	}
 	work := make(chan int)
 	runClient := func(i int) {
 		inst := instances[i]
@@ -8284,7 +8311,7 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 			"-context-file", contextPath,
 			"-duration", businessReq.Duration,
 			"-iterations", fmt.Sprintf("%d", maxInt(0, businessReq.Iterations)),
-			"-concurrency", fmt.Sprintf("%d", maxInt(1, businessReq.Concurrency)),
+			"-concurrency", fmt.Sprintf("%d", maxInt(1, businessReq.Concurrency*maxInt(1, req.ConnectionsPerClient))),
 			"-rps", fmt.Sprintf("%.4f", businessReq.RPS),
 			"-timeout", businessReq.Timeout,
 			fmt.Sprintf("-insecure-tls=%t", businessReq.InsecureTLS),
@@ -8841,13 +8868,17 @@ func mergeWireGuardClientBusinessSummaries(summaries []map[string]any) map[strin
 		"wireguard_tx_mbps":      0.0,
 		"wireguard_rx_mbps":      0.0,
 		"capacity": map[string]any{
-			"max_virtual_users":                     0,
-			"max_business_users":                    0,
-			"max_business_tcp_tls_connections":      0,
-			"new_business_connections":              0,
-			"new_business_connections_per_sec":      0.0,
-			"new_business_connections_per_sec_peak": 0.0,
-			"connection_mode":                       "request",
+			"max_virtual_users":                        0,
+			"max_business_users":                       0,
+			"max_business_tcp_tls_connections":         0,
+			"hold_open_connection_windows":             []any{},
+			"new_business_connections":                 0,
+			"new_business_connections_per_sec":         0.0,
+			"new_business_connections_per_sec_peak":    0.0,
+			"new_business_connections_per_sec_buckets": map[string]any{},
+			"connection_mode":                          "request",
+			"connection_peak_basis":                    "",
+			"connection_rate_basis":                    "",
 		},
 		"business_scenarios":  map[string]any{},
 		"business_interfaces": map[string]any{},
@@ -8873,11 +8904,18 @@ func mergeWireGuardClientBusinessSummaries(summaries []map[string]any) map[strin
 		mergedCapacity["max_virtual_users"] = intFromAny(mergedCapacity["max_virtual_users"]) + intFromAny(capacity["max_virtual_users"])
 		mergedCapacity["max_business_users"] = intFromAny(mergedCapacity["max_business_users"]) + intFromAny(capacity["max_business_users"])
 		mergedCapacity["max_business_tcp_tls_connections"] = intFromAny(mergedCapacity["max_business_tcp_tls_connections"]) + intFromAny(capacity["max_business_tcp_tls_connections"])
+		mergedCapacity["hold_open_connection_windows"] = append(sliceFromAny(mergedCapacity["hold_open_connection_windows"]), sliceFromAny(capacity["hold_open_connection_windows"])...)
 		mergedCapacity["new_business_connections"] = intFromAny(mergedCapacity["new_business_connections"]) + intFromAny(capacity["new_business_connections"])
 		mergedCapacity["new_business_connections_per_sec"] = numberFromAny(mergedCapacity["new_business_connections_per_sec"]) + numberFromAny(capacity["new_business_connections_per_sec"])
-		mergedCapacity["new_business_connections_per_sec_peak"] = numberFromAny(mergedCapacity["new_business_connections_per_sec_peak"]) + numberFromAny(capacity["new_business_connections_per_sec_peak"])
+		mergeCountMap(mapFromAny(mergedCapacity["new_business_connections_per_sec_buckets"]), mapFromAny(capacity["new_business_connections_per_sec_buckets"]))
 		if mode := stringFromAny(capacity["connection_mode"]); mode != "" && mode != "request" {
 			mergedCapacity["connection_mode"] = mode
+		}
+		if basis := stringFromAny(capacity["connection_peak_basis"]); basis != "" {
+			mergedCapacity["connection_peak_basis"] = basis
+		}
+		if basis := stringFromAny(capacity["connection_rate_basis"]); basis != "" {
+			mergedCapacity["connection_rate_basis"] = basis
 		}
 		mergeBusinessGroupMaps(mapFromAny(merged["business_scenarios"]), mapFromAny(summary["business_scenarios"]))
 		mergeBusinessGroupMaps(mapFromAny(merged["business_interfaces"]), mapFromAny(summary["business_interfaces"]))
@@ -8893,7 +8931,49 @@ func mergeWireGuardClientBusinessSummaries(summaries []map[string]any) map[strin
 	if numberFromAny(merged["business_rps"]) <= 0 && maxElapsed > 0 {
 		merged["business_rps"] = float64(total) / maxElapsed
 	}
+	connectionPeak := 0.0
+	for _, count := range mapFromAny(mapFromAny(merged["capacity"])["new_business_connections_per_sec_buckets"]) {
+		if value := numberFromAny(count); value > connectionPeak {
+			connectionPeak = value
+		}
+	}
+	mergedCapacity := mapFromAny(merged["capacity"])
+	mergedCapacity["new_business_connections_per_sec_peak"] = connectionPeak
+	if heldPeak := holdOpenConnectionPeak(sliceFromAny(mergedCapacity["hold_open_connection_windows"])); heldPeak > 0 {
+		mergedCapacity["max_business_tcp_tls_connections"] = heldPeak
+	}
 	return merged
+}
+
+// holdOpenConnectionPeak calculates the maximum number of connections that
+// were actually held at the same time. Summing each namespace's local maximum
+// is not valid evidence because their observation periods can differ.
+func holdOpenConnectionPeak(windows []any) int64 {
+	events := make(map[int64]int64)
+	for _, raw := range windows {
+		window := mapFromAny(raw)
+		started := int64FromAny(window["started_at_unix_ms"])
+		ended := int64FromAny(window["ended_at_unix_ms"])
+		connections := int64FromAny(window["connections"])
+		if started <= 0 || ended <= started || connections <= 0 {
+			continue
+		}
+		events[started] += connections
+		events[ended] -= connections
+	}
+	points := make([]int64, 0, len(events))
+	for at := range events {
+		points = append(points, at)
+	}
+	sort.Slice(points, func(i, j int) bool { return points[i] < points[j] })
+	var active, peak int64
+	for _, at := range points {
+		active += events[at]
+		if active > peak {
+			peak = active
+		}
+	}
+	return peak
 }
 
 func numberFromAny(v any) float64 {

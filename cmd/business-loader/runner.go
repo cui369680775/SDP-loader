@@ -143,12 +143,13 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 		}
 	}
 	result.Capacity = BusinessCapacitySummary{
-		MaxVirtualUsers:                  int64(cfg.Concurrency),
-		MaxBusinessUsers:                 atomic.LoadInt64(&stats.maxUsers),
-		MaxBusinessTCPTLSConnections:     atomic.LoadInt64(&stats.maxConn),
-		NewBusinessConnections:           atomic.LoadInt64(&stats.newConn),
-		NewBusinessConnectionsPerSecPeak: stats.newConnectionPeakPerSec(),
-		ConnectionMode:                   cfg.ConnectionMode,
+		MaxVirtualUsers:                     int64(cfg.Concurrency),
+		MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),
+		MaxBusinessTCPTLSConnections:        atomic.LoadInt64(&stats.maxConn),
+		NewBusinessConnections:              atomic.LoadInt64(&stats.newConn),
+		NewBusinessConnectionsPerSecPeak:    stats.newConnectionPeakPerSec(),
+		NewBusinessConnectionsPerSecBuckets: stats.connectionRateBuckets(),
+		ConnectionMode:                      cfg.ConnectionMode,
 	}
 	return result
 }
@@ -163,12 +164,13 @@ func writeLiveBusinessSummary(cfg BusinessConfig, base BusinessRunResult, metric
 		WGEnd:        base.WGEnd,
 		WGStatsError: base.WGStatsError,
 		Capacity: BusinessCapacitySummary{
-			MaxVirtualUsers:                  int64(cfg.Concurrency),
-			MaxBusinessUsers:                 atomic.LoadInt64(&stats.maxUsers),
-			MaxBusinessTCPTLSConnections:     atomic.LoadInt64(&stats.maxConn),
-			NewBusinessConnections:           atomic.LoadInt64(&stats.newConn),
-			NewBusinessConnectionsPerSecPeak: stats.newConnectionPeakPerSec(),
-			ConnectionMode:                   cfg.ConnectionMode,
+			MaxVirtualUsers:                     int64(cfg.Concurrency),
+			MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),
+			MaxBusinessTCPTLSConnections:        atomic.LoadInt64(&stats.maxConn),
+			NewBusinessConnections:              atomic.LoadInt64(&stats.newConn),
+			NewBusinessConnectionsPerSecPeak:    stats.newConnectionPeakPerSec(),
+			NewBusinessConnectionsPerSecBuckets: stats.connectionRateBuckets(),
+			ConnectionMode:                      cfg.ConnectionMode,
 		},
 	}
 	if cfg.WGInterface != "" {

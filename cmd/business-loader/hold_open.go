@@ -21,7 +21,6 @@ func runBusinessHoldOpen(cfg BusinessConfig, scenarioFile BusinessScenarioFile, 
 		failureSamples:    make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),
 		connectionBuckets: make(map[int64]int64),
 	}
-	start := time.Now()
 	target, err := firstHoldOpenTarget(scenarioFile)
 	if err != nil {
 		result.WGStatsError = err.Error()
@@ -31,10 +30,9 @@ func runBusinessHoldOpen(cfg BusinessConfig, scenarioFile BusinessScenarioFile, 
 	if cfg.Duration <= 0 {
 		cfg.Duration = time.Minute
 	}
-	deadline := start.Add(cfg.Duration)
 	connections := make([]net.Conn, 0, cfg.Concurrency)
-	var wg sync.WaitGroup
-	var nextContext uint64
+	var connMu sync.Mutex
+	dialWorkers := cfg.Concurrency
 	var rate <-chan time.Time
 	var ticker *time.Ticker
 	if cfg.RPS > 0 {
@@ -46,61 +44,69 @@ func runBusinessHoldOpen(cfg BusinessConfig, scenarioFile BusinessScenarioFile, 
 		rate = ticker.C
 		defer ticker.Stop()
 	}
-	var connMu sync.Mutex
-	for i := 0; i < cfg.Concurrency; i++ {
-		if time.Now().After(deadline) {
-			break
-		}
-		if rate != nil {
-			select {
-			case <-rate:
-			case <-time.After(time.Until(deadline)):
-				break
+	work := make(chan int)
+	var dialWG sync.WaitGroup
+	for worker := 0; worker < dialWorkers; worker++ {
+		dialWG.Add(1)
+		go func() {
+			defer dialWG.Done()
+			for index := range work {
+				if rate != nil {
+					<-rate
+				}
+				ctxName := "hold-open"
+				if len(contexts) > 0 {
+					ctxName = contexts[index%len(contexts)].User
+				}
+				conn, dialErr := dialHoldOpenTarget(target, cfg)
+				if dialErr != nil {
+					stats.recordHoldOpenFailure(ctxName, target.String(), dialErr)
+					continue
+				}
+				stats.recordConnectionOpened(time.Now())
+				active := atomic.AddInt64(&stats.activeConn, 1)
+				updateMax(&stats.maxConn, active)
+				connMu.Lock()
+				connections = append(connections, conn)
+				connMu.Unlock()
 			}
-			if !time.Now().Before(deadline) {
-				break
-			}
-		}
-		ctxName := "hold-open"
-		if len(contexts) > 0 {
-			ctxName = contexts[int(atomic.AddUint64(&nextContext, 1)-1)%len(contexts)].User
-		}
-		conn, dialErr := dialHoldOpenTarget(target, cfg)
-		if dialErr != nil {
-			stats.recordHoldOpenFailure(ctxName, target.String(), dialErr)
-			continue
-		}
-		stats.recordConnectionOpened(time.Now())
-		active := atomic.AddInt64(&stats.activeConn, 1)
-		updateMax(&stats.maxConn, active)
-		connMu.Lock()
-		connections = append(connections, conn)
-		connMu.Unlock()
+		}()
 	}
+	for index := 0; index < cfg.Concurrency; index++ {
+		work <- index
+	}
+	close(work)
+	dialWG.Wait()
 
-	for _, conn := range connections {
-		wg.Add(1)
-		go func(c net.Conn) {
-			defer wg.Done()
-			defer c.Close()
-			timer := time.NewTimer(time.Until(deadline))
-			if !timer.Stop() {
-				<-timer.C
-			}
-			if timer.Reset(time.Until(deadline)) {
-				<-timer.C
-			}
-			atomic.AddInt64(&stats.activeConn, -1)
-		}(conn)
+	// The stable observation period begins only after all requested dials have
+	// completed. This separates connection setup pressure from the concurrent
+	// connection measurement and gives every successful connection the same
+	// hold interval within this namespace.
+	observationStarted := time.Now()
+	observationEnded := observationStarted.Add(cfg.Duration)
+	if len(connections) > 0 {
+		time.Sleep(time.Until(observationEnded))
 	}
-	wg.Wait()
+	for _, conn := range connections {
+		_ = conn.Close()
+		atomic.AddInt64(&stats.activeConn, -1)
+	}
 	result.Capacity = BusinessCapacitySummary{
-		MaxVirtualUsers:                  int64(cfg.Concurrency),
-		MaxBusinessUsers:                 int64(len(connections)),
-		MaxBusinessTCPTLSConnections:     atomic.LoadInt64(&stats.maxConn),
-		NewBusinessConnections:           atomic.LoadInt64(&stats.newConn),
-		NewBusinessConnectionsPerSecPeak: stats.newConnectionPeakPerSec(),
-		ConnectionMode:                   "hold_open",
+		MaxVirtualUsers:                     int64(cfg.Concurrency),
+		MaxBusinessUsers:                    int64(len(connections)),
+		MaxBusinessTCPTLSConnections:        atomic.LoadInt64(&stats.maxConn),
+		NewBusinessConnections:              atomic.LoadInt64(&stats.newConn),
+		NewBusinessConnectionsPerSecPeak:    stats.newConnectionPeakPerSec(),
+		NewBusinessConnectionsPerSecBuckets: stats.connectionRateBuckets(),
+		ConnectionMode:                      "hold_open",
+		ConnectionPeakBasis:                 "overlapping_hold_open_windows",
+	}
+	if len(connections) > 0 {
+		result.Capacity.HoldOpenConnectionWindows = []HoldOpenConnectionWindow{{
+			StartedAtUnixMS: observationStarted.UnixMilli(),
+			EndedAtUnixMS:   observationEnded.UnixMilli(),
+			Connections:     int64(len(connections)),
+		}}
 	}
 	close(stats.failureSamples)
 	for sample := range stats.failureSamples {

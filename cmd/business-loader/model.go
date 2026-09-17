@@ -177,14 +177,27 @@ type BusinessSummary struct {
 }
 
 type BusinessCapacitySummary struct {
-	MaxVirtualUsers                  int64   `json:"max_virtual_users"`
-	MaxBusinessUsers                 int64   `json:"max_business_users"`
-	MaxBusinessTCPTLSConnections     int64   `json:"max_business_tcp_tls_connections"`
-	NewBusinessConnections           int64   `json:"new_business_connections"`
-	NewBusinessConnectionsPerSec     float64 `json:"new_business_connections_per_sec"`
-	NewBusinessConnectionsPerSecPeak float64 `json:"new_business_connections_per_sec_peak"`
-	ConnectionMode                   string  `json:"connection_mode,omitempty"`
-	ConnectionRateBasis              string  `json:"connection_rate_basis,omitempty"`
+	MaxVirtualUsers                     int64                      `json:"max_virtual_users"`
+	MaxBusinessUsers                    int64                      `json:"max_business_users"`
+	MaxBusinessTCPTLSConnections        int64                      `json:"max_business_tcp_tls_connections"`
+	HoldOpenConnectionWindows           []HoldOpenConnectionWindow `json:"hold_open_connection_windows,omitempty"`
+	NewBusinessConnections              int64                      `json:"new_business_connections"`
+	NewBusinessConnectionsPerSec        float64                    `json:"new_business_connections_per_sec"`
+	NewBusinessConnectionsPerSecPeak    float64                    `json:"new_business_connections_per_sec_peak"`
+	NewBusinessConnectionsPerSecBuckets map[string]int64           `json:"new_business_connections_per_sec_buckets,omitempty"`
+	ConnectionMode                      string                     `json:"connection_mode,omitempty"`
+	ConnectionPeakBasis                 string                     `json:"connection_peak_basis,omitempty"`
+	ConnectionRateBasis                 string                     `json:"connection_rate_basis,omitempty"`
+}
+
+// HoldOpenConnectionWindow is the interval during which a namespace held the
+// stated number of successfully established TCP/TLS connections at once.
+// Parent jobs use overlapping windows, rather than local peaks, to calculate
+// a truthful cross-namespace connection peak.
+type HoldOpenConnectionWindow struct {
+	StartedAtUnixMS int64 `json:"started_at_unix_ms"`
+	EndedAtUnixMS   int64 `json:"ended_at_unix_ms"`
+	Connections     int64 `json:"connections"`
 }
 
 type LatencyStats struct {

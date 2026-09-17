@@ -5,11 +5,22 @@ import type { Agent } from "./managerClient";
 import type { TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, type SpecificationProfileId } from "./specification";
-import { evaluateTunnelAcceptance, nextTunnelPeakProbe } from "./acceptanceTask";
+import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 
 type ServerMode = "auto" | "custom";
 type AcceptanceMode = "guarantee" | "peak";
+type AcceptanceMetric = "tunnel" | CapacityAcceptanceMetric;
+type CapacityTask = {
+  metric: CapacityAcceptanceMetric;
+  target: number;
+  clientCount: number;
+  connectionsPerClient: number;
+  durationSec: number;
+  stage: "launching_pool" | "waiting_pool" | "launching_business" | "waiting_business" | "complete" | "failed";
+  poolSeen?: boolean;
+  businessSeen?: boolean;
+};
 type PeakProbeRecord = { targetMbps: number; actualMbps?: number; state: "pass" | "fail" | "inconclusive"; explanation: string };
 type PeakProbeState = {
   status: "launching" | "awaiting" | "complete" | "inconclusive";
@@ -36,6 +47,14 @@ function peakProbeLabel(state: PeakProbeState["status"]): string {
   return ({ launching: "准备下一档", awaiting: "探测中", complete: "已收敛", inconclusive: "无法判断" } as Record<PeakProbeState["status"], string>)[state];
 }
 
+function capacityMetricLabel(metric: CapacityAcceptanceMetric): string {
+  return ({ online_users: "最大在线用户", concurrent_connections: "最大并发连接数", new_connections: "新建连接数（个/秒）" } as Record<CapacityAcceptanceMetric, string>)[metric];
+}
+
+function capacityMetricUnit(metric: CapacityAcceptanceMetric): string {
+  return ({ online_users: "用户", concurrent_connections: "连接", new_connections: "连接/秒" } as Record<CapacityAcceptanceMetric, string>)[metric];
+}
+
 export function AcceptanceTaskView() {
   const {
     model,
@@ -51,7 +70,18 @@ export function AcceptanceTaskView() {
     tunnelLog,
     tunnelTiming,
     startTunnelTest,
-    stopTunnelTest
+	stopTunnelTest,
+	wireGuardClientsPhase,
+	wireGuardClientsRunning,
+	wireGuardClientReadyCount,
+	wireGuardClientHealthRows,
+	startWireGuardClients,
+	stopWireGuardClients,
+	businessPhase,
+	businessRunning,
+	businessSummaryRaw,
+	startWireGuardClientsBusiness,
+	stopBusinessTest
   } = useAppShellJmxV5Context();
   const [profileId, setProfileId] = useState<SpecificationProfileId>(model.specification.profileId);
   const [serverMode, setServerMode] = useState<ServerMode>(model.tunnel.autoServerEnabled === false ? "custom" : "auto");
@@ -59,8 +89,15 @@ export function AcceptanceTaskView() {
   const [durationSec, setDurationSec] = useState(Math.max(10, Number(model.tunnel.durationSec || 60)));
   const [parallel, setParallel] = useState(Math.max(1, Number(model.tunnel.parallel || 4)));
   const [acceptanceMode, setAcceptanceMode] = useState<AcceptanceMode>("guarantee");
+	const [acceptanceMetric, setAcceptanceMetric] = useState<AcceptanceMetric>("tunnel");
   const profile = specificationProfile(profileId);
   const [targetMbps, setTargetMbps] = useState(() => Math.max(1, Number(model.specification.tunnelTargetMbps || profile.encryptedTrafficMinMbps)));
+	const [onlineUsersTarget, setOnlineUsersTarget] = useState(() => Math.max(1, Number(model.specification.onlineUsersTarget || profile.maxOnlineUsers)));
+	const [concurrentConnectionsTarget, setConcurrentConnectionsTarget] = useState(() => Math.max(1, Number(model.specification.concurrentConnectionsTarget || profile.maxConcurrentConnections)));
+	const [newConnectionsPerSecTarget, setNewConnectionsPerSecTarget] = useState(() => Math.max(1, Number(model.specification.newConnectionsPerSecTarget || profile.newConnectionsPerSec)));
+	const [capacityClientCount, setCapacityClientCount] = useState(() => Math.max(1, Number(model.specification.onlineUsersTarget || profile.maxOnlineUsers)));
+	const [capacityDurationSec, setCapacityDurationSec] = useState(60);
+	const [capacityTask, setCapacityTask] = useState<CapacityTask | null>(null);
   const [peakCeilingMbps, setPeakCeilingMbps] = useState(() => Math.max(profile.encryptedTrafficPressureMbps || 0, targetMbps * 2));
   const [peakResolutionMbps, setPeakResolutionMbps] = useState(50);
   const [peakProbe, setPeakProbe] = useState<PeakProbeState | null>(null);
@@ -88,6 +125,78 @@ export function AcceptanceTaskView() {
   const peakVerifiedTargetMbps = useMemo(() => Math.max(0, ...((peakProbe?.records || [])
     .filter((record) => record.state === "pass")
     .map((record) => record.targetMbps))), [peakProbe]);
+	const selectedCapacityMetric = acceptanceMetric === "tunnel" ? undefined : acceptanceMetric;
+	const capacityInputTarget = selectedCapacityMetric === "online_users"
+		? onlineUsersTarget
+		: selectedCapacityMetric === "concurrent_connections"
+			? concurrentConnectionsTarget
+			: newConnectionsPerSecTarget;
+	const capacityTaskMetric = capacityTask?.metric || selectedCapacityMetric;
+	const capacityResult = useMemo(() => capacityTask && capacityTaskMetric ? evaluateCapacityAcceptance({
+		metric: capacityTaskMetric,
+		target: capacityTask.target,
+		phase: capacityTaskMetric === "online_users" ? wireGuardClientsPhase : businessPhase,
+		readyClients: wireGuardClientReadyCount,
+		healthRows: wireGuardClientHealthRows.length,
+		capacity: businessSummaryRaw?.capacity
+	}) : null, [businessPhase, businessSummaryRaw, capacityInputTarget, capacityTask, capacityTaskMetric, wireGuardClientHealthRows.length, wireGuardClientReadyCount, wireGuardClientsPhase]);
+	const capacityTaskBusy = Boolean(capacityTask && !["complete", "failed"].includes(capacityTask.stage));
+	const resetCapacityTask = () => setCapacityTask(null);
+	const selectedBusinessScenarioIds = model.wireguardClientSim.clientBusiness?.selectedScenarioIds || model.wireguardClientSim.businessScenarioIds || [];
+	const capacityReadiness = selectedCapacityMetric ? [
+		{ label: "客户端执行端", ok: remote && Boolean(model.wireguardClientSim.selectedAgentIds?.length), detail: remote ? model.wireguardClientSim.selectedAgentIds?.length ? "已选择远程 WireGuard 客户端 Agent" : "请选择至少一个远程 WireGuard 客户端 Agent" : "容量验收必须使用远程 Linux Agent" },
+		{ label: "用户上下文", ok: Boolean(model.business.contextContent), detail: model.business.contextContent ? "已缓存 user_contexts.jsonl，将按任务数量切分" : "请先执行控制层登录/策略链路生成用户上下文" },
+		...(selectedCapacityMetric === "online_users" ? [] : [{ label: "隧道内业务目标", ok: Boolean(model.business.scenarios.length && selectedBusinessScenarioIds.length), detail: model.business.scenarios.length && selectedBusinessScenarioIds.length ? "已选择业务场景，连接将通过隧道访问该目标" : "请选择一个已配置的业务场景" }])
+	] : [];
+
+	useEffect(() => {
+		if (!capacityTask || capacityTask.stage !== "launching_pool") return;
+		setCapacityTask((previous) => previous ? { ...previous, stage: "waiting_pool" } : previous);
+		void startWireGuardClients().then((started) => {
+			if (!started) setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
+		});
+	}, [capacityTask, startWireGuardClients]);
+
+	useEffect(() => {
+		if (!capacityTask || capacityTask.stage !== "waiting_pool") return;
+		if (wireGuardClientsRunning || ["starting", "running", "stopping"].includes(wireGuardClientsPhase)) {
+			if (!capacityTask.poolSeen) setCapacityTask((previous) => previous ? { ...previous, poolSeen: true } : previous);
+			return;
+		}
+		if (!capacityTask.poolSeen) return;
+		if (wireGuardClientsPhase !== "done" || wireGuardClientReadyCount < capacityTask.clientCount) {
+			setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
+			return;
+		}
+		setCapacityTask((previous) => previous ? { ...previous, stage: previous.metric === "online_users" ? "complete" : "launching_business" } : previous);
+	}, [capacityTask, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
+
+	useEffect(() => {
+		if (!capacityTask || capacityTask.stage !== "launching_business") return;
+		setCapacityTask((previous) => previous ? { ...previous, stage: "waiting_business" } : previous);
+		void startWireGuardClientsBusiness({
+			completionBehavior: "stay",
+			capacity: {
+				metric: capacityTask.metric === "concurrent_connections" ? "concurrent_connections" : "new_connections",
+				clientCount: capacityTask.clientCount,
+				connectionsPerClient: capacityTask.connectionsPerClient,
+				targetRps: capacityTask.metric === "new_connections" ? capacityTask.target : undefined,
+				durationSec: capacityTask.durationSec
+			}
+		}).then((started) => {
+			if (!started) setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
+		});
+	}, [capacityTask, startWireGuardClientsBusiness]);
+
+	useEffect(() => {
+		if (!capacityTask || capacityTask.stage !== "waiting_business") return;
+		if (businessRunning || ["starting", "running", "stopping"].includes(businessPhase)) {
+			if (!capacityTask.businessSeen) setCapacityTask((previous) => previous ? { ...previous, businessSeen: true } : previous);
+			return;
+		}
+		if (!capacityTask.businessSeen) return;
+		setCapacityTask((previous) => previous ? { ...previous, stage: businessPhase === "done" ? "complete" : "failed" } : previous);
+	}, [businessPhase, businessRunning, capacityTask]);
 
   const readiness = [
     { label: "执行端", ok: !remote || onlineClients.length > 0, detail: remote ? `${onlineClients.length} 个在线客户端 Agent` : "使用本机托管 Agent" },
@@ -164,6 +273,51 @@ export function AcceptanceTaskView() {
     await launchPeakStep(initial.currentTargetMbps);
   };
 
+	const startCapacityAcceptance = () => {
+		if (!selectedCapacityMetric || !capacityReadiness.every((item) => item.ok)) return;
+		const target = Math.max(1, Number(capacityInputTarget) || 1);
+		const selectedCapacityScenarioIds = selectedCapacityMetric === "online_users" ? [] : selectedBusinessScenarioIds.slice(0, 1);
+		const clientCount = selectedCapacityMetric === "online_users"
+			? target
+			: Math.max(1, Number(capacityClientCount) || 1);
+		const connectionsPerClient = Math.max(1, Math.ceil(target / clientCount));
+		const nextSpecification = {
+			...model.specification,
+			enabled: true,
+			profileId,
+			tunnelTargetMbps: targetMbps,
+			onlineUsersTarget,
+			concurrentConnectionsTarget,
+			newConnectionsPerSecTarget
+		};
+		patchModel({
+			...model,
+			specification: nextSpecification,
+			wireguardClientSim: {
+				...model.wireguardClientSim,
+				clientBusiness: selectedCapacityMetric === "online_users" ? model.wireguardClientSim.clientBusiness : {
+					...(model.wireguardClientSim.clientBusiness || model.business),
+					selectedScenarioIds: selectedCapacityScenarioIds
+				},
+				enabled: true,
+				clientCount,
+				executionClientCount: clientCount,
+				capacityEnabled: false,
+				businessRunMode: selectedCapacityMetric === "online_users" ? model.wireguardClientSim.businessRunMode : "load",
+				loadDurationSec: Math.max(5, capacityDurationSec),
+				loadTargetRps: selectedCapacityMetric === "new_connections" ? target : 0
+			}
+		});
+		setCapacityTask({
+			metric: selectedCapacityMetric,
+			target,
+			clientCount,
+			connectionsPerClient,
+			durationSec: Math.max(5, capacityDurationSec),
+			stage: "launching_pool"
+		});
+	};
+
   useEffect(() => {
     if (!peakProbe || peakProbe.status !== "awaiting" || tunnelRunning || !["done", "failed", "stopped"].includes(tunnelPhase)) return;
     const stepResult = evaluateTunnelAcceptance({
@@ -218,64 +372,87 @@ export function AcceptanceTaskView() {
       <Alert
         showIcon
         type="info"
-        message={acceptanceMode === "peak" ? "隧道吞吐峰值探测" : "隧道吞吐验收"}
-        description={acceptanceMode === "peak"
-          ? "从设定的起始目标逐级加压；首次未达标后按设定分辨率收敛。结果表示当前测试路径和发压资源下已验证的最高接收吞吐。"
-          : "本任务以设定的吞吐保证线验收，并以 iperf3 接收侧最终汇总判定结果；它不把一次固定带宽测试冒充“最大值”。"}
+        message={acceptanceMetric === "tunnel" ? (acceptanceMode === "peak" ? "隧道吞吐峰值探测" : "隧道吞吐验收") : capacityMetricLabel(acceptanceMetric)}
+        description={acceptanceMetric === "tunnel"
+          ? acceptanceMode === "peak"
+            ? "从设定的起始目标逐级加压；首次未达标后按设定分辨率收敛。结果表示当前测试路径和发压资源下已验证的最高接收吞吐。"
+            : "本任务以设定的吞吐保证线验收，并以 iperf3 接收侧最终汇总判定结果；它不把一次固定带宽测试冒充“最大值”。"
+          : acceptanceMetric === "online_users"
+            ? "自动创建并核验指定数量的 WireGuard 隧道客户端，以最终已就绪数量判定。"
+            : acceptanceMetric === "concurrent_connections"
+              ? "自动创建隧道客户端，并在每个 namespace 内实际保持 TCP/TLS 连接，以全量峰值判定。"
+              : "自动创建隧道客户端并关闭连接复用，以跨 namespace 同一秒的成功建连总数判定。"}
       />
 
-      <Section title="1. 设置本次验收目标" description="参考规格只用于预填建议值；实际判定以本次填写的吞吐目标为准。">
-        <FieldGrid columns={3} minColumnWidth={240}>
+      <Section title="1. 设置本次验收目标" description="先选择要验证的产品指标；参考规格只用于预填，任务结论始终使用本次填写的目标值。">
+        <Segmented
+          block
+          aria-label="验收指标"
+          className="acceptance-metric-picker"
+          value={acceptanceMetric}
+          disabled={tunnelRunning || peakProbeActive || capacityTaskBusy}
+          options={[
+            { label: "最大隧道吞吐量", value: "tunnel" },
+            { label: "最大在线用户数", value: "online_users" },
+            { label: "最大并发连接数", value: "concurrent_connections" },
+            { label: "新建连接数（个/秒）", value: "new_connections" }
+          ]}
+          onChange={(value) => { setAcceptanceMetric(value as AcceptanceMetric); setCapacityTask(null); setPeakProbe(null); }}
+        />
+        <FieldGrid columns={3} minColumnWidth={220}>
           <Field label="参考规格">
             <Select
               value={profileId}
-              disabled={tunnelRunning || peakProbeActive}
+				disabled={tunnelRunning || peakProbeActive || capacityTaskBusy}
               style={{ width: "100%" }}
               options={Object.values(SPECIFICATION_PROFILES).map((item) => ({ label: item.name, value: item.id }))}
-              onChange={(value) => {
+				onChange={(value) => {
                 const next = value as SpecificationProfileId;
                 const nextProfile = specificationProfile(next);
                 const nextTargetMbps = nextProfile.encryptedTrafficMinMbps;
                 setProfileId(next);
                 setTargetMbps(nextTargetMbps);
-                setPeakProbe(null);
+				setOnlineUsersTarget(nextProfile.maxOnlineUsers);
+				setConcurrentConnectionsTarget(nextProfile.maxConcurrentConnections);
+				setNewConnectionsPerSecTarget(nextProfile.newConnectionsPerSec);
+				setCapacityClientCount(nextProfile.maxOnlineUsers);
+				resetCapacityTask();
+				setPeakProbe(null);
                 setPeakCeilingMbps(Math.max(nextProfile.encryptedTrafficPressureMbps || 0, nextTargetMbps * 2));
-                patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId: next, tunnelTargetMbps: nextTargetMbps } });
+				patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId: next, tunnelTargetMbps: nextTargetMbps, onlineUsersTarget: nextProfile.maxOnlineUsers, concurrentConnectionsTarget: nextProfile.maxConcurrentConnections, newConnectionsPerSecTarget: nextProfile.newConnectionsPerSec } });
               }}
             />
           </Field>
-          <Field label={acceptanceMode === "peak" ? "峰值探测起始目标" : "吞吐保证线"} hint="可直接修改；任务和结论会使用此值。">
-            <InputNumber
-              min={1}
-              max={100000}
-              addonAfter="Mbps"
-              disabled={tunnelRunning || peakProbeActive}
-              style={{ width: "100%" }}
-              value={targetMbps}
-              onChange={(value) => {
-                const nextTargetMbps = Math.max(1, Number(value) || 1);
-                setTargetMbps(nextTargetMbps);
-                setPeakProbe(null);
-                setPeakCeilingMbps((previous) => Math.max(nextTargetMbps, previous));
-                patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: nextTargetMbps } });
-              }}
-            />
-          </Field>
-          <Field label="任务类型">
-            <Segmented
-              block
-              value={acceptanceMode}
-              options={[{ label: "保证线验收", value: "guarantee" }, { label: "峰值探测", value: "peak" }]}
-              disabled={tunnelRunning || peakProbeActive}
-              onChange={(value) => {
-                setAcceptanceMode(value as AcceptanceMode);
-                setPeakProbe(null);
-              }}
-            />
-          </Field>
+			{acceptanceMetric === "tunnel" ? <>
+				<Field label={acceptanceMode === "peak" ? "峰值探测起始目标" : "吞吐保证线"} hint="可直接修改；任务和结论会使用此值。">
+					<InputNumber min={1} max={100000} addonAfter="Mbps" disabled={tunnelRunning || peakProbeActive} style={{ width: "100%" }} value={targetMbps} onChange={(value) => {
+						const nextTargetMbps = Math.max(1, Number(value) || 1);
+						setTargetMbps(nextTargetMbps); setPeakProbe(null); setPeakCeilingMbps((previous) => Math.max(nextTargetMbps, previous));
+						patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: nextTargetMbps } });
+					}} />
+				</Field>
+				<Field label="任务类型">
+					<Segmented block value={acceptanceMode} options={[{ label: "保证线验收", value: "guarantee" }, { label: "峰值探测", value: "peak" }]} disabled={tunnelRunning || peakProbeActive} onChange={(value) => { setAcceptanceMode(value as AcceptanceMode); setPeakProbe(null); }} />
+				</Field>
+			</> : <>
+				<Field label={capacityMetricLabel(acceptanceMetric)} hint="可直接修改；任务和结论会使用此值。">
+					<InputNumber min={1} max={1000000} addonAfter={capacityMetricUnit(acceptanceMetric)} disabled={capacityTaskBusy} style={{ width: "100%" }} value={capacityInputTarget} onChange={(value) => {
+						const target = Math.max(1, Number(value) || 1);
+						resetCapacityTask();
+						const specification = { ...model.specification, enabled: true, profileId };
+						if (acceptanceMetric === "online_users") { setOnlineUsersTarget(target); patchModel({ ...model, specification: { ...specification, onlineUsersTarget: target } }); }
+						if (acceptanceMetric === "concurrent_connections") { setConcurrentConnectionsTarget(target); patchModel({ ...model, specification: { ...specification, concurrentConnectionsTarget: target } }); }
+						if (acceptanceMetric === "new_connections") { setNewConnectionsPerSecTarget(target); patchModel({ ...model, specification: { ...specification, newConnectionsPerSecTarget: target } }); }
+					}} />
+				</Field>
+				{acceptanceMetric !== "online_users" ? <Field label="参与隧道用户数" hint="自动建池并以该数量分摊连接压测；可按实际部署修改。">
+					<InputNumber min={1} max={100000} addonAfter="用户" disabled={capacityTaskBusy} style={{ width: "100%" }} value={capacityClientCount} onChange={(value) => { resetCapacityTask(); setCapacityClientCount(Math.max(1, Number(value) || 1)); }} />
+				</Field> : null}
+			</>}
         </FieldGrid>
       </Section>
 
+		{acceptanceMetric === "tunnel" ? <>
       <Section title="2. 确认测试路径" description="Server 地址必须命中 WireGuard 业务路由，不能用普通 Agent 管理地址代替；高级参数在下方折叠。">
         <FieldGrid columns={2} minColumnWidth={280}>
           <Field label="iperf3 Server">
@@ -421,6 +598,41 @@ export function AcceptanceTaskView() {
           <Collapse ghost items={[{ key: "log", label: `任务日志（${tunnelLog.length} 条）`, children: <pre className="acceptance-task-log">{tunnelLog.join("\n") || "暂无日志"}</pre> }]} />
         </Section>
       ) : null}
+		</> : <>
+			<Section title="2. 确认容量测试路径" description={acceptanceMetric === "online_users" ? "任务将建立独立的 WireGuard namespace 客户端池，并按最终就绪隧道数判定。" : "任务先建立 WireGuard namespace 客户端池，再从每个隧道内向选定业务目标发起真实连接。"}>
+				<FieldGrid columns={acceptanceMetric === "online_users" ? 1 : 3} minColumnWidth={240}>
+					{acceptanceMetric !== "online_users" ? <Field label="业务场景" required hint="连接目标取自该场景第一个已启用业务接口，必须经当前用户策略路由可达。">
+						<Select allowClear style={{ width: "100%" }} placeholder="选择业务场景" value={selectedBusinessScenarioIds[0]} options={model.business.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, clientBusiness: { ...(model.wireguardClientSim.clientBusiness || model.business), selectedScenarioIds: value ? [String(value)] : [] } } }); }} />
+					</Field> : null}
+					{acceptanceMetric !== "online_users" ? <Field label="稳定观测时长" hint="并发连接会在整个时段内保持；新建连接按每秒成功建连桶汇总。">
+						<InputNumber min={5} max={3600} addonAfter="秒" style={{ width: "100%" }} value={capacityDurationSec} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); setCapacityDurationSec(Math.max(5, Number(value) || 5)); }} />
+					</Field> : null}
+					{acceptanceMetric !== "online_users" ? <Field label="自动分摊" hint="无需手工组合专项。">
+						<Typography.Text>{acceptanceMetric === "concurrent_connections" ? `每个隧道用户保持 ${Math.max(1, Math.ceil(concurrentConnectionsTarget / Math.max(1, capacityClientCount)))} 条连接` : `每个隧道用户最多 ${Math.max(1, Math.ceil(newConnectionsPerSecTarget / Math.max(1, capacityClientCount)))} 个建连 Worker`}</Typography.Text>
+					</Field> : null}
+				</FieldGrid>
+			</Section>
+
+			<Section title="3. 执行与结论" description="工具会自动完成客户端池创建、就绪核验和所需的连接测量；失败或证据不完整时只会给出无法判断，不会伪造通过或失败。">
+				<Steps size="small" current={capacityTaskBusy ? (capacityTask?.stage === "waiting_business" || capacityTask?.stage === "launching_business" ? 2 : 1) : capacityResult?.state === "pass" || capacityResult?.state === "fail" || capacityResult?.state === "inconclusive" ? 3 : 0} items={[{ title: "检查前提" }, { title: "创建隧道用户" }, { title: acceptanceMetric === "online_users" ? "核验就绪" : "测量连接" }, { title: "整理证据" }]} />
+				<MetricGrid className="acceptance-metric-grid">
+					<MetricTile label="任务目标" value={capacityTask?.target || capacityInputTarget} suffix={capacityMetricUnit(acceptanceMetric)} />
+					<MetricTile label={acceptanceMetric === "online_users" ? "已就绪用户" : acceptanceMetric === "concurrent_connections" ? "连接峰值" : "同秒建连峰值"} value={capacityResult?.actual === undefined ? "-" : capacityResult.actual.toFixed(acceptanceMetric === "new_connections" ? 1 : 0)} suffix={capacityMetricUnit(acceptanceMetric)} tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"} />
+					<MetricTile label="任务状态" value={capacityTaskBusy ? (capacityTask?.stage === "waiting_business" || capacityTask?.stage === "launching_business" ? "连接测量中" : "创建隧道用户中") : stateLabel(capacityResult?.state || "not_measured")} tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"} />
+					<MetricTile label={acceptanceMetric === "online_users" ? "计划用户" : "参与用户"} value={capacityTask?.clientCount || (acceptanceMetric === "online_users" ? onlineUsersTarget : capacityClientCount)} suffix="用户" />
+				</MetricGrid>
+				<Alert showIcon type={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityResult?.state === "inconclusive" || capacityTask?.stage === "failed" ? "warning" : "info"} message={capacityTask?.stage === "failed" ? "任务未形成完整证据" : capacityTaskBusy ? "正在执行目标验收" : stateLabel(capacityResult?.state || "not_measured")} description={capacityTask?.stage === "failed" ? "客户端池或连接测量没有完整成功结束，请检查任务日志和执行节点后重新执行。" : capacityResult?.explanation || "确认前提后即可启动。"} />
+				<div className="acceptance-readiness-list">
+					{capacityReadiness.map((item) => <div key={item.label} className="acceptance-readiness-row"><Tag color={item.ok ? "green" : "red"}>{item.ok ? "就绪" : "待处理"}</Tag><strong>{item.label}</strong><span>{item.detail}</span></div>)}
+				</div>
+				<Space wrap>
+					<Button type="primary" icon={<CheckCircleOutlined />} onClick={startCapacityAcceptance} loading={capacityTaskBusy} disabled={capacityTaskBusy || !capacityReadiness.every((item) => item.ok)}>开始{capacityMetricLabel(acceptanceMetric)}验收</Button>
+					<Button danger icon={<StopOutlined />} onClick={capacityTask?.stage === "waiting_business" ? stopBusinessTest : stopWireGuardClients} disabled={!capacityTaskBusy}>停止任务</Button>
+					<Button icon={<CloudServerOutlined />} onClick={() => { setView("result"); setResultSubView("wireguard"); }} disabled={!businessSummaryRaw && !wireGuardClientHealthRows.length}>查看原始证据</Button>
+					{!capacityReadiness.every((item) => item.ok) ? <Button type="link" icon={<SettingOutlined />} onClick={openAgentSetup}>去处理执行节点</Button> : null}
+				</Space>
+			</Section>
+		</>}
     </div>
   );
 }

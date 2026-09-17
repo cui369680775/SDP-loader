@@ -112,7 +112,7 @@ type WireGuardClientViewProps = {
   startWireGuardObserve: () => Promise<void>;
   stopWireGuardObserve: () => Promise<void>;
   pollWireGuardObserveJobs: () => Promise<unknown>;
-  startWireGuardClientsBusiness: () => Promise<void>;
+  startWireGuardClientsBusiness: () => Promise<boolean>;
   generateWireGuardContexts: () => Promise<void>;
   updateWireGuardSelectedAgentIds: (nextIds: string[]) => void;
   patchWireGuardAgentWeight: (agentId: string, weight: number) => void;
@@ -572,7 +572,7 @@ export function WireGuardClientView({
             <Space wrap>
               <Button
                 type="primary"
-                onClick={() => confirmStartWithReadiness("客户端池业务场景", startWireGuardClientsBusiness)}
+                onClick={() => confirmStartWithReadiness("客户端池业务场景", async () => { await startWireGuardClientsBusiness(); })}
                 loading={businessRunning && businessPhase === "starting"}
                 disabled={!wireGuardClientsJobs.some((job) => job.status === "done") || businessRunning}
               >

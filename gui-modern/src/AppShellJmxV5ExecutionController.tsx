@@ -359,6 +359,7 @@ type AppShellJmxV5ExecutionControllerDependencies = Pick<
   | "tunnelJobsRef"
   | "businessJobsRef"
   | "businessRunGenerationRef"
+	| "businessCompletionBehaviorRef"
   | "wireGuardClientsJobsRef"
   | "compositeRunningRef"
   | "businessStopRequestedRef"
@@ -434,6 +435,20 @@ type AppShellJmxV5ExecutionFutureDependencies = {
   renderReadinessAction: (value: string, row: ReadinessRow) => ReactNode;
   businessResultSourceDomain: string;
 };
+
+type WireGuardCapacityRun = {
+  metric: "concurrent_connections" | "new_connections";
+  clientCount: number;
+  connectionsPerClient: number;
+  targetRps?: number;
+  durationSec: number;
+};
+
+type WireGuardClientsBusinessStartOptions = {
+  completionBehavior?: "result" | "stay";
+  capacity?: WireGuardCapacityRun;
+};
+
 export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5ExecutionControllerDependencies, executionFutureDependencies: { current: AppShellJmxV5ExecutionFutureDependencies }) {
   const {
     model, setView, setRunDomain, runOrder, runEnabled,
@@ -455,7 +470,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     activeHistoryId, setTrendPoints, setResultSubView, resultSubView, reportScope,
     setReportScope, reportDomainSelection, setReportDomainSelection, pollTimerRef, tunnelPollTimerRef,
     businessPollTimerRef, wireGuardClientsPollTimerRef, wireGuardObservePollTimerRef, finalPullTimersRef, executionJobsRef,
-    tunnelJobsRef, businessJobsRef, businessRunGenerationRef, wireGuardClientsJobsRef, compositeRunningRef,
+    tunnelJobsRef, businessJobsRef, businessRunGenerationRef, businessCompletionBehaviorRef, wireGuardClientsJobsRef, compositeRunningRef,
     businessStopRequestedRef, controlStopRequestedRef, businessAutoStoppedRef, businessTrendPointsRef, tunnelServerJobsRef,
     tunnelSamplesRef, trendPointsRef, activeHistoryIdRef, lastExecutionStatusKeyRef, lastTunnelStatusKeyRef,
     completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,
@@ -1143,8 +1158,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       monitoringAutoManagedRef.current = false;
       const completedResult = nextJobs.some((job) => job.strategy === "wireguard_namespace") ? "wireguard" : "business";
       setBusinessRunning(false);
-      // 已收到所有终态后先反馈完成，资源监控归档不应让用户额外等待。
-      showCompletionNotice(completedResult === "wireguard" ? "客户端池业务压测" : "业务层压测", nextJobs, completedResult);
+		const completionBehavior = businessCompletionBehaviorRef.current;
+		if (completionBehavior === "result") {
+			// 已收到所有终态后先反馈完成，资源监控归档不应让用户额外等待。
+			showCompletionNotice(completedResult === "wireguard" ? "客户端池业务压测" : "业务层压测", nextJobs, completedResult);
+		}
       try {
         // Archive before opening the result page so the resource panel is
         // attached to the just-finished specialty rather than appearing late.
@@ -1157,14 +1175,17 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         window.clearInterval(businessPollTimerRef.current);
         businessPollTimerRef.current = null;
       }
-      setView("result");
-      setResultSubView(completedResult);
+		if (completionBehavior === "result") {
+			setView("result");
+			setResultSubView(completedResult);
+		}
     }
     return true;
   };
 
   const startBusinessTest = async () => {
     if (businessRunning) return;
+		businessCompletionBehaviorRef.current = "result";
     if (!model.business.enabled) {
       message.warning("请先开启业务层访问测试开关");
       return;
@@ -1492,54 +1513,54 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
   };
 
-  const startWireGuardClients = async () => {
-    if (wireGuardClientsRunning) return;
+  const startWireGuardClients = async (): Promise<boolean> => {
+    if (wireGuardClientsRunning) return false;
     if (!model.wireguardClientSim.enabled) {
       message.error("请先启用 WireGuard 客户端验证配置");
-      return;
+		return false;
     }
     if (!model.run.remoteEnabled) {
       message.error("WireGuard 客户端创建需要远程 Linux Agent，请先开启远程模式并选择 Agent");
-      return;
+		return false;
     }
     const targets = wireGuardSelectedAgents.filter((agent) => agent.status === "online");
     if (!targets.length) {
       message.error("WireGuard 客户端创建需要至少选择 1 个在线 Linux Agent");
-      return;
+		return false;
     }
     const notReady = targets.filter((agent) => !agent.namespace_mode);
     if (notReady.length) {
       message.error(`${notReady.map((agent) => agentDisplayName(agent)).join(", ")} 多WG验证未就绪，请先重新安装/更新 Agent 或安装 iproute2/wireguard-tools`);
-      return;
+		return false;
     }
     if (targets.length > 1 && (wireGuardSelectedWeightTotal !== 100 || targets.some((agent) => clampPercent(wireGuardAgentWeights[agent.id] || 0) <= 0))) {
       message.error("多 Agent 创建客户端池时，请在客户端池中配置分配比例，要求选中 Agent 权重均大于 0 且合计 100%");
-      return;
+		return false;
     }
     const contextPath = wireGuardContextSourcePath();
     if (!model.business.contextContent && !contextPath) {
       message.error("请先生成控制层上下文 user_contexts.jsonl，或填写/上传上下文文件");
-      return;
+		return false;
     }
     if (!model.business.contextContent && model.run.remoteEnabled) {
       message.error("远程 Linux Agent 需要 GUI 已缓存的 user_contexts.jsonl 内容。请先执行控制层专项测试刷新上下文。");
-      return;
+		return false;
     }
     const currentContextAgeMs = model.business.contextUpdatedAt ? Date.now() - Date.parse(model.business.contextUpdatedAt) : Number.POSITIVE_INFINITY;
     if (model.business.contextContent && (!Number.isFinite(currentContextAgeMs) || currentContextAgeMs < 0 || currentContextAgeMs > WIREGUARD_CONTEXT_MAX_AGE_MS)) {
       message.error("当前 user_contexts.jsonl 已超过 20 分钟或没有生成时间，登录 Token 可能已过期。请重新生成/刷新控制层上下文后再创建客户端池。");
-      return;
+		return false;
     }
     if ((model.run.wireGuardKeyStrategy || "per_user") !== "per_user") {
       message.error("创建客户端专项池需要控制层公钥策略使用“按用户/devId生成”，请切换后重新生成 user_contexts.jsonl。");
-      return;
+		return false;
     }
     const contextContent = model.business.contextContent;
     if (contextContent) {
       const validationError = validateWireGuardContextContent(contextContent);
       if (validationError) {
         message.error(validationError);
-        return;
+			return false;
       }
     }
     const stats = contextContent ? summarizeWireGuardContextContent(contextContent) : null;
@@ -1547,11 +1568,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     const plan = wireGuardClientAgentPlan;
     if (!plan.length) {
       message.error("客户端专项需要至少一个在线 Agent");
-      return;
+		return false;
     }
     if (contextContent && contextLines.length < model.wireguardClientSim.clientCount) {
       message.error(`当前上下文只有 ${contextLines.length} 行，不足以创建 ${model.wireguardClientSim.clientCount} 个客户端，请重新跑控制层生成更多用户上下文。`);
-      return;
+		return false;
     }
     setWireGuardClientsRunning(true);
     setWireGuardClientsPhase("starting");
@@ -1650,11 +1671,13 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       }, Math.max(1, model.run.remotePullSec) * 1000);
       await pollWireGuardClientsJobs(jobs, "start");
       message.success("已启动 WireGuard 客户端创建任务");
+		return true;
     } catch (error) {
       setWireGuardClientsRunning(false);
       setWireGuardClientsPhase("failed");
       setWireGuardClientsLog((prev) => [...prev, `[ERR] ${(error as Error).message}`].slice(-240));
       message.error((error as Error).message);
+		return false;
     }
   };
 
@@ -1815,19 +1838,22 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     await pollWireGuardObserveJobs();
   };
 
-  const startWireGuardClientsBusiness = async () => {
-    if (businessRunning) return;
+  const startWireGuardClientsBusiness = async (options: WireGuardClientsBusinessStartOptions = {}): Promise<boolean> => {
+    if (businessRunning) return false;
+	const capacity = options.capacity;
+	businessCompletionBehaviorRef.current = options.completionBehavior || "result";
     const clientJobs = (wireGuardClientsJobsRef.current.length ? wireGuardClientsJobsRef.current : wireGuardClientsJobs).filter((job) => job.status === "done");
     if (!clientJobs.length) {
       message.error("请先创建完成客户端专项池");
-      return;
+      return false;
     }
-    const mode = model.wireguardClientSim.businessRunMode || "validation";
+    const mode = capacity ? "load" : (model.wireguardClientSim.businessRunMode || "validation");
     const availableHealthRows = executionFutureDependencies.current.wireGuardClientHealthRows.filter((row) => row.ready);
     const availableClientCount = availableHealthRows.length || model.wireguardClientSim.clientCount || 1;
-    if (clientExecutionCount > availableClientCount) {
-      message.error(`执行客户端数 ${clientExecutionCount} 超过客户端池可用数量 ${availableClientCount}，请扩大客户端池或降低执行客户端数。`);
-      return;
+	const requestedClientCount = Math.max(1, Number(capacity?.clientCount || clientExecutionCount));
+    if (requestedClientCount > availableClientCount) {
+      message.error(`执行客户端数 ${requestedClientCount} 超过客户端池可用数量 ${availableClientCount}，请扩大客户端池或降低执行客户端数。`);
+      return false;
     }
 
     let configuredScenarios: BusinessScenario[] = [];
@@ -1839,7 +1865,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       const probeBlocked = String(model.wireguardClientSim.probeBlockedUrl || "").trim();
       if (!probeAllowed && !probeBlocked) {
         message.error("模式 1（连通与策略验收）请至少填写一个正向放行探测 URL 或反向阻断探测 URL");
-        return;
+        return false;
       }
       const probeInterfaces: BusinessInterface[] = [];
       const probeSteps: Array<{ interface_id: string; enabled: boolean }> = [];
@@ -1895,18 +1921,18 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         name: "连通与策略验收",
         durationSec: Math.max(1, Number(model.wireguardClientSim.probeTimeoutSec || 3)),
         duration: `${Math.max(1, Number(model.wireguardClientSim.probeTimeoutSec || 3))}s`,
-        concurrency: clientExecutionCount,
+		concurrency: requestedClientCount,
         rps: 0,
         scenarioIds: ["client-audit-probe"],
         scenarioAssignments: equalScenarioAssignments(["client-audit-probe"])
       }];
     } else {
       phases = [{
-        name: "多客户端业务压测",
-        durationSec: Math.max(5, Number(model.wireguardClientSim.loadDurationSec || 60)),
-        duration: `${Math.max(5, Number(model.wireguardClientSim.loadDurationSec || 60))}s`,
-        concurrency: clientExecutionCount,
-        rps: Number(model.wireguardClientSim.loadTargetRps || 0),
+		name: capacity ? (capacity.metric === "concurrent_connections" ? "最大并发连接验收" : "新建连接速率验收") : "多客户端业务压测",
+		durationSec: capacity ? Math.max(5, Number(capacity.durationSec || 0)) : Math.max(5, Number(model.wireguardClientSim.loadDurationSec || 60)),
+		duration: `${capacity ? Math.max(5, Number(capacity.durationSec || 0)) : Math.max(5, Number(model.wireguardClientSim.loadDurationSec || 60))}s`,
+		concurrency: requestedClientCount,
+		rps: capacity?.metric === "new_connections" ? Math.max(0, Number(capacity.targetRps || 0)) : Number(model.wireguardClientSim.loadTargetRps || 0),
         scenarioIds: wireGuardBusinessScenarioIds,
         scenarioAssignments: equalScenarioAssignments(wireGuardBusinessScenarioIds)
       }];
@@ -1914,7 +1940,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       configuredScenarios = orderedWireGuardBusinessScenarios.filter((item) => configuredScenarioIds.includes(item.id));
       if (!configuredScenarios.length) {
         message.error("请为多客户端业务压测选择测试场景");
-        return;
+        return false;
       }
       scenarioContent = createBusinessScenarioContent(configuredScenarios, wireGuardClientBusiness);
     }
@@ -1928,7 +1954,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       const msg = `业务目标 ${missingHosts.join(", ")} 不在当前 user_contexts.jsonl 的 allowIps 中，请重新执行控制层登录/策略链路刷新上下文后重新创建客户端池。当前allowIps: ${sampleAllowed || "-"}`;
       setBusinessLog((prev) => [...prev, `[ERR] ${msg}`].slice(-240));
       message.error(msg);
-      return;
+      return false;
     }
     const observedRouteHosts = new Set(
       availableHealthRows
@@ -1945,14 +1971,14 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       const msg = `业务目标 ${missingRouteHosts.join(", ")} 不在当前客户端池实际路由中，请重新执行控制层刷新上下文后重新创建客户端池。当前客户端路由: ${sampleRoutes || "-"}`;
       setBusinessLog((prev) => [...prev, `[ERR] ${msg}`].slice(-240));
       message.error(msg);
-      return;
+      return false;
     }
     const activeClientJobs = clientJobs;
     const runGeneration = ++businessRunGenerationRef.current;
     const historyId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
     const historyRecord: RunHistoryRecord = {
       id: historyId,
-      name: `${mode === "validation" ? "客户端连通与策略验收" : "多客户端业务压测"} ${new Date().toLocaleString()}`,
+		name: `${capacity ? (capacity.metric === "concurrent_connections" ? "最大并发连接验收" : "新建连接速率验收") : (mode === "validation" ? "客户端连通与策略验收" : "多客户端业务压测")} ${new Date().toLocaleString()}`,
       status: "starting",
       startedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -1960,7 +1986,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       domain: "wireguard",
       scenarioIds: configuredScenarios.map((item) => item.id),
       scenarioNames: configuredScenarios.map((item) => item.name),
-      run: { ...model.run, concurrency: clientExecutionCount, durationSec: wireGuardBusinessConfiguredPlanSec },
+		run: { ...model.run, concurrency: requestedClientCount, durationSec: capacity?.durationSec || wireGuardBusinessConfiguredPlanSec },
       jobs: [],
       wireGuardClientsJobs: activeClientJobs,
       wireGuardClientHealthRows: executionFutureDependencies.current.reportWireGuardClientRows,
@@ -1971,11 +1997,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       monitoringSnapshot: monitoringHistorySnapshot(monitoringSnapshotRef.current)
     };
     await persistHistoryRecord(historyRecord);
-    if (runGeneration !== businessRunGenerationRef.current) return;
+    if (runGeneration !== businessRunGenerationRef.current) return false;
     setActiveHistoryId(historyId);
     activeHistoryIdRef.current = historyId;
     if (mode === "load") {
-      if (!(await ensureMonitoringForWorkload(historyId))) {
+		if (!(await ensureMonitoringForWorkload(historyId))) {
         const updated = updateRunHistory(historyId, {
           status: "failed",
           finishedAt: new Date().toISOString(),
@@ -1985,9 +2011,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           upsertManagerHistory(managerBase, updated).catch(() => undefined);
           setHistory(listRunHistory());
         }
-        return;
+        return false;
       }
-      if (runGeneration !== businessRunGenerationRef.current) return;
+      if (runGeneration !== businessRunGenerationRef.current) return false;
     }
     const monitoredRecord = updateRunHistory(historyId, {
       status: "running",
@@ -2016,12 +2042,12 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         for (const phase of phases) {
         if (businessStopRequestedRef.current) break;
         const stageScenarios = configuredScenarios;
-        const participatingClients = Math.min(clientExecutionCount, availableClientCount);
+		const participatingClients = Math.min(requestedClientCount, availableClientCount);
         const clientAllocations = splitConcurrencyExactly(participatingClients, activeClientJobs.map((job) => Math.max(1, Number(job.summary?.created_clients || job.plannedClients || 1))));
         const executableClientJobs = activeClientJobs.map((job, index) => ({ job, clients: clientAllocations[index] || 0 })).filter((item) => item.clients > 0);
         if (!executableClientJobs.length) throw new Error(`阶段「${phase.name}」没有可执行的客户端 Agent`);
         const phaseJobs: BusinessExecutionJob[] = [];
-        const rpsPerClient = phase.rps;
+		const rpsPerClient = capacity?.metric === "new_connections" ? phase.rps / Math.max(1, participatingClients) : phase.rps;
         setBusinessLog((prev) => [...prev, `启动客户端池${mode === "validation" ? "验收" : "压测"}: 模式=${mode === "validation" ? "连通与策略验收" : "业务持续压测"}，参与客户端=${participatingClients}，单 Agent 并行=${clientBusinessParallelism}，场景=${stageScenarios.map((item) => item.name).join(" -> ")}`].slice(-240));
         for (const allocation of executableClientJobs) {
           const clientJob = allocation.job;
@@ -2035,22 +2061,24 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
             pull_interval_sec: Math.max(1, Number(model.wireguardClientSim.businessIntervalSec || 20)),
             timeout: `${Number(mode === "validation" ? model.wireguardClientSim.probeTimeoutSec || 3 : wireGuardClientBusiness.timeoutSec || 10)}s`,
             insecure_tls: Boolean(wireGuardClientBusiness.insecureTLS),
-            keep_alive: Boolean(wireGuardClientBusiness.keepAlive),
-            connection_mode: mode === "load" ? (wireGuardClientBusiness.connectionMode || "request") : "request",
+			keep_alive: capacity ? false : Boolean(wireGuardClientBusiness.keepAlive),
+			connection_mode: capacity?.metric === "concurrent_connections" ? "hold_open" : (mode === "load" ? (wireGuardClientBusiness.connectionMode || "request") : "request"),
             failure_sample_limit: Math.max(1, Number(wireGuardClientBusiness.failureSampleLimit || 50)),
             scenario_content: scenarioContent,
             concurrency: 1,
             client_count: allocation.clients,
             client_parallelism: clientBusinessParallelism,
-            rps: rpsPerClient,
+			rps: rpsPerClient,
             iterations: mode === "validation" ? clientBusinessValidationRounds : 0,
             load_plan: undefined,
+			capacity_mode: capacity?.metric,
+			connections_per_client: capacity ? Math.max(1, Number(capacity.connectionsPerClient || 1)) : undefined,
             token_refresh_sec: Math.max(0, Number(model.wireguardClientSim.tokenRefreshSec || 20)),
             context_content: "",
             context_path: ""
           };
           const data = await proxyAgent(clientJob.baseUrl, `/api/wireguard/clients/${clientJob.jobId}/business/start`, "POST", payload) as RemoteStartResponse;
-          if (runGeneration !== businessRunGenerationRef.current) return;
+          if (runGeneration !== businessRunGenerationRef.current) return false;
           if (!data.job_id) throw new Error(`${clientJob.label} 未返回 namespace 业务任务ID`);
           phaseJobs.push({ kind: "business", agentId: clientJob.agentId, label: `${clientJob.label}/客户端池/${phase.name}`, baseUrl: clientJob.baseUrl, jobId: data.job_id, status: data.status || "running", startedAt: new Date().toISOString(), command: data.command, concurrency: allocation.clients, durationSec: plannedDurationSec, loadMode: mode === "load", phaseName: phase.name, phaseId: `${phase.name}-${allJobs.length}`, scenarioNames: stageScenarios.map((item) => item.name), strategy: "wireguard_namespace" });
         }
@@ -2059,25 +2087,27 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         setBusinessJobs(allJobs);
         setBusinessJobId(allJobs.map((job) => `${job.label}:${job.jobId}`).join(" | "));
         setBusinessPhase("running");
-        if (!await pollBusinessJobs(allJobs, `business-phase-${phase.name}-start`, runGeneration)) return;
+        if (!await pollBusinessJobs(allJobs, `business-phase-${phase.name}-start`, runGeneration)) return false;
         while (!businessStopRequestedRef.current) {
           await sleep(Math.max(1000, Number(model.run.remotePullSec || 1) * 1000));
-          if (!await pollBusinessJobs(businessJobsRef.current, `business-phase-${phase.name}`, runGeneration)) return;
+          if (!await pollBusinessJobs(businessJobsRef.current, `business-phase-${phase.name}`, runGeneration)) return false;
           const currentByID = new Map(businessJobsRef.current.map((job) => [job.jobId, job]));
           if (phaseJobs.every((job) => isTerminalJobStatus(currentByID.get(job.jobId)?.status || job.status))) break;
         }
         allJobs = businessJobsRef.current;
       }
-      if (!await pollBusinessJobs(businessJobsRef.current, businessStopRequestedRef.current ? "business-stop-final" : "wireguard-namespace-business-final", runGeneration)) return;
-      if (runGeneration !== businessRunGenerationRef.current) return;
+      if (!await pollBusinessJobs(businessJobsRef.current, businessStopRequestedRef.current ? "business-stop-final" : "wireguard-namespace-business-final", runGeneration)) return false;
+      if (runGeneration !== businessRunGenerationRef.current) return false;
       setBusinessRunning(false);
       setBusinessPhase(businessJobsRef.current.some((job) => job.status === "failed") ? "failed" : "done");
+      return true;
     } catch (error) {
-      if (runGeneration !== businessRunGenerationRef.current) return;
+      if (runGeneration !== businessRunGenerationRef.current) return false;
       setBusinessRunning(false);
       setBusinessPhase("failed");
       setBusinessLog((prev) => [...prev, `[ERR] ${(error as Error).message}`].slice(-240));
       message.error((error as Error).message);
+      return false;
     }
   };
 

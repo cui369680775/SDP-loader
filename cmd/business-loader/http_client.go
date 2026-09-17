@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,8 +63,8 @@ func newBusinessHTTPClient(cfg BusinessConfig, stats *runtimeStats) *businessHTT
 	}
 }
 
-// recordConnectionOpened keeps a bounded one-second view of successful
-// transport dials. The legacy total/elapsed rate remains available separately.
+// recordConnectionOpened retains successful dials by their actual second so a
+// parent job can calculate a truthful cross-namespace peak.
 func (s *runtimeStats) recordConnectionOpened(at time.Time) {
 	atomic.AddInt64(&s.newConn, 1)
 	second := at.Unix()
@@ -73,17 +74,25 @@ func (s *runtimeStats) recordConnectionOpened(at time.Time) {
 	}
 	s.connectionBuckets[second]++
 	current := s.connectionBuckets[second]
-	for bucket := range s.connectionBuckets {
-		if bucket < second-2 {
-			delete(s.connectionBuckets, bucket)
-		}
-	}
 	s.connectionMu.Unlock()
 	updateMax(&s.newConnPeakPerSec, current)
 }
 
 func (s *runtimeStats) newConnectionPeakPerSec() float64 {
 	return float64(atomic.LoadInt64(&s.newConnPeakPerSec))
+}
+
+func (s *runtimeStats) connectionRateBuckets() map[string]int64 {
+	s.connectionMu.Lock()
+	defer s.connectionMu.Unlock()
+	if len(s.connectionBuckets) == 0 {
+		return nil
+	}
+	buckets := make(map[string]int64, len(s.connectionBuckets))
+	for second, count := range s.connectionBuckets {
+		buckets[strconv.FormatInt(second, 10)] = count
+	}
+	return buckets
 }
 
 type trackedConn struct {

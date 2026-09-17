@@ -657,6 +657,10 @@ func TestMergeWireGuardClientBusinessSummaries(t *testing.T) {
 				"pullApp": map[string]any{"count": 10, "success": 9, "fail": 1, "p95_ms": 20, "sent_bytes": 1000, "received_bytes": 2000},
 			},
 			"error_counter": map[string]any{"HTTP_500": 1},
+			"capacity": map[string]any{
+				"new_business_connections_per_sec_buckets": map[string]any{"100": 300, "101": 10},
+				"connection_rate_basis":                    "successful_dials_one_second_bucket",
+			},
 		},
 		{
 			"kind":             "business",
@@ -666,6 +670,10 @@ func TestMergeWireGuardClientBusinessSummaries(t *testing.T) {
 			"failed_count":     0,
 			"business_interfaces": map[string]any{
 				"pullApp": map[string]any{"count": 5, "success": 5, "fail": 0, "p95_ms": 12, "sent_bytes": 500, "received_bytes": 1000},
+			},
+			"capacity": map[string]any{
+				"new_business_connections_per_sec_buckets": map[string]any{"100": 480, "102": 600},
+				"connection_rate_basis":                    "successful_dials_one_second_bucket",
 			},
 		},
 	})
@@ -682,6 +690,51 @@ func TestMergeWireGuardClientBusinessSummaries(t *testing.T) {
 	group := mapFromAny(mapFromAny(merged["business_interfaces"])["pullApp"])
 	if intFromAny(group["count"]) != 15 || int64FromAny(group["sent_bytes"]) != 1500 || int64FromAny(group["p95_ms"]) != 20 {
 		t.Fatalf("unexpected merged group: %#v", group)
+	}
+	capacity := mapFromAny(merged["capacity"])
+	if got := numberFromAny(capacity["new_business_connections_per_sec_peak"]); got != 780 {
+		t.Fatalf("same-second connection peak=%v, want 780", got)
+	}
+	if got := stringFromAny(capacity["connection_rate_basis"]); got != "successful_dials_one_second_bucket" {
+		t.Fatalf("connection rate basis=%q", got)
+	}
+}
+
+func TestHoldOpenConnectionPeakUsesOnlyOverlappingWindows(t *testing.T) {
+	peak := holdOpenConnectionPeak([]any{
+		map[string]any{"started_at_unix_ms": 100, "ended_at_unix_ms": 300, "connections": 60},
+		map[string]any{"started_at_unix_ms": 200, "ended_at_unix_ms": 400, "connections": 60},
+		map[string]any{"started_at_unix_ms": 400, "ended_at_unix_ms": 500, "connections": 20},
+	})
+	if peak != 120 {
+		t.Fatalf("overlapping hold-open peak=%d, want 120", peak)
+	}
+}
+
+func TestMergeWireGuardClientBusinessSummariesUsesHoldOpenWindows(t *testing.T) {
+	merged := mergeWireGuardClientBusinessSummaries([]map[string]any{
+		{"capacity": map[string]any{
+			"connection_mode":                  "hold_open",
+			"connection_peak_basis":            "overlapping_hold_open_windows",
+			"max_business_tcp_tls_connections": 60,
+			"hold_open_connection_windows": []any{
+				map[string]any{"started_at_unix_ms": 100, "ended_at_unix_ms": 300, "connections": 60},
+			},
+		}},
+		{"capacity": map[string]any{
+			"connection_mode":                  "hold_open",
+			"connection_peak_basis":            "overlapping_hold_open_windows",
+			"max_business_tcp_tls_connections": 60,
+			"hold_open_connection_windows": []any{
+				map[string]any{"started_at_unix_ms": 200, "ended_at_unix_ms": 400, "connections": 60},
+			},
+		}},
+	})
+	if got := int64FromAny(mapFromAny(merged["capacity"])["max_business_tcp_tls_connections"]); got != 120 {
+		t.Fatalf("merged hold-open peak=%d, want 120", got)
+	}
+	if got := stringFromAny(mapFromAny(merged["capacity"])["connection_peak_basis"]); got != "overlapping_hold_open_windows" {
+		t.Fatalf("connection peak basis=%q", got)
 	}
 }
 

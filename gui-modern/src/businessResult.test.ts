@@ -39,12 +39,21 @@ describe("business result trends", () => {
     expect(point?.concurrency).toBe(27);
   });
 
-  it("keeps one-second connection-rate peaks across parallel agents", () => {
+  it("merges same-second connection-rate buckets across parallel agents", () => {
     const summaries = [
-      { elapsed_sec: 10, capacity: { new_business_connections_per_sec_peak: 300 } },
-      { elapsed_sec: 10, capacity: { new_business_connections_per_sec_peak: 480 } }
+		{ elapsed_sec: 10, capacity: { new_business_connections_per_sec_peak: 300, new_business_connections_per_sec_buckets: { "100": 300, "101": 10 } } },
+		{ elapsed_sec: 10, capacity: { new_business_connections_per_sec_peak: 480, new_business_connections_per_sec_buckets: { "100": 480, "102": 600 } } }
     ];
-    expect(mergeBusinessSummaries(summaries, "parallel").capacity.new_business_connections_per_sec_peak).toBe(780);
-    expect(mergeBusinessSummaries(summaries, "sequential").capacity.new_business_connections_per_sec_peak).toBe(480);
+		expect(mergeBusinessSummaries(summaries, "parallel").capacity.new_business_connections_per_sec_peak).toBe(780);
+		expect(mergeBusinessSummaries(summaries, "sequential").capacity.new_business_connections_per_sec_peak).toBe(780);
   });
+
+	it("calculates concurrent-connection peak from overlapping hold windows", () => {
+		const merged = mergeBusinessSummaries([
+			{ capacity: { connection_mode: "hold_open", max_business_tcp_tls_connections: 60, hold_open_connection_windows: [{ started_at_unix_ms: 100, ended_at_unix_ms: 300, connections: 60 }] } },
+			{ capacity: { connection_mode: "hold_open", max_business_tcp_tls_connections: 60, hold_open_connection_windows: [{ started_at_unix_ms: 200, ended_at_unix_ms: 400, connections: 60 }] } },
+			{ capacity: { connection_mode: "hold_open", max_business_tcp_tls_connections: 20, hold_open_connection_windows: [{ started_at_unix_ms: 400, ended_at_unix_ms: 500, connections: 20 }] } }
+		]);
+		expect(merged.capacity.max_business_tcp_tls_connections).toBe(120);
+	});
 });

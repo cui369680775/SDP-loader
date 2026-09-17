@@ -136,12 +136,13 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 					metricState:     result.metricState,
 					RuntimeTimeline: timeline,
 					Capacity: BusinessCapacitySummary{
-						MaxVirtualUsers:                  int64(plan.PeakConcurrency()),
-						MaxBusinessUsers:                 atomic.LoadInt64(&stats.maxUsers),
-						MaxBusinessTCPTLSConnections:     atomic.LoadInt64(&stats.maxConn),
-						NewBusinessConnections:           atomic.LoadInt64(&stats.newConn),
-						NewBusinessConnectionsPerSecPeak: stats.newConnectionPeakPerSec(),
-						ConnectionMode:                   cfg.ConnectionMode,
+						MaxVirtualUsers:                     int64(plan.PeakConcurrency()),
+						MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),
+						MaxBusinessTCPTLSConnections:        atomic.LoadInt64(&stats.maxConn),
+						NewBusinessConnections:              atomic.LoadInt64(&stats.newConn),
+						NewBusinessConnectionsPerSecPeak:    stats.newConnectionPeakPerSec(),
+						NewBusinessConnectionsPerSecBuckets: stats.connectionRateBuckets(),
+						ConnectionMode:                      cfg.ConnectionMode,
 					},
 				}
 				_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "live_summary.json"), buildBusinessSummary(cfg, liveResult, runStartedAt, snapshot.At))
@@ -163,12 +164,13 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 	}
 	result.RuntimeTimeline = schedulerResult.Snapshots
 	result.Capacity = BusinessCapacitySummary{
-		MaxVirtualUsers:                  int64(plan.PeakConcurrency()),
-		MaxBusinessUsers:                 atomic.LoadInt64(&stats.maxUsers),
-		MaxBusinessTCPTLSConnections:     atomic.LoadInt64(&stats.maxConn),
-		NewBusinessConnections:           atomic.LoadInt64(&stats.newConn),
-		NewBusinessConnectionsPerSecPeak: stats.newConnectionPeakPerSec(),
-		ConnectionMode:                   cfg.ConnectionMode,
+		MaxVirtualUsers:                     int64(plan.PeakConcurrency()),
+		MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),
+		MaxBusinessTCPTLSConnections:        atomic.LoadInt64(&stats.maxConn),
+		NewBusinessConnections:              atomic.LoadInt64(&stats.newConn),
+		NewBusinessConnectionsPerSecPeak:    stats.newConnectionPeakPerSec(),
+		NewBusinessConnectionsPerSecBuckets: stats.connectionRateBuckets(),
+		ConnectionMode:                      cfg.ConnectionMode,
 	}
 	return result
 }

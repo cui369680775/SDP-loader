@@ -499,6 +499,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const tunnelJobsRef = useRef<TunnelExecutionJob[]>([]);
   const businessJobsRef = useRef<BusinessExecutionJob[]>([]);
   const businessRunGenerationRef = useRef(0);
+	const businessCompletionBehaviorRef = useRef<"result" | "stay">("result");
   const wireGuardClientsJobsRef = useRef<WireGuardClientsExecutionJob[]>([]);
   const compositeRunningRef = useRef(false);
   const businessStopRequestedRef = useRef(false);
@@ -2064,7 +2065,7 @@ sudo rm -rf /etc/sdp-perf-agent`}
     summaryInputRef, jmxInputRef, csvInputRef, businessContextInputRef, seedPollTimerRef,
     pollTimerRef, tunnelPollTimerRef, businessPollTimerRef, wireGuardClientsPollTimerRef, wireGuardObservePollTimerRef,
     agentTimerRef, agentFetchInFlightRef, agentListLoadedRef, finalPullTimersRef, executionJobsRef,
-    tunnelJobsRef, businessJobsRef, businessRunGenerationRef, wireGuardClientsJobsRef, compositeRunningRef,
+    tunnelJobsRef, businessJobsRef, businessRunGenerationRef, businessCompletionBehaviorRef, wireGuardClientsJobsRef, compositeRunningRef,
     businessStopRequestedRef, controlStopRequestedRef, businessAutoStoppedRef, businessTrendPointsRef, tunnelServerJobsRef,
     tunnelSamplesRef, trendPointsRef, activeHistoryIdRef, lastExecutionStatusKeyRef, lastTunnelStatusKeyRef,
     completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,

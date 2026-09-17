@@ -55,7 +55,7 @@ func buildBusinessSummary(cfg BusinessConfig, result BusinessRunResult, start, e
 	summary.Capacity.NewBusinessConnectionsPerSec = float64(summary.Capacity.NewBusinessConnections) / elapsed
 	summary.Capacity.NewBusinessConnectionsPerSecPeak = result.Capacity.NewBusinessConnectionsPerSecPeak
 	summary.Capacity.ConnectionMode = cfg.ConnectionMode
-	if summary.Capacity.NewBusinessConnectionsPerSecPeak > 0 {
+	if cfg.ConnectionMode == "request" {
 		summary.Capacity.ConnectionRateBasis = "successful_dials_one_second_bucket"
 	}
 	if result.WGEnd.RXBytes > 0 || result.WGEnd.TXBytes > 0 {

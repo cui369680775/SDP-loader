@@ -1,7 +1,26 @@
 import { describe, expect, it } from "vitest";
-import { evaluateTunnelAcceptance, nextTunnelPeakProbe } from "./acceptanceTask";
+import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe } from "./acceptanceTask";
 
 describe("tunnel acceptance task", () => {
+	it("uses ready tunnel clients for the online-user target", () => {
+		expect(evaluateCapacityAcceptance({ metric: "online_users", target: 1000, phase: "done", readyClients: 1000, healthRows: 1000 }).state).toBe("pass");
+		expect(evaluateCapacityAcceptance({ metric: "online_users", target: 1000, phase: "done", readyClients: 999, healthRows: 1000 }).state).toBe("fail");
+	});
+
+	it("requires hold-open evidence for concurrent connections", () => {
+		expect(evaluateCapacityAcceptance({ metric: "concurrent_connections", target: 50000, phase: "done", capacity: { connection_mode: "hold_open", connection_peak_basis: "overlapping_hold_open_windows", max_business_tcp_tls_connections: 50000, hold_open_connection_windows: [{ started_at_unix_ms: 100, ended_at_unix_ms: 200, connections: 50000 }] } }).state).toBe("pass");
+		expect(evaluateCapacityAcceptance({ metric: "concurrent_connections", target: 50000, phase: "done", capacity: { connection_mode: "hold_open", connection_peak_basis: "overlapping_hold_open_windows", max_business_tcp_tls_connections: 0 } }).state).toBe("fail");
+		expect(evaluateCapacityAcceptance({ metric: "concurrent_connections", target: 50000, phase: "done", capacity: { connection_mode: "hold_open", connection_peak_basis: "overlapping_hold_open_windows", max_business_tcp_tls_connections: 50000 } }).state).toBe("inconclusive");
+		expect(evaluateCapacityAcceptance({ metric: "concurrent_connections", target: 50000, phase: "done", capacity: { connection_mode: "hold_open", max_business_tcp_tls_connections: 50000 } }).state).toBe("inconclusive");
+		expect(evaluateCapacityAcceptance({ metric: "concurrent_connections", target: 50000, phase: "done", capacity: { connection_mode: "request", max_business_tcp_tls_connections: 50000 } }).state).toBe("inconclusive");
+	});
+
+	it("requires same-second successful-dial evidence for new connections", () => {
+		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", connection_rate_basis: "successful_dials_one_second_bucket", new_business_connections_per_sec_peak: 780, new_business_connections_per_sec_buckets: { "100": 780 } } }).state).toBe("pass");
+		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", connection_rate_basis: "successful_dials_one_second_bucket", new_business_connections_per_sec_peak: 780 } }).state).toBe("inconclusive");
+		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", new_business_connections_per_sec_peak: 780 } }).state).toBe("inconclusive");
+	});
+
   it("uses the task's supplied target as the pass threshold", () => {
     expect(evaluateTunnelAcceptance({ targetMbps: 950, phase: "done", rows: [{ jobId: "a", receivedMbps: 950, final: true }] }).state).toBe("pass");
     expect(evaluateTunnelAcceptance({ targetMbps: 950, phase: "done", rows: [{ jobId: "a", receivedMbps: 949, final: true }] }).state).toBe("fail");
