@@ -20,36 +20,6 @@ describe("assessment report export", () => {
     expect(buildJsonReport([], [], meta)).toContain('"assessment"');
   });
 
-  it("exports the specification acceptance matrix without treating missing rows as failures", () => {
-    const specificationAcceptance = {
-      enabled: true,
-      profile: { name: "规格一 · 1000 最大在线用户" },
-      complianceRate: null,
-      passedCount: 0,
-      failedCount: 0,
-      inconclusiveCount: 0,
-      notMeasuredCount: 4,
-      rows: [{
-        metric: "最大在线用户数",
-        productLayer: "控制层 + WireGuard",
-        specialty: "客户端专项 / 真实业务场景",
-        targetText: ">= 1000 用户",
-        actualText: "未测",
-        state: "not_measured",
-        source: "当前任务结果",
-        explanation: "本轮没有在线用户证据。",
-        limitation: "需要在线稳定窗口。"
-      }]
-    };
-    const reportMeta = { ...meta, specificationAcceptance };
-    expect(buildMarkdownReport([], [], reportMeta)).toContain("产品规格验收矩阵");
-    expect(buildMarkdownReport([], [], reportMeta)).toContain("暂无可判定项");
-    expect(buildMarkdownReport([], [], reportMeta)).toContain("未测");
-    expect(buildCsvReport([], [], [], reportMeta)).toContain("specification_acceptance");
-    expect(buildHtmlReport([], [], reportMeta)).toContain("规格一 · 1000 最大在线用户");
-    expect(buildJsonReport([], [], reportMeta)).toContain('"specificationAcceptance"');
-  });
-
   it("labels specialty and composite reports by scope", () => {
     const specialty = { ...meta, scope: "specialty" as const, domain: "business" as const, domainLabel: "业务访问" };
     const composite = { ...meta, scope: "composite" as const, domain: "composite" as const, domainLabel: "综合" };

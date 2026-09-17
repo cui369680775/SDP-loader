@@ -17,7 +17,6 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyReportDomain, RunDomain, ControlWorkStep, BusinessWorkStep, ClientWorkStep, TunnelWorkStep, CompositeWorkStep, AssetMode, BuildInfo, RemoteStartResponse, RemoteStatusResponse, RemoteJobFileResponse, DebugResult, BusinessDebugResult, BusinessLoadPhase, ReadinessRow, TunnelSampleRow, WireGuardClientHealthRow, DebugStepView, SSHAgentForm, RealBusinessAssetKind, RealBusinessFlowAssetOption, WireGuardContextStats, HistoryCompareRow, CsvShardInfo } from "./AppShellJmxV5Controller";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { RealBusinessFlowEditor } from "./RealBusinessFlowEditor";
-import { SPECIFICATION_PROFILES } from "./specification";
 
 export function AppShellJmxV5ContentB() {
   const {
@@ -1803,36 +1802,6 @@ export function AppShellJmxV5ContentB() {
                                 <InputNumber style={{ width: "100%" }} addonAfter="ms" min={0} disabled={!model.mixedScenario.businessEnabled} value={model.mixedScenario.thresholds.maxBusinessP95Ms} onChange={(v) => patchMixedThresholds({ maxBusinessP95Ms: Number(v) || 0 })} />
                               </Field>
                             </FieldGrid>
-                          </Section>
-                          <Section
-                            title="产品规格验收"
-                            description="规格是横向验收口径，不新增专项；结果页会按可取得的证据显示达标、未达标或无法判断。"
-                          >
-                            <FieldGrid columns={4}>
-                              <Field label="规格 Profile">
-                                <Select
-                                  style={{ width: "100%" }}
-                                  value={model.specification.profileId}
-                                  options={Object.values(SPECIFICATION_PROFILES).map((profile) => ({ label: profile.name, value: profile.id }))}
-                                  onChange={(value) => patchModel({ ...model, specification: { ...model.specification, profileId: value as "sdp-1000" | "sdp-5000" } })}
-                                />
-                              </Field>
-                              <Field label="启用规格验收">
-                                <Switch checked={model.specification.enabled} onChange={(enabled) => patchModel({ ...model, specification: { ...model.specification, enabled } })} />
-                              </Field>
-                              <Field label="要求保持连接">
-                                <Switch checked={model.specification.requireHoldOpen} onChange={(requireHoldOpen) => patchModel({ ...model, specification: { ...model.specification, requireHoldOpen } })} />
-                              </Field>
-                              <Field label="最小稳定时间" hint="在线用户达到目标后需保持的证据窗口">
-                                <InputNumber style={{ width: "100%" }} addonAfter="秒" min={1} max={86400} value={model.specification.minStableSec} onChange={(value) => patchModel({ ...model, specification: { ...model.specification, minStableSec: Math.max(1, Number(value) || 60) } })} />
-                              </Field>
-                            </FieldGrid>
-                            <Alert
-                              type="info"
-                              showIcon
-                              message="规格二的 800 Mbps 是保证线，2.2 Gbps 是压力线"
-                              description="最大在线用户数看控制层与 WireGuard Ready；最大加密流量看 WireGuard 数据面；最大并发连接数必须使用 hold_open；新建连接速率使用一秒时间桶峰值。"
-                            />
                           </Section>
                           <Section title="执行与观测策略" description="控制收尾清理、失败样本留存与运行时观测的详细程度。">
                             <FieldGrid columns={4}>

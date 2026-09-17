@@ -4136,7 +4136,6 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     realBusinessAgents: executionFutureDependencies.current.realBusinessAgentResultRows,
     realBusinessReadyDiagnostics: executionFutureDependencies.current.realBusinessReadyDiagnostics,
     realBusinessScenarioMetrics: executionFutureDependencies.current.realBusinessScenarioMetricRows,
-    specificationAcceptance: executionFutureDependencies.current.specificationAssessment,
     readiness: (resultSource === "mixed" ? executionFutureDependencies.current.realBusinessReadinessRows : executionFutureDependencies.current.executionReadinessRows).map(({ level, domain, item, detail, action }) => ({ level, domain, item, detail, action })),
     metricScope: "控制层结果反映 SDP 控制面接口容量；业务层结果反映授权应用访问链路端到端容量；网络链路结果反映 WireGuard 通道吞吐、丢包和稳定性。混合场景专项用于组合解释真实客户端在线访问能力。",
     summary: summaryRaw,

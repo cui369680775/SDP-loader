@@ -1,5 +1,3 @@
-import { specificationProfile, type SpecificationProfileId } from "./specification";
-
 export type TunnelAcceptancePhase = "idle" | "starting" | "running" | "done" | "failed" | "stopped";
 
 export type TunnelAcceptanceRow = {
@@ -43,17 +41,12 @@ function latestRows(rows: TunnelAcceptanceRow[]): TunnelAcceptanceRow[] {
   return [...byJob.values()];
 }
 
-export function tunnelAcceptanceTarget(profileId: SpecificationProfileId): number {
-  return specificationProfile(profileId).encryptedTrafficMinMbps;
-}
-
 export function evaluateTunnelAcceptance(input: {
-  profileId: SpecificationProfileId;
-  targetMbps?: number;
+  targetMbps: number;
   phase: TunnelAcceptancePhase | string;
   rows: TunnelAcceptanceRow[];
 }): TunnelAcceptanceResult {
-  const targetMbps = Math.max(1, Number(input.targetMbps || tunnelAcceptanceTarget(input.profileId)));
+  const targetMbps = Math.max(1, Number(input.targetMbps) || 1);
   if (input.phase === "idle") {
     return { state: "not_measured", targetMbps, explanation: "尚未执行隧道吞吐验收。" };
   }

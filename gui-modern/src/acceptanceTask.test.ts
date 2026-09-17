@@ -1,14 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { evaluateTunnelAcceptance, nextTunnelPeakProbe, tunnelAcceptanceTarget } from "./acceptanceTask";
+import { evaluateTunnelAcceptance, nextTunnelPeakProbe } from "./acceptanceTask";
 
 describe("tunnel acceptance task", () => {
-  it("uses the guarantee line, not the pressure line, as the pass target", () => {
-    expect(tunnelAcceptanceTarget("sdp-5000")).toBe(800);
+  it("uses the task's supplied target as the pass threshold", () => {
+    expect(evaluateTunnelAcceptance({ targetMbps: 950, phase: "done", rows: [{ jobId: "a", receivedMbps: 950, final: true }] }).state).toBe("pass");
+    expect(evaluateTunnelAcceptance({ targetMbps: 950, phase: "done", rows: [{ jobId: "a", receivedMbps: 949, final: true }] }).state).toBe("fail");
   });
 
   it("aggregates the latest received summary for each tunnel job", () => {
     const result = evaluateTunnelAcceptance({
-      profileId: "sdp-1000",
+      targetMbps: 600,
       phase: "done",
       rows: [
         { jobId: "a", sentMbps: 300, final: false },
@@ -23,7 +24,7 @@ describe("tunnel acceptance task", () => {
 
   it("does not pass when only the sending side reaches the target", () => {
     const result = evaluateTunnelAcceptance({
-      profileId: "sdp-1000",
+      targetMbps: 600,
       phase: "done",
       rows: [{ jobId: "a", sentMbps: 600, receivedMbps: 560, final: true }]
     });
@@ -32,12 +33,12 @@ describe("tunnel acceptance task", () => {
   });
 
   it("does not turn a missing terminal summary into a failure", () => {
-    const result = evaluateTunnelAcceptance({ profileId: "sdp-1000", phase: "done", rows: [] });
+    const result = evaluateTunnelAcceptance({ targetMbps: 600, phase: "done", rows: [] });
     expect(result.state).toBe("inconclusive");
   });
 
   it("reports a running task separately from a measured result", () => {
-    const result = evaluateTunnelAcceptance({ profileId: "sdp-1000", phase: "running", rows: [{ jobId: "a", sentMbps: 450 }] });
+    const result = evaluateTunnelAcceptance({ targetMbps: 600, phase: "running", rows: [{ jobId: "a", sentMbps: 450 }] });
     expect(result.state).toBe("running");
     expect(result.actualMbps).toBe(450);
     expect(result.measurement).toBe("offered");
@@ -45,7 +46,7 @@ describe("tunnel acceptance task", () => {
 
   it("marks stopped or failed jobs as inconclusive instead of failing the specification", () => {
     const result = evaluateTunnelAcceptance({
-      profileId: "sdp-1000",
+      targetMbps: 600,
       phase: "failed",
       rows: [{ jobId: "a", status: "failed", sentMbps: 650, receivedMbps: 630, final: true }]
     });

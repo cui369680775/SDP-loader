@@ -310,21 +310,6 @@ body,
   margin-bottom: var(--ui-space-md);
 }
 
-.acceptance-target-line {
-  min-height: 32px;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  color: var(--ui-text-2);
-}
-
-.acceptance-target-line strong {
-  color: var(--ui-brand);
-  font-size: 20px;
-  font-variant-numeric: tabular-nums;
-}
-
 .acceptance-metric-grid {
   margin-top: var(--ui-space-md);
   grid-template-columns: repeat(4, minmax(0, 1fr));
