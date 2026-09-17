@@ -544,7 +544,7 @@ export function mixedJobErrorDetail(job: { label?: string; status?: string; erro
   return topText || summary.error || job.error || job.status || "-";
 }
 
-export type ViewKey = "seed" | "environment" | "monitoring" | "interfaces" | "scenario" | "run" | "result" | "report" | "agents" | "history";
+export type ViewKey = "seed" | "environment" | "monitoring" | "interfaces" | "scenario" | "run" | "result" | "report" | "agents" | "history" | "acceptance";
 export type MonitoringRunEntry = MonitoringSnapshot & { coordinator_agent_id: string; coordinator_agent_name: string; coordinator_base_url: string };
 export type NavKey =
   | ViewKey

@@ -295,6 +295,95 @@ body,
   overflow: auto;
 }
 
+.acceptance-task-page {
+  width: min(1160px, 100%);
+  margin: 0 auto;
+  padding: var(--ui-space-sm) var(--ui-space-sm) var(--ui-space-xl);
+  box-sizing: border-box;
+}
+
+.acceptance-task-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--ui-space-md);
+  margin-bottom: var(--ui-space-md);
+}
+
+.acceptance-target-line {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--ui-text-2);
+}
+
+.acceptance-target-line strong {
+  color: var(--ui-brand);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.acceptance-metric-grid {
+  margin-top: var(--ui-space-md);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.acceptance-readiness-list {
+  display: grid;
+  gap: 6px;
+  margin: var(--ui-space-md) 0;
+  padding: var(--ui-space-sm) var(--ui-space-md);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface-muted);
+}
+
+.acceptance-readiness-row {
+  display: grid;
+  grid-template-columns: 68px 90px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+}
+
+.acceptance-readiness-row span {
+  color: var(--ui-text-2);
+  overflow-wrap: anywhere;
+}
+
+.acceptance-task-log {
+  max-height: 260px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  color: var(--ui-text-2);
+  background: var(--ui-surface-sunken);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-sm);
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+@media (max-width: 780px) {
+  .acceptance-task-heading {
+    flex-direction: column;
+  }
+
+  .acceptance-metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .acceptance-readiness-row {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+
+  .acceptance-readiness-row span {
+    grid-column: 2;
+  }
+}
+
 /* 页面级卡片标题：全局唯一的页面主标题字号 */
 .tree-content > .ant-card > .ant-card-head .ant-card-head-title {
   font-size: var(--ui-fs-title);

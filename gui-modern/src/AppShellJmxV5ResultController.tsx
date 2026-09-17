@@ -2754,6 +2754,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     resultTunnel: "tunnel"
   };
   const selectedNavKey: NavKey =
+    view === "acceptance" ? "acceptance" :
     view === "run" && runDomain === "env" ? "loadEnv" :
     assetMode === "controlInterfaces" ? "assetControlInterfaces" :
     assetMode === "controlScenarios" ? "assetControlScenarios" :
@@ -2764,9 +2765,9 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     view === "scenario" ? "assetControlScenarios" :
     view === "result" ? resultNavKeyBySubView[resultSubView] :
     view;
-  const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, run: runDomain === "env" ? 2 : 4, result: 5, history: 6, report: 7 }[view] ?? 0);
+  const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, acceptance: 4, run: runDomain === "env" ? 2 : 4, result: 5, history: 6, report: 7 }[view] ?? 0);
   const workflowItems = ["测试环境", "铺底数据", "终端管理", "配置资产", "性能测试", "测试结果", "历史对比", "专项报告"].map((title) => ({ title }));
-  const workflowTitle = workflowItems[workflowStepIndex]?.title || "测试环境";
+  const workflowTitle = view === "acceptance" ? "目标验收" : workflowItems[workflowStepIndex]?.title || "测试环境";
 
 
   return {

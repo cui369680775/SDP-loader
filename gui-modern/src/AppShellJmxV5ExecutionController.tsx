@@ -5,7 +5,7 @@ import ReactECharts from "echarts-for-react";
 import { ApiOutlined, ApartmentOutlined, BarChartOutlined, ClearOutlined, CloudServerOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, FundProjectionScreenOutlined, HistoryOutlined, MonitorOutlined, ReloadOutlined, RocketOutlined, StopOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { Resizable } from "react-resizable";
 import "react-resizable/css/styles.css";
-import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
+import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, TunnelTestConfig, WireGuardKeyStrategy } from "./types";
 import { loadModel, saveModel } from "./storage";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
@@ -3289,17 +3289,18 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setResultSource("mixed");
   }, [executionJobs, summaryRaw]);
 
-  const startTunnelTest = async () => {
+  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}) => {
+    const tunnelConfig: TunnelTestConfig = { ...model.tunnel, ...overrides };
     if (tunnelRunning) return;
-    if (!model.tunnel.enabled) {
+    if (!tunnelConfig.enabled) {
       message.warning("请先开启网络链路专项开关");
       return;
     }
-    if (!model.tunnel.autoServerEnabled && !model.tunnel.server.trim()) {
+    if (!tunnelConfig.autoServerEnabled && !tunnelConfig.server.trim()) {
       message.error("请填写 iperf3 Server 地址");
       return;
     }
-    if (model.tunnel.port <= 0) {
+    if (tunnelConfig.port <= 0) {
       message.error("iperf3 端口必须大于 0");
       return;
     }
@@ -3333,7 +3334,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       return;
     }
     try {
-      const configuredClientIds = (model.tunnel.clientAgentIds || []).filter(Boolean);
+      const configuredClientIds = (tunnelConfig.clientAgentIds || []).filter(Boolean);
       const targets = model.run.remoteEnabled && configuredClientIds.length
         ? pressureTestAgents
           .filter((agent) => agent.status === "online" && configuredClientIds.includes(agent.id))
@@ -3349,18 +3350,27 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         }
       }
       let clientTargets = targets;
-      let payload = createTunnelPayload();
+      const buildPayload = (serverOverride?: string) => ({
+        server: (serverOverride || tunnelConfig.server).trim(),
+        port: tunnelConfig.port,
+        protocol: tunnelConfig.protocol,
+        duration_sec: tunnelConfig.durationSec,
+        parallel: tunnelConfig.parallel,
+        bandwidth: tunnelConfig.protocol === "udp" ? (tunnelConfig.bandwidth.trim() || "100M") : "",
+        reverse: tunnelConfig.reverse
+      });
+      let payload = buildPayload();
       let topologyLine = `iperf3 Server: ${payload.server}`;
-      if (model.tunnel.autoServerEnabled) {
+      if (tunnelConfig.autoServerEnabled) {
         const serverTarget = model.run.remoteEnabled
-          ? tunnelServerAgents.map((agent) => ({ id: agent.id, label: agentDisplayName(agent), baseUrl: agent.base_url, serverHost: tunnelAddressForAgent(agent) })).find((target) => target.id === model.tunnel.serverAgentId)
+          ? tunnelServerAgents.map((agent) => ({ id: agent.id, label: agentDisplayName(agent), baseUrl: agent.base_url, serverHost: tunnelAddressForAgent(agent) })).find((target) => target.id === tunnelConfig.serverAgentId)
           : targets[0] ? { ...targets[0], serverHost: targets[0].host || safeUrlHostname(targets[0].baseUrl) } : undefined;
         if (!serverTarget) {
           throw new Error("已开启自动启动 Server Agent，请先在终端管理中选择作为 iperf3 Server 的 Agent");
         }
         let serverData: RemoteStartResponse;
         try {
-          serverData = await proxyAgent(serverTarget.baseUrl, "/api/tunnel/iperf3/server/start", "POST", { port: model.tunnel.port }) as RemoteStartResponse;
+          serverData = await proxyAgent(serverTarget.baseUrl, "/api/tunnel/iperf3/server/start", "POST", { port: tunnelConfig.port }) as RemoteStartResponse;
         } catch (startErr) {
           throw new Error(formatAgentRequestError((startErr as Error).message, `${serverTarget.label} Server`));
         }
@@ -3374,15 +3384,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           status: serverData.status || "running",
 			startedAt: new Date().toISOString(),
           command: serverData.command,
-          durationSec: model.tunnel.durationSec
+          durationSec: tunnelConfig.durationSec
         };
         tunnelServerJobsRef.current = [serverJob];
         const serverHost = serverTarget.serverHost;
         if (!serverHost || serverHost.startsWith("agt-")) {
           throw new Error(`${serverTarget.label} 未上报可作为 iperf3 Server 的网络地址，请更新该 Agent 后刷新终端状态`);
         }
-        payload = createTunnelPayload(serverHost);
-        topologyLine = `自动 Server: ${serverTarget.label} (${serverHost}:${model.tunnel.port})`;
+        payload = buildPayload(serverHost);
+        topologyLine = `自动 Server: ${serverTarget.label} (${serverHost}:${tunnelConfig.port})`;
         const nonServerTargets = targets.filter((target) => target.id !== serverTarget.id);
         clientTargets = nonServerTargets.length ? nonServerTargets : targets;
         setTunnelLog((prev) => [
@@ -3410,7 +3420,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           status: data.status || "running",
 			startedAt: new Date().toISOString(),
           command: data.command,
-          durationSec: model.tunnel.durationSec
+          durationSec: tunnelConfig.durationSec
         });
       }
       tunnelJobsRef.current = jobs;
@@ -3427,7 +3437,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         domain: "tunnel",
         scenarioIds: [],
         scenarioNames: ["网络链路专项"],
-        run: { ...model.run, durationSec: model.tunnel.durationSec },
+        run: { ...model.run, durationSec: tunnelConfig.durationSec },
         jobs: [],
         tunnelJobs: jobs,
         tunnelSummaries: [],

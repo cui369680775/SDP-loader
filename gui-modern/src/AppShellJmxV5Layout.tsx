@@ -20,6 +20,8 @@ import { AppShellJmxV5ContentA } from "./AppShellJmxV5ContentA";
 import { AppShellJmxV5ContentB } from "./AppShellJmxV5ContentB";
 import { AppShellJmxV5ContentC } from "./AppShellJmxV5ContentC";
 import { AppShellJmxV5Overlays } from "./AppShellJmxV5Overlays";
+import { AcceptanceTaskView } from "./AcceptanceTaskView";
+import { SafetyCertificateOutlined } from "@ant-design/icons";
 
 export function AppShellJmxV5Layout() {
   const {
@@ -1193,7 +1195,7 @@ export function AppShellJmxV5Layout() {
         </div>
       </header>
       <Layout className="tree-layout">
-        <Sider width={232} className="tree-sider">
+        <Sider width={232} breakpoint="md" collapsedWidth={0} className="tree-sider">
           <Menu
             mode="inline"
             inlineIndent={14}
@@ -1224,7 +1226,7 @@ export function AppShellJmxV5Layout() {
               },
               {
                 key: "performance",
-                label: "性能测试",
+                label: "专项诊断",
                 icon: <ThunderboltOutlined />,
                 children: [
                   { key: "runControl", label: "控制器专项", icon: <ThunderboltOutlined /> },
@@ -1234,6 +1236,7 @@ export function AppShellJmxV5Layout() {
                   { key: "runComposite", label: "真实业务场景", icon: <FundProjectionScreenOutlined /> }
                 ]
               },
+              { key: "acceptance", label: "目标验收", icon: <SafetyCertificateOutlined /> },
               {
                 key: "outputs",
                 label: "测试结果",
@@ -1325,6 +1328,11 @@ export function AppShellJmxV5Layout() {
                 setCompositeWorkStep("scenario");
                 return;
               }
+              if (key === "acceptance") {
+                setAssetMode("none");
+                setView("acceptance");
+                return;
+              }
               if (resultSubViewByNavKey[key]) {
                 const subView = resultSubViewByNavKey[key]!;
                 setAssetMode("none");
@@ -1348,6 +1356,7 @@ export function AppShellJmxV5Layout() {
         </Sider>
 
         <Content className="tree-content">
+          {view === "acceptance" && <AcceptanceTaskView />}
           <AppShellJmxV5ContentA />
           <AppShellJmxV5ContentB />
           <AppShellJmxV5ContentC />
