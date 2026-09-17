@@ -8,7 +8,6 @@ import { SPECIFICATION_PROFILES, specificationProfile, type SpecificationProfile
 import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 
-type ServerMode = "auto" | "custom";
 type AcceptanceMode = "guarantee" | "peak";
 type AcceptanceMetric = "tunnel" | CapacityAcceptanceMetric;
 type CapacityTask = {
@@ -62,7 +61,6 @@ export function AcceptanceTaskView() {
     setView,
     setResultSubView,
     pressureTestAgents,
-    tunnelServerAgents,
     tunnelPhase,
     tunnelRunning,
     tunnelJobs,
@@ -84,7 +82,6 @@ export function AcceptanceTaskView() {
 	stopBusinessTest
   } = useAppShellJmxV5Context();
   const [profileId, setProfileId] = useState<SpecificationProfileId>(model.specification.profileId);
-  const [serverMode, setServerMode] = useState<ServerMode>(model.tunnel.autoServerEnabled === false ? "custom" : "auto");
   const [protocol, setProtocol] = useState<"udp" | "tcp">(model.tunnel.protocol || "udp");
   const [durationSec, setDurationSec] = useState(Math.max(10, Number(model.tunnel.durationSec || 60)));
   const [parallel, setParallel] = useState(Math.max(1, Number(model.tunnel.parallel || 4)));
@@ -102,11 +99,13 @@ export function AcceptanceTaskView() {
   const [peakResolutionMbps, setPeakResolutionMbps] = useState(50);
   const [peakProbe, setPeakProbe] = useState<PeakProbeState | null>(null);
   const remote = Boolean(model.run.remoteEnabled);
-  const configuredClientIds = [...new Set((model.tunnel.clientAgentIds?.length ? model.tunnel.clientAgentIds : model.run.selectedAgentIds || []).filter(Boolean))];
-  const serverAgentId = serverMode === "auto" ? (model.tunnel.serverAgentId || "") : "";
-  const clientIds = configuredClientIds.filter((id) => id !== serverAgentId);
+  const configuredClientIds = [...new Set((model.tunnel.clientAgentIds?.length
+    ? model.tunnel.clientAgentIds
+    : model.run.selectedAgentIds?.length
+      ? model.run.selectedAgentIds
+      : model.wireguardClientSim.selectedAgentIds || []).filter(Boolean))];
+  const clientIds = configuredClientIds;
   const onlineClients = pressureTestAgents.filter((agent) => clientIds.includes(agent.id) && agent.status === "online");
-  const serverAgent = tunnelServerAgents.find((agent) => agent.id === serverAgentId && agent.status === "online");
   const customServer = model.tunnel.server.trim();
   const executionAgentCount = remote ? onlineClients.length : 1;
   const activeTargetMbps = acceptanceMode === "peak" && peakProbe ? peakProbe.currentTargetMbps : targetMbps;
@@ -145,7 +144,7 @@ export function AcceptanceTaskView() {
 	const selectedBusinessScenarioIds = model.wireguardClientSim.clientBusiness?.selectedScenarioIds || model.wireguardClientSim.businessScenarioIds || [];
 	const capacityReadiness = selectedCapacityMetric ? [
 		{ label: "客户端执行端", ok: remote && Boolean(model.wireguardClientSim.selectedAgentIds?.length), detail: remote ? model.wireguardClientSim.selectedAgentIds?.length ? "已选择远程 WireGuard 客户端 Agent" : "请选择至少一个远程 WireGuard 客户端 Agent" : "容量验收必须使用远程 Linux Agent" },
-		{ label: "用户上下文", ok: Boolean(model.business.contextContent), detail: model.business.contextContent ? "已缓存 user_contexts.jsonl，将按任务数量切分" : "请先执行控制层登录/策略链路生成用户上下文" },
+		{ label: "用户上下文", ok: Boolean(model.business.contextContent?.trim()), detail: model.business.contextContent?.trim() ? "已缓存 user_contexts.jsonl，将按任务数量切分" : "请先执行控制层登录/策略链路生成用户上下文" },
 		...(selectedCapacityMetric === "online_users" ? [] : [{ label: "隧道内业务目标", ok: Boolean(model.business.scenarios.length && selectedBusinessScenarioIds.length), detail: model.business.scenarios.length && selectedBusinessScenarioIds.length ? "已选择业务场景，连接将通过隧道访问该目标" : "请选择一个已配置的业务场景" }])
 	] : [];
 
@@ -202,12 +201,8 @@ export function AcceptanceTaskView() {
     { label: "执行端", ok: !remote || onlineClients.length > 0, detail: remote ? `${onlineClients.length} 个在线客户端 Agent` : "使用本机托管 Agent" },
     {
       label: "Server",
-      ok: serverMode === "auto" ? remote && Boolean(serverAgent) : Boolean(customServer),
-      detail: serverMode === "auto"
-        ? remote
-          ? serverAgent ? agentName(serverAgent) : "请选择在线 Server Agent"
-          : "本机自动 Server 会形成回环，规格验收需要独立的 Server"
-        : customServer || "请填写隧道内可达的 iperf3 Server 地址"
+      ok: Boolean(customServer),
+      detail: customServer || "请填写隧道内可达的 iperf3 Server 地址"
     },
     {
       label: "测量口径",
@@ -232,15 +227,15 @@ export function AcceptanceTaskView() {
   const buildTunnelConfig = useCallback((totalTargetMbps: number): TunnelTestConfig => ({
     ...model.tunnel,
     enabled: true,
-    autoServerEnabled: serverMode === "auto",
+    autoServerEnabled: false,
     protocol,
     durationSec,
     parallel,
     bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
     clientAgentIds: clientIds,
-    serverAgentId,
+    serverAgentId: "",
     server: customServer
-  }), [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, parallel, protocol, serverAgentId, serverMode]);
+  }), [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, parallel, protocol]);
 
   const startAcceptance = async () => {
     const nextTunnel = buildTunnelConfig(targetMbps);
@@ -455,30 +450,9 @@ export function AcceptanceTaskView() {
 		{acceptanceMetric === "tunnel" ? <>
       <Section title="2. 确认测试路径" description="Server 地址必须命中 WireGuard 业务路由，不能用普通 Agent 管理地址代替；高级参数在下方折叠。">
         <FieldGrid columns={2} minColumnWidth={280}>
-          <Field label="iperf3 Server">
-            <Segmented
-              block
-              value={serverMode}
-              options={[{ label: "自动 Server Agent", value: "auto" }, { label: "已有 Server", value: "custom" }]}
-              onChange={(value) => {
-                const next = value as ServerMode;
-                setServerMode(next);
-                patchTunnel({ autoServerEnabled: next === "auto", serverAgentId: next === "auto" ? model.tunnel.serverAgentId : "" });
-              }}
-            />
-            {serverMode === "auto" ? (
-              remote ? (
-                <Select
-                  style={{ width: "100%", marginTop: 8 }}
-                  placeholder="选择 Server Agent"
-                  value={model.tunnel.serverAgentId || undefined}
-                  options={tunnelServerAgents.filter((agent) => agent.status === "online").map((agent) => ({ label: `${agentName(agent)} · ${agent.host || agent.base_url}`, value: agent.id }))}
-                  onChange={(value) => patchTunnel({ serverAgentId: value, clientAgentIds: configuredClientIds.filter((id) => id !== value) })}
-                />
-              ) : <Typography.Text type="secondary">规格验收不支持本机自动 Server，避免把同机回环误判为隧道吞吐。</Typography.Text>
-            ) : (
-              <Input style={{ marginTop: 8 }} value={model.tunnel.server} placeholder="例如 10.255.255.10（隧道内服务地址）" onChange={(event) => patchTunnel({ server: event.target.value })} />
-            )}
+          <Field label="隧道内 iperf3 Server">
+            <Input value={model.tunnel.server} placeholder="例如 10.255.255.10（隧道内服务地址）" onChange={(event) => patchTunnel({ server: event.target.value })} />
+            <Typography.Text type="secondary">必须是经 WireGuard 业务路由可达的独立 Server，不能填写 Agent 管理地址或本机地址。</Typography.Text>
           </Field>
           <Field label="业务流量执行端">
             {remote ? (
@@ -488,11 +462,11 @@ export function AcceptanceTaskView() {
                 style={{ width: "100%" }}
                 placeholder="选择在线客户端 Agent"
                 value={clientIds}
-                options={pressureTestAgents.filter((agent) => agent.id !== serverAgentId).map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : agent.status || "未知"}`, value: agent.id, disabled: agent.status !== "online" }))}
-                onChange={(value) => patchTunnel({ clientAgentIds: (value as string[]).filter((id) => id !== serverAgentId) })}
+                options={pressureTestAgents.map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : agent.status || "未知"}`, value: agent.id, disabled: agent.status !== "online" }))}
+                onChange={(value) => patchTunnel({ clientAgentIds: value as string[] })}
               />
             ) : <Typography.Text type="secondary">本机 Agent 会作为 iperf3 Client 执行。</Typography.Text>}
-            <Typography.Text type="secondary">至少需要一个在线客户端；自动 Server 已从 Client 候选中排除，防止同机回环。</Typography.Text>
+            <Typography.Text type="secondary">至少需要一个在线客户端；工具只会使用已选的远程 Agent 发起隧道内流量。</Typography.Text>
           </Field>
         </FieldGrid>
       </Section>

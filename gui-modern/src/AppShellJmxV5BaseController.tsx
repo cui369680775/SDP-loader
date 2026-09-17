@@ -1075,7 +1075,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   }, []);
 
   useEffect(() => {
-    if (view === "agents" || view === "monitoring" || (view === "run" && (runDomain === "env" || model.run.remoteEnabled)) || (view === "seed" && model.seedData.executionMode === "agent")) {
+    if (view === "agents" || view === "monitoring" || view === "acceptance" || (view === "run" && (runDomain === "env" || model.run.remoteEnabled)) || (view === "seed" && model.seedData.executionMode === "agent")) {
       fetchAgents();
       if (!agentTimerRef.current) {
         agentTimerRef.current = window.setInterval(fetchAgents, 5000);

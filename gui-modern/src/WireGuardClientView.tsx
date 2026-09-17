@@ -210,6 +210,8 @@ export function WireGuardClientView({
   onGoToTunnel,
   onOpenSharedBusinessScenarios
 }: WireGuardClientViewProps) {
+  const lastContextError = [...businessLog].reverse().find((line) => line.startsWith("客户端专项上下文生成失败:"));
+
   return (
     <Card
       size="small"
@@ -403,6 +405,14 @@ export function WireGuardClientView({
             ) : (
               <Text type="secondary">当前未缓存上下文内容。可在下方按 CSV 独立生成，不需要先运行控制层专项压测。</Text>
             )}
+            {!wireGuardContextStats && lastContextError ? (
+              <Alert
+                type="warning"
+                showIcon
+                message="最近一次上下文生成未形成有效上下文"
+                description={lastContextError.replace("客户端专项上下文生成失败: ", "")}
+              />
+            ) : null}
             <Space wrap>
               <InputNumber
                 addonBefore="生成上下文数"

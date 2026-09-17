@@ -2846,7 +2846,7 @@ func (s *Server) saveStore() {
 }
 
 func (s *Server) dedupeAgentsLocked() {
-	byBaseURL := make(map[string]Agent, len(s.agents))
+	byIdentity := make(map[string]Agent, len(s.agents))
 	for id, a := range s.agents {
 		baseURL := strings.TrimRight(strings.TrimSpace(a.BaseURL), "/")
 		if id == "" || a.ID == "" || baseURL == "" {
@@ -2855,8 +2855,8 @@ func (s *Server) dedupeAgentsLocked() {
 		}
 		a.BaseURL = baseURL
 		a.DisplayName = normalizeLegacyAgentDisplayName(a.DisplayName)
-		key := strings.ToLower(baseURL)
-		current, exists := byBaseURL[key]
+		key := agentIdentityKey(a)
+		current, exists := byIdentity[key]
 		if !exists || shouldReplaceAgent(current, a) {
 			if a.AuthToken == "" {
 				a.AuthToken = current.AuthToken
@@ -2864,14 +2864,34 @@ func (s *Server) dedupeAgentsLocked() {
 			if current.DisplayName != "" && !isLegacyAgentDisplayName(current.DisplayName) {
 				a.DisplayName = current.DisplayName
 			}
-			byBaseURL[key] = a
+			byIdentity[key] = a
 		}
 	}
-	next := make(map[string]Agent, len(byBaseURL))
-	for _, a := range byBaseURL {
+	next := make(map[string]Agent, len(byIdentity))
+	for _, a := range byIdentity {
 		next[a.ID] = a
 	}
 	s.agents = next
+}
+
+func agentIdentityKey(a Agent) string {
+	host := strings.ToLower(strings.TrimSpace(a.Host))
+	port := a.AgentPort
+	if port <= 0 {
+		if parsed, err := url.Parse(strings.TrimSpace(a.BaseURL)); err == nil && parsed.Port() != "" {
+			port, _ = strconv.Atoi(parsed.Port())
+		}
+	}
+	if port <= 0 && (a.Transport == "reverse" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.BaseURL)), "reverse://")) {
+		// Older reverse registrations did not persist agent_port. Reverse
+		// Agents use the standard direct listener when they are also reachable
+		// through a direct address, so keep the legacy record mergeable.
+		port = 18080
+	}
+	if host != "" && port > 0 {
+		return fmt.Sprintf("host:%s:%d", host, port)
+	}
+	return "url:" + strings.ToLower(strings.TrimRight(strings.TrimSpace(a.BaseURL), "/"))
 }
 
 func shouldReplaceAgent(current Agent, candidate Agent) bool {

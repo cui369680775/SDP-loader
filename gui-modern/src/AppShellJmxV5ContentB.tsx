@@ -1168,6 +1168,7 @@ export function AppShellJmxV5ContentB() {
     workflowStepIndex,
     workflowTitle,
   } = useAppShellJmxV5Context();
+  const latestWireGuardContextError = [...businessLog].reverse().find((line) => line.startsWith("客户端专项上下文生成失败:"));
   return (
     <>
 {view === "run" && (
@@ -2398,6 +2399,14 @@ export function AppShellJmxV5ContentB() {
                           ) : (
                             <Text type="secondary">当前未缓存上下文内容。可在下方按 CSV 独立生成，不需要先运行控制层专项压测。</Text>
                           )}
+                          {!wireGuardContextStats && latestWireGuardContextError ? (
+                            <Alert
+                              type="warning"
+                              showIcon
+                              message="最近一次上下文生成未形成有效上下文"
+                              description={latestWireGuardContextError.replace("客户端专项上下文生成失败: ", "")}
+                            />
+                          ) : null}
                           <FieldGrid columns={2}>
                             <Field label="控制器场景" hint="选择用于生成 WireGuard 上下文的控制层场景（需包含 login 与 accessPolicy）">
                               <Select

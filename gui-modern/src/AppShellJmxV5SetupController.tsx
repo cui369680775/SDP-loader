@@ -2015,12 +2015,17 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
           contextUpdatedAt: ""
         }
       });
-      const local = await ensureManagedLocalAgent();
-      const localBaseUrl = local.base_url || "http://127.0.0.1:18080";
+      const remoteContextAgent = model.run.remoteEnabled
+        ? [...wireGuardSelectedAgents, ...pressureTestAgents].find((agent) => agent.status === "online" && agent.base_url)
+        : undefined;
+      if (model.run.remoteEnabled && !remoteContextAgent) {
+        throw new Error("远程模式下没有可用的在线 Agent，请先在客户端池中选择执行 Agent");
+      }
+      const executionBaseUrl = remoteContextAgent?.base_url || (await ensureManagedLocalAgent()).base_url || "http://127.0.0.1:18080";
       const scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true }, { includePhases: false });
-      const { load_plan: _loadPlan, ...payload } = createRunPayload(scenarioContent, 1, { targetBaseUrl: localBaseUrl });
+      const { load_plan: _loadPlan, ...payload } = createRunPayload(scenarioContent, 1, { targetBaseUrl: executionBaseUrl });
       const generationConcurrency = Math.min(20, target);
-      const started = await proxyAgent(localBaseUrl, "/api/run/start", "POST", {
+      const started = await proxyAgent(executionBaseUrl, "/api/run/start", "POST", {
         ...payload,
         duration: "1s",
         iterations: target,
@@ -2033,15 +2038,26 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       let status: RemoteStatusResponse | null = null;
       while (!status || !isTerminalJobStatus(status.status)) {
         await setupFutureDependencies.current.sleep(status ? 1000 : 500);
-        status = await proxyAgent(localBaseUrl, `/api/run/${started.job_id}/status?log_tail=120`) as RemoteStatusResponse;
+        status = await proxyAgent(executionBaseUrl, `/api/run/${started.job_id}/status?log_tail=120`) as RemoteStatusResponse;
       }
       if (status.status !== "done") {
         throw new Error(remoteJobFailureDetail(status, "客户端上下文生成失败，请查看执行日志"));
       }
-      const file = await proxyAgent(localBaseUrl, `/api/run/${started.job_id}/file?name=user_contexts.jsonl`) as RemoteJobFileResponse;
+      const file = await proxyAgent(executionBaseUrl, `/api/run/${started.job_id}/file?name=user_contexts.jsonl`) as RemoteJobFileResponse;
       if (file.truncated) throw new Error("生成的上下文文件超过读取上限，无法安全同步到客户端专项");
       const contextContent = String(file.content || "").trim();
       const contextRows = splitWireGuardContextLines(contextContent).length;
+      const failedSteps = Math.max(0, Number(status.summary?.failed_steps || 0));
+      const failureSamples = Array.isArray(status.summary?.failure_samples) ? status.summary.failure_samples : [];
+      const failure = failureSamples[0];
+      const failureDetail = failure
+        ? `${failure.step || "未知步骤"}: ${failure.error_msg || failure.error_type || "请求失败"}`
+        : failedSteps > 0
+          ? `任务包含 ${failedSteps} 个失败步骤`
+          : "任务完成但未生成有效上下文";
+      if (!contextRows) {
+        throw new Error(`上下文生成任务未生成有效上下文；${failureDetail}。请检查控制层可达性、登录认证和策略返回。`);
+      }
       patchModel({
         ...model,
         business: {
@@ -2052,16 +2068,11 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
         }
       });
       const stats = summarizeWireGuardContextContent(contextContent);
-      const failedSteps = Math.max(0, Number(status.summary?.failed_steps || 0));
-      const failureSamples = Array.isArray(status.summary?.failure_samples) ? status.summary.failure_samples : [];
-      const failure = failureSamples[0];
-      const failureDetail = failure
-        ? `${failure.step || "未知步骤"}: ${failure.error_msg || failure.error_type || "请求失败"}`
-        : "请查看任务日志";
       setBusinessLog((prev) => [
         ...prev,
         `客户端专项已独立生成 ${contextRows}/${target} 条上下文: ${file.path || "user_contexts.jsonl"}`,
         `上下文生成任务ID: ${started.job_id}`,
+        `上下文执行端: ${remoteContextAgent?.display_name || remoteContextAgent?.host || executionBaseUrl}`,
         `生成并发: ${generationConcurrency}（不使用控制层压测模型）`,
         `上下文摘要: 私钥 ${stats.uniquePrivateKeys} 个，公钥 ${stats.uniquePublicKeys} 个`,
         ...(contextRows < target ? [`部分用户生成失败（失败步骤 ${failedSteps}）: ${failureDetail}`] : [])
@@ -2072,7 +2083,12 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
         message.success(`已生成 ${contextRows} 条客户端上下文，可继续创建客户端池`);
       }
     } catch (error) {
-      message.error(`生成客户端上下文失败: ${(error as Error).message}`);
+      const detail = explainAgentProxyError(error);
+      setBusinessLog((prev) => [
+        ...prev,
+        `客户端专项上下文生成失败: ${detail}`
+      ].slice(-240));
+      message.error(`生成客户端上下文失败: ${detail}`);
     } finally {
       setWireGuardContextGenerating(false);
     }

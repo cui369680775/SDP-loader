@@ -1383,7 +1383,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
   const wireGuardContextAgeMs = model.business.contextUpdatedAt ? Date.now() - Date.parse(model.business.contextUpdatedAt) : Number.POSITIVE_INFINITY;
   const wireGuardContextAgeMinutes = Number.isFinite(wireGuardContextAgeMs) && wireGuardContextAgeMs >= 0 ? Math.floor(wireGuardContextAgeMs / 60_000) : null;
   const wireGuardContextStats = useMemo(
-    () => model.business.contextContent ? summarizeWireGuardContextContent(model.business.contextContent) : null,
+    () => model.business.contextContent?.trim() ? summarizeWireGuardContextContent(model.business.contextContent) : null,
     [model.business.contextContent]
   );
   const wireGuardClientAgentPlan = useMemo(() => {
