@@ -1,5 +1,6 @@
 import type { AppModel, InterfaceTemplate } from "./types";
 import { DEFAULT_MONITORING_CONFIG } from "./monitoringTypes";
+import { DEFAULT_SPECIFICATION_CONFIG } from "./specification";
 
 const JSON_HEADER = { "Content-Type": "application/json" };
 
@@ -302,6 +303,7 @@ export const DEFAULT_MODEL: AppModel = {
     agentWeights: {}
   },
   monitoring: DEFAULT_MONITORING_CONFIG,
+  specification: { ...DEFAULT_SPECIFICATION_CONFIG },
   tunnel: {
     enabled: false,
     autoServerEnabled: false,
@@ -338,6 +340,7 @@ export const DEFAULT_MODEL: AppModel = {
     timeoutSec: 10,
     insecureTLS: true,
     keepAlive: true,
+    connectionMode: "request",
     failureSampleLimit: 50,
     autoStopEnabled: false,
     maxErrorRatePercent: 5,

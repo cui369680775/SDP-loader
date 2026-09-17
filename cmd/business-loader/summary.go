@@ -53,6 +53,11 @@ func buildBusinessSummary(cfg BusinessConfig, result BusinessRunResult, start, e
 	summary.BusinessUploadMbps = bytesToMbps(overallAll.BytesSent, elapsed)
 	summary.BusinessDownloadMbps = bytesToMbps(overallAll.BytesRecv, elapsed)
 	summary.Capacity.NewBusinessConnectionsPerSec = float64(summary.Capacity.NewBusinessConnections) / elapsed
+	summary.Capacity.NewBusinessConnectionsPerSecPeak = result.Capacity.NewBusinessConnectionsPerSecPeak
+	summary.Capacity.ConnectionMode = cfg.ConnectionMode
+	if summary.Capacity.NewBusinessConnectionsPerSecPeak > 0 {
+		summary.Capacity.ConnectionRateBasis = "successful_dials_one_second_bucket"
+	}
 	if result.WGEnd.RXBytes > 0 || result.WGEnd.TXBytes > 0 {
 		summary.WireGuardRXMbps = bytesToMbps(result.WGEnd.RXBytes-result.WGStart.RXBytes, elapsed)
 		summary.WireGuardTXMbps = bytesToMbps(result.WGEnd.TXBytes-result.WGStart.TXBytes, elapsed)

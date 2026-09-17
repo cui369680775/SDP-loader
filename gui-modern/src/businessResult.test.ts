@@ -38,4 +38,13 @@ describe("business result trends", () => {
     });
     expect(point?.concurrency).toBe(27);
   });
+
+  it("keeps one-second connection-rate peaks across parallel agents", () => {
+    const summaries = [
+      { elapsed_sec: 10, capacity: { new_business_connections_per_sec_peak: 300 } },
+      { elapsed_sec: 10, capacity: { new_business_connections_per_sec_peak: 480 } }
+    ];
+    expect(mergeBusinessSummaries(summaries, "parallel").capacity.new_business_connections_per_sec_peak).toBe(780);
+    expect(mergeBusinessSummaries(summaries, "sequential").capacity.new_business_connections_per_sec_peak).toBe(480);
+  });
 });

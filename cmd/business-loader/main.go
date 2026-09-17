@@ -83,6 +83,7 @@ func parseFlags() BusinessConfig {
 	timeout := flag.Duration("timeout", 10*time.Second, "request timeout")
 	insecure := flag.Bool("insecure-tls", true, "skip tls verification")
 	keepAlive := flag.Bool("keep-alive", true, "reuse http connections")
+	connectionMode := flag.String("connection-mode", "request", "request or hold_open; hold_open keeps TCP/TLS connections open without HTTP requests")
 	failures := flag.Int("failure-sample-limit", 50, "max failure samples written to summary")
 	wgInterface := flag.String("wireguard-interface", "", "optional WireGuard interface name for TX/RX metrics")
 	collectInterval := flag.Int("collect-interval-sec", 5, "live collection interval seconds")
@@ -104,6 +105,7 @@ func parseFlags() BusinessConfig {
 		TimeoutText:        timeout.String(),
 		InsecureTLS:        *insecure,
 		KeepAlive:          *keepAlive,
+		ConnectionMode:     strings.TrimSpace(*connectionMode),
 		FailureSampleLimit: *failures,
 		WGInterface:        strings.TrimSpace(*wgInterface),
 		CollectIntervalSec: *collectInterval,
@@ -148,6 +150,13 @@ func validateBusinessConfig(cfg *BusinessConfig) error {
 	}
 	if cfg.Concurrency <= 0 {
 		return fmt.Errorf("concurrency must be > 0")
+	}
+	cfg.ConnectionMode = strings.ToLower(strings.TrimSpace(cfg.ConnectionMode))
+	if cfg.ConnectionMode == "" {
+		cfg.ConnectionMode = "request"
+	}
+	if cfg.ConnectionMode != "request" && cfg.ConnectionMode != "hold_open" {
+		return fmt.Errorf("connection-mode must be request or hold_open")
 	}
 	if cfg.Timeout <= 0 {
 		return fmt.Errorf("timeout must be > 0")

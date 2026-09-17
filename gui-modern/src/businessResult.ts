@@ -310,7 +310,8 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
       max_business_users: 0,
       max_business_tcp_tls_connections: 0,
       new_business_connections: 0,
-      new_business_connections_per_sec: 0
+      new_business_connections_per_sec: 0,
+      new_business_connections_per_sec_peak: 0
     },
     business_scenarios: {},
     business_interfaces: {},
@@ -337,6 +338,9 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
     merged.capacity.max_business_users += numberValue(cap.max_business_users);
     merged.capacity.max_business_tcp_tls_connections += numberValue(cap.max_business_tcp_tls_connections);
     merged.capacity.new_business_connections += numberValue(cap.new_business_connections);
+    merged.capacity.new_business_connections_per_sec_peak = mode === "parallel"
+      ? numberValue(merged.capacity.new_business_connections_per_sec_peak) + numberValue(cap.new_business_connections_per_sec_peak)
+      : Math.max(numberValue(merged.capacity.new_business_connections_per_sec_peak), numberValue(cap.new_business_connections_per_sec_peak));
     mergeBusinessGroups(merged.business_scenarios, summary.business_scenarios || {});
     mergeBusinessGroups(merged.business_interfaces, summary.business_interfaces || {});
     for (const [key, count] of Object.entries(summary.error_counter || {})) {

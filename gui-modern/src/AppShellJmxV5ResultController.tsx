@@ -44,6 +44,7 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { semanticVersionAtLeast } from "./version";
 import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
+import { evaluateSpecification, type SpecificationAssessment } from "./specification";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
 
 import {
@@ -2067,6 +2068,67 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
       businessFail: business?.fail || Number(businessSummaryRaw?.failed_count || scenarioBusiness.fail || 0)
     };
   }, [businessInterfaceRows, businessOverviewData, businessSummaryRaw, mixedStageRows, realBusinessPlannedDurationSec, runAssessment, summaryRaw]);
+
+  const specificationAssessment = useMemo<SpecificationAssessment>(() => {
+    const finiteValues = (...values: unknown[]) => values
+      .filter((value) => value !== null && value !== undefined && value !== "")
+      .map((value) => Number(value))
+      .filter((value) => Number.isFinite(value));
+    const maxValue = (...values: unknown[]) => {
+      const numbers = finiteValues(...values);
+      return numbers.length ? Math.max(...numbers) : undefined;
+    };
+    const capacity = (businessOverviewData.capacity || {}) as Record<string, unknown>;
+    const clientCapacity = (wireGuardBusinessOverviewData.capacity || {}) as Record<string, unknown>;
+    const summaryCapacity = (summaryRaw?.capacity || {}) as Record<string, unknown>;
+    const hasBusinessEvidence = Boolean(businessSummaryRaw && (businessResultSourceDomain === "business" || businessResultSourceDomain === "wireguard"));
+    const hasClientBusinessEvidence = wireGuardBusinessJobs.length > 0;
+    const businessMetrics = hasBusinessEvidence ? businessOverviewData : null;
+    const clientMetrics = hasClientBusinessEvidence ? wireGuardBusinessOverviewData : null;
+    const tunnelTx = maxValue(...tunnelDisplayRows.map((row) => row.sentMbps));
+    const tunnelRx = maxValue(...tunnelDisplayRows.map((row) => row.receivedMbps));
+    const onlineUsers = mixedBusinessConclusion?.onlineUsers
+      ?? maxValue(summaryRaw?.online_effective_peak, summaryRaw?.peak_online_users,
+        hasClientBusinessEvidence ? wireGuardBusinessLiveObservation.activeClients : undefined,
+        wireGuardClientsJobs.length ? wireGuardClientReadyCount : undefined);
+    const onlineStableSec = mixedBusinessConclusion
+      ? Number(summaryRaw?.stable_duration_sec ?? summaryRaw?.steady_duration_sec ?? mixedBusinessConclusion.elapsedSec)
+      : maxValue(summaryRaw?.stable_duration_sec, summaryRaw?.steady_duration_sec,
+        hasClientBusinessEvidence ? wireGuardBusinessLiveObservation.elapsedSec : undefined);
+    const encryptedTxMbps = maxValue(businessMetrics?.wgTxMbps, clientMetrics?.wgTxMbps, summaryRaw?.wireguard_tx_mbps, tunnelTx);
+    const encryptedRxMbps = maxValue(businessMetrics?.wgRxMbps, clientMetrics?.wgRxMbps, summaryRaw?.wireguard_rx_mbps, tunnelRx);
+    const maxBusinessConnections = maxValue(
+      hasBusinessEvidence ? capacity.max_business_tcp_tls_connections : undefined,
+      hasClientBusinessEvidence ? clientCapacity.max_business_tcp_tls_connections : undefined,
+      summaryCapacity.max_business_tcp_tls_connections
+    );
+    const newConnectionsPerSecPeak = maxValue(
+      hasBusinessEvidence ? capacity.new_business_connections_per_sec_peak : undefined,
+      hasClientBusinessEvidence ? clientCapacity.new_business_connections_per_sec_peak : undefined,
+      summaryCapacity.new_business_connections_per_sec_peak
+    );
+    const newConnectionsPerSecAverage = maxValue(
+      hasBusinessEvidence ? capacity.new_business_connections_per_sec : undefined,
+      hasClientBusinessEvidence ? clientCapacity.new_business_connections_per_sec : undefined,
+      summaryCapacity.new_business_connections_per_sec
+    );
+    const connectionMode = model.wireguardClientSim.clientBusiness?.connectionMode
+      || model.business.connectionMode
+      || "request";
+    return evaluateSpecification(model.specification, {
+      source: resultSource || businessResultSourceDomain || activeResultDomain || "当前任务结果",
+      onlineUsers,
+      onlineStableSec,
+      encryptedTxMbps,
+      encryptedRxMbps,
+      maxBusinessConnections,
+      newConnectionsPerSecPeak,
+      newConnectionsPerSecAverage,
+      connectionMode,
+      connectionRateBasis: newConnectionsPerSecPeak === undefined ? "平均值或无峰值" : "一秒时间桶峰值"
+    });
+  }, [activeResultDomain, businessOverviewData, businessResultSourceDomain, businessSummaryRaw, mixedBusinessConclusion, model.business.connectionMode, model.specification, model.wireguardClientSim.clientBusiness?.connectionMode, resultSource, summaryRaw, tunnelDisplayRows, wireGuardBusinessJobs.length, wireGuardBusinessLiveObservation.activeClients, wireGuardBusinessLiveObservation.elapsedSec, wireGuardBusinessOverviewData, wireGuardClientReadyCount, wireGuardClientsJobs.length]);
+
   const mixedBusinessSuggestions = useMemo(() => {
     if (!mixedBusinessConclusion) return ["暂无真实业务场景结果。运行真实业务场景压测后，这里会显示业务结论。"];
     const out: string[] = [];
@@ -2728,7 +2790,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     businessErrorRankingRows, businessResultSuggestions, businessTrendDisplayRows, mixedStageRows, mixedLoadStageRows,
     mixedThresholdRows, mixedFailureTopRows, realBusinessReadyDiagnostics, realBusinessScenarioMetricRows, mixedFailureEvidenceRows,
     mixedFailureAttributionRows, mixedPrimaryBottleneck, realBusinessScenarioResultRows, realBusinessJourneyDebugRows, realBusinessLiveObservation,
-    mixedBusinessConclusion, mixedBusinessSuggestions, realBusinessCapacityModel, realBusinessCapacityConclusionRows, formatJobAgentName,
+    mixedBusinessConclusion, mixedBusinessSuggestions, specificationAssessment, realBusinessCapacityModel, realBusinessCapacityConclusionRows, formatJobAgentName,
     realBusinessAgentResultRows, realBusinessAcceptanceConclusion, realBusinessMetricRows, controlVariableFlowRowsFor, variableFlowRows,
     selectedControlVariableFlowScenario, controlLibraryVariableFlowRows, selectedBusinessVariableFlowScenario, businessVariableFlowRows, failureDetails,
     controlErrorRanking, controlFailureSamples, controlFailureTotal, controlResultSuggestions, resultColumns,

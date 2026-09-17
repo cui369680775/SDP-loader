@@ -87,6 +87,7 @@ type BusinessStartRequest struct {
 	Timeout            string         `json:"timeout"`
 	InsecureTLS        bool           `json:"insecure_tls"`
 	KeepAlive          bool           `json:"keep_alive"`
+	ConnectionMode     string         `json:"connection_mode,omitempty"`
 	FailureSampleLimit int            `json:"failure_sample_limit"`
 	WireGuardInterface string         `json:"wireguard_interface"`
 	PullIntervalSec    int            `json:"pull_interval_sec"`
@@ -4661,6 +4662,7 @@ func (s *Server) runMixedBusinessStageWithStartHook(job *Job, req MixedStartRequ
 			Timeout:            firstNonEmptyString(stringFromAny(req.Business["timeout"]), req.Timeout, "10s"),
 			InsecureTLS:        boolFromAny(req.Business["insecure_tls"]),
 			KeepAlive:          boolFromAny(req.Business["keep_alive"]),
+			ConnectionMode:     firstNonEmptyString(stringFromAny(req.Business["connection_mode"]), "request"),
 			FailureSampleLimit: intFromAny(req.Business["failure_sample_limit"]),
 			PullIntervalSec:    intFromAny(req.Business["pull_interval_sec"]),
 			ScenarioPath:       scenarioPath,
@@ -4693,7 +4695,11 @@ func (s *Server) runMixedBusinessStageWithStartHook(job *Job, req MixedStartRequ
 	if onStart != nil {
 		onStart(businessJob)
 	}
-	s.runNamespaceWorkerPoolBusinessJob(businessJob, scenarioPath, instances[:limit], contexts[:limit], businessReq)
+	if strings.EqualFold(businessReq.ConnectionMode, "hold_open") {
+		go s.runWireGuardClientsBusinessJob(businessJob, scenarioPath, instances[:limit], contexts[:limit], businessReq)
+	} else {
+		go s.runNamespaceWorkerPoolBusinessJob(businessJob, scenarioPath, instances[:limit], contexts[:limit], businessReq)
+	}
 	for _, line := range businessJob.LogLines {
 		appendJobLog(job, "[business] "+line)
 	}
@@ -8283,6 +8289,7 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 			"-timeout", businessReq.Timeout,
 			fmt.Sprintf("-insecure-tls=%t", businessReq.InsecureTLS),
 			fmt.Sprintf("-keep-alive=%t", businessReq.KeepAlive),
+			"-connection-mode", firstNonEmptyString(businessReq.ConnectionMode, "request"),
 			"-failure-sample-limit", fmt.Sprintf("%d", businessReq.FailureSampleLimit),
 			"-collect-interval-sec", fmt.Sprintf("%d", interval),
 			"-output", clientDir,
@@ -8834,11 +8841,13 @@ func mergeWireGuardClientBusinessSummaries(summaries []map[string]any) map[strin
 		"wireguard_tx_mbps":      0.0,
 		"wireguard_rx_mbps":      0.0,
 		"capacity": map[string]any{
-			"max_virtual_users":                0,
-			"max_business_users":               0,
-			"max_business_tcp_tls_connections": 0,
-			"new_business_connections":         0,
-			"new_business_connections_per_sec": 0.0,
+			"max_virtual_users":                     0,
+			"max_business_users":                    0,
+			"max_business_tcp_tls_connections":      0,
+			"new_business_connections":              0,
+			"new_business_connections_per_sec":      0.0,
+			"new_business_connections_per_sec_peak": 0.0,
+			"connection_mode":                       "request",
 		},
 		"business_scenarios":  map[string]any{},
 		"business_interfaces": map[string]any{},
@@ -8866,6 +8875,10 @@ func mergeWireGuardClientBusinessSummaries(summaries []map[string]any) map[strin
 		mergedCapacity["max_business_tcp_tls_connections"] = intFromAny(mergedCapacity["max_business_tcp_tls_connections"]) + intFromAny(capacity["max_business_tcp_tls_connections"])
 		mergedCapacity["new_business_connections"] = intFromAny(mergedCapacity["new_business_connections"]) + intFromAny(capacity["new_business_connections"])
 		mergedCapacity["new_business_connections_per_sec"] = numberFromAny(mergedCapacity["new_business_connections_per_sec"]) + numberFromAny(capacity["new_business_connections_per_sec"])
+		mergedCapacity["new_business_connections_per_sec_peak"] = numberFromAny(mergedCapacity["new_business_connections_per_sec_peak"]) + numberFromAny(capacity["new_business_connections_per_sec_peak"])
+		if mode := stringFromAny(capacity["connection_mode"]); mode != "" && mode != "request" {
+			mergedCapacity["connection_mode"] = mode
+		}
 		mergeBusinessGroupMaps(mapFromAny(merged["business_scenarios"]), mapFromAny(summary["business_scenarios"]))
 		mergeBusinessGroupMaps(mapFromAny(merged["business_interfaces"]), mapFromAny(summary["business_interfaces"]))
 		mergeCountMap(mapFromAny(merged["error_counter"]), mapFromAny(summary["error_counter"]))
@@ -10326,6 +10339,13 @@ func validateBusinessRuntimeFields(req *BusinessStartRequest) error {
 	req.RunMode = strings.ToLower(strings.TrimSpace(req.RunMode))
 	if req.RunMode != "" && req.RunMode != "validation" && req.RunMode != "load" {
 		return errors.New("run_mode must be validation or load")
+	}
+	req.ConnectionMode = strings.ToLower(strings.TrimSpace(req.ConnectionMode))
+	if req.ConnectionMode == "" {
+		req.ConnectionMode = "request"
+	}
+	if req.ConnectionMode != "request" && req.ConnectionMode != "hold_open" {
+		return errors.New("connection_mode must be request or hold_open")
 	}
 	req.Duration = normalizeDurationText(req.Duration, "60s")
 	if _, err := time.ParseDuration(req.Duration); err != nil {

@@ -38,6 +38,7 @@ export type ReportMeta = {
   scope?: ReportScope;
   domain?: ReportDomain;
   domainLabel?: string;
+  specificationAcceptance?: unknown;
 };
 
 export type ReportMetricMappingRow = {
@@ -143,6 +144,11 @@ export function normalizeWireGuardClientAuditRecord(record: any, agent: string):
   const hasHttpStatus = Number.isFinite(httpStatus) && httpStatus > 0;
   const error = String(record?.error ?? record?.error_msg ?? "");
 
+  const explicitPassed = record?.passed ?? record?.success;
+  const passedByStatus = !error && hasHttpStatus && (targetType === "blocked"
+    ? [401, 403, 404, 502, 503, 504].includes(httpStatus)
+    : httpStatus >= 200 && httpStatus < 400);
+
   return {
     agent,
     clientIndex: Number(record?.client_index ?? record?.clientIndex ?? 0),
@@ -158,7 +164,7 @@ export function normalizeWireGuardClientAuditRecord(record: any, agent: string):
     latencyMs: Number(record?.latency_ms ?? record?.latencyMs ?? 0),
     // Old agents emitted success/status_code/error_msg. Read both shapes so a
     // completed task is not retroactively marked non-compliant after UI update.
-    passed: auditBoolean(record?.passed ?? record?.success),
+    passed: auditBoolean(explicitPassed) || passedByStatus,
     error
   };
 }
@@ -454,6 +460,14 @@ function arrayRows(value: unknown): any[] {
 
 function objectValue(value: unknown): Record<string, any> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
+}
+
+function specificationStateText(value: unknown): string {
+  return ({ pass: "达标", fail: "未达标", inconclusive: "无法判断", not_measured: "未测" } as Record<string, string>)[String(value || "")] || String(value || "-");
+}
+
+function specificationRows(meta: ReportMeta): any[] {
+  return arrayRows(objectValue(meta.specificationAcceptance).rows);
 }
 
 function capacityConclusion(rows: LayeredResultRow[], tunnels: TunnelReportRow[], business: BusinessReportData = {}, wireguard: WireGuardClientsReportData = {}, meta: ReportMeta = {}): string[] {
@@ -1213,6 +1227,8 @@ export function buildMarkdownReport(
     ...(business.interfaces || []).map((row) => ({ type: "接口", row }))
   ];
   const metricRows = metricMappingRows(meta);
+  const specificationAcceptance = objectValue(meta.specificationAcceptance);
+  const specificationAcceptanceRows = specificationRows(meta);
   const realBusinessCapacityRows = arrayRows(meta.realBusinessCapacity);
   const realBusinessAcceptance = objectValue(meta.realBusinessAcceptance);
   const realBusinessAgentRows = arrayRows(meta.realBusinessAgents);
@@ -1279,6 +1295,18 @@ export function buildMarkdownReport(
         ["限制条件", arrayRows(assessment.limitations).join("；") || "-"],
         ["下一步建议", arrayRows(assessment.recommendations).join("；") || "-"]
       ])
+    );
+  }
+  if (specificationAcceptance.enabled && specificationAcceptanceRows.length) {
+    sections.push(
+      "",
+      "## 产品规格验收矩阵",
+      `规格：${specificationAcceptance.profile?.name || "-"}；综合合规率：${specificationAcceptance.complianceRate === null || specificationAcceptance.complianceRate === undefined ? "暂无可判定项" : `${fixed(Number(specificationAcceptance.complianceRate), 1)}%`}；达标 ${specificationAcceptance.passedCount || 0}，未达标 ${specificationAcceptance.failedCount || 0}，无法判断 ${specificationAcceptance.inconclusiveCount || 0}，未测 ${specificationAcceptance.notMeasuredCount || 0}。`,
+      "",
+      mdTable(
+        ["指标", "产品层", "执行专项", "目标", "实测值", "状态", "数据来源", "解释/限制"],
+        specificationAcceptanceRows.map((row) => [row.metric || "-", row.productLayer || "-", row.specialty || "-", `${row.targetText || "-"}${row.pressureText ? `；${row.pressureText}` : ""}`, row.actualText || "-", specificationStateText(row.state), row.source || "-", [row.explanation, row.limitation].filter(Boolean).join("；") || "-"])
+      )
     );
   }
 
@@ -1525,6 +1553,8 @@ export function buildCsvReport(
 ): string {
   const sections: string[] = [];
   const metricRows = metricMappingRows(meta);
+  const specificationAcceptance = objectValue(meta.specificationAcceptance);
+  const specificationAcceptanceRows = specificationRows(meta);
   const realBusinessCapacityRows = arrayRows(meta.realBusinessCapacity);
   const realBusinessAcceptance = objectValue(meta.realBusinessAcceptance);
   const assessment = objectValue(meta.assessment);
@@ -1557,6 +1587,23 @@ export function buildCsvReport(
         ["limitations", arrayRows(assessment.limitations).join("；")],
         ["recommendations", arrayRows(assessment.recommendations).join("；")]
       ] as Array<[string, unknown]>).map(([key, value]) => ["assessment", csvCell(key), csvCell(value)].join(","))
+    ].join("\n"));
+  }
+  if (specificationAcceptance.enabled && specificationAcceptanceRows.length) {
+    sections.push([
+      "specification_acceptance,metric,product_layer,specialty,target,actual,state,source,explanation,limitation",
+      ...specificationAcceptanceRows.map((row) => [
+        "specification",
+        csvCell(row.metric || ""),
+        csvCell(row.productLayer || ""),
+        csvCell(row.specialty || ""),
+        csvCell(`${row.targetText || ""}${row.pressureText ? `；${row.pressureText}` : ""}`),
+        csvCell(row.actualText || ""),
+        csvCell(specificationStateText(row.state)),
+        csvCell(row.source || ""),
+        csvCell(row.explanation || ""),
+        csvCell(row.limitation || "")
+      ].join(","))
     ].join("\n"));
   }
   if (includeRealBusinessDetails && realBusinessScenarioMetricRows.length) {
@@ -1728,6 +1775,7 @@ export function buildJsonReport(
     tunnelDiagnostics: diagnosticMap.tunnel || [],
     tunnelAnomalyRanking: tunnelAnomalyRanking(tunnels),
     metricMappings: scopedMetricMappings,
+    specificationAcceptance: objectValue(meta.specificationAcceptance),
     realBusinessAcceptance: includeRealBusinessDetails ? objectValue(meta.realBusinessAcceptance) : {},
     assessment: objectValue(meta.assessment),
     controlRows: rows,
@@ -1762,6 +1810,8 @@ export function buildHtmlReport(
   const businessRankingRows = businessErrorRanking(business).map((row) => `<tr><td>${htmlCell(row.kind)}</td><td>${htmlCell(row.name)}</td><td>${row.count}</td></tr>`).join("");
   const tunnelRankingRows = tunnelAnomalyRanking(tunnels).map((row) => `<tr><td>${htmlCell(row.kind)}</td><td>${htmlCell(row.name)}</td><td>${fixed(row.count, 3)}</td></tr>`).join("");
   const metricRows = metricMappingRows(meta).map((row) => `<tr><td>${htmlCell(row.layer)}</td><td>${htmlCell(row.metric)}</td><td>${htmlCell(`${row.value}${row.unit ? ` ${row.unit}` : ""}`)}</td><td>${htmlCell(row.sourceType)}</td><td>${htmlCell(row.source)}</td><td>${htmlCell(row.interpretation)}</td><td>${htmlCell(row.limitation || "-")}</td></tr>`).join("");
+  const specificationAcceptance = objectValue(meta.specificationAcceptance);
+  const specificationAcceptanceRows = specificationRows(meta).map((row) => `<tr><td>${htmlCell(row.metric || "-")}</td><td>${htmlCell(row.productLayer || "-")}</td><td>${htmlCell(row.specialty || "-")}</td><td>${htmlCell(`${row.targetText || "-"}${row.pressureText ? `；${row.pressureText}` : ""}`)}</td><td>${htmlCell(row.actualText || "-")}</td><td>${htmlCell(specificationStateText(row.state))}</td><td>${htmlCell(row.source || "-")}</td><td>${htmlCell([row.explanation, row.limitation].filter(Boolean).join("；") || "-")}</td></tr>`).join("");
   const realBusinessAcceptance = objectValue(meta.realBusinessAcceptance);
   const realBusinessAcceptanceRows = realBusinessAcceptance.title ? [
     ["结论", realBusinessAcceptance.title],
@@ -1852,6 +1902,7 @@ export function buildHtmlReport(
   <table><tbody>${metaTableRows}</tbody></table>
   ${includeRealBusinessDetails && realBusinessAcceptanceRows ? `<h2>真实业务验收结论</h2>${table(["项目", "内容"], realBusinessAcceptanceRows)}` : ""}
   ${assessmentRows ? `<h2>统一验收评估</h2>${table(["项目", "内容"], assessmentRows)}` : ""}
+  ${specificationAcceptance.enabled && specificationAcceptanceRows ? `<h2>产品规格验收矩阵</h2><p class="report-note">规格：${htmlCell(specificationAcceptance.profile?.name || "-")}；综合合规率：${htmlCell(specificationAcceptance.complianceRate === null || specificationAcceptance.complianceRate === undefined ? "暂无可判定项" : `${fixed(Number(specificationAcceptance.complianceRate), 1)}%`)}；达标 ${specificationAcceptance.passedCount || 0}，未达标 ${specificationAcceptance.failedCount || 0}，无法判断 ${specificationAcceptance.inconclusiveCount || 0}，未测 ${specificationAcceptance.notMeasuredCount || 0}。</p>${table(["指标", "产品层", "执行专项", "目标", "实测值", "状态", "数据来源", "解释/限制"], specificationAcceptanceRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessCapacityRows ? `<h2>真实业务容量评估</h2>${table(["评估项", "结论值", "状态", "解释"], realBusinessCapacityRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessScenarioMetricRows ? `<h2>业务场景性能</h2>${table(["场景", "场景TPS", "完成", "失败", "成功率", "平均(ms)", "P95(ms)", "P99(ms)"], realBusinessScenarioMetricRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessReadyRows ? `<h2>隧道 Ready 失败归因</h2>${table(["可信度", "主要归因", "观测模式", "阶段", "原因", "次数"], realBusinessReadyRows)}` : ""}

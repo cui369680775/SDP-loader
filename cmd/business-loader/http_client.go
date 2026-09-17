@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -23,16 +24,22 @@ type businessHTTPClient struct {
 }
 
 type runtimeStats struct {
-	activeUsers    int64
-	maxUsers       int64
-	activeConn     int64
-	maxConn        int64
-	newConn        int64
-	failureLimit   int
-	failureSamples chan BusinessFailureSample
+	activeUsers       int64
+	maxUsers          int64
+	activeConn        int64
+	maxConn           int64
+	newConn           int64
+	connectionMu      sync.Mutex
+	connectionBuckets map[int64]int64
+	newConnPeakPerSec int64
+	failureLimit      int
+	failureSamples    chan BusinessFailureSample
 }
 
 func newBusinessHTTPClient(cfg BusinessConfig, stats *runtimeStats) *businessHTTPClient {
+	if stats.connectionBuckets == nil {
+		stats.connectionBuckets = make(map[int64]int64)
+	}
 	dialer := &net.Dialer{Timeout: cfg.Timeout}
 	transport := &http.Transport{
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: cfg.InsecureTLS}, //nolint:gosec
@@ -43,7 +50,7 @@ func newBusinessHTTPClient(cfg BusinessConfig, stats *runtimeStats) *businessHTT
 			if err != nil {
 				return nil, err
 			}
-			atomic.AddInt64(&stats.newConn, 1)
+			stats.recordConnectionOpened(time.Now())
 			cur := atomic.AddInt64(&stats.activeConn, 1)
 			updateMax(&stats.maxConn, cur)
 			return &trackedConn{Conn: conn, onClose: func() { atomic.AddInt64(&stats.activeConn, -1) }}, nil
@@ -53,6 +60,30 @@ func newBusinessHTTPClient(cfg BusinessConfig, stats *runtimeStats) *businessHTT
 		client: &http.Client{Timeout: cfg.Timeout, Transport: transport},
 		stats:  stats,
 	}
+}
+
+// recordConnectionOpened keeps a bounded one-second view of successful
+// transport dials. The legacy total/elapsed rate remains available separately.
+func (s *runtimeStats) recordConnectionOpened(at time.Time) {
+	atomic.AddInt64(&s.newConn, 1)
+	second := at.Unix()
+	s.connectionMu.Lock()
+	if s.connectionBuckets == nil {
+		s.connectionBuckets = make(map[int64]int64)
+	}
+	s.connectionBuckets[second]++
+	current := s.connectionBuckets[second]
+	for bucket := range s.connectionBuckets {
+		if bucket < second-2 {
+			delete(s.connectionBuckets, bucket)
+		}
+	}
+	s.connectionMu.Unlock()
+	updateMax(&s.newConnPeakPerSec, current)
+}
+
+func (s *runtimeStats) newConnectionPeakPerSec() float64 {
+	return float64(atomic.LoadInt64(&s.newConnPeakPerSec))
 }
 
 type trackedConn struct {

@@ -220,6 +220,7 @@ export interface BusinessTestConfig {
   timeoutSec: number;
   insecureTLS: boolean;
   keepAlive: boolean;
+  connectionMode?: "request" | "hold_open";
   failureSampleLimit: number;
   autoStopEnabled: boolean;
   maxErrorRatePercent: number;
@@ -653,6 +654,7 @@ export interface AppModel {
   mixedScenario: MixedScenarioConfig;
   wireguardClientSim: WireGuardClientSimConfig;
   monitoring: MonitoringConfig;
+  specification: import("./specification").SpecificationConfig;
   workloadPlan?: WorkloadPlan;
   workloadMigrationWarnings?: string[];
 }

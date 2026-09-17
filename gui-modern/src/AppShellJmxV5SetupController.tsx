@@ -2370,6 +2370,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     timeout: `${model.business.timeoutSec}s`,
     insecure_tls: model.business.insecureTLS,
     keep_alive: model.business.keepAlive,
+    connection_mode: model.business.connectionMode || "request",
     failure_sample_limit: model.business.failureSampleLimit,
     wireguard_interface: model.business.wireguardInterface,
     pull_interval_sec: Math.max(1, Number(model.run.remotePullSec || 5)),

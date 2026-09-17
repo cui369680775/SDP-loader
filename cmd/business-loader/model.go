@@ -20,6 +20,7 @@ type BusinessConfig struct {
 	TimeoutText        string         `json:"timeout"`
 	InsecureTLS        bool           `json:"insecure_tls"`
 	KeepAlive          bool           `json:"keep_alive"`
+	ConnectionMode     string         `json:"connection_mode,omitempty"`
 	FailureSampleLimit int            `json:"failure_sample_limit"`
 	WGInterface        string         `json:"wireguard_interface"`
 	CollectIntervalSec int            `json:"collect_interval_sec"`
@@ -35,20 +36,20 @@ type BusinessScenarioFile struct {
 }
 
 type BusinessInterface struct {
-	ID         string            `json:"id"`
-	Name       string            `json:"name"`
-	Kind       string            `json:"kind"`
-	Method     string            `json:"method"`
-	URL        string            `json:"url"`
-	Headers    map[string]string `json:"headers"`
-	Cookies    map[string]string `json:"cookies"`
-	Body       string            `json:"body"`
-	ContentType string           `json:"content_type,omitempty"`
-	TimeoutSec int               `json:"timeout_sec"`
-	Validation ValidationConfig  `json:"validation"`
-	Extractors []Extractor       `json:"extractors"`
-	Download   DownloadConfig    `json:"download"`
-	Upload     UploadConfig      `json:"upload"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Kind        string            `json:"kind"`
+	Method      string            `json:"method"`
+	URL         string            `json:"url"`
+	Headers     map[string]string `json:"headers"`
+	Cookies     map[string]string `json:"cookies"`
+	Body        string            `json:"body"`
+	ContentType string            `json:"content_type,omitempty"`
+	TimeoutSec  int               `json:"timeout_sec"`
+	Validation  ValidationConfig  `json:"validation"`
+	Extractors  []Extractor       `json:"extractors"`
+	Download    DownloadConfig    `json:"download"`
+	Upload      UploadConfig      `json:"upload"`
 }
 
 type ValidationConfig struct {
@@ -176,11 +177,14 @@ type BusinessSummary struct {
 }
 
 type BusinessCapacitySummary struct {
-	MaxVirtualUsers              int64   `json:"max_virtual_users"`
-	MaxBusinessUsers             int64   `json:"max_business_users"`
-	MaxBusinessTCPTLSConnections int64   `json:"max_business_tcp_tls_connections"`
-	NewBusinessConnections       int64   `json:"new_business_connections"`
-	NewBusinessConnectionsPerSec float64 `json:"new_business_connections_per_sec"`
+	MaxVirtualUsers                  int64   `json:"max_virtual_users"`
+	MaxBusinessUsers                 int64   `json:"max_business_users"`
+	MaxBusinessTCPTLSConnections     int64   `json:"max_business_tcp_tls_connections"`
+	NewBusinessConnections           int64   `json:"new_business_connections"`
+	NewBusinessConnectionsPerSec     float64 `json:"new_business_connections_per_sec"`
+	NewBusinessConnectionsPerSecPeak float64 `json:"new_business_connections_per_sec_peak"`
+	ConnectionMode                   string  `json:"connection_mode,omitempty"`
+	ConnectionRateBasis              string  `json:"connection_rate_basis,omitempty"`
 }
 
 type LatencyStats struct {

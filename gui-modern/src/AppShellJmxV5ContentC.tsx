@@ -13,6 +13,7 @@ import type { TunnelSampleRecord, TunnelSummary } from "./tunnelResult";
 import type { ScenarioAssignment, UnifiedLoadPlan, UnifiedLoadStage } from "./loadModel";
 import type { BusinessTrendPoint } from "./businessResult";
 import type { WorkloadPlan } from "./workloadPlan";
+import { SPECIFICATION_STATE_LABELS } from "./specification";
 import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, MonitoringSource } from "./monitoringTypes";
 import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyReportDomain, RunDomain, ControlWorkStep, BusinessWorkStep, ClientWorkStep, TunnelWorkStep, CompositeWorkStep, AssetMode, BuildInfo, RemoteStartResponse, RemoteStatusResponse, RemoteJobFileResponse, DebugResult, BusinessDebugResult, BusinessLoadPhase, ReadinessRow, TunnelSampleRow, WireGuardClientHealthRow, DebugStepView, SSHAgentForm, RealBusinessAssetKind, RealBusinessFlowAssetOption, WireGuardContextStats, HistoryCompareRow, CsvShardInfo } from "./AppShellJmxV5Controller";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
@@ -715,6 +716,7 @@ export function AppShellJmxV5ContentC() {
     realBusinessJourneyDebugRows,
     realBusinessJourneyFor,
     realBusinessLiveObservation,
+    specificationAssessment,
     realBusinessLoadIssues,
     realBusinessMetricRows,
     realBusinessPeakConcurrency,
@@ -1213,6 +1215,56 @@ export function AppShellJmxV5ContentC() {
                 </Tag>
                 <HelpTip title="当前来源表示页面正在展示的任务或导入数据。切换左侧结果子菜单不会改变数据来源，只改变分析视角。" />
               </Toolbar>
+
+              {specificationAssessment?.enabled ? (
+                <Section
+                  title="产品规格验收矩阵"
+                  extra={
+                    <Space size={8}>
+                      <Tag color={specificationAssessment.state === "pass" ? "green" : specificationAssessment.state === "fail" ? "red" : "gold"}>
+                        {specificationAssessment.state === "pass" ? "规格达标" : specificationAssessment.state === "fail" ? "存在未达标项" : "证据不足"}
+                      </Tag>
+                      <Text type="secondary">
+                        {specificationAssessment.complianceRate === null ? "暂无可判定项" : `综合合规率 ${fixedNumber(specificationAssessment.complianceRate, 1)}%`}
+                      </Text>
+                    </Space>
+                  }
+                >
+                  <Stack gap="sm">
+                    <Text type="secondary">
+                      {specificationAssessment.profile.name}。综合合规率只计算“达标/未达标”项；未测或无法判断不计入失败。
+                    </Text>
+                    <Table
+                      {...dataTable({ scrollX: 1280 })}
+                      rowKey="id"
+                      pagination={false}
+                      dataSource={specificationAssessment.rows}
+                      columns={[
+                        { title: "指标", dataIndex: "metric", width: 150 },
+                        { title: "产品层", dataIndex: "productLayer", width: 150 },
+                        { title: "执行专项", dataIndex: "specialty", width: 180 },
+                        {
+                          title: "目标",
+                          width: 170,
+                          render: (_: unknown, row: any) => <Space direction="vertical" size={0}><Text>{row.targetText}</Text>{row.pressureText ? <Text type="secondary">{row.pressureText}</Text> : null}</Space>
+                        },
+                        { title: "实测值", dataIndex: "actualText", width: 210 },
+                        {
+                          title: "状态",
+                          width: 110,
+                          render: (_: unknown, row: any) => <Tag color={row.state === "pass" ? "green" : row.state === "fail" ? "red" : "gold"}>{SPECIFICATION_STATE_LABELS[row.state as keyof typeof SPECIFICATION_STATE_LABELS]}</Tag>
+                        },
+                        { title: "数据来源", dataIndex: "source", width: 170 },
+                        {
+                          title: "解释 / 限制",
+                          width: 360,
+                          render: (_: unknown, row: any) => <Space direction="vertical" size={0}><Text>{row.explanation}</Text><Text type="secondary">{row.limitation}</Text>{row.pressureText ? <Text type={row.pressureState === "pass" ? "success" : "warning"}>压力线：{SPECIFICATION_STATE_LABELS[row.pressureState as keyof typeof SPECIFICATION_STATE_LABELS]}</Text> : null}</Space>
+                        }
+                      ]}
+                    />
+                  </Stack>
+                </Section>
+              ) : null}
 
               {resultSubView === "scenario" ? (
                 <Stack gap="md">
