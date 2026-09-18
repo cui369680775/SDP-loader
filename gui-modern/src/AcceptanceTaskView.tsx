@@ -66,6 +66,7 @@ export function AcceptanceTaskView() {
     setView,
     setResultSubView,
     pressureTestAgents,
+    tunnelServerAgents,
     proxyAgent,
     tunnelPhase,
     tunnelRunning,
@@ -135,6 +136,24 @@ export function AcceptanceTaskView() {
       : model.wireguardClientSim.selectedAgentIds || []).filter(Boolean))];
   const clientIds = configuredClientIds;
   const onlineClients = pressureTestAgents.filter((agent) => clientIds.includes(agent.id) && agent.status === "online");
+  const availableServerAgents = useMemo(() => {
+    return (tunnelServerAgents && tunnelServerAgents.length > 0) ? tunnelServerAgents : pressureTestAgents;
+  }, [tunnelServerAgents, pressureTestAgents]);
+
+  const matchServerAgent = useCallback((serverInput: string) => {
+    const trimmed = (serverInput || "").trim();
+    if (!trimmed) return undefined;
+    return availableServerAgents.find((a) =>
+      a.status === "online" && (
+        a.id === trimmed ||
+        a.host === trimmed ||
+        (a.base_url && (a.base_url === trimmed || a.base_url.includes(trimmed))) ||
+        (a.name && a.name.toLowerCase() === trimmed.toLowerCase()) ||
+        (a.display_name && a.display_name.toLowerCase() === trimmed.toLowerCase())
+      )
+    );
+  }, [availableServerAgents]);
+
   const customServer = model.tunnel.server.trim();
   const executionAgentCount = remote ? onlineClients.length : 1;
   const activeTargetMbps = acceptanceMode === "peak" && peakProbe ? peakProbe.currentTargetMbps : targetMbps;
@@ -288,7 +307,7 @@ export function AcceptanceTaskView() {
 
   const checkRbacPrerequisite = useCallback((): boolean => {
     const effectiveServer = (model.tunnel.autoServerEnabled
-      ? (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+      ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
       : model.tunnel.server).trim();
     const effectivePort = model.tunnel.port || 5201;
     const allowedIps = contextStats?.allowedIps || [];
@@ -325,11 +344,11 @@ export function AcceptanceTaskView() {
       return false;
     }
     return true;
-  }, [contextStats, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, pressureTestAgents]);
+  }, [availableServerAgents, contextStats, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId]);
 
   const probeServerConnectivity = useCallback(async (): Promise<TunnelDiagnosticResult> => {
     const effectiveServer = (model.tunnel.autoServerEnabled
-      ? (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+      ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
       : model.tunnel.server).trim();
     const effectivePort = model.tunnel.port || 5201;
     const allowedIps = contextStats?.allowedIps || [];
@@ -432,7 +451,7 @@ export function AcceptanceTaskView() {
       username: effectiveUsername,
       rawError: probeError
     });
-  }, [contextStats?.allowedIps, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, model.wireguardClientSim.namespacePrefix, onlineClients, pressureTestAgents, proxyAgent, remote, wireGuardClientHealthRows]);
+  }, [availableServerAgents, contextStats?.allowedIps, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, model.wireguardClientSim.namespacePrefix, onlineClients, pressureTestAgents, proxyAgent, remote, wireGuardClientHealthRows]);
 
   const handleProbeServer = useCallback(async () => {
     setProbingServer(true);
@@ -449,20 +468,24 @@ export function AcceptanceTaskView() {
     setStartingServer(true);
     try {
       const port = model.tunnel.port || 5201;
-      const effectiveServer = (model.tunnel.autoServerEnabled
-        ? (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+      const isAuto = model.tunnel.autoServerEnabled;
+      const effectiveServer = (isAuto
+        ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
         : model.tunnel.server).trim();
 
-      // 阶段一：确定下发启动指令的目标 Server Agent
-      let targetAgent = pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online");
+      // 确定下发启动指令的目标 Server Agent
+      let targetAgent = isAuto
+        ? availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
+        : undefined;
       if (!targetAgent && effectiveServer) {
-        targetAgent = pressureTestAgents.find((a) => (a.host === effectiveServer || a.base_url?.includes(effectiveServer)) && a.status === "online");
+        targetAgent = matchServerAgent(effectiveServer);
       }
       if (!targetAgent) {
-        targetAgent = pressureTestAgents.find((a) => a.status === "online");
+        message.warning(`未找到与 Server 地址【${effectiveServer || "未指定"}】匹配的在线 Agent。如果是外部独立业务机，请确保其已在对应端口手动启动 iperf3 服务。`);
+        return;
       }
-      if (!targetAgent || !targetAgent.base_url) {
-        message.error("未找到可执行启动指令的在线 Agent 节点，请在终端管理中确认 Agent 在线");
+      if (!targetAgent.base_url) {
+        message.error("目标 Server Agent 缺少通信地址，请在终端管理中确认 Agent 在线");
         return;
       }
       const label = agentName(targetAgent);
@@ -492,7 +515,7 @@ export function AcceptanceTaskView() {
     } finally {
       setStartingServer(false);
     }
-  }, [diagnosticModalOpen, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, pressureTestAgents, probeServerConnectivity, proxyAgent]);
+  }, [availableServerAgents, diagnosticModalOpen, matchServerAgent, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, probeServerConnectivity, proxyAgent]);
 
   const readiness = [
     { label: "执行端", ok: !remote || onlineClients.length > 0, detail: remote ? `${onlineClients.length} 个在线客户端 Agent` : "使用本机托管 Agent" },
@@ -550,14 +573,18 @@ export function AcceptanceTaskView() {
     setPipelineRunning(true);
     try {
       const isCustom = !model.tunnel.autoServerEnabled;
-      const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
+      const effectiveServer = (isCustom ? model.tunnel.server : (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
       const effectivePort = model.tunnel.port || 5201;
 
       // 阶段一：给 Agent 下发指令启动 iperf server 服务（容错 409 already leased / already running）
       setPipelineStage("阶段 1/4: 检查并启动 iperf server 服务...");
       if (model.tunnel.autoServerEnabled || !serverRunningInfo) {
-        const serverTarget = pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
-          || pressureTestAgents.find((a) => a.host === effectiveServer && a.status === "online");
+        let serverTarget = model.tunnel.autoServerEnabled
+          ? availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
+          : undefined;
+        if (!serverTarget && effectiveServer) {
+          serverTarget = matchServerAgent(effectiveServer);
+        }
         if (serverTarget && serverTarget.base_url) {
           try {
             const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string };
@@ -705,7 +732,7 @@ export function AcceptanceTaskView() {
       setPipelineRunning(false);
       setPipelineStage("");
     }
-  }, [clientIds, contextStats?.allowedIps, effectivePassword, effectiveUsername, generateWireGuardContexts, getEffectiveCsvInput, model, onlineClients, patchModel, pressureTestAgents, proxyAgent, remote, serverRunningInfo, setCsvContent, setWireGuardContextTarget, startWireGuardClients, startWireGuardObserve, wireGuardClientHealthRows, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
+  }, [availableServerAgents, clientIds, contextStats?.allowedIps, effectivePassword, effectiveUsername, generateWireGuardContexts, getEffectiveCsvInput, matchServerAgent, model, onlineClients, patchModel, pressureTestAgents, proxyAgent, remote, serverRunningInfo, setCsvContent, setWireGuardContextTarget, startWireGuardClients, startWireGuardObserve, wireGuardClientHealthRows, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
 
   const startAcceptance = async () => {
     if (!checkRbacPrerequisite()) return;
@@ -717,7 +744,7 @@ export function AcceptanceTaskView() {
     }
 
     const isCustom = !model.tunnel.autoServerEnabled;
-    const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
+    const effectiveServer = (isCustom ? model.tunnel.server : (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
 
     // 自定义 Server 模式下预检
     if (isCustom && effectiveServer && !serverRunningInfo) {
@@ -763,7 +790,7 @@ export function AcceptanceTaskView() {
     }
 
     const isCustom = !model.tunnel.autoServerEnabled;
-    const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
+    const effectiveServer = (isCustom ? model.tunnel.server : (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
 
     if (isCustom && effectiveServer && !serverRunningInfo) {
       setProbingServer(true);
@@ -1021,7 +1048,7 @@ export function AcceptanceTaskView() {
                       placeholder={remote ? "选择在线 Server Agent" : "本地执行端"}
                       value={remote ? (model.tunnel.serverAgentId || undefined) : "local"}
                       disabled={!remote}
-                      options={remote ? pressureTestAgents.map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : "离线"} (${agent.host || agent.base_url})`, value: agent.id, disabled: agent.status !== "online" })) : [{ label: "本地执行端 (127.0.0.1)", value: "local", disabled: false }]}
+                      options={remote ? availableServerAgents.map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : "离线"} (${agent.host || agent.base_url})`, value: agent.id, disabled: agent.status !== "online" })) : [{ label: "本地执行端 (127.0.0.1)", value: "local", disabled: false }]}
                       onChange={(value) => patchTunnel({ serverAgentId: value })}
                     />
                   </Field>
@@ -1372,7 +1399,7 @@ export function AcceptanceTaskView() {
                   if (!rawError && taskResult.state !== "fail") return null;
 
                   const effectiveServer = (model.tunnel.autoServerEnabled
-                    ? (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+                    ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
                     : model.tunnel.server).trim();
                   const effectivePort = model.tunnel.port || 5201;
                   const allowedIps = contextStats?.allowedIps || [];
