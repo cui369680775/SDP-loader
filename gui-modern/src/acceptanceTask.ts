@@ -182,11 +182,28 @@ export function evaluateTunnelAcceptance(input: {
     };
   }
 
+  const errorRow = samples.find((row) => Boolean(String(row.error || "").trim()));
+  const errText = errorRow?.error ? String(errorRow.error) : "";
+
   if (!samples.length || rxMbps === undefined) {
-    return { state: "inconclusive", targetMbps, txMbps: txMbps || undefined, rxMbps, explanation: "任务结束但没有取得有效的 iperf3 吞吐汇总，无法判断。" };
+    return {
+      state: "inconclusive",
+      targetMbps,
+      txMbps: txMbps || undefined,
+      rxMbps,
+      explanation: errText ? `执行异常: ${errText}` : "任务结束但没有取得有效的 iperf3 吞吐汇总，无法判断。"
+    };
   }
   if (["failed", "stopped", "stopping"].includes(input.phase) || hasAbnormalJob) {
-    return { state: "inconclusive", targetMbps, actualMbps: rxMbps, txMbps, rxMbps, measurement: "delivered", explanation: "任务未完整成功结束，当前吞吐数据不足以形成可靠验收结论。" };
+    return {
+      state: "inconclusive",
+      targetMbps,
+      actualMbps: rxMbps,
+      txMbps,
+      rxMbps,
+      measurement: "delivered",
+      explanation: errText ? `执行异常: ${errText}` : "任务未完整成功结束，当前吞吐数据不足以形成可靠验收结论。"
+    };
   }
   if (rxMbps >= targetMbps) {
     return { state: "pass", targetMbps, actualMbps: rxMbps, txMbps, rxMbps, measurement: "delivered", explanation: "接收侧最终汇总达到规格保证线。" };

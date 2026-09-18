@@ -337,7 +337,7 @@ export function AcceptanceTaskView() {
     if (!checkRbacPrerequisite()) return;
     const nextTunnel = buildTunnelConfig(targetMbps);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: targetMbps }, tunnel: nextTunnel });
-    await startTunnelTest(nextTunnel);
+    await startTunnelTest(nextTunnel, { completionBehavior: "stay" });
   };
 
   const launchPeakStep = useCallback(async (nextTargetMbps: number) => {
@@ -860,6 +860,26 @@ export function AcceptanceTaskView() {
                   message={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : taskResult.state === "not_measured" ? "准备开始" : stateLabel(taskResult.state)}
                   description={acceptanceMode === "peak" && peakProbe ? peakProbe.explanation : taskResult.explanation}
                 />
+                {tunnelJobs.some((j) => String(j.error || "").includes("Connection refused") || String(j.error || "").includes("unable to connect")) ? (
+                  <Alert
+                    type="error"
+                    showIcon
+                    style={{ marginTop: 12 }}
+                    message="iperf3 服务端连接被拒绝 (Connection Refused) 排查建议"
+                    description={
+                      <Space direction="vertical" size={6} style={{ width: "100%", marginTop: 4 }}>
+                        <Typography.Text>
+                          客户端尝试连接目标 <strong>{model.tunnel.server || "Server"}:{model.tunnel.port || 5201}</strong> 时被目标系统或网关拒绝 (TCP RST)。请按以下步骤排查：
+                        </Typography.Text>
+                        <ol style={{ paddingLeft: 18, margin: 0 }}>
+                          <li><strong>服务端未启动监听</strong>：目标机器上未运行 <code>iperf3 -s -p {model.tunnel.port || 5201}</code>。若为自定义 Server，请先在目标机启动该命令；若为已有 Agent，请确认该 Agent 在线且对应端口未被占用。</li>
+                          <li><strong>虚拟隧道 / 网络不可达</strong>：压测流量经由 WireGuard 虚拟隧道传输，需确认虚拟隧道处于已就绪连通状态，且客户端具备到达该 Server 的路由。</li>
+                          <li><strong>控制器 RBAC 策略未放行</strong>：请前往 SDP 控制平台确认已创建名为 <code>iperf server</code> 的应用，并将 <code>{model.tunnel.server || "Server IP"}:{model.tunnel.port || 5201}</code> 授权给当前测试账号（{effectiveUsername}）。</li>
+                        </ol>
+                      </Space>
+                    }
+                  />
+                ) : null}
               </>
             ) : (
               <>
