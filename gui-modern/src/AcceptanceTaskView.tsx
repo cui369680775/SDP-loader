@@ -281,9 +281,10 @@ export function AcceptanceTaskView() {
     const proto = protocol;
     const bw = proto === "udp" ? `${perAgentTargetMbps}M` : "";
     const extra = (model.tunnel.customArgs || "").trim();
+    const activeNs = wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
     const base = `iperf3 -c ${s} -p ${p} -t ${d}${proto === "udp" ? ` -u -b ${bw}` : ""}${par > 1 ? ` -P ${par}` : ""}${model.tunnel.reverse ? " -R" : ""}${extra ? ` ${extra}` : ""}`;
-    return remote ? `ip netns exec sdp-ns-1 ${base}` : base;
-  }, [model.tunnel.server, model.tunnel.port, durationSec, parallel, protocol, perAgentTargetMbps, model.tunnel.customArgs, model.tunnel.reverse, remote]);
+    return remote ? `ip netns exec ${activeNs} ${base}` : base;
+  }, [model.tunnel.server, model.tunnel.port, durationSec, parallel, protocol, perAgentTargetMbps, model.tunnel.customArgs, model.tunnel.reverse, remote, wireGuardClientHealthRows, model.wireguardClientSim.namespacePrefix]);
 
   const checkRbacPrerequisite = useCallback((): boolean => {
     const effectiveServer = (model.tunnel.autoServerEnabled
@@ -384,6 +385,7 @@ export function AcceptanceTaskView() {
     // 4. 发送轻量连通性探测 (1s)
     let probeError = "";
     try {
+      const activeNs = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
       const probePayload = {
         server: effectiveServer,
         port: effectivePort,
@@ -392,7 +394,7 @@ export function AcceptanceTaskView() {
         parallel: 1,
         bandwidth: "1M",
         reverse: false,
-        namespace: remote ? "sdp-ns-1" : undefined
+        namespace: remote ? activeNs : undefined
       };
       const startRes = await proxyAgent(targetAgent.base_url, "/api/tunnel/iperf3/start", "POST", probePayload, 5000) as { job_id?: string; error?: string };
       if (!startRes?.job_id) {
@@ -430,7 +432,7 @@ export function AcceptanceTaskView() {
       username: effectiveUsername,
       rawError: probeError
     });
-  }, [contextStats?.allowedIps, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, onlineClients, pressureTestAgents, proxyAgent, remote]);
+  }, [contextStats?.allowedIps, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, model.wireguardClientSim.namespacePrefix, onlineClients, pressureTestAgents, proxyAgent, remote, wireGuardClientHealthRows]);
 
   const handleProbeServer = useCallback(async () => {
     setProbingServer(true);
@@ -524,6 +526,7 @@ export function AcceptanceTaskView() {
   const buildTunnelConfig = useCallback((totalTargetMbps: number, namespaceOverride?: string): TunnelTestConfig => {
     const isAuto = Boolean(model.tunnel.autoServerEnabled);
     const activeNamespace = namespaceOverride
+      || wireGuardClientHealthRows.find((r) => r.ready)?.namespace
       || wireGuardClientHealthRows[0]?.namespace
       || (remote ? `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001` : undefined);
     return {
@@ -660,6 +663,7 @@ export function AcceptanceTaskView() {
         // 轮询等待客户端隧道建立就绪 (最高等待 25s)
         const maxWaitMs = 25000;
         const startWait = Date.now();
+        let tunnelReady = false;
         while (Date.now() - startWait < maxWaitMs) {
           await new Promise((r) => setTimeout(r, 600));
           const currentJobs = wireGuardClientsJobsRef?.current || [];
@@ -667,14 +671,16 @@ export function AcceptanceTaskView() {
             return { ok: false, error: "WireGuard 虚拟隧道创建失败，请查看客户端专项日志" };
           }
           if (currentJobs.length > 0 && currentJobs.every((j) => j.status === "done")) {
+            tunnelReady = true;
             break;
           }
           if (wireGuardClientReadyCount >= 1 || wireGuardClientHealthRows.some((r) => r.ready)) {
+            tunnelReady = true;
             break;
           }
         }
 
-        activeNamespace = wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
+        activeNamespace = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
 
         // 启动/确保 Token 续存机制运行 (每 20s 请求 refreshToken)
         try {

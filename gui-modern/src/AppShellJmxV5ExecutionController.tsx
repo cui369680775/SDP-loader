@@ -3468,6 +3468,10 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           throw new Error(`${serverTarget.label} 未上报可作为 iperf3 Server 的网络地址，请更新该 Agent 后刷新终端状态`);
         }
         payload = buildPayload(serverHost);
+        if (model.run.remoteEnabled && !payload.namespace) {
+          const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
+          payload.namespace = `${prefix}-001`;
+        }
         topologyLine = `自动 Server: ${serverTarget.label} (${serverHost}:${tunnelConfig.port})`;
         const nonServerTargets = targets.filter((target) => target.id !== serverTarget.id);
         clientTargets = nonServerTargets.length ? nonServerTargets : targets;
@@ -3477,6 +3481,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           `Server任务ID: ${serverTarget.label}:${serverData.job_id}`,
           `[${serverTarget.label} Server] ${serverData.command || ""}`
         ].slice(-200));
+      }
+      if (model.run.remoteEnabled) {
+        if (!payload.namespace) {
+          const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
+          payload.namespace = `${prefix}-001`;
+        }
+        if (options.completionBehavior === "stay" && !payload.namespace) {
+          throw new Error("隧道吞吐量验收必须在 WireGuard 客户端网络命名空间中执行，未检测到可用命名空间，已终止执行以防物理机直连假达标。");
+        }
       }
       const jobs: TunnelExecutionJob[] = [];
       for (const target of clientTargets) {
