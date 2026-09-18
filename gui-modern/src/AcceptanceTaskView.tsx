@@ -4,7 +4,7 @@ import { CheckCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutli
 import type { Agent } from "./managerClient";
 import type { TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
-import { SPECIFICATION_PROFILES, specificationProfile, type SpecificationProfileId } from "./specification";
+import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
 import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
 import { checkIperfServerRbac } from "./rbacCheck";
@@ -260,6 +260,11 @@ export function AcceptanceTaskView() {
     const effectivePort = model.tunnel.port || 5201;
     const allowedIps = contextStats?.allowedIps || [];
 
+    // 若当前尚未登录建立虚拟隧道生成 AllowedIPs 路由表，不在此处静态阻断，交由建链阶段动态下发核验
+    if (!allowedIps.length) {
+      return true;
+    }
+
     const rbac = checkIperfServerRbac({
       serverIp: effectiveServer,
       serverPort: effectivePort,
@@ -288,13 +293,6 @@ export function AcceptanceTaskView() {
       detail: model.tunnel.autoServerEnabled
         ? (model.tunnel.serverAgentId ? `使用已有 Agent 自动启动 Server (端口 ${serverPort})` : "请在测试路径中选择 Server Agent")
         : (customServer ? `${customServer}:${serverPort}` : "请填写隧道内可达的 iperf3 Server 地址")
-    },
-    {
-      label: "RBAC 授权",
-      ok: Boolean(contextStats && contextStats.allowedIpCount > 0),
-      detail: contextStats && contextStats.allowedIpCount > 0
-        ? `已加载 ${contextStats.allowedIpCount} 条 AllowedIPs 策略路由（账号：${effectiveUsername}）`
-        : "未检测到已缓存的 AllowedIPs 路由策略，请先在客户端专项生成上下文或配置测试账号"
     },
     {
       label: "测量口径",
@@ -503,7 +501,10 @@ export function AcceptanceTaskView() {
                   value={profileId}
                   disabled={tunnelRunning || peakProbeActive || capacityTaskBusy}
                   style={{ width: "100%" }}
-                  options={Object.values(SPECIFICATION_PROFILES).map((item) => ({ label: item.name, value: item.id }))}
+                  options={Object.values(SPECIFICATION_PROFILES).map((item) => ({
+                    label: getSpecificationProfileLabel(item, acceptanceMetric),
+                    value: item.id
+                  }))}
                   onChange={(value) => {
                     const next = value as SpecificationProfileId;
                     const nextProfile = specificationProfile(next);
@@ -559,7 +560,7 @@ export function AcceptanceTaskView() {
 
           {/* 2. 链路与发压环境 (按当前子指标隔离) */}
           {acceptanceMetric === "tunnel" ? (
-            <Section title="2. 测试路径与发压环境" description="流量经 WireGuard 命名空间（sdp-ns）发送，执行前校验 AllowedIPs 授权。">
+            <Section title="2. 测试路径与发压环境" description="流量经 WireGuard 命名空间（sdp-ns）发送，启动后动态核验 AllowedIPs 授权。">
               <FieldGrid columns={2} minColumnWidth={220}>
                 <Field label="iperf3 Server 来源">
                   <Segmented
@@ -571,33 +572,6 @@ export function AcceptanceTaskView() {
                     ]}
                     onChange={(value) => patchTunnel({ autoServerEnabled: value === "agent" })}
                   />
-                  {model.tunnel.autoServerEnabled ? (
-                    <Select
-                      style={{ width: "100%", marginTop: 8 }}
-                      placeholder={remote ? "选择在线 Server Agent" : "本地执行端"}
-                      value={remote ? (model.tunnel.serverAgentId || undefined) : "local"}
-                      disabled={!remote}
-                      options={remote ? pressureTestAgents.map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : "离线"} (${agent.host || agent.base_url})`, value: agent.id, disabled: agent.status !== "online" })) : [{ label: "本地执行端 (127.0.0.1)", value: "local", disabled: false }]}
-                      onChange={(value) => patchTunnel({ serverAgentId: value })}
-                    />
-                  ) : (
-                    <Space.Compact style={{ width: "100%", marginTop: 8 }}>
-                      <Input
-                        style={{ width: "68%" }}
-                        placeholder="例如 10.255.255.10"
-                        value={model.tunnel.server}
-                        onChange={(event) => patchTunnel({ server: event.target.value })}
-                      />
-                      <InputNumber
-                        style={{ width: "32%" }}
-                        addonBefore="端口"
-                        min={1}
-                        max={65535}
-                        value={model.tunnel.port || 5201}
-                        onChange={(value) => patchTunnel({ port: Number(value) || 5201 })}
-                      />
-                    </Space.Compact>
-                  )}
                 </Field>
                 <Field label="业务流量执行端">
                   {remote ? (
@@ -611,16 +585,120 @@ export function AcceptanceTaskView() {
                       onChange={(value) => patchTunnel({ clientAgentIds: value as string[] })}
                     />
                   ) : <Typography.Text type="secondary">本机 Agent 会作为 iperf3 Client 执行。</Typography.Text>}
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {model.tunnel.autoServerEnabled
-                      ? `将在 Agent 自动拉起 iperf3 Server (端口 ${serverPort})`
-                      : `目标 Server 必须在 WireGuard 路由内`}
-                  </Typography.Text>
+                </Field>
+
+                {model.tunnel.autoServerEnabled ? (
+                  <Field label="Server Agent 节点" required hint="将在该节点自动拉起 iperf3 服务端">
+                    <Select
+                      style={{ width: "100%" }}
+                      placeholder={remote ? "选择在线 Server Agent" : "本地执行端"}
+                      value={remote ? (model.tunnel.serverAgentId || undefined) : "local"}
+                      disabled={!remote}
+                      options={remote ? pressureTestAgents.map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : "离线"} (${agent.host || agent.base_url})`, value: agent.id, disabled: agent.status !== "online" })) : [{ label: "本地执行端 (127.0.0.1)", value: "local", disabled: false }]}
+                      onChange={(value) => patchTunnel({ serverAgentId: value })}
+                    />
+                  </Field>
+                ) : (
+                  <Field label="iperf3 Server IP 地址" required hint="必须在 WireGuard 虚拟隧道内可达">
+                    <Input
+                      placeholder="例如 10.255.255.10"
+                      value={model.tunnel.server}
+                      onChange={(event) => patchTunnel({ server: event.target.value })}
+                    />
+                  </Field>
+                )}
+
+                <Field label="iperf3 Server 端口" required hint="默认 5201 端口">
+                  <InputNumber
+                    style={{ width: "100%" }}
+                    min={1}
+                    max={65535}
+                    placeholder="5201"
+                    value={model.tunnel.port || 5201}
+                    onChange={(value) => patchTunnel({ port: Number(value) || 5201 })}
+                  />
                 </Field>
               </FieldGrid>
 
+              {/* 核心打流参数直接外露为直观输入框 */}
+              <FieldGrid columns={3} minColumnWidth={160} style={{ marginTop: 12 }}>
+                <Field label="传输协议" hint="UDP 验证带宽线；TCP 验证拥塞">
+                  <Segmented
+                    block
+                    value={protocol}
+                    options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }]}
+                    onChange={(value) => setProtocol(value as "udp" | "tcp")}
+                  />
+                </Field>
+                <Field label="压测采样时长" hint="持续打流时间（秒）">
+                  <InputNumber
+                    min={10}
+                    max={3600}
+                    addonAfter="秒"
+                    style={{ width: "100%" }}
+                    value={durationSec}
+                    onChange={(value) => setDurationSec(Math.max(10, Number(value) || 60))}
+                  />
+                </Field>
+                <Field label="并行流数" hint="iperf3 -P 并行流">
+                  <InputNumber
+                    min={1}
+                    max={64}
+                    addonAfter="流"
+                    style={{ width: "100%" }}
+                    value={parallel}
+                    onChange={(value) => setParallel(Math.max(1, Number(value) || 1))}
+                  />
+                </Field>
+              </FieldGrid>
+
+              {acceptanceMode === "peak" ? (
+                <FieldGrid columns={2} minColumnWidth={180} style={{ marginTop: 12 }}>
+                  <Field label="峰值探测上限" hint="达到上限停止向上探测">
+                    <InputNumber
+                      min={targetMbps}
+                      max={100000}
+                      addonAfter="Mbps"
+                      disabled={tunnelRunning || peakProbeActive}
+                      style={{ width: "100%" }}
+                      value={peakCeilingMbps}
+                      onChange={(value) => setPeakCeilingMbps(Math.max(targetMbps, Number(value) || targetMbps))}
+                    />
+                  </Field>
+                  <Field label="收敛分辨率" hint="未达标后的精细探测步长">
+                    <InputNumber
+                      min={10}
+                      max={1000}
+                      step={10}
+                      addonAfter="Mbps"
+                      disabled={tunnelRunning || peakProbeActive}
+                      style={{ width: "100%" }}
+                      value={peakResolutionMbps}
+                      onChange={(value) => setPeakResolutionMbps(Math.max(10, Number(value) || 50))}
+                    />
+                  </Field>
+                </FieldGrid>
+              ) : null}
+
+              {/* 实时命令预览与附加参数 */}
+              <div style={{ marginTop: 12 }}>
+                <Typography.Text strong>执行端实时命令预览（随上方配置即时同步）：</Typography.Text>
+                <pre style={{ margin: "6px 0", padding: "8px 12px", background: "#f5f5f5", borderRadius: 4, fontFamily: "monospace", fontSize: 12, wordBreak: "break-all" }}>
+                  {previewCommand}
+                </pre>
+                <Field label="自定义附加命令行参数" hint="可向 iperf3 注入附加参数（如 -l 1400 -w 256k --omit 3 等），留空使用默认">
+                  <Input
+                    placeholder="例如：-l 1400 -w 256k --omit 3"
+                    value={model.tunnel.customArgs || ""}
+                    onChange={(e) => patchTunnel({ customArgs: e.target.value })}
+                  />
+                </Field>
+              </div>
+
+              {/* 折叠项：仅保留控制器与认证账号设置 */}
               <Collapse
-                style={{ marginTop: 10 }}
+                ghost
+                style={{ marginTop: 8 }}
                 items={[
                   {
                     key: "auth",
@@ -670,61 +748,6 @@ export function AcceptanceTaskView() {
                         </FieldGrid>
                       </Space>
                     )
-                  },
-                  {
-                    key: "customCmd",
-                    label: (
-                      <Space>
-                        <CodeOutlined />
-                        <span>iperf3 命令自定义与预览</span>
-                      </Space>
-                    ),
-                    children: (
-                      <Space direction="vertical" style={{ width: "100%" }} size={8}>
-                        <div>
-                          <Typography.Text strong>执行端实时命令预览：</Typography.Text>
-                          <pre style={{ margin: "6px 0", padding: "8px 12px", background: "#f5f5f5", borderRadius: 4, fontFamily: "monospace", fontSize: 12, wordBreak: "break-all" }}>
-                            {previewCommand}
-                          </pre>
-                        </div>
-                        <Field label="自定义附加命令行参数" hint="支持注入参数（如 -l 1400 -w 256k --omit 3 等），留空使用默认。">
-                          <Input
-                            placeholder="例如：-l 1400 -w 256k --omit 3"
-                            value={model.tunnel.customArgs || ""}
-                            onChange={(e) => patchTunnel({ customArgs: e.target.value })}
-                          />
-                        </Field>
-                      </Space>
-                    )
-                  },
-                  {
-                    key: "advanced",
-                    label: "高级打流参数（协议/采样时长/并发）",
-                    children: (
-                      <>
-                        <FieldGrid columns={3} minColumnWidth={180}>
-                          <Field label="传输协议" hint="UDP 更适合验证规格线；TCP 适合观察拥塞。">
-                            <Segmented block value={protocol} options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }]} onChange={(value) => setProtocol(value as "udp" | "tcp")} />
-                          </Field>
-                          <Field label="采样时长">
-                            <InputNumber min={10} max={3600} addonAfter="秒" style={{ width: "100%" }} value={durationSec} onChange={(value) => setDurationSec(Math.max(10, Number(value) || 60))} />
-                          </Field>
-                          <Field label="并行流数">
-                            <InputNumber min={1} max={64} style={{ width: "100%" }} value={parallel} onChange={(value) => setParallel(Math.max(1, Number(value) || 1))} />
-                          </Field>
-                        </FieldGrid>
-                        {acceptanceMode === "peak" ? (
-                          <FieldGrid columns={2} minColumnWidth={180} style={{ marginTop: 8 }}>
-                            <Field label="峰值探测上限" hint="达到上限结束">
-                              <InputNumber min={targetMbps} max={100000} addonAfter="Mbps" disabled={tunnelRunning || peakProbeActive} style={{ width: "100%" }} value={peakCeilingMbps} onChange={(value) => setPeakCeilingMbps(Math.max(targetMbps, Number(value) || targetMbps))} />
-                            </Field>
-                            <Field label="收敛分辨率" hint="首次未达标后精细步长">
-                              <InputNumber min={10} max={1000} step={10} addonAfter="Mbps" disabled={tunnelRunning || peakProbeActive} style={{ width: "100%" }} value={peakResolutionMbps} onChange={(value) => setPeakResolutionMbps(Math.max(10, Number(value) || 50))} />
-                            </Field>
-                          </FieldGrid>
-                        ) : null}
-                      </>
-                    )
                   }
                 ]}
               />
@@ -758,7 +781,7 @@ export function AcceptanceTaskView() {
           )}
 
           {/* 3. 前置就绪核验 */}
-          <Section title="3. 前置条件就绪核验" description="执行前自动校验链路、节点和授权前提。">
+          <Section title="3. 前置条件就绪核验" description="执行前自动校验链路、节点和发压准备。">
             <div className="acceptance-readiness-list">
               {(acceptanceMetric === "tunnel" ? readiness : capacityReadiness).map((item) => (
                 <div key={item.label} className="acceptance-readiness-row">
@@ -768,8 +791,17 @@ export function AcceptanceTaskView() {
                 </div>
               ))}
             </div>
+            {acceptanceMetric === "tunnel" ? (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginTop: 10 }}
+                message="RBAC 策略路由动态校验提示"
+                description={`测试账号登录并建立虚拟隧道时，控制器将下发 AllowedIPs 策略路由表。若写入路由表阶段检测到控制器未对 iperf3 Server (${model.tunnel.autoServerEnabled ? "自动选择的 Agent" : (model.tunnel.server || "未配置")}:${model.tunnel.port || 5201}) 授权，系统将自动拦截并弹窗引导前往管理平台授权。`}
+              />
+            ) : null}
             {!(acceptanceMetric === "tunnel" ? readiness : capacityReadiness).every((item) => item.ok) ? (
-              <Button type="link" icon={<SettingOutlined />} onClick={openAgentSetup} style={{ padding: 0 }}>
+              <Button type="link" icon={<SettingOutlined />} onClick={openAgentSetup} style={{ padding: 0, marginTop: 8 }}>
                 去处理执行节点与环境
               </Button>
             ) : null}
