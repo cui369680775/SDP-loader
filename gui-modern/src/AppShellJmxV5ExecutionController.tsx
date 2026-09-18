@@ -1513,9 +1513,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
   };
 
-  const startWireGuardClients = async (): Promise<boolean> => {
+  const startWireGuardClients = async (override?: {
+    forceEnable?: boolean;
+    clientCount?: number;
+    selectedAgentIds?: string[];
+    tokenRefreshSec?: number;
+  }): Promise<boolean> => {
     if (wireGuardClientsRunning) return false;
-    if (!model.wireguardClientSim.enabled) {
+    const isEnabled = override?.forceEnable ? true : model.wireguardClientSim.enabled;
+    if (!isEnabled) {
       message.error("请先启用 WireGuard 客户端验证配置");
 		return false;
     }
@@ -1523,7 +1529,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       message.error("WireGuard 客户端创建需要远程 Linux Agent，请先开启远程模式并选择 Agent");
 		return false;
     }
-    const targets = wireGuardSelectedAgents.filter((agent) => agent.status === "online");
+    const effectiveAgentIds = override?.selectedAgentIds?.length
+      ? override.selectedAgentIds
+      : (wireGuardSelectedAgents.map((a) => a.id).length ? wireGuardSelectedAgents.map((a) => a.id) : model.run.selectedAgentIds || []);
+    const targets = pressureTestAgents
+      .filter((agent) => effectiveAgentIds.includes(agent.id) && agent.status === "online");
     if (!targets.length) {
       message.error("WireGuard 客户端创建需要至少选择 1 个在线 Linux Agent");
 		return false;
@@ -1533,7 +1543,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       message.error(`${notReady.map((agent) => agentDisplayName(agent)).join(", ")} 多WG验证未就绪，请先重新安装/更新 Agent 或安装 iproute2/wireguard-tools`);
 		return false;
     }
-    if (targets.length > 1 && (wireGuardSelectedWeightTotal !== 100 || targets.some((agent) => clampPercent(wireGuardAgentWeights[agent.id] || 0) <= 0))) {
+    if (targets.length > 1 && !override?.selectedAgentIds && (wireGuardSelectedWeightTotal !== 100 || targets.some((agent) => clampPercent(wireGuardAgentWeights[agent.id] || 0) <= 0))) {
       message.error("多 Agent 创建客户端池时，请在客户端池中配置分配比例，要求选中 Agent 权重均大于 0 且合计 100%");
 		return false;
     }
@@ -1565,13 +1575,34 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
     const stats = contextContent ? summarizeWireGuardContextContent(contextContent) : null;
     const contextLines = contextContent ? splitWireGuardContextLines(contextContent) : [];
-    const plan = wireGuardClientAgentPlan;
+
+    const effectiveClientCount = Math.max(1, Number(override?.clientCount || model.wireguardClientSim.clientCount || 1));
+    const activeTargets = targets.slice(0, Math.max(1, effectiveClientCount));
+    const weights = activeTargets.map((target) => clampPercent(wireGuardAgentWeights[target.id] || 0));
+    const allocations = splitConcurrency(effectiveClientCount, weights.some((item) => item > 0) ? weights : activeTargets.map(() => 1));
+    let offset = 0;
+    const plan = activeTargets.map((agent, index) => {
+      const count = Math.max(1, allocations[index] || 1);
+      const start = offset;
+      offset += count;
+      return {
+        key: agent.id,
+        agent,
+        label: agentDisplayName(agent),
+        weight: clampPercent(wireGuardAgentWeights[agent.id] || 0),
+        clientCount: count,
+        contextStart: start,
+        contextEnd: start + count - 1,
+        contextRange: `${start + 1}-${start + count}`
+      };
+    });
+
     if (!plan.length) {
       message.error("客户端专项需要至少一个在线 Agent");
 		return false;
     }
-    if (contextContent && contextLines.length < model.wireguardClientSim.clientCount) {
-      message.error(`当前上下文只有 ${contextLines.length} 行，不足以创建 ${model.wireguardClientSim.clientCount} 个客户端，请重新跑控制层生成更多用户上下文。`);
+    if (contextContent && contextLines.length < effectiveClientCount) {
+      message.error(`当前上下文只有 ${contextLines.length} 行，不足以创建 ${effectiveClientCount} 个客户端，请重新跑控制层生成更多用户上下文。`);
 		return false;
     }
     setWireGuardClientsRunning(true);

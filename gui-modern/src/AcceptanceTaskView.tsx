@@ -79,6 +79,7 @@ export function AcceptanceTaskView() {
 	wireGuardClientsRunning,
 	wireGuardClientReadyCount,
 	wireGuardClientHealthRows,
+	wireGuardClientsJobsRef,
 	startWireGuardClients,
 	stopWireGuardClients,
 	generateWireGuardContexts,
@@ -646,7 +647,12 @@ export function AcceptanceTaskView() {
           }
         });
 
-        const clientStarted = await startWireGuardClients();
+        const clientStarted = await startWireGuardClients({
+          forceEnable: true,
+          clientCount: 1,
+          selectedAgentIds: selectedAgentId ? [selectedAgentId] : undefined,
+          tokenRefreshSec: 20
+        });
         if (!clientStarted && !wireGuardClientsRunning && !wireGuardClientReadyCount) {
           return { ok: false, error: "启动 WireGuard 虚拟隧道创建失败，请检查客户端 Agent 状态" };
         }
@@ -656,11 +662,15 @@ export function AcceptanceTaskView() {
         const startWait = Date.now();
         while (Date.now() - startWait < maxWaitMs) {
           await new Promise((r) => setTimeout(r, 600));
-          if (wireGuardClientReadyCount >= 1 || wireGuardClientHealthRows.some((r) => r.ready)) {
+          const currentJobs = wireGuardClientsJobsRef?.current || [];
+          if (currentJobs.some((j) => j.status === "failed")) {
+            return { ok: false, error: "WireGuard 虚拟隧道创建失败，请查看客户端专项日志" };
+          }
+          if (currentJobs.length > 0 && currentJobs.every((j) => j.status === "done")) {
             break;
           }
-          if (wireGuardClientsPhase === "failed") {
-            return { ok: false, error: "WireGuard 虚拟隧道创建失败，请查看客户端专项日志" };
+          if (wireGuardClientReadyCount >= 1 || wireGuardClientHealthRows.some((r) => r.ready)) {
+            break;
           }
         }
 
