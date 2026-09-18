@@ -21,7 +21,7 @@ import { AppShellJmxV5ContentB } from "./AppShellJmxV5ContentB";
 import { AppShellJmxV5ContentC } from "./AppShellJmxV5ContentC";
 import { AppShellJmxV5Overlays } from "./AppShellJmxV5Overlays";
 import { AcceptanceTaskView } from "./AcceptanceTaskView";
-import { SafetyCertificateOutlined } from "@ant-design/icons";
+import { FieldTimeOutlined, LinkOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
 
 export function AppShellJmxV5Layout() {
   const {
@@ -1172,7 +1172,21 @@ export function AppShellJmxV5Layout() {
     workflowItems,
     workflowStepIndex,
     workflowTitle,
+    acceptanceSubMetric,
+    setAcceptanceSubMetric,
   } = useAppShellJmxV5Context();
+
+  const onlineAgentCount = (pressureTestAgents || []).filter((agent) => agent.status === "online").length;
+  const isAnyTestRunning = Boolean(tunnelRunning || running || wireGuardClientsRunning || businessRunning || compositeRunning);
+
+  const stopAllActiveTasks = () => {
+    if (tunnelRunning) void stopTunnelTest();
+    if (wireGuardClientsRunning) void stopWireGuardClients();
+    if (businessRunning) void stopBusinessTest();
+    if (running) void stopRunMature();
+    if (compositeRunning) void stopCompositeScenario();
+  };
+
   return (
     <div className="page">
       <header className="app-command-header">
@@ -1186,12 +1200,38 @@ export function AppShellJmxV5Layout() {
             <span className="brand-caption">全链路性能验证工作台</span>
           </div>
         </div>
-        <div className="workflow-shell" aria-label={`当前流程：${workflowTitle}`}>
-          <div className="workflow-context">
-            <span>当前流程</span>
-            <strong>{workflowTitle}</strong>
+        <div className="workbench-header-center">
+          <div className="workbench-breadcrumb">
+            <span className="workbench-crumb-label">当前功能</span>
+            <span className="workbench-crumb-title">{workflowTitle}</span>
           </div>
-          <Steps className="app-workflow" size="small" responsive={false} current={workflowStepIndex} items={workflowItems} />
+        </div>
+        <div className="workbench-header-right">
+          <Space size={8}>
+            <Tag
+              icon={<CloudServerOutlined />}
+              color={onlineAgentCount > 0 ? "blue" : "default"}
+              style={{ cursor: "pointer", margin: 0, padding: "2px 8px" }}
+              onClick={() => {
+                setAssetMode("none");
+                setView("agents");
+              }}
+            >
+              Agent: {onlineAgentCount} 在线
+            </Tag>
+            {isAnyTestRunning ? (
+              <Tag color="processing" icon={<SyncOutlined spin />} style={{ margin: 0, padding: "2px 8px" }}>
+                任务执行中
+              </Tag>
+            ) : (
+              <Tag color="default" style={{ margin: 0, padding: "2px 8px" }}>系统空闲</Tag>
+            )}
+            {isAnyTestRunning && (
+              <Button size="small" danger icon={<StopOutlined />} onClick={stopAllActiveTasks}>
+                全局停止
+              </Button>
+            )}
+          </Space>
         </div>
       </header>
       <Layout className="tree-layout">
@@ -1199,7 +1239,7 @@ export function AppShellJmxV5Layout() {
           <Menu
             mode="inline"
             inlineIndent={14}
-            defaultOpenKeys={["prepare", "assets", "performance", "outputs"]}
+            defaultOpenKeys={["prepare", "assets", "performance", "acceptance", "outputs"]}
             selectedKeys={[selectedNavKey]}
             items={[
               {
@@ -1236,7 +1276,17 @@ export function AppShellJmxV5Layout() {
                   { key: "runComposite", label: "真实业务场景", icon: <FundProjectionScreenOutlined /> }
                 ]
               },
-              { key: "acceptance", label: "目标验收", icon: <SafetyCertificateOutlined /> },
+              {
+                key: "acceptance",
+                label: "目标验收",
+                icon: <SafetyCertificateOutlined />,
+                children: [
+                  { key: "acceptanceTunnel", label: "最大隧道吞吐量", icon: <ThunderboltOutlined /> },
+                  { key: "acceptanceOnlineUsers", label: "最大在线用户数", icon: <TeamOutlined /> },
+                  { key: "acceptanceConcurrentConnections", label: "最大并发连接", icon: <LinkOutlined /> },
+                  { key: "acceptanceNewConnections", label: "新建连接数/秒", icon: <FieldTimeOutlined /> }
+                ]
+              },
               {
                 key: "outputs",
                 label: "测试结果",
@@ -1244,8 +1294,8 @@ export function AppShellJmxV5Layout() {
                 children: [
                   { key: "resultControl", label: "控制层结果", icon: <BarChartOutlined /> },
                   { key: "resultWireguard", label: "客户端业务结果", icon: <BarChartOutlined /> },
-                  { key: "resultBusiness", label: "业务层结果", icon: <BarChartOutlined /> },
-                  { key: "resultTunnel", label: "隧道链路结果", icon: <BarChartOutlined /> },
+                  { key: "resultBusiness", label: "业务层结果", icon: <ApiOutlined /> },
+                  { key: "resultTunnel", label: "隧道链路结果", icon: <CloudServerOutlined /> },
                   { key: "resultScenario", label: "真实业务场景结果", icon: <BarChartOutlined /> }
                 ]
               },
@@ -1328,9 +1378,28 @@ export function AppShellJmxV5Layout() {
                 setCompositeWorkStep("scenario");
                 return;
               }
-              if (key === "acceptance") {
+              if (key === "acceptance" || key === "acceptanceTunnel") {
                 setAssetMode("none");
                 setView("acceptance");
+                setAcceptanceSubMetric("tunnel");
+                return;
+              }
+              if (key === "acceptanceOnlineUsers") {
+                setAssetMode("none");
+                setView("acceptance");
+                setAcceptanceSubMetric("online_users");
+                return;
+              }
+              if (key === "acceptanceConcurrentConnections") {
+                setAssetMode("none");
+                setView("acceptance");
+                setAcceptanceSubMetric("concurrent_connections");
+                return;
+              }
+              if (key === "acceptanceNewConnections") {
+                setAssetMode("none");
+                setView("acceptance");
+                setAcceptanceSubMetric("new_connections");
                 return;
               }
               if (resultSubViewByNavKey[key]) {

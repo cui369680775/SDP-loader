@@ -266,7 +266,7 @@ export function useAppShellJmxV5Controller() {
   const baseState = useAppShellJmxV5BaseController(baseFutureDependencies);
   const {
     model, setModel, wireGuardClientPagination, setWireGuardClientPagination, view,
-    setView, runDomain, setRunDomain, controlWorkStep, setControlWorkStep,
+    setView, acceptanceSubMetric, setAcceptanceSubMetric, runDomain, setRunDomain, controlWorkStep, setControlWorkStep,
     businessWorkStep, setBusinessWorkStep, clientWorkStep, setClientWorkStep, tunnelWorkStep,
     setTunnelWorkStep, compositeWorkStep, setCompositeWorkStep, assetMode, setAssetMode,
     editingControlFlowScenarioId, setEditingControlFlowScenarioId, editingBusinessFlowScenarioId, setEditingBusinessFlowScenarioId, controlVariableFlowScenarioId,
@@ -468,7 +468,7 @@ export function useAppShellJmxV5Controller() {
   setupFutureDependencies.current = { sleep, fetchControlContextContent };
 
   const resultState = useAppShellJmxV5ResultController({
-    model, setWireGuardClientPagination, setView, view, runDomain,
+    model, setWireGuardClientPagination, setView, view, acceptanceSubMetric, setAcceptanceSubMetric, runDomain,
     setRunDomain, setControlWorkStep, setBusinessWorkStep, setClientWorkStep, setTunnelWorkStep,
     assetMode, controlVariableFlowScenarioId, businessVariableFlowScenarioId, runOrder, runEnabled,
     executedControlScenarioIds, rows, summaryRaw, runAssessment, mixedLogDetailMode,
@@ -520,6 +520,8 @@ export function useAppShellJmxV5Controller() {
 
   
   const appShellContextValue = {
+    acceptanceSubMetric,
+    setAcceptanceSubMetric,
     APP_VERSION_LABEL,
     ActionBar,
     Alert,

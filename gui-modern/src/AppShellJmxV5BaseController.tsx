@@ -226,6 +226,7 @@ import {
   agentLoadPlanDurationSec,
   buildControlLoadPhasesPreview,
   type ViewKey,
+  type AcceptanceSubMetric,
   type MonitoringRunEntry,
   type NavKey,
   type ResultSubView,
@@ -266,6 +267,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const [model, setModel] = useState<AppModel>(() => loadModel());
 	const [wireGuardClientPagination, setWireGuardClientPagination] = useState({ current: 1, pageSize: 20 });
   const [view, setView] = useState<ViewKey>("environment");
+  const [acceptanceSubMetric, setAcceptanceSubMetric] = useState<AcceptanceSubMetric>("tunnel");
   const [runDomain, setRunDomain] = useState<RunDomain>("control");
   const [controlWorkStep, setControlWorkStep] = useState<ControlWorkStep>("execution");
   const [businessWorkStep, setBusinessWorkStep] = useState<BusinessWorkStep>("interfaces");
@@ -2005,7 +2007,7 @@ sudo rm -rf /etc/sdp-perf-agent`}
 
   return {
     model, setModel, wireGuardClientPagination, setWireGuardClientPagination, view,
-    setView, runDomain, setRunDomain, controlWorkStep, setControlWorkStep,
+    setView, acceptanceSubMetric, setAcceptanceSubMetric, runDomain, setRunDomain, controlWorkStep, setControlWorkStep,
     businessWorkStep, setBusinessWorkStep, clientWorkStep, setClientWorkStep, tunnelWorkStep,
     setTunnelWorkStep, compositeWorkStep, setCompositeWorkStep, assetMode, setAssetMode,
     editingControlFlowScenarioId, setEditingControlFlowScenarioId, editingBusinessFlowScenarioId, setEditingBusinessFlowScenarioId, controlVariableFlowScenarioId,

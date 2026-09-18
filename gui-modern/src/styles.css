@@ -170,6 +170,39 @@ body,
   white-space: nowrap;
 }
 
+.workbench-header-center {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--ui-space-md);
+}
+
+.workbench-breadcrumb {
+  display: flex;
+  align-items: baseline;
+  gap: var(--ui-space-sm);
+}
+
+.workbench-crumb-label {
+  color: var(--ui-text-3);
+  font-size: var(--ui-fs-caption);
+  line-height: 16px;
+}
+
+.workbench-crumb-title {
+  color: var(--ui-brand-strong);
+  font-size: var(--ui-fs-strong);
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.workbench-header-right {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+}
+
 .workflow-shell {
   min-width: 0;
   flex: 1 1 auto;
@@ -296,10 +329,33 @@ body,
 }
 
 .acceptance-task-page {
-  width: min(1160px, 100%);
+  width: 100%;
+  max-width: 1440px;
   margin: 0 auto;
   padding: var(--ui-space-sm) var(--ui-space-sm) var(--ui-space-xl);
   box-sizing: border-box;
+}
+
+.acceptance-dashboard-layout {
+  display: grid;
+  grid-template-columns: minmax(420px, 48%) minmax(460px, 52%);
+  gap: var(--ui-space-lg);
+  align-items: flex-start;
+  margin-top: var(--ui-space-md);
+}
+
+.acceptance-pane-left,
+.acceptance-pane-right {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-md);
+  min-width: 0;
+}
+
+@media (max-width: 1100px) {
+  .acceptance-dashboard-layout {
+    grid-template-columns: 1fr;
+  }
 }
 
 .acceptance-task-heading {

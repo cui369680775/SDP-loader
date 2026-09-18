@@ -265,6 +265,8 @@ type AppShellJmxV5ResultControllerDependencies = Pick<
   | "setWireGuardClientPagination"
   | "setView"
   | "view"
+  | "acceptanceSubMetric"
+  | "setAcceptanceSubMetric"
   | "runDomain"
   | "setRunDomain"
   | "setControlWorkStep"
@@ -355,7 +357,7 @@ type AppShellJmxV5ResultControllerDependencies = Pick<
 
 export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5ResultControllerDependencies) {
   const {
-    model, setWireGuardClientPagination, setView, view, runDomain,
+    model, setWireGuardClientPagination, setView, view, acceptanceSubMetric, setAcceptanceSubMetric, runDomain,
     setRunDomain, setControlWorkStep, setBusinessWorkStep, setClientWorkStep, setTunnelWorkStep,
     assetMode, controlVariableFlowScenarioId, businessVariableFlowScenarioId, runOrder, runEnabled,
     executedControlScenarioIds, rows, summaryRaw, runAssessment, mixedLogDetailMode,
@@ -2693,7 +2695,12 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     resultTunnel: "tunnel"
   };
   const selectedNavKey: NavKey =
-    view === "acceptance" ? "acceptance" :
+    view === "acceptance" ? (
+      acceptanceSubMetric === "online_users" ? "acceptanceOnlineUsers" :
+      acceptanceSubMetric === "concurrent_connections" ? "acceptanceConcurrentConnections" :
+      acceptanceSubMetric === "new_connections" ? "acceptanceNewConnections" :
+      "acceptanceTunnel"
+    ) :
     view === "run" && runDomain === "env" ? "loadEnv" :
     assetMode === "controlInterfaces" ? "assetControlInterfaces" :
     assetMode === "controlScenarios" ? "assetControlScenarios" :
@@ -2706,7 +2713,13 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     view;
   const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, acceptance: 4, run: runDomain === "env" ? 2 : 4, result: 5, history: 6, report: 7 }[view] ?? 0);
   const workflowItems = ["测试环境", "铺底数据", "终端管理", "配置资产", "性能测试", "测试结果", "历史对比", "专项报告"].map((title) => ({ title }));
-  const workflowTitle = view === "acceptance" ? "目标验收" : workflowItems[workflowStepIndex]?.title || "测试环境";
+  const acceptanceSubMetricTitle = ({
+    tunnel: "最大隧道吞吐量",
+    online_users: "最大在线用户数",
+    concurrent_connections: "最大并发连接",
+    new_connections: "新建连接数/秒"
+  } as const)[acceptanceSubMetric] || "最大隧道吞吐量";
+  const workflowTitle = view === "acceptance" ? `目标验收 › ${acceptanceSubMetricTitle}` : workflowItems[workflowStepIndex]?.title || "测试环境";
 
 
   return {
@@ -2735,7 +2748,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     selectedControlVariableFlowScenario, controlLibraryVariableFlowRows, selectedBusinessVariableFlowScenario, businessVariableFlowRows, failureDetails,
     controlErrorRanking, controlFailureSamples, controlFailureTotal, controlResultSuggestions, resultColumns,
     layeredResultColumns, resizableLayeredResultColumns, resultNavKeyBySubView, resultSubViewByNavKey, selectedNavKey,
-    workflowStepIndex, workflowItems, workflowTitle,
+    workflowStepIndex, workflowItems, workflowTitle, acceptanceSubMetric, setAcceptanceSubMetric,
   };
 }
 
