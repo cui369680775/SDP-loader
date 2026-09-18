@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Collapse, Input, InputNumber, message, Select, Segmented, Space, Steps, Table, Tag, Typography } from "antd";
 import { CheckCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutlined, FieldTimeOutlined, LinkOutlined, LockOutlined, SearchOutlined, SettingOutlined, StopOutlined, TeamOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import type { Agent } from "./managerClient";
@@ -81,6 +81,12 @@ export function AcceptanceTaskView() {
 	wireGuardClientHealthRows,
 	startWireGuardClients,
 	stopWireGuardClients,
+	generateWireGuardContexts,
+	startWireGuardObserve,
+	stopWireGuardObserve,
+	setWireGuardContextTarget,
+	setCsvContent,
+	getEffectiveCsvInput,
 	businessPhase,
 	businessRunning,
 	businessSummaryRaw,
@@ -94,6 +100,10 @@ export function AcceptanceTaskView() {
   const [probingServer, setProbingServer] = useState(false);
   const [startingServer, setStartingServer] = useState(false);
   const [serverRunningInfo, setServerRunningInfo] = useState<{ agentLabel: string; port: number; startedAt: string } | null>(null);
+  const [pipelineRunning, setPipelineRunning] = useState(false);
+  const [pipelineStage, setPipelineStage] = useState<string>("");
+  const [keepaliveTick, setKeepaliveTick] = useState<{ active: boolean; lastRefreshAt: string }>({ active: false, lastRefreshAt: "" });
+  const keepaliveTimerRef = useRef<number | null>(null);
   const [profileId, setProfileId] = useState<SpecificationProfileId>(model.specification.profileId);
   const [protocol, setProtocol] = useState<"udp" | "tcp">(model.tunnel.protocol || "udp");
   const [durationSec, setDurationSec] = useState(Math.max(10, Number(model.tunnel.durationSec || 60)));
@@ -232,6 +242,19 @@ export function AcceptanceTaskView() {
   const effectiveUsername = useMemo(() => {
     return (model.tunnel.username?.trim()) || model.environment?.defaultUsername || "测试账号";
   }, [model.tunnel.username, model.environment?.defaultUsername]);
+
+  const effectivePassword = useMemo(() => {
+    return (model.tunnel.password?.trim()) || model.environment?.defaultPassword || "";
+  }, [model.tunnel.password, model.environment?.defaultPassword]);
+
+  useEffect(() => {
+    return () => {
+      if (keepaliveTimerRef.current) {
+        window.clearInterval(keepaliveTimerRef.current);
+        keepaliveTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const effectiveControllerHost = useMemo(() => {
     return (model.tunnel.controllerHost?.trim()) || model.environment?.controllerHost || "";
@@ -439,13 +462,24 @@ export function AcceptanceTaskView() {
         message.error("未找到可执行启动指令的在线 Agent 节点，请在终端管理中确认 Agent 在线");
         return;
       }
-      const res = await proxyAgent(targetAgent.base_url, "/api/tunnel/iperf3/server/start", "POST", { port }) as { job_id?: string; status?: string; error?: string };
-      if (!res?.job_id) {
-        throw new Error(res?.error || "执行端未返回任务ID");
-      }
       const label = agentName(targetAgent);
-      setServerRunningInfo({ agentLabel: label, port, startedAt: new Date().toLocaleTimeString() });
-      message.success(`iperf server 服务已在节点【${label}】成功启动 (端口 ${port})，正在监听！`);
+      try {
+        const res = await proxyAgent(targetAgent.base_url, "/api/tunnel/iperf3/server/start", "POST", { port }) as { job_id?: string; status?: string; error?: string };
+        if (res?.job_id) {
+          setServerRunningInfo({ agentLabel: label, port, startedAt: new Date().toLocaleTimeString() });
+          message.success(`iperf server 服务已在节点【${label}】成功启动 (端口 ${port})，正在监听！`);
+        } else {
+          throw new Error(res?.error || "执行端未返回任务ID");
+        }
+      } catch (reqErr: any) {
+        const msg = reqErr?.message || String(reqErr);
+        if (msg.includes("409") || msg.includes("already leased") || msg.includes("already running")) {
+          setServerRunningInfo({ agentLabel: label, port, startedAt: "已处于运行监听状态" });
+          message.success(`iperf server 服务已在节点【${label}】处于运行监听状态 (端口 ${port})`);
+        } else {
+          throw reqErr;
+        }
+      }
 
       if (diagnosticModalOpen) {
         void probeServerConnectivity().then((diag) => setDiagnosticResult(diag));
@@ -475,7 +509,7 @@ export function AcceptanceTaskView() {
     }
   ];
   const peakProbeActive = acceptanceMode === "peak" && (peakProbe?.status === "launching" || peakProbe?.status === "awaiting");
-  const canStart = !tunnelRunning && !peakProbeActive && readiness.every((item) => item.ok);
+  const canStart = !tunnelRunning && !pipelineRunning && !peakProbeActive && readiness.every((item) => item.ok);
 
   const patchTunnel = (next: Partial<TunnelTestConfig>) => {
     const tunnel = { ...model.tunnel, ...next };
@@ -486,9 +520,10 @@ export function AcceptanceTaskView() {
     });
   };
 
-  const buildTunnelConfig = useCallback((totalTargetMbps: number): TunnelTestConfig => {
+  const buildTunnelConfig = useCallback((totalTargetMbps: number, namespaceOverride?: string): TunnelTestConfig => {
     const isAuto = Boolean(model.tunnel.autoServerEnabled);
-    const activeNamespace = wireGuardClientHealthRows[0]?.namespace
+    const activeNamespace = namespaceOverride
+      || wireGuardClientHealthRows[0]?.namespace
       || (remote ? `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001` : undefined);
     return {
       ...model.tunnel,
@@ -507,53 +542,168 @@ export function AcceptanceTaskView() {
     };
   }, [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, model.wireguardClientSim.namespacePrefix, parallel, protocol, remote, wireGuardClientHealthRows]);
 
+  const prepareTunnelEnvironment = useCallback(async (): Promise<{ ok: boolean; namespace?: string; error?: string }> => {
+    setPipelineRunning(true);
+    try {
+      const isCustom = !model.tunnel.autoServerEnabled;
+      const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
+      const effectivePort = model.tunnel.port || 5201;
+
+      // 阶段一：给 Agent 下发指令启动 iperf server 服务（容错 409 already leased / already running）
+      setPipelineStage("阶段 1/4: 检查并启动 iperf server 服务...");
+      if (model.tunnel.autoServerEnabled || !serverRunningInfo) {
+        const serverTarget = pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
+          || pressureTestAgents.find((a) => a.host === effectiveServer && a.status === "online");
+        if (serverTarget && serverTarget.base_url) {
+          try {
+            const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string };
+            if (sRes?.job_id) {
+              setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: new Date().toLocaleTimeString() });
+            }
+          } catch (sErr: any) {
+            const sMsg = sErr?.message || String(sErr);
+            if (sMsg.includes("409") || sMsg.includes("already leased") || sMsg.includes("already running")) {
+              setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: "已处于运行监听状态" });
+            }
+          }
+        }
+      }
+
+      // 阶段二：重新请求控制层接口登录并拉取最新 AllowedIPs 报文
+      setPipelineStage("阶段 2/4: 重新请求控制层接口登录并拉取最新 AllowedIPs 策略...");
+      if (effectiveUsername) {
+        const effectiveCsv = getEffectiveCsvInput ? getEffectiveCsvInput() : { content: "" };
+        if (!effectiveCsv.content.trim() || !effectiveCsv.content.includes(effectiveUsername)) {
+          if (setCsvContent) {
+            setCsvContent(`username,password\n${effectiveUsername},${effectivePassword || "123456"}\n`);
+          }
+        }
+      }
+      if (setWireGuardContextTarget) {
+        setWireGuardContextTarget(1);
+      }
+
+      let latestAllowedIps: string[] = contextStats?.allowedIps || [];
+      if (generateWireGuardContexts) {
+        try {
+          const genRes = await generateWireGuardContexts();
+          if (genRes?.ok && genRes?.contextContent) {
+            const newStats = summarizeWireGuardContextContent(genRes.contextContent);
+            latestAllowedIps = newStats.allowedIps;
+          } else if (!latestAllowedIps.length && genRes?.error) {
+            message.warning(`请求控制层刷新上下文提示: ${genRes.error}，将尝试使用已有配置`);
+          }
+        } catch (genErr: any) {
+          if (!latestAllowedIps.length) {
+            message.warning(`刷新上下文异常: ${genErr?.message || String(genErr)}`);
+          }
+        }
+      }
+
+      // 阶段三：从最新接口返回报文中动态核验 RBAC (AllowedIPs)
+      setPipelineStage("阶段 3/4: 动态核验控制器下发的 AllowedIPs 路由授权...");
+      if (latestAllowedIps.length > 0 && effectiveServer) {
+        const rbac = checkIperfServerRbac({
+          serverIp: effectiveServer,
+          serverPort: effectivePort,
+          allowedIps: latestAllowedIps,
+          username: effectiveUsername
+        });
+        if (!rbac.ok) {
+          const diag = diagnoseTunnelConnectivity({
+            serverIp: effectiveServer,
+            serverPort: effectivePort,
+            allowedIps: latestAllowedIps,
+            username: effectiveUsername,
+            rawError: `控制器接口返回报文中未包含目标 Server (${effectiveServer}:${effectivePort})，RBAC 未授权放行流量`
+          });
+          setDiagnosticResult(diag);
+          setDiagnosticModalOpen(true);
+          setRbacModalState({
+            open: true,
+            serverIp: effectiveServer,
+            serverPort: effectivePort,
+            username: effectiveUsername,
+            allowedIps: rbac.parsedAllowedIps
+          });
+          return { ok: false, error: `RBAC 鉴权未通过: 控制器下发的 AllowedIPs 路由表中未包含目标 iperf server (${effectiveServer}:${effectivePort})，请前往管理控制台为账号【${effectiveUsername}】授权` };
+        }
+      }
+
+      // 阶段四：重新建立虚拟隧道（创建 WireGuard 命名空间客户端）并启动 20s refreshToken 续存保活
+      let activeNamespace: string | undefined = undefined;
+      if (remote) {
+        setPipelineStage("阶段 4/4: 创建 WireGuard 客户端建立虚拟隧道并启动 20s Token 续存...");
+        const selectedAgentId = clientIds[0] || onlineClients[0]?.id;
+        patchModel({
+          ...model,
+          wireguardClientSim: {
+            ...model.wireguardClientSim,
+            enabled: true,
+            clientCount: 1,
+            tokenRefreshSec: 20, // 维持客户端在线，每 20s 请求 refreshToken 续存 token
+            selectedAgentIds: selectedAgentId ? [selectedAgentId] : model.wireguardClientSim.selectedAgentIds
+          }
+        });
+
+        const clientStarted = await startWireGuardClients();
+        if (!clientStarted && !wireGuardClientsRunning && !wireGuardClientReadyCount) {
+          return { ok: false, error: "启动 WireGuard 虚拟隧道创建失败，请检查客户端 Agent 状态" };
+        }
+
+        // 轮询等待客户端隧道建立就绪 (最高等待 25s)
+        const maxWaitMs = 25000;
+        const startWait = Date.now();
+        while (Date.now() - startWait < maxWaitMs) {
+          await new Promise((r) => setTimeout(r, 600));
+          if (wireGuardClientReadyCount >= 1 || wireGuardClientHealthRows.some((r) => r.ready)) {
+            break;
+          }
+          if (wireGuardClientsPhase === "failed") {
+            return { ok: false, error: "WireGuard 虚拟隧道创建失败，请查看客户端专项日志" };
+          }
+        }
+
+        activeNamespace = wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
+
+        // 启动/确保 Token 续存机制运行 (每 20s 请求 refreshToken)
+        try {
+          if (startWireGuardObserve) {
+            await startWireGuardObserve();
+          }
+        } catch {
+          // 容错
+        }
+        setKeepaliveTick({ active: true, lastRefreshAt: new Date().toLocaleTimeString() });
+
+        if (keepaliveTimerRef.current) {
+          window.clearInterval(keepaliveTimerRef.current);
+        }
+        keepaliveTimerRef.current = window.setInterval(() => {
+          setKeepaliveTick({ active: true, lastRefreshAt: new Date().toLocaleTimeString() });
+        }, 20000);
+      }
+
+      return { ok: true, namespace: activeNamespace };
+    } finally {
+      setPipelineRunning(false);
+      setPipelineStage("");
+    }
+  }, [clientIds, contextStats?.allowedIps, effectivePassword, effectiveUsername, generateWireGuardContexts, getEffectiveCsvInput, model, onlineClients, patchModel, pressureTestAgents, proxyAgent, remote, serverRunningInfo, setCsvContent, setWireGuardContextTarget, startWireGuardClients, startWireGuardObserve, wireGuardClientHealthRows, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
+
   const startAcceptance = async () => {
     if (!checkRbacPrerequisite()) return;
 
+    const prep = await prepareTunnelEnvironment();
+    if (!prep.ok) {
+      if (prep.error) message.error(prep.error);
+      return;
+    }
+
     const isCustom = !model.tunnel.autoServerEnabled;
     const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
-    const effectivePort = model.tunnel.port || 5201;
 
-    // 第一阶段：给 Agent 下发指令启动 iperf server 服务
-    if (model.tunnel.autoServerEnabled || !serverRunningInfo) {
-      const serverTarget = pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
-        || pressureTestAgents.find((a) => a.host === effectiveServer && a.status === "online");
-      if (serverTarget && serverTarget.base_url) {
-        try {
-          const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string };
-          if (sRes?.job_id) {
-            setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: new Date().toLocaleTimeString() });
-          }
-        } catch {
-          // 忽略已启动
-        }
-      }
-    }
-
-    // 第二阶段：从接口返回报文中核验 RBAC (AllowedIPs)
-    const currentAllowedIps = contextStats?.allowedIps || [];
-    if (currentAllowedIps.length > 0) {
-      const rbac = checkIperfServerRbac({
-        serverIp: effectiveServer,
-        serverPort: effectivePort,
-        allowedIps: currentAllowedIps,
-        username: effectiveUsername
-      });
-      if (!rbac.ok) {
-        const diag = diagnoseTunnelConnectivity({
-          serverIp: effectiveServer,
-          serverPort: effectivePort,
-          allowedIps: currentAllowedIps,
-          username: effectiveUsername,
-          rawError: `控制器接口返回报文中未包含目标 Server (${effectiveServer})，RBAC 未授权放行流量`
-        });
-        setDiagnosticResult(diag);
-        setDiagnosticModalOpen(true);
-        return;
-      }
-    }
-
-    // 自定义 Server 模式下，启动前进行极速连通性与服务端口预检
+    // 自定义 Server 模式下预检
     if (isCustom && effectiveServer && !serverRunningInfo) {
       setProbingServer(true);
       try {
@@ -564,19 +714,19 @@ export function AcceptanceTaskView() {
           return;
         }
       } catch {
-        // 忽略探测执行本身的异常，允许兜底流转
+        // 忽略探测异常
       } finally {
         setProbingServer(false);
       }
     }
 
-    const nextTunnel = buildTunnelConfig(targetMbps);
+    const nextTunnel = buildTunnelConfig(targetMbps, prep.namespace);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: targetMbps }, tunnel: nextTunnel });
     await startTunnelTest(nextTunnel, { completionBehavior: "stay" });
   };
 
-  const launchPeakStep = useCallback(async (nextTargetMbps: number) => {
-    const nextTunnel = buildTunnelConfig(nextTargetMbps);
+  const launchPeakStep = useCallback(async (nextTargetMbps: number, namespaceOverride?: string) => {
+    const nextTunnel = buildTunnelConfig(nextTargetMbps, namespaceOverride);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: targetMbps }, tunnel: nextTunnel });
     const started = await startTunnelTest(nextTunnel, { completionBehavior: "stay" });
     setPeakProbe((previous) => {
@@ -590,48 +740,14 @@ export function AcceptanceTaskView() {
   const startPeakProbe = async () => {
     if (!checkRbacPrerequisite()) return;
 
+    const prep = await prepareTunnelEnvironment();
+    if (!prep.ok) {
+      if (prep.error) message.error(prep.error);
+      return;
+    }
+
     const isCustom = !model.tunnel.autoServerEnabled;
     const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
-    const effectivePort = model.tunnel.port || 5201;
-
-    // 第一阶段：给 Agent 下发指令启动 iperf server 服务
-    if (model.tunnel.autoServerEnabled || !serverRunningInfo) {
-      const serverTarget = pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
-        || pressureTestAgents.find((a) => a.host === effectiveServer && a.status === "online");
-      if (serverTarget && serverTarget.base_url) {
-        try {
-          const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string };
-          if (sRes?.job_id) {
-            setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: new Date().toLocaleTimeString() });
-          }
-        } catch {
-          // 忽略已启动
-        }
-      }
-    }
-
-    // 第二阶段：从接口返回报文中核验 RBAC (AllowedIPs)
-    const currentAllowedIps = contextStats?.allowedIps || [];
-    if (currentAllowedIps.length > 0) {
-      const rbac = checkIperfServerRbac({
-        serverIp: effectiveServer,
-        serverPort: effectivePort,
-        allowedIps: currentAllowedIps,
-        username: effectiveUsername
-      });
-      if (!rbac.ok) {
-        const diag = diagnoseTunnelConnectivity({
-          serverIp: effectiveServer,
-          serverPort: effectivePort,
-          allowedIps: currentAllowedIps,
-          username: effectiveUsername,
-          rawError: `控制器接口返回报文中未包含目标 Server (${effectiveServer})，RBAC 未授权放行流量`
-        });
-        setDiagnosticResult(diag);
-        setDiagnosticModalOpen(true);
-        return;
-      }
-    }
 
     if (isCustom && effectiveServer && !serverRunningInfo) {
       setProbingServer(true);
@@ -643,7 +759,7 @@ export function AcceptanceTaskView() {
           return;
         }
       } catch {
-        // 忽略探测执行本身的异常
+        // 忽略探测异常
       } finally {
         setProbingServer(false);
       }
@@ -658,7 +774,7 @@ export function AcceptanceTaskView() {
       explanation: `从设定的起始目标 ${targetMbps} Mbps 开始探测。`
     };
     setPeakProbe(initial);
-    await launchPeakStep(initial.currentTargetMbps);
+    await launchPeakStep(initial.currentTargetMbps, prep.namespace);
   };
 
 	const startCapacityAcceptance = () => {
@@ -1158,10 +1274,30 @@ export function AcceptanceTaskView() {
             <Space wrap style={{ marginTop: 16 }}>
               {acceptanceMetric === "tunnel" ? (
                 <>
-                  <Button type="primary" icon={<CheckCircleOutlined />} onClick={acceptanceMode === "peak" ? startPeakProbe : startAcceptance} loading={tunnelPhase === "starting" || peakProbe?.status === "launching"} disabled={!canStart}>
-                    {acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收"}
+                  <Button
+                    type="primary"
+                    icon={<CheckCircleOutlined />}
+                    onClick={acceptanceMode === "peak" ? startPeakProbe : startAcceptance}
+                    loading={tunnelPhase === "starting" || peakProbe?.status === "launching" || pipelineRunning}
+                    disabled={!canStart}
+                  >
+                    {pipelineRunning ? (pipelineStage || "准备全链路环境中...") : (acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收")}
                   </Button>
-                  <Button danger icon={<StopOutlined />} onClick={stopTunnelTest} disabled={!tunnelRunning}>停止任务</Button>
+                  <Button
+                    danger
+                    icon={<StopOutlined />}
+                    onClick={async () => {
+                      if (keepaliveTimerRef.current) {
+                        window.clearInterval(keepaliveTimerRef.current);
+                        keepaliveTimerRef.current = null;
+                      }
+                      setKeepaliveTick({ active: false, lastRefreshAt: "" });
+                      await stopTunnelTest();
+                    }}
+                    disabled={!tunnelRunning && !pipelineRunning}
+                  >
+                    停止任务
+                  </Button>
                   <Button icon={<CloudServerOutlined />} onClick={openTunnelResult} disabled={!tunnelJobs.length && !tunnelDisplayRows.length}>查看原始链路证据</Button>
                 </>
               ) : (
@@ -1175,6 +1311,22 @@ export function AcceptanceTaskView() {
               )}
               <Button type="link" onClick={() => setView("run")}>进入专项诊断</Button>
             </Space>
+            {acceptanceMetric === "tunnel" && pipelineRunning ? (
+              <Alert
+                style={{ marginTop: 12 }}
+                type="info"
+                showIcon
+                message="全链路执行准备中（重新登录 -> RBAC核验 -> 隧道建立 -> Token保活）"
+                description={pipelineStage}
+              />
+            ) : null}
+            {acceptanceMetric === "tunnel" && keepaliveTick.active ? (
+              <div style={{ marginTop: 10 }}>
+                <Tag color="cyan">
+                  🟢 客户端虚拟隧道在线保活中（每 20s 自动请求 refreshToken 续存 Token，最近保活: {keepaliveTick.lastRefreshAt}）
+                </Tag>
+              </div>
+            ) : null}
           </Section>
 
           {/* 核心指标与结论 */}

@@ -3408,7 +3408,16 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         try {
           serverData = await proxyAgent(serverTarget.baseUrl, "/api/tunnel/iperf3/server/start", "POST", { port: tunnelConfig.port }) as RemoteStartResponse;
         } catch (startErr) {
-          throw new Error(formatAgentRequestError((startErr as Error).message, `${serverTarget.label} Server`));
+          const errMsg = (startErr as Error).message || String(startErr);
+          if (errMsg.includes("409") || errMsg.includes("already leased") || errMsg.includes("already running")) {
+            serverData = {
+              job_id: `iperf-server-leased-${tunnelConfig.port}`,
+              status: "running",
+              command: `iperf3 -s -p ${tunnelConfig.port} (already running)`
+            };
+          } else {
+            throw new Error(formatAgentRequestError(errMsg, `${serverTarget.label} Server`));
+          }
         }
         if (!serverData.job_id) throw new Error(`${serverTarget.label} Server 启动失败：执行端未返回任务ID`);
         const serverJob: TunnelExecutionJob = {

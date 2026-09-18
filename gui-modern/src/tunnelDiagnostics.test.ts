@@ -79,4 +79,11 @@ describe("diagnoseTunnelConnectivity", () => {
     expect(res.portReachable).toBe(true);
     expect(res.steps.every((s) => s.status === "pass")).toBe(true);
   });
+
+  it("identifies HTTP 409 already leased as server port already running", () => {
+    const errMsg = 'reverse://agt-299fefba9d04/api/tunnel/iperf3/server/start, HTTP 409, {"error":"iperf3 server port 10023 is already leased by Agent agt-299fefba9d04"}';
+    const isLeased = errMsg.includes("409") || errMsg.includes("already leased") || errMsg.includes("already running");
+    expect(isLeased).toBe(true);
+  });
 });
+

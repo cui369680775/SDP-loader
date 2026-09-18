@@ -113,7 +113,7 @@ type WireGuardClientViewProps = {
   stopWireGuardObserve: () => Promise<void>;
   pollWireGuardObserveJobs: () => Promise<unknown>;
   startWireGuardClientsBusiness: () => Promise<boolean>;
-  generateWireGuardContexts: () => Promise<void>;
+  generateWireGuardContexts: () => Promise<any>;
   updateWireGuardSelectedAgentIds: (nextIds: string[]) => void;
   patchWireGuardAgentWeight: (agentId: string, weight: number) => void;
   confirmStartWithReadiness: (title: string, starter: () => Promise<void>) => Promise<void>;

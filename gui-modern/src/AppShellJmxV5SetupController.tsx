@@ -1968,41 +1968,49 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     });
   };
 
-  const generateWireGuardContexts = async () => {
-    if (wireGuardContextGenerating) return;
+  const generateWireGuardContexts = async (): Promise<{ ok: boolean; contextContent?: string; error?: string }> => {
+    if (wireGuardContextGenerating) return { ok: false, error: "上下文生成正在进行中" };
     const scenario = wireGuardContextScenario;
     if (!scenario) {
-      message.error("请先创建控制层登录/策略场景，才能生成客户端上下文");
-      return;
+      const err = "请先创建控制层登录/策略场景，才能生成客户端上下文";
+      message.error(err);
+      return { ok: false, error: err };
     }
     const scenarioSteps = effectiveControlScenarioSteps(scenario);
     if (!scenarioSteps.length) {
-      message.error(`控制层场景「${scenario.name || scenario.id}」没有可执行接口动作，请先添加场景步骤或在流程树中添加接口动作`);
-      return;
+      const err = `控制层场景「${scenario.name || scenario.id}」没有可执行接口动作，请先添加场景步骤或在流程树中添加接口动作`;
+      message.error(err);
+      return { ok: false, error: err };
     }
     const hasAP = scenarioSteps.some((st) => st.templateId === "accessPolicy" || st.alias === "accessPolicy");
     if (!hasAP) {
-      message.error(`控制层场景「${scenario.name || scenario.id}」未包含 accessPolicy 步骤，无法提取 WireGuard 隧道参数`);
-      return;
+      const err = `控制层场景「${scenario.name || scenario.id}」未包含 accessPolicy 步骤，无法提取 WireGuard 隧道参数`;
+      message.error(err);
+      return { ok: false, error: err };
     }
     const hasLogin = scenarioSteps.some((st) => st.templateId === "login" || st.alias === "login");
     if (!hasLogin) {
       message.warning(`提示：所选场景「${scenario.name || scenario.id}」未包含 login 登录步骤，将尝试使用 CSV 静态 Token`);
     }
     if ((model.run.wireGuardKeyStrategy || "per_user") !== "per_user") {
-      message.error("客户端上下文生成需要使用“按用户/devId生成”公钥策略");
-      return;
+      const err = "客户端上下文生成需要使用“按用户/devId生成”公钥策略";
+      message.error(err);
+      return { ok: false, error: err };
     }
-    const effectiveCsv = getEffectiveCsvInput();
+    let effectiveCsv = getEffectiveCsvInput();
     if (!effectiveCsv.content.trim()) {
-      message.error("请先上传完整 CSV。客户端上下文生成需要校验每个上下文对应一条 CSV 数据。");
-      return;
+      const fallbackUser = model.tunnel?.username?.trim() || model.environment?.defaultUsername?.trim() || "test_user_01";
+      const fallbackPass = model.tunnel?.password?.trim() || model.environment?.defaultPassword?.trim() || "123456";
+      const generatedCsv = `username,password\n${fallbackUser},${fallbackPass}\n`;
+      setCsvContent(generatedCsv);
+      effectiveCsv = { content: generatedCsv, name: "auto_user.csv", path: "", displayName: "auto_user.csv", source: "uploaded" };
     }
     const csvRows = Math.max(0, effectiveCsv.content.split(/\r?\n/).filter((line) => line.trim()).length - 1);
     const target = Math.max(1, Math.floor(Number(wireGuardContextTarget) || 1));
     if (csvRows < target) {
-      message.error(`CSV 只有 ${csvRows} 条数据，不足以生成 ${target} 个客户端上下文。`);
-      return;
+      const err = `CSV 只有 ${csvRows} 条数据，不足以生成 ${target} 个客户端上下文。`;
+      message.error(err);
+      return { ok: false, error: err };
     }
     setWireGuardContextGenerating(true);
     try {
@@ -2082,6 +2090,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       } else {
         message.success(`已生成 ${contextRows} 条客户端上下文，可继续创建客户端池`);
       }
+      return { ok: true, contextContent };
     } catch (error) {
       const detail = explainAgentProxyError(error);
       setBusinessLog((prev) => [
@@ -2089,6 +2098,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
         `客户端专项上下文生成失败: ${detail}`
       ].slice(-240));
       message.error(`生成客户端上下文失败: ${detail}`);
+      return { ok: false, error: detail };
     } finally {
       setWireGuardContextGenerating(false);
     }
