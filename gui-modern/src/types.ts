@@ -150,6 +150,13 @@ export interface TunnelTestConfig {
   parallel: number;
   bandwidth: string;
   reverse: boolean;
+  customArgs?: string;
+  namespace?: string;
+  authOverrideEnabled?: boolean;
+  controllerHost?: string;
+  controllerPort?: number;
+  username?: string;
+  password?: string;
 }
 
 export interface BusinessInterface {

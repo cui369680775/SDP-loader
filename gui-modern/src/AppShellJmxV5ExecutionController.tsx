@@ -3391,7 +3391,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         duration_sec: tunnelConfig.durationSec,
         parallel: tunnelConfig.parallel,
         bandwidth: tunnelConfig.protocol === "udp" ? (tunnelConfig.bandwidth.trim() || "100M") : "",
-        reverse: tunnelConfig.reverse
+        reverse: tunnelConfig.reverse,
+        namespace: tunnelConfig.namespace?.trim() || undefined,
+        custom_args: tunnelConfig.customArgs?.trim() || undefined
       });
       let payload = buildPayload();
       let topologyLine = `iperf3 Server: ${payload.server}`;

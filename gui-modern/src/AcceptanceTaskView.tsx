@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Button, Collapse, Input, InputNumber, Select, Segmented, Space, Steps, Table, Tag, Typography } from "antd";
-import { CheckCircleOutlined, CloudServerOutlined, ExperimentOutlined, SettingOutlined, StopOutlined } from "@ant-design/icons";
+import { CheckCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutlined, LockOutlined, SettingOutlined, StopOutlined } from "@ant-design/icons";
 import type { Agent } from "./managerClient";
 import type { TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, type SpecificationProfileId } from "./specification";
 import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, type CapacityAcceptanceMetric } from "./acceptanceTask";
+import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
+import { checkIperfServerRbac } from "./rbacCheck";
+import { RbacBlockModal } from "./RbacBlockModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 
 type AcceptanceMode = "guarantee" | "peak";
@@ -197,12 +200,94 @@ export function AcceptanceTaskView() {
 		setCapacityTask((previous) => previous ? { ...previous, stage: businessPhase === "done" ? "complete" : "failed" } : previous);
 	}, [businessPhase, businessRunning, capacityTask]);
 
+  const [rbacModalState, setRbacModalState] = useState<{
+    open: boolean;
+    serverIp: string;
+    serverPort: number;
+    username: string;
+    allowedIps: string[];
+  }>({
+    open: false,
+    serverIp: "",
+    serverPort: 5201,
+    username: "",
+    allowedIps: []
+  });
+
+  const effectiveUsername = useMemo(() => {
+    return (model.tunnel.username?.trim()) || model.environment?.defaultUsername || "测试账号";
+  }, [model.tunnel.username, model.environment?.defaultUsername]);
+
+  const effectiveControllerHost = useMemo(() => {
+    return (model.tunnel.controllerHost?.trim()) || model.environment?.controllerHost || "";
+  }, [model.tunnel.controllerHost, model.environment?.controllerHost]);
+
+  const effectiveControllerPort = useMemo(() => {
+    return model.tunnel.controllerPort || model.environment?.controllerPort || 443;
+  }, [model.tunnel.controllerPort, model.environment?.controllerPort]);
+
+  const contextStats = useMemo(() => {
+    return model.business.contextContent?.trim()
+      ? summarizeWireGuardContextContent(model.business.contextContent)
+      : null;
+  }, [model.business.contextContent]);
+
+  const serverPort = model.tunnel.port || 5201;
+
+  const previewCommand = useMemo(() => {
+    const s = (model.tunnel.server || "").trim() || "10.255.255.10";
+    const p = model.tunnel.port || 5201;
+    const d = durationSec;
+    const par = parallel;
+    const proto = protocol;
+    const bw = proto === "udp" ? `${perAgentTargetMbps}M` : "";
+    const extra = (model.tunnel.customArgs || "").trim();
+    const base = `iperf3 -c ${s} -p ${p} -t ${d}${proto === "udp" ? ` -u -b ${bw}` : ""}${par > 1 ? ` -P ${par}` : ""}${model.tunnel.reverse ? " -R" : ""}${extra ? ` ${extra}` : ""}`;
+    return remote ? `ip netns exec sdp-ns-1 ${base}` : base;
+  }, [model.tunnel.server, model.tunnel.port, durationSec, parallel, protocol, perAgentTargetMbps, model.tunnel.customArgs, model.tunnel.reverse, remote]);
+
+  const checkRbacPrerequisite = useCallback((): boolean => {
+    const effectiveServer = (model.tunnel.autoServerEnabled
+      ? (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+      : model.tunnel.server).trim();
+    const effectivePort = model.tunnel.port || 5201;
+    const allowedIps = contextStats?.allowedIps || [];
+
+    const rbac = checkIperfServerRbac({
+      serverIp: effectiveServer,
+      serverPort: effectivePort,
+      allowedIps,
+      username: effectiveUsername
+    });
+
+    if (!rbac.ok) {
+      setRbacModalState({
+        open: true,
+        serverIp: effectiveServer,
+        serverPort: effectivePort,
+        username: effectiveUsername,
+        allowedIps: rbac.parsedAllowedIps
+      });
+      return false;
+    }
+    return true;
+  }, [contextStats, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, pressureTestAgents]);
+
   const readiness = [
     { label: "执行端", ok: !remote || onlineClients.length > 0, detail: remote ? `${onlineClients.length} 个在线客户端 Agent` : "使用本机托管 Agent" },
     {
       label: "Server",
-      ok: Boolean(customServer),
-      detail: customServer || "请填写隧道内可达的 iperf3 Server 地址"
+      ok: Boolean(model.tunnel.autoServerEnabled ? model.tunnel.serverAgentId : customServer),
+      detail: model.tunnel.autoServerEnabled
+        ? (model.tunnel.serverAgentId ? `使用已有 Agent 自动启动 Server (端口 ${serverPort})` : "请在测试路径中选择 Server Agent")
+        : (customServer ? `${customServer}:${serverPort}` : "请填写隧道内可达的 iperf3 Server 地址")
+    },
+    {
+      label: "RBAC 授权",
+      ok: Boolean(contextStats && contextStats.allowedIpCount > 0),
+      detail: contextStats && contextStats.allowedIpCount > 0
+        ? `已加载 ${contextStats.allowedIpCount} 条 AllowedIPs 策略路由（账号：${effectiveUsername}）`
+        : "未检测到已缓存的 AllowedIPs 路由策略，请先在客户端专项生成上下文或配置测试账号"
     },
     {
       label: "测量口径",
@@ -224,20 +309,27 @@ export function AcceptanceTaskView() {
     });
   };
 
-  const buildTunnelConfig = useCallback((totalTargetMbps: number): TunnelTestConfig => ({
-    ...model.tunnel,
-    enabled: true,
-    autoServerEnabled: false,
-    protocol,
-    durationSec,
-    parallel,
-    bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
-    clientAgentIds: clientIds,
-    serverAgentId: "",
-    server: customServer
-  }), [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, parallel, protocol]);
+  const buildTunnelConfig = useCallback((totalTargetMbps: number): TunnelTestConfig => {
+    const isAuto = Boolean(model.tunnel.autoServerEnabled);
+    return {
+      ...model.tunnel,
+      enabled: true,
+      autoServerEnabled: isAuto,
+      serverAgentId: isAuto ? model.tunnel.serverAgentId : "",
+      server: isAuto ? model.tunnel.server : customServer,
+      port: model.tunnel.port || 5201,
+      protocol,
+      durationSec,
+      parallel,
+      bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
+      clientAgentIds: clientIds,
+      customArgs: model.tunnel.customArgs?.trim() || undefined,
+      namespace: remote ? "sdp-ns-1" : undefined
+    };
+  }, [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, parallel, protocol, remote]);
 
   const startAcceptance = async () => {
+    if (!checkRbacPrerequisite()) return;
     const nextTunnel = buildTunnelConfig(targetMbps);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: targetMbps }, tunnel: nextTunnel });
     await startTunnelTest(nextTunnel);
@@ -256,6 +348,7 @@ export function AcceptanceTaskView() {
   }, [buildTunnelConfig, model, patchModel, profileId, startTunnelTest, targetMbps]);
 
   const startPeakProbe = async () => {
+    if (!checkRbacPrerequisite()) return;
     const initial: PeakProbeState = {
       status: "launching",
       currentTargetMbps: targetMbps,
@@ -448,11 +541,50 @@ export function AcceptanceTaskView() {
       </Section>
 
 		{acceptanceMetric === "tunnel" ? <>
-      <Section title="2. 确认测试路径" description="Server 地址必须命中 WireGuard 业务路由，不能用普通 Agent 管理地址代替；高级参数在下方折叠。">
+      <Section title="2. 确认测试路径" description="Server 地址必须命中 WireGuard 业务路由，执行前会自动校验控制器下发的 AllowedIPs 授权。">
         <FieldGrid columns={2} minColumnWidth={280}>
-          <Field label="隧道内 iperf3 Server">
-            <Input value={model.tunnel.server} placeholder="例如 10.255.255.10（隧道内服务地址）" onChange={(event) => patchTunnel({ server: event.target.value })} />
-            <Typography.Text type="secondary">必须是经 WireGuard 业务路由可达的独立 Server，不能填写 Agent 管理地址或本机地址。</Typography.Text>
+          <Field label="iperf3 Server 来源">
+            <Segmented
+              block
+              value={model.tunnel.autoServerEnabled ? "agent" : "custom"}
+              options={[
+                { label: "自定义 Server", value: "custom" },
+                { label: "使用已有 Agent", value: "agent" }
+              ]}
+              onChange={(value) => patchTunnel({ autoServerEnabled: value === "agent" })}
+            />
+            {model.tunnel.autoServerEnabled ? (
+              <Select
+                style={{ width: "100%", marginTop: 8 }}
+                placeholder={remote ? "选择在线 Server Agent" : "本地执行端"}
+                value={remote ? (model.tunnel.serverAgentId || undefined) : "local"}
+                disabled={!remote}
+                options={remote ? pressureTestAgents.map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : "离线"} (${agent.host || agent.base_url})`, value: agent.id, disabled: agent.status !== "online" })) : [{ label: "本地执行端 (127.0.0.1)", value: "local", disabled: false }]}
+                onChange={(value) => patchTunnel({ serverAgentId: value })}
+              />
+            ) : (
+              <Space.Compact style={{ width: "100%", marginTop: 8 }}>
+                <Input
+                  style={{ width: "68%" }}
+                  placeholder="例如 10.255.255.10"
+                  value={model.tunnel.server}
+                  onChange={(event) => patchTunnel({ server: event.target.value })}
+                />
+                <InputNumber
+                  style={{ width: "32%" }}
+                  addonBefore="端口"
+                  min={1}
+                  max={65535}
+                  value={model.tunnel.port || 5201}
+                  onChange={(value) => patchTunnel({ port: Number(value) || 5201 })}
+                />
+              </Space.Compact>
+            )}
+            <Typography.Text type="secondary">
+              {model.tunnel.autoServerEnabled
+                ? "系统将在启动时自动在该 Agent 节点拉起 iperf3 服务端。"
+                : "必须是经 WireGuard 业务路由可达的 Server 地址与端口。"}
+            </Typography.Text>
           </Field>
           <Field label="业务流量执行端">
             {remote ? (
@@ -466,9 +598,90 @@ export function AcceptanceTaskView() {
                 onChange={(value) => patchTunnel({ clientAgentIds: value as string[] })}
               />
             ) : <Typography.Text type="secondary">本机 Agent 会作为 iperf3 Client 执行。</Typography.Text>}
-            <Typography.Text type="secondary">至少需要一个在线客户端；工具只会使用已选的远程 Agent 发起隧道内流量。</Typography.Text>
+            <Typography.Text type="secondary">至少需要一个在线客户端；流量将通过 WireGuard 命名空间（sdp-ns）发送。</Typography.Text>
           </Field>
         </FieldGrid>
+
+        <Collapse
+          style={{ marginTop: 12 }}
+          items={[
+            {
+              key: "auth",
+              label: (
+                <Space>
+                  <LockOutlined />
+                  <span>控制器与认证账号设置（默认使用当前环境：{effectiveUsername} @ {effectiveControllerHost || "未配置"}:{effectiveControllerPort}）</span>
+                </Space>
+              ),
+              children: (
+                <Space direction="vertical" style={{ width: "100%" }} size={8}>
+                  <Typography.Text type="secondary">
+                    默认留空，直接使用当前测试环境配置；若需要指定特定测试账号验证 RBAC 策略，请在下方填写本次验收专用的配置：
+                  </Typography.Text>
+                  <FieldGrid columns={2} minColumnWidth={240}>
+                    <Field label="控制器 IP">
+                      <Input
+                        placeholder={model.environment?.controllerHost || "控制器 IP 地址"}
+                        value={model.tunnel.controllerHost || ""}
+                        onChange={(e) => patchTunnel({ controllerHost: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="控制器端口">
+                      <InputNumber
+                        style={{ width: "100%" }}
+                        placeholder={String(model.environment?.controllerPort || 443)}
+                        min={1}
+                        max={65535}
+                        value={model.tunnel.controllerPort || undefined}
+                        onChange={(v) => patchTunnel({ controllerPort: Number(v) || 0 })}
+                      />
+                    </Field>
+                    <Field label="测试账号">
+                      <Input
+                        placeholder={model.environment?.defaultUsername || "例如 test_user_01"}
+                        value={model.tunnel.username || ""}
+                        onChange={(e) => patchTunnel({ username: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="测试密码">
+                      <Input.Password
+                        placeholder={model.environment?.defaultPassword ? "******（使用默认密码）" : "账号密码"}
+                        value={model.tunnel.password || ""}
+                        onChange={(e) => patchTunnel({ password: e.target.value })}
+                      />
+                    </Field>
+                  </FieldGrid>
+                </Space>
+              )
+            },
+            {
+              key: "customCmd",
+              label: (
+                <Space>
+                  <CodeOutlined />
+                  <span>iperf3 命令自定义与预览（高级参数）</span>
+                </Space>
+              ),
+              children: (
+                <Space direction="vertical" style={{ width: "100%" }} size={8}>
+                  <div>
+                    <Typography.Text strong>执行端实时命令预览：</Typography.Text>
+                    <pre style={{ margin: "6px 0", padding: "8px 12px", background: "#f5f5f5", borderRadius: 4, fontFamily: "monospace", fontSize: 12 }}>
+                      {previewCommand}
+                    </pre>
+                  </div>
+                  <Field label="自定义附加命令行参数" hint="支持注入自定义 iperf3 参数（如 -l 1400 调整报文大小适配 WireGuard MTU、-w 256k 调整 TCP 窗口、--omit 3 忽略预热阶段等）。留空则使用标准命令。">
+                    <Input
+                      placeholder="例如：-l 1400 -w 256k --omit 3"
+                      value={model.tunnel.customArgs || ""}
+                      onChange={(e) => patchTunnel({ customArgs: e.target.value })}
+                    />
+                  </Field>
+                </Space>
+              )
+            }
+          ]}
+        />
       </Section>
 
       <Section title="3. 执行与结论" description={acceptanceMode === "peak" ? "自动逐级加压并在首次未达标后收敛；不需要手动组合多次任务。" : "启动后自动完成预检、启动 Server、稳定采样和结果汇总。"}>
@@ -607,6 +820,17 @@ export function AcceptanceTaskView() {
 				</Space>
 			</Section>
 		</>}
+
+      <RbacBlockModal
+        open={rbacModalState.open}
+        onClose={() => setRbacModalState((prev) => ({ ...prev, open: false }))}
+        serverIp={rbacModalState.serverIp}
+        serverPort={rbacModalState.serverPort}
+        username={rbacModalState.username}
+        allowedIps={rbacModalState.allowedIps}
+        controllerHost={effectiveControllerHost}
+        controllerPort={effectiveControllerPort}
+      />
     </div>
   );
 }

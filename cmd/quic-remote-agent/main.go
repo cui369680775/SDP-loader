@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"quic-loader/internal/agentcapacity"
 	"quic-loader/internal/agentconfig"
@@ -72,6 +73,8 @@ type TunnelStartRequest struct {
 	Parallel    int    `json:"parallel"`
 	Bandwidth   string `json:"bandwidth"`
 	Reverse     bool   `json:"reverse"`
+	Namespace   string `json:"namespace,omitempty"`
+	CustomArgs  string `json:"custom_args,omitempty"`
 }
 
 type TunnelServerStartRequest struct {
@@ -1060,6 +1063,35 @@ func resolveOptionalBin(configured string) (string, error) {
 	return "", err
 }
 
+func splitCommandLineArgs(s string) []string {
+	var args []string
+	var current strings.Builder
+	inQuote := rune(0)
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\'':
+			if inQuote == r {
+				inQuote = 0
+			} else if inQuote == 0 {
+				inQuote = r
+			} else {
+				current.WriteRune(r)
+			}
+		case unicode.IsSpace(r) && inQuote == 0:
+			if current.Len() > 0 {
+				args = append(args, current.String())
+				current.Reset()
+			}
+		default:
+			current.WriteRune(r)
+		}
+	}
+	if current.Len() > 0 {
+		args = append(args, current.String())
+	}
+	return args
+}
+
 func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) {
 	if handleOptions(w, r) {
 		return
@@ -1104,6 +1136,9 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 	if req.Reverse {
 		args = append(args, "-R")
 	}
+	if strings.TrimSpace(req.CustomArgs) != "" {
+		args = append(args, splitCommandLineArgs(req.CustomArgs)...)
+	}
 
 	iperf3 := s.resolveIperf3()
 	if !iperf3.Available {
@@ -1111,7 +1146,17 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	cmd := exec.Command(iperf3.Path, args...)
+	ns := strings.TrimSpace(req.Namespace)
+	var cmd *exec.Cmd
+	var displayCmd string
+	if ns != "" && runtime.GOOS == "linux" {
+		fullArgs := append([]string{"netns", "exec", ns, iperf3.Path}, args...)
+		cmd = exec.Command("ip", fullArgs...)
+		displayCmd = buildCommandLine("ip", fullArgs)
+	} else {
+		cmd = exec.Command(iperf3.Path, args...)
+		displayCmd = buildCommandLine(iperf3.Path, args)
+	}
 	cmd.Dir = jobDir
 	applyHiddenProcess(cmd)
 
@@ -1135,7 +1180,7 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		ExitCode:  -1,
 		OutputDir: outputDir,
 		StartedAt: time.Now(),
-		Command:   buildCommandLine(iperf3.Path, args),
+		Command:   displayCmd,
 		LogLines:  make([]string, 0, 128),
 		Kind:      "tunnel_iperf3",
 		TunnelReq: req,
