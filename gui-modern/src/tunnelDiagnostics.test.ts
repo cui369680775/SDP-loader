@@ -32,11 +32,26 @@ describe("diagnoseTunnelConnectivity", () => {
       rawError: "exit status 1: unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: Connection refused"
     });
     expect(res.category).toBe("server_not_listening");
-    expect(res.title).toContain("RBAC 授权正常，但对端 Server 进程未监听");
+    expect(res.title).toContain("已获 RBAC 策略放行，但对端 Server 进程未监听");
     expect(res.rbacPassed).toBe(true);
-    expect(res.actionSuggestions[1]).toContain("iperf3 -s -p 5201");
+    expect(res.actionSuggestions[0]).toContain("iperf3 -s -p 5201");
     expect(res.steps[1].status).toBe("pass");
     expect(res.steps[2].status).toBe("fail");
+  });
+
+  it("handles connection refused when AllowedIPs context is missing without claiming RBAC is normal", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "10.255.255.10",
+      serverPort: 5201,
+      allowedIps: [],
+      rawError: "Connection refused"
+    });
+    expect(res.category).toBe("server_not_listening");
+    expect(res.title).toContain("未能连通目标 Server 端口");
+    expect(res.title).not.toContain("RBAC 授权正常");
+    expect(res.rbacPassed).toBe(false);
+    expect(res.steps[1].status).toBe("warn");
+    expect(res.steps[1].detail).toContain("尚未请求接口");
   });
 
   it("identifies network_unreachable on timeout", () => {

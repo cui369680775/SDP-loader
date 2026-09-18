@@ -114,37 +114,66 @@ export function diagnoseTunnelConnectivity({
   // 3. 第二层判断：Connection Refused (TCP RST)
   const isConnectionRefused = /connection refused|unable to connect to server|WSAECONNREFUSED/i.test(err);
   if (isConnectionRefused) {
+    if (hasAllowedIpsContext) {
+      return {
+        category: "server_not_listening",
+        title: "【已获 RBAC 策略放行，但对端 Server 进程未监听】",
+        summary: `接口返回报文中 AllowedIPs 路由已放行目标地址 (${cleanIp})，RBAC 授权已具备；但对端机器直接拒绝了 ${port} 端口的连接 (TCP RST)，表明对端机器上没有 iperf3 服务进程在监听，或本地防火墙拦截。`,
+        serverIp: cleanIp,
+        serverPort: port,
+        username: user,
+        rbacPassed: true,
+        portReachable: false,
+        steps: [
+          { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
+          {
+            layer: "L2 RBAC 授权",
+            name: "AllowedIPs 匹配",
+            status: "pass",
+            detail: `账号【${user}】接口返回报文已包含目标网段`
+          },
+          {
+            layer: "L3 端口连通",
+            name: "服务进程监听",
+            status: "fail",
+            detail: `目标机器 ${cleanIp} 返回 TCP RST (Connection refused)，${port} 端口无进程监听`
+          }
+        ],
+        actionSuggestions: [
+          `阶段一：请在 Server Agent 节点下发指令启动 iperf server 服务（或在目标机执行 iperf3 -s -p ${port}）。`,
+          `启动成功后，即可确认 iperf server 正常启动并监听对应端口。`,
+          `检查目标机器本地防火墙（iptables / ufw / firewalld）或安全组是否放行了 ${port} 端口。`
+        ]
+      };
+    }
+
     return {
       category: "server_not_listening",
-      title: "【RBAC 授权正常，但对端 Server 进程未监听】",
-      summary: `AllowedIPs 路由已放行该目标地址，网络流量成功进入隧道；但目标机器 (${cleanIp}) 直接拒绝了 ${port} 端口的连接 (TCP RST)，表明目标机器上没有 iperf3 服务进程在监听，或本地防火墙拒绝连接。`,
+      title: "【未能连通目标 Server 端口 (Connection refused)】",
+      summary: `向目标机器 (${cleanIp}:${port}) 发起连接被拒绝 (TCP RST)。当前尚未走流程请求接口获取 AllowedIPs 策略路由，RBAC 授权状态待定。建议：1. 第一阶段先给 Agent 下发指令启动 iperf server 服务并确认监听；2. 第二阶段先走流程请求接口，从返回报文中确认 RBAC 具备并创建客户端建立隧道。`,
       serverIp: cleanIp,
       serverPort: port,
       username: user,
-      rbacPassed: hasAllowedIpsContext ? rbacMatched : true,
+      rbacPassed: false,
       portReachable: false,
       steps: [
         { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
         {
           layer: "L2 RBAC 授权",
           name: "AllowedIPs 匹配",
-          status: hasAllowedIpsContext ? "pass" : "warn",
-          detail: hasAllowedIpsContext
-            ? `账号【${user}】已成功授权并包含目标网段`
-            : "尚未拉取静态 AllowedIPs 上下文（建链动态下发）"
+          status: "warn",
+          detail: "尚未请求接口获取 AllowedIPs 策略路由（需在接口请求后从返回报文中解析）"
         },
         {
           layer: "L3 端口连通",
           name: "服务进程监听",
           status: "fail",
-          detail: `目标机器 ${cleanIp} 返回 TCP RST (Connection refused)，${port} 端口无进程监听`
+          detail: `目标机器 ${cleanIp} 未响应连接 (Connection refused)，${port} 端口尚未监听或虚拟隧道未建立`
         }
       ],
       actionSuggestions: [
-        `登录目标机器 (${cleanIp})，检查 iperf3 进程是否存活：执行 ps aux | grep iperf3。`,
-        `若未启动，请在目标机器上执行命令开启服务端监听：iperf3 -s -p ${port}`,
-        `若需要后台常驻运行，可执行：nohup iperf3 -s -p ${port} > /dev/null 2>&1 &`,
-        `检查目标机器本地防火墙（iptables / ufw / firewalld）或安全组是否放行了 ${port} 端口。`
+        `第一阶段：若目标部署在测试 Agent 上，请点击【启动 iperf server 服务】或在目标节点运行 iperf3 -s -p ${port}。`,
+        `第二阶段：若目标为受控内网服务，请走流程创建空间并请求接口，从返回报文中获取 AllowedIPs 确认 RBAC 授权并建立虚拟隧道。`
       ]
     };
   }
@@ -159,15 +188,17 @@ export function diagnoseTunnelConnectivity({
       serverIp: cleanIp,
       serverPort: port,
       username: user,
-      rbacPassed: hasAllowedIpsContext ? rbacMatched : true,
+      rbacPassed: hasAllowedIpsContext && rbacMatched,
       portReachable: false,
       steps: [
         { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
         {
           layer: "L2 RBAC 授权",
           name: "AllowedIPs 匹配",
-          status: hasAllowedIpsContext ? "pass" : "warn",
-          detail: hasAllowedIpsContext ? "AllowedIPs 策略匹配通过" : "建链阶段动态核验"
+          status: hasAllowedIpsContext ? (rbacMatched ? "pass" : "fail") : "warn",
+          detail: hasAllowedIpsContext
+            ? (rbacMatched ? "AllowedIPs 策略匹配通过" : "接口返回报文未包含该目标网段")
+            : "尚未请求接口获取 AllowedIPs 策略路由（建链阶段动态核验）"
         },
         {
           layer: "L3 端口连通",
@@ -224,11 +255,11 @@ export function diagnoseTunnelConnectivity({
     serverIp: cleanIp,
     serverPort: port,
     username: user,
-    rbacPassed: hasAllowedIpsContext ? rbacMatched : true,
+    rbacPassed: Boolean(hasAllowedIpsContext && rbacMatched),
     portReachable: false,
     steps: [
       { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
-      { layer: "L2 RBAC 授权", name: "AllowedIPs 匹配", status: "warn", detail: "已通过基础检查" },
+      { layer: "L2 RBAC 授权", name: "AllowedIPs 匹配", status: hasAllowedIpsContext ? (rbacMatched ? "pass" : "fail") : "warn", detail: hasAllowedIpsContext ? (rbacMatched ? "已匹配 AllowedIPs 授权" : "未在 AllowedIPs 中找到目标网段") : "尚未请求接口获取 AllowedIPs 路由" },
       { layer: "L3 端口连通", name: "服务进程监听", status: "fail", detail: err }
     ],
     actionSuggestions: [

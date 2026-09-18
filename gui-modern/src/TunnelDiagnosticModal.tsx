@@ -20,6 +20,8 @@ interface TunnelDiagnosticModalProps {
   result: TunnelDiagnosticResult | null;
   loading?: boolean;
   onRetry?: () => void;
+  onStartServer?: () => Promise<void>;
+  startingServer?: boolean;
   controllerHost?: string;
   controllerPort?: number;
 }
@@ -30,6 +32,8 @@ export function TunnelDiagnosticModal({
   result,
   loading = false,
   onRetry,
+  onStartServer,
+  startingServer = false,
   controllerHost = "",
   controllerPort = 443
 }: TunnelDiagnosticModalProps) {
@@ -69,6 +73,18 @@ export function TunnelDiagnosticModal({
         <Button key="close" onClick={onClose}>
           关闭
         </Button>,
+        onStartServer && isServerNotListening ? (
+          <Button
+            key="startServer"
+            type="primary"
+            style={{ background: "#52c41a", borderColor: "#52c41a" }}
+            icon={<ThunderboltOutlined />}
+            loading={startingServer}
+            onClick={onStartServer}
+          >
+            下发指令启动 iperf server
+          </Button>
+        ) : null,
         onRetry ? (
           <Button key="retry" type="primary" icon={<ReloadOutlined />} loading={loading} onClick={onRetry}>
             重新探测

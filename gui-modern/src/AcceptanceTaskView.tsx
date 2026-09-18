@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Alert, Button, Collapse, Input, InputNumber, Select, Segmented, Space, Steps, Table, Tag, Typography } from "antd";
+import { Alert, Button, Collapse, Input, InputNumber, message, Select, Segmented, Space, Steps, Table, Tag, Typography } from "antd";
 import { CheckCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutlined, FieldTimeOutlined, LinkOutlined, LockOutlined, SearchOutlined, SettingOutlined, StopOutlined, TeamOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import type { Agent } from "./managerClient";
 import type { TunnelTestConfig } from "./types";
@@ -92,6 +92,8 @@ export function AcceptanceTaskView() {
   const [diagnosticModalOpen, setDiagnosticModalOpen] = useState(false);
   const [diagnosticResult, setDiagnosticResult] = useState<TunnelDiagnosticResult | null>(null);
   const [probingServer, setProbingServer] = useState(false);
+  const [startingServer, setStartingServer] = useState(false);
+  const [serverRunningInfo, setServerRunningInfo] = useState<{ agentLabel: string; port: number; startedAt: string } | null>(null);
   const [profileId, setProfileId] = useState<SpecificationProfileId>(model.specification.profileId);
   const [protocol, setProtocol] = useState<"udp" | "tcp">(model.tunnel.protocol || "udp");
   const [durationSec, setDurationSec] = useState(Math.max(10, Number(model.tunnel.durationSec || 60)));
@@ -417,6 +419,44 @@ export function AcceptanceTaskView() {
     }
   }, [probeServerConnectivity]);
 
+  const handleStartIperfServer = useCallback(async () => {
+    setStartingServer(true);
+    try {
+      const port = model.tunnel.port || 5201;
+      const effectiveServer = (model.tunnel.autoServerEnabled
+        ? (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+        : model.tunnel.server).trim();
+
+      // 阶段一：确定下发启动指令的目标 Server Agent
+      let targetAgent = pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online");
+      if (!targetAgent && effectiveServer) {
+        targetAgent = pressureTestAgents.find((a) => (a.host === effectiveServer || a.base_url?.includes(effectiveServer)) && a.status === "online");
+      }
+      if (!targetAgent) {
+        targetAgent = pressureTestAgents.find((a) => a.status === "online");
+      }
+      if (!targetAgent || !targetAgent.base_url) {
+        message.error("未找到可执行启动指令的在线 Agent 节点，请在终端管理中确认 Agent 在线");
+        return;
+      }
+      const res = await proxyAgent(targetAgent.base_url, "/api/tunnel/iperf3/server/start", "POST", { port }) as { job_id?: string; status?: string; error?: string };
+      if (!res?.job_id) {
+        throw new Error(res?.error || "执行端未返回任务ID");
+      }
+      const label = agentName(targetAgent);
+      setServerRunningInfo({ agentLabel: label, port, startedAt: new Date().toLocaleTimeString() });
+      message.success(`iperf server 服务已在节点【${label}】成功启动 (端口 ${port})，正在监听！`);
+
+      if (diagnosticModalOpen) {
+        void probeServerConnectivity().then((diag) => setDiagnosticResult(diag));
+      }
+    } catch (err: any) {
+      message.error(`启动 iperf server 失败: ${err?.message || String(err)}`);
+    } finally {
+      setStartingServer(false);
+    }
+  }, [diagnosticModalOpen, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, pressureTestAgents, probeServerConnectivity, proxyAgent]);
+
   const readiness = [
     { label: "执行端", ok: !remote || onlineClients.length > 0, detail: remote ? `${onlineClients.length} 个在线客户端 Agent` : "使用本机托管 Agent" },
     {
@@ -448,6 +488,8 @@ export function AcceptanceTaskView() {
 
   const buildTunnelConfig = useCallback((totalTargetMbps: number): TunnelTestConfig => {
     const isAuto = Boolean(model.tunnel.autoServerEnabled);
+    const activeNamespace = wireGuardClientHealthRows[0]?.namespace
+      || (remote ? `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001` : undefined);
     return {
       ...model.tunnel,
       enabled: true,
@@ -461,18 +503,58 @@ export function AcceptanceTaskView() {
       bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
       clientAgentIds: clientIds,
       customArgs: model.tunnel.customArgs?.trim() || undefined,
-      namespace: remote ? "sdp-ns-1" : undefined
+      namespace: activeNamespace
     };
-  }, [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, parallel, protocol, remote]);
+  }, [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, model.wireguardClientSim.namespacePrefix, parallel, protocol, remote, wireGuardClientHealthRows]);
 
   const startAcceptance = async () => {
     if (!checkRbacPrerequisite()) return;
 
-    // 自定义 Server 模式下，启动前进行极速连通性与服务端口预检
     const isCustom = !model.tunnel.autoServerEnabled;
     const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
+    const effectivePort = model.tunnel.port || 5201;
 
-    if (isCustom && effectiveServer) {
+    // 第一阶段：给 Agent 下发指令启动 iperf server 服务
+    if (model.tunnel.autoServerEnabled || !serverRunningInfo) {
+      const serverTarget = pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
+        || pressureTestAgents.find((a) => a.host === effectiveServer && a.status === "online");
+      if (serverTarget && serverTarget.base_url) {
+        try {
+          const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string };
+          if (sRes?.job_id) {
+            setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: new Date().toLocaleTimeString() });
+          }
+        } catch {
+          // 忽略已启动
+        }
+      }
+    }
+
+    // 第二阶段：从接口返回报文中核验 RBAC (AllowedIPs)
+    const currentAllowedIps = contextStats?.allowedIps || [];
+    if (currentAllowedIps.length > 0) {
+      const rbac = checkIperfServerRbac({
+        serverIp: effectiveServer,
+        serverPort: effectivePort,
+        allowedIps: currentAllowedIps,
+        username: effectiveUsername
+      });
+      if (!rbac.ok) {
+        const diag = diagnoseTunnelConnectivity({
+          serverIp: effectiveServer,
+          serverPort: effectivePort,
+          allowedIps: currentAllowedIps,
+          username: effectiveUsername,
+          rawError: `控制器接口返回报文中未包含目标 Server (${effectiveServer})，RBAC 未授权放行流量`
+        });
+        setDiagnosticResult(diag);
+        setDiagnosticModalOpen(true);
+        return;
+      }
+    }
+
+    // 自定义 Server 模式下，启动前进行极速连通性与服务端口预检
+    if (isCustom && effectiveServer && !serverRunningInfo) {
       setProbingServer(true);
       try {
         const preflight = await probeServerConnectivity();
@@ -510,8 +592,48 @@ export function AcceptanceTaskView() {
 
     const isCustom = !model.tunnel.autoServerEnabled;
     const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
+    const effectivePort = model.tunnel.port || 5201;
 
-    if (isCustom && effectiveServer) {
+    // 第一阶段：给 Agent 下发指令启动 iperf server 服务
+    if (model.tunnel.autoServerEnabled || !serverRunningInfo) {
+      const serverTarget = pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
+        || pressureTestAgents.find((a) => a.host === effectiveServer && a.status === "online");
+      if (serverTarget && serverTarget.base_url) {
+        try {
+          const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string };
+          if (sRes?.job_id) {
+            setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: new Date().toLocaleTimeString() });
+          }
+        } catch {
+          // 忽略已启动
+        }
+      }
+    }
+
+    // 第二阶段：从接口返回报文中核验 RBAC (AllowedIPs)
+    const currentAllowedIps = contextStats?.allowedIps || [];
+    if (currentAllowedIps.length > 0) {
+      const rbac = checkIperfServerRbac({
+        serverIp: effectiveServer,
+        serverPort: effectivePort,
+        allowedIps: currentAllowedIps,
+        username: effectiveUsername
+      });
+      if (!rbac.ok) {
+        const diag = diagnoseTunnelConnectivity({
+          serverIp: effectiveServer,
+          serverPort: effectivePort,
+          allowedIps: currentAllowedIps,
+          username: effectiveUsername,
+          rawError: `控制器接口返回报文中未包含目标 Server (${effectiveServer})，RBAC 未授权放行流量`
+        });
+        setDiagnosticResult(diag);
+        setDiagnosticModalOpen(true);
+        return;
+      }
+    }
+
+    if (isCustom && effectiveServer && !serverRunningInfo) {
       setProbingServer(true);
       try {
         const preflight = await probeServerConnectivity();
@@ -810,6 +932,27 @@ export function AcceptanceTaskView() {
                   />
                 </Field>
               </FieldGrid>
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8 }}>
+                <Space wrap>
+                  <Button
+                    icon={<ThunderboltOutlined />}
+                    loading={startingServer}
+                    onClick={handleStartIperfServer}
+                  >
+                    🚀 下发指令启动 iperf server 服务
+                  </Button>
+                  {serverRunningInfo ? (
+                    <Tag color="success">
+                      ✅ iperf3 Server 已在节点【{serverRunningInfo.agentLabel}】运行 (端口 {serverRunningInfo.port})
+                    </Tag>
+                  ) : (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      （阶段一：可直接由平台向 Agent 下发指令在指定端口拉起 iperf server 服务并确认监听）
+                    </Typography.Text>
+                  )}
+                </Space>
+              </div>
 
               {/* 核心打流参数直接外露为直观输入框 */}
               <FieldGrid columns={3} minColumnWidth={160} style={{ marginTop: 12 }}>
@@ -1202,6 +1345,8 @@ export function AcceptanceTaskView() {
         result={diagnosticResult}
         loading={probingServer}
         onRetry={handleProbeServer}
+        onStartServer={handleStartIperfServer}
+        startingServer={startingServer}
         controllerHost={effectiveControllerHost}
         controllerPort={effectiveControllerPort}
       />
