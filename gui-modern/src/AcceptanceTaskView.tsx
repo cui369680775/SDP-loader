@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Button, Collapse, Input, InputNumber, Select, Segmented, Space, Steps, Table, Tag, Typography } from "antd";
-import { CheckCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutlined, FieldTimeOutlined, LinkOutlined, LockOutlined, SettingOutlined, StopOutlined, TeamOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { CheckCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutlined, FieldTimeOutlined, LinkOutlined, LockOutlined, SearchOutlined, SettingOutlined, StopOutlined, TeamOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import type { Agent } from "./managerClient";
 import type { TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
@@ -9,6 +9,8 @@ import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakPro
 import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
 import { checkIperfServerRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
+import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
+import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 
 type AcceptanceMode = "guarantee" | "peak";
@@ -64,6 +66,7 @@ export function AcceptanceTaskView() {
     setView,
     setResultSubView,
     pressureTestAgents,
+    proxyAgent,
     tunnelPhase,
     tunnelRunning,
     tunnelJobs,
@@ -86,6 +89,9 @@ export function AcceptanceTaskView() {
 	acceptanceSubMetric,
 	setAcceptanceSubMetric,
   } = useAppShellJmxV5Context();
+  const [diagnosticModalOpen, setDiagnosticModalOpen] = useState(false);
+  const [diagnosticResult, setDiagnosticResult] = useState<TunnelDiagnosticResult | null>(null);
+  const [probingServer, setProbingServer] = useState(false);
   const [profileId, setProfileId] = useState<SpecificationProfileId>(model.specification.profileId);
   const [protocol, setProtocol] = useState<"udp" | "tcp">(model.tunnel.protocol || "udp");
   const [durationSec, setDurationSec] = useState(Math.max(10, Number(model.tunnel.durationSec || 60)));
@@ -273,6 +279,15 @@ export function AcceptanceTaskView() {
     });
 
     if (!rbac.ok) {
+      const diag = diagnoseTunnelConnectivity({
+        serverIp: effectiveServer,
+        serverPort: effectivePort,
+        allowedIps,
+        username: effectiveUsername,
+        rawError: "未在虚拟隧道下发的 AllowedIPs 路由表中找到目标 IP"
+      });
+      setDiagnosticResult(diag);
+      setDiagnosticModalOpen(true);
       setRbacModalState({
         open: true,
         serverIp: effectiveServer,
@@ -284,6 +299,123 @@ export function AcceptanceTaskView() {
     }
     return true;
   }, [contextStats, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, pressureTestAgents]);
+
+  const probeServerConnectivity = useCallback(async (): Promise<TunnelDiagnosticResult> => {
+    const effectiveServer = (model.tunnel.autoServerEnabled
+      ? (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+      : model.tunnel.server).trim();
+    const effectivePort = model.tunnel.port || 5201;
+    const allowedIps = contextStats?.allowedIps || [];
+
+    // 1. 基础配置校验
+    if (!effectiveServer) {
+      return diagnoseTunnelConnectivity({
+        serverIp: "",
+        serverPort: effectivePort,
+        allowedIps,
+        username: effectiveUsername,
+        rawError: "未配置目标 Server IP"
+      });
+    }
+
+    // 2. 如果环境中已存在 AllowedIPs，校验 RBAC 授权
+    if (allowedIps.length > 0) {
+      const rbac = checkIperfServerRbac({
+        serverIp: effectiveServer,
+        serverPort: effectivePort,
+        allowedIps,
+        username: effectiveUsername
+      });
+      if (!rbac.ok) {
+        return diagnoseTunnelConnectivity({
+          serverIp: effectiveServer,
+          serverPort: effectivePort,
+          allowedIps,
+          username: effectiveUsername,
+          rawError: "未在虚拟隧道下发的 AllowedIPs 路由表中找到目标 IP"
+        });
+      }
+    }
+
+    // 3. 确定执行探测的客户端 Agent
+    const targetAgent = remote
+      ? (onlineClients[0] || pressureTestAgents.find((a) => a.status === "online"))
+      : (pressureTestAgents.find((a) => a.id === "local" || a.base_url?.includes("127.0.0.1") || a.status === "online") || {
+          id: "local",
+          base_url: "http://127.0.0.1:8787"
+        });
+
+    if (!targetAgent || !targetAgent.base_url) {
+      return diagnoseTunnelConnectivity({
+        serverIp: effectiveServer,
+        serverPort: effectivePort,
+        allowedIps,
+        username: effectiveUsername,
+        rawError: remote ? "未找到在线的客户端 Agent，请先在终端管理中连接 Agent。" : "本地 Agent 未就绪。"
+      });
+    }
+
+    // 4. 发送轻量连通性探测 (1s)
+    let probeError = "";
+    try {
+      const probePayload = {
+        server: effectiveServer,
+        port: effectivePort,
+        protocol: "tcp",
+        duration_sec: 1,
+        parallel: 1,
+        bandwidth: "1M",
+        reverse: false,
+        namespace: remote ? "sdp-ns-1" : undefined
+      };
+      const startRes = await proxyAgent(targetAgent.base_url, "/api/tunnel/iperf3/start", "POST", probePayload, 5000) as { job_id?: string; error?: string };
+      if (!startRes?.job_id) {
+        probeError = startRes?.error || "执行端未返回探测任务ID";
+      } else {
+        const jobId = startRes.job_id;
+        for (let i = 0; i < 6; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          try {
+            const statusRes = await proxyAgent(targetAgent.base_url, `/api/tunnel/iperf3/${jobId}/status`, "GET", undefined, 3000) as { status?: string; error?: string };
+            if (statusRes?.status === "failed") {
+              probeError = statusRes.error || "连接探测失败";
+              break;
+            }
+            if (statusRes?.status === "done" || (statusRes?.status === "running" && i >= 3)) {
+              if (statusRes?.status === "running") {
+                void proxyAgent(targetAgent.base_url, `/api/tunnel/iperf3/${jobId}/stop`, "POST").catch(() => {});
+              }
+              probeError = "";
+              break;
+            }
+          } catch {
+            // 继续轮询
+          }
+        }
+      }
+    } catch (err: any) {
+      probeError = err?.message || String(err);
+    }
+
+    return diagnoseTunnelConnectivity({
+      serverIp: effectiveServer,
+      serverPort: effectivePort,
+      allowedIps,
+      username: effectiveUsername,
+      rawError: probeError
+    });
+  }, [contextStats?.allowedIps, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, onlineClients, pressureTestAgents, proxyAgent, remote]);
+
+  const handleProbeServer = useCallback(async () => {
+    setProbingServer(true);
+    try {
+      const diag = await probeServerConnectivity();
+      setDiagnosticResult(diag);
+      setDiagnosticModalOpen(true);
+    } finally {
+      setProbingServer(false);
+    }
+  }, [probeServerConnectivity]);
 
   const readiness = [
     { label: "执行端", ok: !remote || onlineClients.length > 0, detail: remote ? `${onlineClients.length} 个在线客户端 Agent` : "使用本机托管 Agent" },
@@ -335,6 +467,27 @@ export function AcceptanceTaskView() {
 
   const startAcceptance = async () => {
     if (!checkRbacPrerequisite()) return;
+
+    // 自定义 Server 模式下，启动前进行极速连通性与服务端口预检
+    const isCustom = !model.tunnel.autoServerEnabled;
+    const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
+
+    if (isCustom && effectiveServer) {
+      setProbingServer(true);
+      try {
+        const preflight = await probeServerConnectivity();
+        if (preflight.category === "server_not_listening" || preflight.category === "rbac_unauthorized") {
+          setDiagnosticResult(preflight);
+          setDiagnosticModalOpen(true);
+          return;
+        }
+      } catch {
+        // 忽略探测执行本身的异常，允许兜底流转
+      } finally {
+        setProbingServer(false);
+      }
+    }
+
     const nextTunnel = buildTunnelConfig(targetMbps);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: targetMbps }, tunnel: nextTunnel });
     await startTunnelTest(nextTunnel, { completionBehavior: "stay" });
@@ -354,6 +507,26 @@ export function AcceptanceTaskView() {
 
   const startPeakProbe = async () => {
     if (!checkRbacPrerequisite()) return;
+
+    const isCustom = !model.tunnel.autoServerEnabled;
+    const effectiveServer = (isCustom ? model.tunnel.server : (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
+
+    if (isCustom && effectiveServer) {
+      setProbingServer(true);
+      try {
+        const preflight = await probeServerConnectivity();
+        if (preflight.category === "server_not_listening" || preflight.category === "rbac_unauthorized") {
+          setDiagnosticResult(preflight);
+          setDiagnosticModalOpen(true);
+          return;
+        }
+      } catch {
+        // 忽略探测执行本身的异常
+      } finally {
+        setProbingServer(false);
+      }
+    }
+
     const initial: PeakProbeState = {
       status: "launching",
       currentTargetMbps: targetMbps,
@@ -608,7 +781,25 @@ export function AcceptanceTaskView() {
                   </Field>
                 )}
 
-                <Field label="iperf3 Server 端口" required hint="默认 5201 端口">
+                <Field
+                  label={
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
+                      <span>iperf3 Server 端口</span>
+                      <Button
+                        type="link"
+                        size="small"
+                        icon={<ThunderboltOutlined />}
+                        loading={probingServer}
+                        onClick={handleProbeServer}
+                        style={{ padding: 0, height: "auto", fontSize: 12 }}
+                      >
+                        探测连通性
+                      </Button>
+                    </div>
+                  }
+                  required
+                  hint="默认 5201 端口；可点击右上角「探测连通性」预先校验"
+                >
                   <InputNumber
                     style={{ width: "100%" }}
                     min={1}
@@ -860,26 +1051,76 @@ export function AcceptanceTaskView() {
                   message={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : taskResult.state === "not_measured" ? "准备开始" : stateLabel(taskResult.state)}
                   description={acceptanceMode === "peak" && peakProbe ? peakProbe.explanation : taskResult.explanation}
                 />
-                {tunnelJobs.some((j) => String(j.error || "").includes("Connection refused") || String(j.error || "").includes("unable to connect")) ? (
-                  <Alert
-                    type="error"
-                    showIcon
-                    style={{ marginTop: 12 }}
-                    message="iperf3 服务端连接被拒绝 (Connection Refused) 排查建议"
-                    description={
-                      <Space direction="vertical" size={6} style={{ width: "100%", marginTop: 4 }}>
-                        <Typography.Text>
-                          客户端尝试连接目标 <strong>{model.tunnel.server || "Server"}:{model.tunnel.port || 5201}</strong> 时被目标系统或网关拒绝 (TCP RST)。请按以下步骤排查：
-                        </Typography.Text>
-                        <ol style={{ paddingLeft: 18, margin: 0 }}>
-                          <li><strong>服务端未启动监听</strong>：目标机器上未运行 <code>iperf3 -s -p {model.tunnel.port || 5201}</code>。若为自定义 Server，请先在目标机启动该命令；若为已有 Agent，请确认该 Agent 在线且对应端口未被占用。</li>
-                          <li><strong>虚拟隧道 / 网络不可达</strong>：压测流量经由 WireGuard 虚拟隧道传输，需确认虚拟隧道处于已就绪连通状态，且客户端具备到达该 Server 的路由。</li>
-                          <li><strong>控制器 RBAC 策略未放行</strong>：请前往 SDP 控制平台确认已创建名为 <code>iperf server</code> 的应用，并将 <code>{model.tunnel.server || "Server IP"}:{model.tunnel.port || 5201}</code> 授权给当前测试账号（{effectiveUsername}）。</li>
-                        </ol>
-                      </Space>
-                    }
-                  />
-                ) : null}
+                {(() => {
+                  const failedJob = tunnelJobs.find((j) => j.status === "failed" || j.error);
+                  if (!failedJob && taskResult.state !== "fail") return null;
+
+                  const rawError = failedJob?.error
+                    ? String(failedJob.error)
+                    : (taskResult.state === "fail" ? taskResult.explanation : "");
+                  if (!rawError && taskResult.state !== "fail") return null;
+
+                  const effectiveServer = (model.tunnel.autoServerEnabled
+                    ? (pressureTestAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+                    : model.tunnel.server).trim();
+                  const effectivePort = model.tunnel.port || 5201;
+                  const allowedIps = contextStats?.allowedIps || [];
+
+                  const diag = diagnoseTunnelConnectivity({
+                    serverIp: effectiveServer,
+                    serverPort: effectivePort,
+                    allowedIps,
+                    username: effectiveUsername,
+                    rawError: rawError || undefined
+                  });
+
+                  return (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        padding: "12px 16px",
+                        borderRadius: 6,
+                        border: `1px solid ${diag.category === "server_not_listening" ? "#ffd591" : "#ffccc7"}`,
+                        background: diag.category === "server_not_listening" ? "#fffbe6" : "#fff2f0"
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                        <Space direction="vertical" size={4} style={{ flex: 1 }}>
+                          <Space size={8}>
+                            <Tag color={diag.category === "server_not_listening" ? "warning" : "error"}>
+                              {diag.category === "server_not_listening" ? "服务进程未监听" : diag.category === "rbac_unauthorized" ? "RBAC 未授权" : "异常中断"}
+                            </Tag>
+                            <Typography.Text strong style={{ fontSize: 14 }}>{diag.title}</Typography.Text>
+                          </Space>
+                          <Typography.Paragraph type="secondary" style={{ margin: "4px 0 0 0", fontSize: 13 }}>
+                            {diag.summary}
+                          </Typography.Paragraph>
+                        </Space>
+                        <Space style={{ flexShrink: 0 }}>
+                          <Button
+                            type="primary"
+                            size="small"
+                            icon={<SearchOutlined />}
+                            onClick={() => {
+                              setDiagnosticResult(diag);
+                              setDiagnosticModalOpen(true);
+                            }}
+                          >
+                            查看逐层定界诊断
+                          </Button>
+                          <Button
+                            size="small"
+                            icon={<ThunderboltOutlined />}
+                            loading={probingServer}
+                            onClick={handleProbeServer}
+                          >
+                            重新探测
+                          </Button>
+                        </Space>
+                      </div>
+                    </div>
+                  );
+                })()}
               </>
             ) : (
               <>
@@ -951,6 +1192,16 @@ export function AcceptanceTaskView() {
         serverPort={rbacModalState.serverPort}
         username={rbacModalState.username}
         allowedIps={rbacModalState.allowedIps}
+        controllerHost={effectiveControllerHost}
+        controllerPort={effectiveControllerPort}
+      />
+
+      <TunnelDiagnosticModal
+        open={diagnosticModalOpen}
+        onClose={() => setDiagnosticModalOpen(false)}
+        result={diagnosticResult}
+        loading={probingServer}
+        onRetry={handleProbeServer}
         controllerHost={effectiveControllerHost}
         controllerPort={effectiveControllerPort}
       />

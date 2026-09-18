@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+import { diagnoseTunnelConnectivity } from "./tunnelDiagnostics";
+
+describe("diagnoseTunnelConnectivity", () => {
+  it("returns invalid_config when server IP is empty", () => {
+    const res = diagnoseTunnelConnectivity({ serverIp: "" });
+    expect(res.category).toBe("invalid_config");
+    expect(res.title).toContain("未配置");
+    expect(res.steps[0].status).toBe("fail");
+  });
+
+  it("identifies rbac_unauthorized when server IP is not in AllowedIPs", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "10.255.255.10",
+      serverPort: 5201,
+      allowedIps: ["192.168.1.0/24", "172.16.0.0/16"],
+      username: "test_user_01"
+    });
+    expect(res.category).toBe("rbac_unauthorized");
+    expect(res.title).toContain("RBAC 策略未授权应用");
+    expect(res.rbacPassed).toBe(false);
+    expect(res.actionSuggestions[0]).toContain("应用管理");
+    expect(res.steps[1].status).toBe("fail");
+  });
+
+  it("identifies server_not_listening when RBAC is allowed but connection refused", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "10.255.255.10",
+      serverPort: 5201,
+      allowedIps: ["10.255.255.0/24"],
+      username: "test_user_01",
+      rawError: "exit status 1: unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: Connection refused"
+    });
+    expect(res.category).toBe("server_not_listening");
+    expect(res.title).toContain("RBAC 授权正常，但对端 Server 进程未监听");
+    expect(res.rbacPassed).toBe(true);
+    expect(res.actionSuggestions[1]).toContain("iperf3 -s -p 5201");
+    expect(res.steps[1].status).toBe("pass");
+    expect(res.steps[2].status).toBe("fail");
+  });
+
+  it("identifies network_unreachable on timeout", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "10.255.255.10",
+      serverPort: 5201,
+      allowedIps: ["10.255.255.0/24"],
+      username: "test_user_01",
+      rawError: "connect timed out after 5000ms"
+    });
+    expect(res.category).toBe("network_unreachable");
+    expect(res.title).toContain("虚拟隧道未就绪或链路超时");
+    expect(res.steps[2].status).toBe("fail");
+  });
+
+  it("returns ok when there is no error and IP is allowed", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "10.255.255.10",
+      serverPort: 5201,
+      allowedIps: ["10.255.255.0/24"],
+      username: "test_user_01"
+    });
+    expect(res.category).toBe("ok");
+    expect(res.title).toContain("连通性完全正常");
+    expect(res.portReachable).toBe(true);
+    expect(res.steps.every((s) => s.status === "pass")).toBe(true);
+  });
+});
