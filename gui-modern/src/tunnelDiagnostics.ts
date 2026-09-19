@@ -111,8 +111,45 @@ export function diagnoseTunnelConnectivity({
     };
   }
 
-  // 3. 第二层判断：Connection Refused (TCP RST)
-  const isConnectionRefused = /connection refused|unable to connect to server|WSAECONNREFUSED/i.test(err);
+  // 3. 第二层判断：网络不可达 / 路由不可达 / 超时判定 (优先匹配具体的内核网络错误，如 netns 内无路由)
+  const isTimeoutOrUnreachable = /network (is )?unreachable|no route to host|timed out|timeout/i.test(err);
+  if (isTimeoutOrUnreachable) {
+    return {
+      category: "network_unreachable",
+      title: "【虚拟隧道未就绪或链路不可达】",
+      summary: `客户端向目标机器 (${cleanIp}:${port}) 发起连接失败 (Network unreachable / Timeout)。在网络命名空间隔离环境下，流量仅能经由 WireGuard 虚拟网卡 (wg0) 出网；若控制台未向当前用户下发包含 ${cleanIp} 的 AllowedIPs 策略路由，或虚拟隧道客户端未成功建链，内核将直接拦截并返回网络不可达。`,
+      serverIp: cleanIp,
+      serverPort: port,
+      username: user,
+      rbacPassed: hasAllowedIpsContext && rbacMatched,
+      portReachable: false,
+      steps: [
+        { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
+        {
+          layer: "L2 RBAC 授权",
+          name: "AllowedIPs 匹配",
+          status: hasAllowedIpsContext ? (rbacMatched ? "pass" : "fail") : "warn",
+          detail: hasAllowedIpsContext
+            ? (rbacMatched ? "AllowedIPs 策略匹配通过" : "接口返回报文未包含该目标网段")
+            : "尚未请求接口获取 AllowedIPs 策略路由（建链阶段动态核验）"
+        },
+        {
+          layer: "L3 端口连通",
+          name: "服务进程监听",
+          status: "fail",
+          detail: `向 ${cleanIp}:${port} 发起请求失败: ${err || "Network unreachable / Timeout"}`
+        }
+      ],
+      actionSuggestions: [
+        "确认 SDP 客户端虚拟隧道已成功创建并分配了虚拟 VIP（如 10.11.x.x）。",
+        `确认 SDP 控制器管理台上已将包含 ${cleanIp} 的网段授权给账号【${user}】，并下发至 AllowedIPs 策略中。`,
+        "确认执行端 Agent 具备 netns 权限，且 WireGuard 客户端维持 20s refreshToken 保活。"
+      ]
+    };
+  }
+
+  // 4. 第三层判断：Connection Refused (TCP RST - 目标链路可达但目标端口未监听)
+  const isConnectionRefused = /connection refused|WSAECONNREFUSED/i.test(err) || (/unable to connect to server/i.test(err) && !/unreachable|timeout|no route/i.test(err));
   if (isConnectionRefused) {
     if (hasAllowedIpsContext) {
       return {
@@ -174,43 +211,6 @@ export function diagnoseTunnelConnectivity({
       actionSuggestions: [
         `第一阶段：若目标部署在测试 Agent 上，请点击【启动 iperf server 服务】或在目标节点运行 iperf3 -s -p ${port}。`,
         `第二阶段：若目标为受控内网服务，请走流程创建空间并请求接口，从返回报文中获取 AllowedIPs 确认 RBAC 授权并建立虚拟隧道。`
-      ]
-    };
-  }
-
-  // 4. 第三层判断：网络超时 / 无响应 / 路由不可达
-  const isTimeoutOrUnreachable = /timed out|timeout|no route to host|network is unreachable/i.test(err);
-  if (isTimeoutOrUnreachable) {
-    return {
-      category: "network_unreachable",
-      title: "【虚拟隧道未就绪或链路超时】",
-      summary: `客户端向目标机器 (${cleanIp}:${port}) 发起请求超时，未收到任何网络响应。可能是 WireGuard 虚拟隧道未成功建立或中间链路丢包。`,
-      serverIp: cleanIp,
-      serverPort: port,
-      username: user,
-      rbacPassed: hasAllowedIpsContext && rbacMatched,
-      portReachable: false,
-      steps: [
-        { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
-        {
-          layer: "L2 RBAC 授权",
-          name: "AllowedIPs 匹配",
-          status: hasAllowedIpsContext ? (rbacMatched ? "pass" : "fail") : "warn",
-          detail: hasAllowedIpsContext
-            ? (rbacMatched ? "AllowedIPs 策略匹配通过" : "接口返回报文未包含该目标网段")
-            : "尚未请求接口获取 AllowedIPs 策略路由（建链阶段动态核验）"
-        },
-        {
-          layer: "L3 端口连通",
-          name: "服务进程监听",
-          status: "fail",
-          detail: `向 ${cleanIp}:${port} 发起请求超时，未收到 ACK 或 RST 报文`
-        }
-      ],
-      actionSuggestions: [
-        "确认 SDP 客户端虚拟隧道处于已就绪连通状态（可在客户端专项中核验心跳）。",
-        `确认目标 Server IP (${cleanIp}) 在内网中处于存活状态，尝试从执行端 ping 该 IP。`,
-        "检查 SDP 网关到内网目标 Server 之间的路由与安全组规则是否通畅。"
       ]
     };
   }

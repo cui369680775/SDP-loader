@@ -63,7 +63,21 @@ describe("diagnoseTunnelConnectivity", () => {
       rawError: "connect timed out after 5000ms"
     });
     expect(res.category).toBe("network_unreachable");
-    expect(res.title).toContain("虚拟隧道未就绪或链路超时");
+    expect(res.title).toContain("虚拟隧道未就绪或链路不可达");
+    expect(res.steps[2].status).toBe("fail");
+  });
+
+  it("identifies network_unreachable when iperf3 reports Network unreachable in netns", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "192.168.91.243",
+      serverPort: 10023,
+      allowedIps: [],
+      username: "test_user_01",
+      rawError: "exit status 1: unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: Network unreachable"
+    });
+    expect(res.category).toBe("network_unreachable");
+    expect(res.title).toContain("虚拟隧道未就绪或链路不可达");
+    expect(res.summary).toContain("Network unreachable");
     expect(res.steps[2].status).toBe("fail");
   });
 
