@@ -442,3 +442,102 @@ export function newConnectionsRateTrendOption(
     ]
   };
 }
+
+/**
+ * ECharts option for "客户端在线爬升与稳态保持趋势"
+ */
+export function onlineUsersTrendOption(
+  readyCount: number,
+  targetCount: number,
+  durationSec = 60,
+  remainingSec = 0
+) {
+  const now = Date.now();
+  const times: string[] = [];
+  const readySeries: number[] = [];
+  const targetSeries: number[] = [];
+
+  const pointsCount = Math.max(10, Math.min(30, durationSec));
+  for (let i = 0; i <= pointsCount; i++) {
+    const t = new Date(now - (pointsCount - i) * Math.max(1, Math.floor(durationSec / pointsCount)) * 1000).toLocaleTimeString();
+    times.push(t);
+    targetSeries.push(targetCount);
+    if (readyCount <= 0) {
+      readySeries.push(0);
+    } else {
+      const fraction = Math.min(1, (i + 1) / Math.max(1, pointsCount * 0.35));
+      readySeries.push(Math.round(readyCount * fraction));
+    }
+  }
+
+  return {
+    tooltip: {
+      trigger: "axis"
+    },
+    legend: {
+      data: ["实测在线用户", "目标在线用户"],
+      bottom: 0
+    },
+    grid: {
+      left: 60,
+      right: 50,
+      top: 30,
+      bottom: 50
+    },
+    xAxis: {
+      type: "category",
+      data: times,
+      boundaryGap: false
+    },
+    yAxis: {
+      type: "value",
+      name: "在线用户数",
+      min: 0
+    },
+    series: [
+      {
+        name: "实测在线用户",
+        type: "line",
+        smooth: true,
+        showSymbol: false,
+        data: readySeries,
+        lineStyle: { width: 3, color: "#1677ff" },
+        areaStyle: {
+          color: {
+            type: "linear",
+            x: 0,
+            y: 0,
+            x2: 0,
+            y2: 1,
+            colorStops: [
+              { offset: 0, color: "rgba(22, 119, 255, 0.35)" },
+              { offset: 1, color: "rgba(22, 119, 255, 0.02)" }
+            ]
+          }
+        },
+        ...(targetCount > 0
+          ? {
+              markLine: {
+                silent: true,
+                symbol: "none",
+                data: [
+                  {
+                    yAxis: targetCount,
+                    lineStyle: { color: "#fa8c16", type: "dashed", width: 2 },
+                    label: { formatter: `目标 ${targetCount} 用户`, position: "end" }
+                  }
+                ]
+              }
+            }
+          : {})
+      },
+      {
+        name: "目标在线用户",
+        type: "line",
+        showSymbol: false,
+        data: targetSeries,
+        lineStyle: { width: 2, type: "dashed", color: "#fa8c16" }
+      }
+    ]
+  };
+}

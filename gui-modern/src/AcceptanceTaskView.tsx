@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Collapse, Input, InputNumber, message, Select, Segmented, Space, Steps, Table, Tag, Typography } from "antd";
-import { CheckCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutlined, FieldTimeOutlined, LinkOutlined, LockOutlined, SearchOutlined, SettingOutlined, StopOutlined, TeamOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { Alert, Button, Collapse, Input, InputNumber, message, Popconfirm, Progress, Select, Segmented, Space, Steps, Table, Tag, Tooltip, Typography } from "antd";
+import { CheckCircleOutlined, CloseCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutlined, FieldTimeOutlined, InfoCircleOutlined, LinkOutlined, LockOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, StopOutlined, SyncOutlined, TeamOutlined, ThunderboltOutlined, UserOutlined } from "@ant-design/icons";
 import type { Agent } from "./managerClient";
 import type { TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
@@ -10,7 +10,8 @@ import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
 import ReactECharts from "echarts-for-react";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
-import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption, newConnectionsRateTrendOption } from "./connectionMonitoring";
+import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption, newConnectionsRateTrendOption, onlineUsersTrendOption } from "./connectionMonitoring";
+import { tunnelThroughputChartOption, tunnelLossChartOption } from "./appShellChartOptions";
 import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
@@ -62,6 +63,35 @@ function capacityMetricLabel(metric: CapacityAcceptanceMetric): string {
 
 function capacityMetricUnit(metric: CapacityAcceptanceMetric): string {
   return ({ online_users: "用户", concurrent_connections: "连接", new_connections: "连接/秒" } as Record<CapacityAcceptanceMetric, string>)[metric];
+}
+
+function PresetTags<T extends number | string>({
+  presets,
+  current,
+  unit,
+  onSelect,
+  disabled
+}: {
+  presets: T[];
+  current?: T;
+  unit?: string;
+  onSelect: (val: T) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="acceptance-preset-tags">
+      {presets.map((val) => (
+        <span
+          key={String(val)}
+          className={`acceptance-preset-tag ${current === val ? "selected" : ""}`}
+          onClick={() => !disabled && onSelect(val)}
+          style={disabled ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
+        >
+          {val}{unit ? ` ${unit}` : ""}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 export function AcceptanceTaskView() {
@@ -1055,6 +1085,7 @@ export function AcceptanceTaskView() {
 
   return (
     <div className="acceptance-task-page">
+      {/* 顶部标题与性能指标切换 */}
       <div className="acceptance-task-heading">
         <div>
           <Space align="center" size={8}>
@@ -1092,12 +1123,12 @@ export function AcceptanceTaskView() {
       </div>
 
       <div className="acceptance-dashboard-layout">
-        {/* 左侧：目标配置与前置就绪面 */}
+        {/* 左侧：目标配置与前置就绪面 (40% 宽，包含主操作 CTA) */}
         <div className="acceptance-pane-left">
-          {/* 1. 验收目标规格 */}
+          {/* 1. 目标指标与规格标准 */}
           <Section title="1. 目标指标与规格标准" description="参考规格用于快速填入推荐值；实际验收与结论始终以本次填写的目标值为准。">
             <FieldGrid columns={2} minColumnWidth={200}>
-              <Field label="参考规格">
+              <Field label="参考规格" span={2}>
                 <Select
                   value={profileId}
                   disabled={tunnelRunning || peakProbeActive || capacityTaskBusy}
@@ -1119,47 +1150,253 @@ export function AcceptanceTaskView() {
                     resetCapacityTask();
                     setPeakProbe(null);
                     setPeakCeilingMbps(Math.max(nextProfile.encryptedTrafficPressureMbps || 0, nextTargetMbps * 2));
-                    patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId: next, tunnelTargetMbps: nextTargetMbps, onlineUsersTarget: nextProfile.maxOnlineUsers, concurrentConnectionsTarget: nextProfile.maxConcurrentConnections, newConnectionsPerSecTarget: nextProfile.newConnectionsPerSec } });
+                    patchModel({
+                      ...model,
+                      specification: {
+                        ...model.specification,
+                        enabled: true,
+                        profileId: next,
+                        tunnelTargetMbps: nextTargetMbps,
+                        onlineUsersTarget: nextProfile.maxOnlineUsers,
+                        concurrentConnectionsTarget: nextProfile.maxConcurrentConnections,
+                        newConnectionsPerSecTarget: nextProfile.newConnectionsPerSec
+                      }
+                    });
                   }}
                 />
               </Field>
 
               {acceptanceMetric === "tunnel" ? (
                 <>
-                  <Field label={acceptanceMode === "peak" ? "峰值探测起始目标" : "吞吐保证线"} hint="可直接修改；结论依此判定。">
-                    <InputNumber min={1} max={100000} addonAfter="Mbps" disabled={tunnelRunning || peakProbeActive} style={{ width: "100%" }} value={targetMbps} onChange={(value) => {
-                      const nextTargetMbps = Math.max(1, Number(value) || 1);
-                      setTargetMbps(nextTargetMbps); setPeakProbe(null); setPeakCeilingMbps((previous) => Math.max(nextTargetMbps, previous));
-                      patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: nextTargetMbps } });
-                    }} />
+                  <Field label={acceptanceMode === "peak" ? "峰值探测起始目标" : "吞吐保证线"} span={2} hint="可直接修改或点击快捷预设；结论依此判定。">
+                    <InputNumber
+                      min={1}
+                      max={100000}
+                      addonAfter="Mbps"
+                      disabled={tunnelRunning || peakProbeActive}
+                      style={{ width: "100%" }}
+                      value={targetMbps}
+                      onChange={(value) => {
+                        const nextTargetMbps = Math.max(1, Number(value) || 1);
+                        setTargetMbps(nextTargetMbps);
+                        setPeakProbe(null);
+                        setPeakCeilingMbps((previous) => Math.max(nextTargetMbps, previous));
+                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: nextTargetMbps } });
+                      }}
+                    />
+                    <PresetTags
+                      presets={[50, 100, 200, 500, 1000, 2000]}
+                      current={targetMbps}
+                      unit="Mbps"
+                      disabled={tunnelRunning || peakProbeActive}
+                      onSelect={(val) => {
+                        setTargetMbps(val);
+                        setPeakProbe(null);
+                        setPeakCeilingMbps((previous) => Math.max(val, previous));
+                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: val } });
+                      }}
+                    />
                   </Field>
                   <Field label="验收模式" span={2}>
-                    <Segmented block value={acceptanceMode} options={[{ label: "保证线验收", value: "guarantee" }, { label: "峰值探测", value: "peak" }]} disabled={tunnelRunning || peakProbeActive} onChange={(value) => { setAcceptanceMode(value as AcceptanceMode); setPeakProbe(null); }} />
+                    <Segmented
+                      block
+                      value={acceptanceMode}
+                      options={[
+                        { label: "保证线验收 (恒定采样)", value: "guarantee" },
+                        { label: "峰值探测 (逐级加压收敛)", value: "peak" }
+                      ]}
+                      disabled={tunnelRunning || peakProbeActive}
+                      onChange={(value) => {
+                        setAcceptanceMode(value as AcceptanceMode);
+                        setPeakProbe(null);
+                      }}
+                    />
+                  </Field>
+                  {acceptanceMode === "peak" ? (
+                    <>
+                      <Field label="峰值探测上限" hint="达到上限停止向上探测">
+                        <InputNumber
+                          min={targetMbps}
+                          max={100000}
+                          addonAfter="Mbps"
+                          disabled={tunnelRunning || peakProbeActive}
+                          style={{ width: "100%" }}
+                          value={peakCeilingMbps}
+                          onChange={(value) => setPeakCeilingMbps(Math.max(targetMbps, Number(value) || targetMbps))}
+                        />
+                        <PresetTags
+                          presets={[200, 500, 1000, 2000, 5000]}
+                          current={peakCeilingMbps}
+                          unit="Mbps"
+                          disabled={tunnelRunning || peakProbeActive}
+                          onSelect={(val) => setPeakCeilingMbps(Math.max(targetMbps, val))}
+                        />
+                      </Field>
+                      <Field label="收敛分辨率" hint="未达标后的精细探测步长">
+                        <InputNumber
+                          min={10}
+                          max={1000}
+                          step={10}
+                          addonAfter="Mbps"
+                          disabled={tunnelRunning || peakProbeActive}
+                          style={{ width: "100%" }}
+                          value={peakResolutionMbps}
+                          onChange={(value) => setPeakResolutionMbps(Math.max(10, Number(value) || 50))}
+                        />
+                        <PresetTags
+                          presets={[10, 20, 50, 100]}
+                          current={peakResolutionMbps}
+                          unit="Mbps"
+                          disabled={tunnelRunning || peakProbeActive}
+                          onSelect={(val) => setPeakResolutionMbps(val)}
+                        />
+                      </Field>
+                    </>
+                  ) : null}
+                </>
+              ) : acceptanceMetric === "online_users" ? (
+                <Field label="最大在线用户数" span={2} hint="自动批量创建独立的 WireGuard 客户端隧道，并进行稳态保持与 20s refreshToken 续存。">
+                  <InputNumber
+                    min={1}
+                    max={1000000}
+                    addonAfter="用户"
+                    disabled={capacityTaskBusy}
+                    style={{ width: "100%" }}
+                    value={capacityInputTarget}
+                    onChange={(value) => {
+                      const target = Math.max(1, Number(value) || 1);
+                      resetCapacityTask();
+                      setOnlineUsersTarget(target);
+                      setCapacityClientCount(target);
+                      patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, onlineUsersTarget: target } });
+                    }}
+                  />
+                  <PresetTags
+                    presets={[100, 500, 1000, 2000, 5000]}
+                    current={capacityInputTarget}
+                    unit="用户"
+                    disabled={capacityTaskBusy}
+                    onSelect={(val) => {
+                      resetCapacityTask();
+                      setOnlineUsersTarget(val);
+                      setCapacityClientCount(val);
+                      patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, onlineUsersTarget: val } });
+                    }}
+                  />
+                </Field>
+              ) : acceptanceMetric === "concurrent_connections" ? (
+                <>
+                  <Field label="目标并发连接数" hint="在所有隧道客户端内保持的长连接总数。">
+                    <InputNumber
+                      min={1}
+                      max={1000000}
+                      addonAfter="连接"
+                      disabled={capacityTaskBusy}
+                      style={{ width: "100%" }}
+                      value={capacityInputTarget}
+                      onChange={(value) => {
+                        const target = Math.max(1, Number(value) || 1);
+                        resetCapacityTask();
+                        setConcurrentConnectionsTarget(target);
+                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, concurrentConnectionsTarget: target } });
+                      }}
+                    />
+                    <PresetTags
+                      presets={[500, 1000, 5000, 10000, 20000]}
+                      current={capacityInputTarget}
+                      unit="连接"
+                      disabled={capacityTaskBusy}
+                      onSelect={(val) => {
+                        resetCapacityTask();
+                        setConcurrentConnectionsTarget(val);
+                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, concurrentConnectionsTarget: val } });
+                      }}
+                    />
+                  </Field>
+                  <Field label="参与隧道用户数" hint="自动建池并分摊连接压测。">
+                    <InputNumber
+                      min={1}
+                      max={100000}
+                      addonAfter="用户"
+                      disabled={capacityTaskBusy}
+                      style={{ width: "100%" }}
+                      value={capacityClientCount}
+                      onChange={(value) => {
+                        resetCapacityTask();
+                        setCapacityClientCount(Math.max(1, Number(value) || 1));
+                      }}
+                    />
+                    <PresetTags
+                      presets={[10, 50, 100, 200]}
+                      current={capacityClientCount}
+                      unit="用户"
+                      disabled={capacityTaskBusy}
+                      onSelect={(val) => {
+                        resetCapacityTask();
+                        setCapacityClientCount(val);
+                      }}
+                    />
                   </Field>
                 </>
               ) : (
                 <>
-                  <Field label={capacityMetricLabel(acceptanceMetric)} hint="可直接修改；结论依此判定。">
-                    <InputNumber min={1} max={1000000} addonAfter={capacityMetricUnit(acceptanceMetric)} disabled={capacityTaskBusy} style={{ width: "100%" }} value={capacityInputTarget} onChange={(value) => {
-                      const target = Math.max(1, Number(value) || 1);
-                      resetCapacityTask();
-                      const specification = { ...model.specification, enabled: true, profileId };
-                      if (acceptanceMetric === "online_users") { setOnlineUsersTarget(target); patchModel({ ...model, specification: { ...specification, onlineUsersTarget: target } }); }
-                      if (acceptanceMetric === "concurrent_connections") { setConcurrentConnectionsTarget(target); patchModel({ ...model, specification: { ...specification, concurrentConnectionsTarget: target } }); }
-                      if (acceptanceMetric === "new_connections") { setNewConnectionsPerSecTarget(target); patchModel({ ...model, specification: { ...specification, newConnectionsPerSecTarget: target } }); }
-                    }} />
+                  <Field label="目标新建速率 (CPS)" hint="跨隧道每秒发起的瞬时短连接建连次数。">
+                    <InputNumber
+                      min={1}
+                      max={1000000}
+                      addonAfter="CPS"
+                      disabled={capacityTaskBusy}
+                      style={{ width: "100%" }}
+                      value={capacityInputTarget}
+                      onChange={(value) => {
+                        const target = Math.max(1, Number(value) || 1);
+                        resetCapacityTask();
+                        setNewConnectionsPerSecTarget(target);
+                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, newConnectionsPerSecTarget: target } });
+                      }}
+                    />
+                    <PresetTags
+                      presets={[50, 100, 200, 500, 1000, 2000]}
+                      current={capacityInputTarget}
+                      unit="CPS"
+                      disabled={capacityTaskBusy}
+                      onSelect={(val) => {
+                        resetCapacityTask();
+                        setNewConnectionsPerSecTarget(val);
+                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, newConnectionsPerSecTarget: val } });
+                      }}
+                    />
                   </Field>
-                  {acceptanceMetric !== "online_users" ? (
-                    <Field label="参与隧道用户数" hint="自动建池并分摊连接压测。">
-                      <InputNumber min={1} max={100000} addonAfter="用户" disabled={capacityTaskBusy} style={{ width: "100%" }} value={capacityClientCount} onChange={(value) => { resetCapacityTask(); setCapacityClientCount(Math.max(1, Number(value) || 1)); }} />
-                    </Field>
-                  ) : null}
+                  <Field label="参与隧道用户数" hint="自动建池并分摊建连 Worker。">
+                    <InputNumber
+                      min={1}
+                      max={100000}
+                      addonAfter="用户"
+                      disabled={capacityTaskBusy}
+                      style={{ width: "100%" }}
+                      value={capacityClientCount}
+                      onChange={(value) => {
+                        resetCapacityTask();
+                        setCapacityClientCount(Math.max(1, Number(value) || 1));
+                      }}
+                    />
+                    <PresetTags
+                      presets={[10, 50, 100, 200]}
+                      current={capacityClientCount}
+                      unit="用户"
+                      disabled={capacityTaskBusy}
+                      onSelect={(val) => {
+                        resetCapacityTask();
+                        setCapacityClientCount(val);
+                      }}
+                    />
+                  </Field>
                 </>
               )}
             </FieldGrid>
           </Section>
 
-          {/* 2. 链路与发压环境 (按当前子指标隔离) */}
+          {/* 2. 测试路径与发压环境 */}
           {acceptanceMetric === "tunnel" ? (
             <Section title="2. 测试路径与发压环境" description="流量经 WireGuard 命名空间（sdp-ns）发送，启动后动态核验 AllowedIPs 授权。">
               <FieldGrid columns={2} minColumnWidth={220}>
@@ -1182,7 +1419,11 @@ export function AcceptanceTaskView() {
                       style={{ width: "100%" }}
                       placeholder="选择在线客户端 Agent"
                       value={clientIds}
-                      options={pressureTestAgents.map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : agent.status || "未知"}`, value: agent.id, disabled: agent.status !== "online" }))}
+                      options={pressureTestAgents.map((agent) => ({
+                        label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : agent.status || "未知"}`,
+                        value: agent.id,
+                        disabled: agent.status !== "online"
+                      }))}
                       onChange={(value) => patchTunnel({ clientAgentIds: value as string[] })}
                     />
                   ) : <Typography.Text type="secondary">本机 Agent 会作为 iperf3 Client 执行。</Typography.Text>}
@@ -1195,7 +1436,11 @@ export function AcceptanceTaskView() {
                       placeholder={remote ? "选择在线 Server Agent" : "本地执行端"}
                       value={remote ? (model.tunnel.serverAgentId || undefined) : "local"}
                       disabled={!remote}
-                      options={remote ? availableServerAgents.map((agent) => ({ label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : "离线"} (${agent.host || agent.base_url})`, value: agent.id, disabled: agent.status !== "online" })) : [{ label: "本地执行端 (127.0.0.1)", value: "local", disabled: false }]}
+                      options={remote ? availableServerAgents.map((agent) => ({
+                        label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : "离线"} (${agent.host || agent.base_url})`,
+                        value: agent.id,
+                        disabled: agent.status !== "online"
+                      })) : [{ label: "本地执行端 (127.0.0.1)", value: "local", disabled: false }]}
                       onChange={(value) => patchTunnel({ serverAgentId: value })}
                     />
                   </Field>
@@ -1260,7 +1505,7 @@ export function AcceptanceTaskView() {
                 </Space>
               </div>
 
-              {/* 核心打流参数直接外露为直观输入框 */}
+              {/* 核心打流参数与快捷 Tags */}
               <FieldGrid columns={3} minColumnWidth={160} style={{ marginTop: 12 }}>
                 <Field label="传输协议" hint="UDP 验证带宽线；TCP 验证拥塞">
                   <Segmented
@@ -1279,6 +1524,12 @@ export function AcceptanceTaskView() {
                     value={durationSec}
                     onChange={(value) => setDurationSec(Math.max(10, Number(value) || 60))}
                   />
+                  <PresetTags
+                    presets={[10, 30, 60, 120]}
+                    current={durationSec}
+                    unit="秒"
+                    onSelect={(val) => setDurationSec(val)}
+                  />
                 </Field>
                 <Field label="并行流数" hint="iperf3 -P 并行流">
                   <InputNumber
@@ -1289,36 +1540,14 @@ export function AcceptanceTaskView() {
                     value={parallel}
                     onChange={(value) => setParallel(Math.max(1, Number(value) || 1))}
                   />
+                  <PresetTags
+                    presets={[1, 4, 8, 16]}
+                    current={parallel}
+                    unit="流"
+                    onSelect={(val) => setParallel(val)}
+                  />
                 </Field>
               </FieldGrid>
-
-              {acceptanceMode === "peak" ? (
-                <FieldGrid columns={2} minColumnWidth={180} style={{ marginTop: 12 }}>
-                  <Field label="峰值探测上限" hint="达到上限停止向上探测">
-                    <InputNumber
-                      min={targetMbps}
-                      max={100000}
-                      addonAfter="Mbps"
-                      disabled={tunnelRunning || peakProbeActive}
-                      style={{ width: "100%" }}
-                      value={peakCeilingMbps}
-                      onChange={(value) => setPeakCeilingMbps(Math.max(targetMbps, Number(value) || targetMbps))}
-                    />
-                  </Field>
-                  <Field label="收敛分辨率" hint="未达标后的精细探测步长">
-                    <InputNumber
-                      min={10}
-                      max={1000}
-                      step={10}
-                      addonAfter="Mbps"
-                      disabled={tunnelRunning || peakProbeActive}
-                      style={{ width: "100%" }}
-                      value={peakResolutionMbps}
-                      onChange={(value) => setPeakResolutionMbps(Math.max(10, Number(value) || 50))}
-                    />
-                  </Field>
-                </FieldGrid>
-              ) : null}
 
               {/* 实时命令预览与附加参数 */}
               <div style={{ marginTop: 12 }}>
@@ -1393,22 +1622,21 @@ export function AcceptanceTaskView() {
               />
             </Section>
           ) : (
-            <Section title="2. 容量测试路径与发压环境" description={acceptanceMetric === "online_users" ? "任务建立独立的 WireGuard namespace 客户端池并进行稳态保持与 20s refreshToken 续存观测。" : "任务先建立 WireGuard 客户端池，再由每个隧道内发起真实连接。"}>
+            <Section
+              title="2. 容量测试路径与发压环境"
+              description={acceptanceMetric === "online_users"
+                ? "任务建立独立的 WireGuard namespace 客户端池并进行稳态保持与 20s refreshToken 续存观测。"
+                : "任务先建立 WireGuard 客户端池，再由每个隧道内发起真实业务连接。"}
+            >
               <FieldGrid columns={acceptanceMetric === "online_users" ? 1 : 2} minColumnWidth={220}>
                 {acceptanceMetric !== "online_users" ? (
                   <Field label="业务场景" required hint="连接目标取自该场景第一个已启用接口。">
-                    <Select allowClear style={{ width: "100%" }} placeholder="选择业务场景" value={selectedBusinessScenarioIds[0]} options={model.business.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, clientBusiness: { ...(model.wireguardClientSim.clientBusiness || model.business), selectedScenarioIds: value ? [String(value)] : [] } } }); }} />
-                  </Field>
-                ) : null}
-                {acceptanceMetric === "concurrent_connections" ? (
-                  <Field label="连接模型" hint="默认长连接挂起（低频心跳保活），可选持续业务交互">
-                    <Segmented
-                      block
-                      value={model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open"}
-                      options={[
-                        { label: "长连接挂起 (默认保活)", value: "hold_open" },
-                        { label: "持续业务交互 (活跃请求)", value: "request" }
-                      ]}
+                    <Select
+                      allowClear
+                      style={{ width: "100%" }}
+                      placeholder="选择业务场景"
+                      value={selectedBusinessScenarioIds[0]}
+                      options={model.business.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
                       disabled={capacityTaskBusy}
                       onChange={(value) => {
                         resetCapacityTask();
@@ -1418,7 +1646,7 @@ export function AcceptanceTaskView() {
                             ...model.wireguardClientSim,
                             clientBusiness: {
                               ...(model.wireguardClientSim.clientBusiness || model.business),
-                              connectionMode: value as "hold_open" | "request"
+                              selectedScenarioIds: value ? [String(value)] : []
                             }
                           }
                         });
@@ -1426,49 +1654,212 @@ export function AcceptanceTaskView() {
                     />
                   </Field>
                 ) : null}
+
+                {/* 连接模型选择器：由拥挤的 Segmented 升级为现代直观的 Radio 卡片 */}
+                {acceptanceMetric === "concurrent_connections" ? (
+                  <Field label="连接模型" span={2} hint="长连接挂起用于验证会话承载上限；持续业务交互用于评估高并发业务吞吐">
+                    <div className="acceptance-radio-card">
+                      <div
+                        className={`acceptance-radio-item ${(model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open") === "hold_open" ? "selected" : ""}`}
+                        onClick={() => {
+                          if (capacityTaskBusy) return;
+                          resetCapacityTask();
+                          patchModel({
+                            ...model,
+                            wireguardClientSim: {
+                              ...model.wireguardClientSim,
+                              clientBusiness: {
+                                ...(model.wireguardClientSim.clientBusiness || model.business),
+                                connectionMode: "hold_open"
+                              }
+                            }
+                          });
+                        }}
+                      >
+                        <Space direction="vertical" size={2} style={{ width: "100%" }}>
+                          <Space>
+                            <LinkOutlined style={{ color: "#1677ff", fontSize: 16 }} />
+                            <Typography.Text strong>长连接挂起 (默认保活)</Typography.Text>
+                            {(model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open") === "hold_open" ? <Tag color="blue">已选</Tag> : null}
+                          </Space>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                            建立并保持 TCP/TLS 长连接，低频心跳保活，测网关会话表与连接池上限
+                          </Typography.Text>
+                        </Space>
+                      </div>
+
+                      <div
+                        className={`acceptance-radio-item ${model.wireguardClientSim.clientBusiness?.connectionMode === "request" ? "selected" : ""}`}
+                        onClick={() => {
+                          if (capacityTaskBusy) return;
+                          resetCapacityTask();
+                          patchModel({
+                            ...model,
+                            wireguardClientSim: {
+                              ...model.wireguardClientSim,
+                              clientBusiness: {
+                                ...(model.wireguardClientSim.clientBusiness || model.business),
+                                connectionMode: "request"
+                              }
+                            }
+                          });
+                        }}
+                      >
+                        <Space direction="vertical" size={2} style={{ width: "100%" }}>
+                          <Space>
+                            <ThunderboltOutlined style={{ color: "#fa8c16", fontSize: 16 }} />
+                            <Typography.Text strong>持续业务交互 (活跃请求)</Typography.Text>
+                            {model.wireguardClientSim.clientBusiness?.connectionMode === "request" ? <Tag color="orange">已选</Tag> : null}
+                          </Space>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                            在已建连接上持续发送请求与数据交互，测高并发会话下的真实业务吞吐
+                          </Typography.Text>
+                        </Space>
+                      </div>
+                    </div>
+                  </Field>
+                ) : null}
+
+                {/* 新建连接数/秒：明确短连接建连机制 */}
+                {acceptanceMetric === "new_connections" ? (
+                  <Field label="连接机制" span={2}>
+                    <div style={{ padding: "8px 12px", background: "#f0f5ff", border: "1px solid #adc6ff", borderRadius: 6 }}>
+                      <Space>
+                        <Tag color="blue">短连接建连模式</Tag>
+                        <Typography.Text style={{ fontSize: 12, color: "#2f54eb" }}>
+                          连接复用 (Keep-Alive) 已关闭，每次请求均独立经历 TCP/TLS 握手建连与 RBAC 鉴权，评估网关瞬时新建 CPS 上限。
+                        </Typography.Text>
+                      </Space>
+                    </div>
+                  </Field>
+                ) : null}
+
                 {acceptanceMetric === "online_users" ? (
                   <Field label="稳态保持观测时长" hint="客户端创建就绪后，维持 20s refreshToken 续存保活的观测时间。">
-                    <InputNumber min={10} max={3600} addonAfter="秒" style={{ width: "100%" }} value={capacityDurationSec} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); setCapacityDurationSec(Math.max(10, Number(value) || 60)); }} />
+                    <InputNumber
+                      min={10}
+                      max={3600}
+                      addonAfter="秒"
+                      style={{ width: "100%" }}
+                      value={capacityDurationSec}
+                      disabled={capacityTaskBusy}
+                      onChange={(value) => {
+                        resetCapacityTask();
+                        setCapacityDurationSec(Math.max(10, Number(value) || 60));
+                      }}
+                    />
+                    <PresetTags
+                      presets={[30, 60, 120, 300]}
+                      current={capacityDurationSec}
+                      unit="秒"
+                      disabled={capacityTaskBusy}
+                      onSelect={(val) => {
+                        resetCapacityTask();
+                        setCapacityDurationSec(val);
+                      }}
+                    />
                   </Field>
                 ) : (
                   <Field label="稳定观测时长" hint="并发连接保持时长或新建连接采样时长。">
-                    <InputNumber min={5} max={3600} addonAfter="秒" style={{ width: "100%" }} value={capacityDurationSec} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); setCapacityDurationSec(Math.max(5, Number(value) || 5)); }} />
+                    <InputNumber
+                      min={5}
+                      max={3600}
+                      addonAfter="秒"
+                      style={{ width: "100%" }}
+                      value={capacityDurationSec}
+                      disabled={capacityTaskBusy}
+                      onChange={(value) => {
+                        resetCapacityTask();
+                        setCapacityDurationSec(Math.max(5, Number(value) || 5));
+                      }}
+                    />
+                    <PresetTags
+                      presets={[10, 30, 60, 120]}
+                      current={capacityDurationSec}
+                      unit="秒"
+                      disabled={capacityTaskBusy}
+                      onSelect={(val) => {
+                        resetCapacityTask();
+                        setCapacityDurationSec(val);
+                      }}
+                    />
                   </Field>
                 )}
               </FieldGrid>
-              {acceptanceMetric === "concurrent_connections" && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  style={{ marginTop: 10 }}
-                  message="SDP RBAC 策略授权前置要求与说明引导"
-                  description="SDP 网关基于零信任 RBAC 策略放行流量。启动并发连接验收前，请确保在 SDP 管理控制台中已为当前测试账号授权目标业务 IP 及端口（即下发的 AllowedIPs 包含该目标网段/IP）。端口完全由您自定义配置，若未授权流量将被 SDP 网关或隧道直接拦截。"
-                />
-              )}
-              {acceptanceMetric === "online_users" ? (
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginTop: 10 }}
-                  message="大规模在线保活与请求控制机制"
-                  description={`目标创建 ${onlineUsersTarget} 个客户端命名空间，建链后自动开启 20s 周期 refreshToken 调度与健康心跳观测。首轮刷新采用时间平滑打散（平均约 ${Math.max(1, Math.round(onlineUsersTarget / 20))} QPS），稳态观测期内持续监测掉线率。`}
-                />
-              ) : (
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginTop: 10 }}
-                  message="自动分摊计算"
-                  description={acceptanceMetric === "concurrent_connections"
-                    ? `每个隧道用户保持 ${Math.max(1, Math.ceil(concurrentConnectionsTarget / Math.max(1, capacityClientCount)))} 条长连接 (${(model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open") === "hold_open" ? "长连接挂起低频保活模式" : "持续业务交互活跃模式"})`
-                    : `每个隧道用户分配 ${Math.max(1, Math.ceil(newConnectionsPerSecTarget / Math.max(1, capacityClientCount)))} 个建连 Worker`}
-                />
-              )}
+
+              {/* RBAC 授权状态条：精简卡片替代大段警示 Alert */}
+              {acceptanceMetric !== "online_users" && (() => {
+                const sc = model.business.scenarios.find((s) => s.id === selectedBusinessScenarioIds[0]);
+                const step = sc?.steps?.[0];
+                const iface = model.business.interfaces.find((i) => i.id === step?.interface_id);
+                const targetUrl = iface?.url || "";
+                const allowedIps = contextStats?.allowedIps || [];
+                let rbacOk = true;
+                let rbacTarget = "";
+                if (targetUrl && allowedIps.length > 0) {
+                  const rbac = checkTargetRbac({
+                    target: targetUrl,
+                    allowedIps,
+                    username: effectiveUsername,
+                    targetName: iface?.name ? `业务接口【${iface.name}】` : "目标业务服务"
+                  });
+                  rbacOk = rbac.ok;
+                  rbacTarget = `${rbac.serverIp}:${rbac.serverPort}`;
+                }
+                return (
+                  <div style={{ marginTop: 10, padding: "8px 12px", background: rbacOk ? "#f6ffed" : "#fffbe6", border: `1px solid ${rbacOk ? "#b7eb8f" : "#ffe58f"}`, borderRadius: 6, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <Space size={8}>
+                      {rbacOk ? <CheckCircleOutlined style={{ color: "#52c41a" }} /> : <InfoCircleOutlined style={{ color: "#faad14" }} />}
+                      <Typography.Text style={{ fontSize: 12 }}>
+                        <strong>RBAC 策略放行：</strong>
+                        {rbacTarget
+                          ? `目标 ${rbacTarget} ${rbacOk ? "已在当前账号 AllowedIPs 授权范围内" : "未在当前账号 AllowedIPs 授权范围（将被网关拦截）"}`
+                          : "启动前将自动核验 AllowedIPs 策略授权"}
+                      </Typography.Text>
+                    </Space>
+                    {!rbacOk && (
+                      <Button
+                        size="small"
+                        type="link"
+                        onClick={() => {
+                          const scSelected = model.business.scenarios.find((s) => s.id === selectedBusinessScenarioIds[0]);
+                          const stepSelected = scSelected?.steps?.[0];
+                          const ifaceSelected = model.business.interfaces.find((i) => i.id === stepSelected?.interface_id);
+                          const targetUrlSelected = ifaceSelected?.url || "";
+                          const allowedIpsCurrent = contextStats?.allowedIps || [];
+                          const rbacCurrent = checkTargetRbac({ target: targetUrlSelected, allowedIps: allowedIpsCurrent, username: effectiveUsername, targetName: "目标业务服务" });
+                          setRbacModalState({
+                            open: true,
+                            serverIp: rbacCurrent.serverIp,
+                            serverPort: rbacCurrent.serverPort,
+                            username: effectiveUsername,
+                            allowedIps: rbacCurrent.parsedAllowedIps,
+                            targetType: "目标业务服务"
+                          });
+                        }}
+                      >
+                        前往授权引导
+                      </Button>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* 自动分摊与调度说明 */}
+              <div style={{ marginTop: 8, fontSize: 12, color: "#8c8c8c" }}>
+                {acceptanceMetric === "online_users" ? (
+                  `💡 目标创建 ${onlineUsersTarget} 个独立 WireGuard 客户端，建链后自动以 20s 周期调度 refreshToken 维持在线并监测心跳。`
+                ) : acceptanceMetric === "concurrent_connections" ? (
+                  `💡 自动分摊：${capacityClientCount} 个隧道用户，每个用户平均维持 ${Math.max(1, Math.ceil(concurrentConnectionsTarget / Math.max(1, capacityClientCount)))} 条长连接 (${(model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open") === "hold_open" ? "长连接挂起低频保活" : "持续业务交互活跃模式"})。`
+                ) : (
+                  `💡 自动分摊：${capacityClientCount} 个隧道用户，每个用户平均承担 ${Math.max(1, Math.ceil(newConnectionsPerSecTarget / Math.max(1, capacityClientCount)))} CPS 瞬时建连。`
+                )}
+              </div>
             </Section>
           )}
 
-          {/* 3. 前置就绪核验 */}
-          <Section title="3. 前置条件就绪核验" description="执行前自动校验链路、节点和发压准备。">
+          {/* 3. 前置就绪核验与操作底栏 (Action Card) */}
+          <Section title="3. 前置就绪核验与执行控制" description="前置条件满足后即可直接在下方启动验收，操作动线顺畅闭环。">
             <div className="acceptance-readiness-list">
               {(acceptanceMetric === "tunnel" ? readiness : capacityReadiness).map((item) => (
                 <div key={item.label} className="acceptance-readiness-row">
@@ -1478,76 +1869,139 @@ export function AcceptanceTaskView() {
                 </div>
               ))}
             </div>
-            {acceptanceMetric === "tunnel" ? (
-              <Alert
-                type="info"
-                showIcon
-                style={{ marginTop: 10 }}
-                message="RBAC 策略路由动态校验提示"
-                description={`测试账号登录并建立虚拟隧道时，控制器将下发 AllowedIPs 策略路由表。若写入路由表阶段检测到控制器未对 iperf3 Server (${model.tunnel.autoServerEnabled ? "自动选择的 Agent" : (model.tunnel.server || "未配置")}:${model.tunnel.port || 5201}) 授权，系统将自动拦截并弹窗引导前往管理平台授权。`}
-              />
-            ) : null}
+
             {!(acceptanceMetric === "tunnel" ? readiness : capacityReadiness).every((item) => item.ok) ? (
               <Button type="link" icon={<SettingOutlined />} onClick={openAgentSetup} style={{ padding: 0, marginTop: 8 }}>
-                去处理执行节点与环境
+                去处理执行节点与环境配置 →
               </Button>
             ) : null}
-          </Section>
-        </div>
 
-        {/* 右侧：执行控制与实时结论面 */}
-        <div className="acceptance-pane-right">
-          {/* 执行控制台 */}
-          <Section title="任务执行控制台" description="一键调度发压任务，全链路状态自动流转。">
-            <Steps
-              size="small"
-              current={acceptanceMetric === "tunnel"
-                ? (tunnelRunning ? 2 : taskResult.state === "pass" || taskResult.state === "fail" || taskResult.state === "inconclusive" ? 4 : 0)
-                : (capacityTaskBusy
-                    ? (capacityTask?.stage === "observing_online" || capacityTask?.stage === "waiting_business" || capacityTask?.stage === "launching_business" ? 2 : 1)
-                    : capacityResult?.state === "pass" || capacityResult?.state === "fail" || capacityResult?.state === "inconclusive" || capacityTask?.stage === "complete" || capacityTask?.stage === "failed" ? 3 : 0)}
-              items={acceptanceMetric === "tunnel"
-                ? [{ title: "检查路径" }, { title: "启动服务" }, { title: "稳定采样" }, { title: "整理证据" }]
-                : [{ title: "检查前提" }, { title: "创建客户端池" }, { title: acceptanceMetric === "online_users" ? "稳态在线保持" : "测量连接" }, { title: "整理证据" }]}
-            />
-            <Space wrap style={{ marginTop: 16 }}>
-              {acceptanceMetric === "tunnel" ? (
-                <>
-                  <Button
-                    type="primary"
-                    icon={<CheckCircleOutlined />}
-                    onClick={acceptanceMode === "peak" ? startPeakProbe : startAcceptance}
-                    loading={tunnelPhase === "starting" || peakProbe?.status === "launching" || pipelineRunning}
-                    disabled={!canStart}
-                  >
-                    {pipelineRunning ? (pipelineStage || "准备全链路环境中...") : (acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收")}
-                  </Button>
-                  <Button
-                    danger
-                    icon={<StopOutlined />}
-                    onClick={async () => {
+            {/* 操作底栏卡片：整合运行进度、大尺寸 CTA 按钮、二次确认停止与证据入口 */}
+            <div className="acceptance-action-card" style={{ marginTop: 14 }}>
+              {/* 运行态反馈：准备阶段、保活指示、在线倒计时进度条 */}
+              {acceptanceMetric === "tunnel" && pipelineRunning ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  icon={<SyncOutlined spin />}
+                  message="全链路执行准备中（重新登录 -> RBAC核验 -> 隧道建立 -> Token保活）"
+                  description={pipelineStage || "正在初始化环境..."}
+                />
+              ) : null}
+
+              {acceptanceMetric === "tunnel" && keepaliveTick.active ? (
+                <Tag color="cyan">
+                  🟢 客户端虚拟隧道在线保活中（每 20s 自动请求 refreshToken 续存 Token，最近保活: {keepaliveTick.lastRefreshAt}）
+                </Tag>
+              ) : null}
+
+              {acceptanceMetric === "online_users" && capacityTask?.stage === "observing_online" ? (
+                <div style={{ padding: "10px 12px", background: "#f6ffed", border: "1px solid #b7eb8f", borderRadius: 6 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                    <Typography.Text strong style={{ color: "#389e0d" }}>
+                      <SyncOutlined spin style={{ marginRight: 6 }} />
+                      稳态在线保持观测中
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      剩余 <strong>{capacityTask.observeRemainingSec || 0}</strong> 秒 / 共 {capacityTask.durationSec || 60} 秒
+                    </Typography.Text>
+                  </div>
+                  <Progress
+                    percent={Math.min(100, Math.round((((capacityTask.durationSec || 60) - (capacityTask.observeRemainingSec || 0)) / (capacityTask.durationSec || 60)) * 100))}
+                    status="active"
+                    strokeColor="#52c41a"
+                  />
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 6, fontSize: 12 }}>
+                    <span>在线客户端: <strong>{wireGuardClientReadyCount}</strong> / {capacityTask.target} ({Math.min(100, Math.round((wireGuardClientReadyCount / Math.max(1, capacityTask.target)) * 100))}%)</span>
+                    <Button
+                      size="small"
+                      type="primary"
+                      onClick={() => {
+                        setCapacityTask((prev) => prev ? { ...prev, stage: "complete", finalReadyCount: wireGuardClientReadyCount } : prev);
+                        message.success("已提前确认在线达标并完成验收！");
+                      }}
+                    >
+                      提前确认达标
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              {capacityTaskBusy && capacityTask?.stage !== "observing_online" ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  icon={<SyncOutlined spin />}
+                  message="正在执行目标验收"
+                  description={capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool"
+                    ? "正在批量创建 WireGuard 隧道客户端池并等待就绪..."
+                    : "正在通过虚拟隧道向业务目标发起连接测量..."}
+                />
+              ) : null}
+
+              {tunnelRunning && !pipelineRunning ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  icon={<SyncOutlined spin />}
+                  message="正在打流采样中"
+                  description={tunnelTiming?.value ? `执行耗时: ${tunnelTiming.value}` : "持续采样中..."}
+                />
+              ) : null}
+
+              {/* 主操作按钮组 */}
+              <div style={{ display: "flex", gap: 10, width: "100%" }}>
+                {(() => {
+                  const isTunnel = acceptanceMetric === "tunnel";
+                  const isRunning = isTunnel ? (tunnelRunning || pipelineRunning || peakProbeActive) : capacityTaskBusy;
+                  const allReady = (isTunnel ? readiness : capacityReadiness).every((i) => i.ok);
+                  const unreadyItems = (isTunnel ? readiness : capacityReadiness).filter((i) => !i.ok).map((i) => i.label);
+
+                  const btnNode = (
+                    <Button
+                      type="primary"
+                      size="large"
+                      className="acceptance-cta-btn"
+                      style={{ flex: 1 }}
+                      icon={<CheckCircleOutlined />}
+                      loading={isTunnel ? (tunnelPhase === "starting" || peakProbe?.status === "launching" || pipelineRunning) : capacityTaskBusy}
+                      disabled={!isRunning && !allReady}
+                      onClick={isTunnel ? (acceptanceMode === "peak" ? startPeakProbe : startAcceptance) : startCapacityAcceptance}
+                    >
+                      {isRunning
+                        ? (isTunnel ? (pipelineRunning ? (pipelineStage || "准备全链路环境...") : "打流采样中...") : "任务执行中...")
+                        : (isTunnel
+                            ? (acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收")
+                            : `开始${capacityMetricLabel(acceptanceMetric)}验收`)}
+                    </Button>
+                  );
+
+                  if (!isRunning && !allReady) {
+                    return (
+                      <Tooltip title={`尚有前置条件待就绪: ${unreadyItems.join("、")}，请核对上方配置`}>
+                        <span style={{ flex: 1, display: "inline-block" }}>{btnNode}</span>
+                      </Tooltip>
+                    );
+                  }
+                  return btnNode;
+                })()}
+
+                <Popconfirm
+                  title="确定要停止正在执行的验收任务吗？"
+                  description="停止后当前任务将立即中断，已采集到的数据将保留供分析。"
+                  okText="确认停止"
+                  cancelText="继续执行"
+                  okButtonProps={{ danger: true }}
+                  disabled={acceptanceMetric === "tunnel" ? (!tunnelRunning && !pipelineRunning) : !capacityTaskBusy}
+                  onConfirm={async () => {
+                    if (acceptanceMetric === "tunnel") {
                       if (keepaliveTimerRef.current) {
                         window.clearInterval(keepaliveTimerRef.current);
                         keepaliveTimerRef.current = null;
                       }
                       setKeepaliveTick({ active: false, lastRefreshAt: "" });
                       await stopTunnelTest();
-                    }}
-                    disabled={!tunnelRunning && !pipelineRunning}
-                  >
-                    停止任务
-                  </Button>
-                  <Button icon={<CloudServerOutlined />} onClick={openTunnelResult} disabled={!tunnelJobs.length && !tunnelDisplayRows.length}>查看原始链路证据</Button>
-                </>
-              ) : (
-                <>
-                  <Button type="primary" icon={<CheckCircleOutlined />} onClick={startCapacityAcceptance} loading={capacityTaskBusy} disabled={capacityTaskBusy || !capacityReadiness.every((item) => item.ok)}>
-                    开始{capacityMetricLabel(acceptanceMetric)}验收
-                  </Button>
-                  <Button
-                    danger
-                    icon={<StopOutlined />}
-                    onClick={async () => {
+                    } else {
                       if (capacityTask?.stage === "waiting_business") {
                         await stopBusinessTest();
                       } else {
@@ -1557,168 +2011,228 @@ export function AcceptanceTaskView() {
                         await stopWireGuardClients();
                       }
                       setCapacityTask((prev) => prev ? { ...prev, stage: "failed" } : null);
-                    }}
-                    disabled={!capacityTaskBusy}
+                    }
+                  }}
+                >
+                  <Button
+                    danger
+                    size="large"
+                    className="acceptance-cta-btn"
+                    icon={<StopOutlined />}
+                    disabled={acceptanceMetric === "tunnel" ? (!tunnelRunning && !pipelineRunning) : !capacityTaskBusy}
                   >
-                    停止任务
+                    停止
                   </Button>
-                  <Button icon={<CloudServerOutlined />} onClick={() => { setView("result"); setResultSubView("wireguard"); }} disabled={!businessSummaryRaw && !wireGuardClientHealthRows.length}>查看原始证据</Button>
-                </>
-              )}
-              <Button type="link" onClick={() => setView("run")}>进入专项诊断</Button>
-            </Space>
-            {acceptanceMetric === "tunnel" && pipelineRunning ? (
-              <Alert
-                style={{ marginTop: 12 }}
-                type="info"
-                showIcon
-                message="全链路执行准备中（重新登录 -> RBAC核验 -> 隧道建立 -> Token保活）"
-                description={pipelineStage}
-              />
-            ) : null}
-            {acceptanceMetric === "tunnel" && keepaliveTick.active ? (
-              <div style={{ marginTop: 10 }}>
-                <Tag color="cyan">
-                  🟢 客户端虚拟隧道在线保活中（每 20s 自动请求 refreshToken 续存 Token，最近保活: {keepaliveTick.lastRefreshAt}）
-                </Tag>
+                </Popconfirm>
               </div>
-            ) : null}
-            {acceptanceMetric === "online_users" && capacityTask?.stage === "observing_online" ? (
-              <Alert
-                style={{ marginTop: 12 }}
-                type="info"
-                showIcon
-                message={`稳态在线保持观测中 (剩余 ${capacityTask.observeRemainingSec || 0} 秒)`}
-                description={
-                  <div>
-                    <div>已就绪客户端: {wireGuardClientReadyCount} / {capacityTask.target} (在线率: {Math.min(100, Math.round((wireGuardClientReadyCount / Math.max(1, capacityTask.target)) * 100))}%)</div>
-                    <div>保活机制: 20s 周期 refreshToken 调度与健康心跳观测中，首轮已平滑打散</div>
-                    <div style={{ marginTop: 8 }}>
-                      <Button size="small" type="primary" onClick={() => {
-                        setCapacityTask((prev) => prev ? { ...prev, stage: "complete", finalReadyCount: wireGuardClientReadyCount } : prev);
-                        message.success("已提前确认在线达标并完成验收！");
-                      }}>提前确认达标</Button>
-                    </div>
-                  </div>
-                }
-              />
-            ) : null}
-          </Section>
 
-          {/* 核心指标与结论 */}
+              {/* 辅助操作链接 */}
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 4 }}>
+                <Space>
+                  {acceptanceMetric === "tunnel" ? (
+                    <Button size="small" icon={<CloudServerOutlined />} onClick={openTunnelResult} disabled={!tunnelJobs.length && !tunnelDisplayRows.length}>
+                      查看原始链路证据
+                    </Button>
+                  ) : (
+                    <Button size="small" icon={<CloudServerOutlined />} onClick={() => { setView("result"); setResultSubView("wireguard"); }} disabled={!businessSummaryRaw && !wireGuardClientHealthRows.length}>
+                      查看原始证据
+                    </Button>
+                  )}
+                </Space>
+                <Button size="small" type="link" onClick={() => setView("run")}>
+                  进入专项诊断 →
+                </Button>
+              </div>
+            </div>
+          </Section>
+        </div>
+
+        {/* 右侧：实时监控与综合验收看板 (60% 宽) */}
+        <div className="acceptance-pane-right">
+          {/* 1. 验收结论 Banner */}
+          {(() => {
+            const isTunnel = acceptanceMetric === "tunnel";
+            let bannerClass = "idle";
+            let verdictTag = <Tag color="default">待执行 IDLE</Tag>;
+            let titleText = "";
+            let descText = "";
+            let rateText = "";
+
+            if (isTunnel) {
+              if (taskResult.state === "pass") {
+                bannerClass = "pass";
+                verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
+                titleText = `最大隧道吞吐量：达标 (${taskResult.actualMbps?.toFixed(1)} / ${activeTargetMbps} Mbps)`;
+                rateText = `达成率 ${((Number(taskResult.actualMbps || 0) / activeTargetMbps) * 100).toFixed(1)}%`;
+              } else if (taskResult.state === "fail") {
+                bannerClass = "fail";
+                verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
+                titleText = `最大隧道吞吐量：未达标 (${taskResult.actualMbps === undefined ? "-" : taskResult.actualMbps.toFixed(1)} / ${activeTargetMbps} Mbps)`;
+                rateText = taskResult.actualMbps ? `达成率 ${((Number(taskResult.actualMbps) / activeTargetMbps) * 100).toFixed(1)}%` : "未测得有效吞吐";
+              } else if (tunnelRunning || pipelineRunning || peakProbeActive) {
+                bannerClass = "running";
+                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
+                titleText = `最大隧道吞吐量：正在采样... (目标保证线: ${activeTargetMbps} Mbps)`;
+                rateText = tunnelTiming?.value ? `已耗时 ${tunnelTiming.value}` : "采样中";
+              } else {
+                titleText = `最大隧道吞吐量：准备就绪 (保证线: ${activeTargetMbps} Mbps)`;
+                rateText = "基准线";
+              }
+              descText = acceptanceMode === "peak" && peakProbe ? peakProbe.explanation : taskResult.explanation;
+            } else if (acceptanceMetric === "online_users") {
+              const target = capacityTask?.target || onlineUsersTarget;
+              const isPass = capacityResult?.state === "pass" || capacityTask?.stage === "complete";
+              const isFail = capacityResult?.state === "fail" || capacityTask?.stage === "failed";
+              if (isPass) {
+                bannerClass = "pass";
+                verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
+                titleText = `最大在线用户数：达标 (${wireGuardClientReadyCount} / ${target} 用户)`;
+                rateText = `在线率 ${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
+                descText = `在 ${capacityTask?.durationSec || 60} 秒稳态保持期内，保持 ${wireGuardClientReadyCount}/${target} 个客户端在线且 Token 续存正常。`;
+              } else if (isFail) {
+                bannerClass = "fail";
+                verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
+                titleText = `最大在线用户数：未达标 (${wireGuardClientReadyCount} / ${target} 用户)`;
+                rateText = `在线率 ${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
+                descText = `稳态期结束时仅有 ${wireGuardClientReadyCount}/${target} 个客户端在线（要求 >= 95%）。`;
+              } else if (capacityTaskBusy) {
+                bannerClass = "running";
+                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
+                titleText = capacityTask?.stage === "observing_online"
+                  ? `最大在线用户数：稳态保持观测中 (剩余 ${capacityTask.observeRemainingSec || 0} 秒)`
+                  : "最大在线用户数：正在批量建立客户端池...";
+                rateText = `当前在线: ${wireGuardClientReadyCount}`;
+                descText = `正在维持 ${wireGuardClientReadyCount}/${target} 个虚拟隧道客户端在线，20s 周期 refreshToken 持续保活调度中。`;
+              } else {
+                titleText = `最大在线用户数：准备就绪 (目标: ${target} 用户)`;
+                rateText = "基准线";
+                descText = `将创建 ${target} 个独立命名空间客户端，并在建链后维持 ${capacityDurationSec} 秒稳态在线观测。`;
+              }
+            } else if (acceptanceMetric === "concurrent_connections") {
+              const target = capacityTask?.target || capacityInputTarget;
+              const maxConn = Number(businessSummaryRaw?.capacity?.max_business_tcp_tls_connections || 0);
+              const isPass = capacityResult?.state === "pass";
+              const isFail = capacityResult?.state === "fail";
+              if (isPass) {
+                bannerClass = "pass";
+                verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
+                titleText = `最大并发连接数：达标 (${maxConn} / ${target} 连接)`;
+                rateText = `达成率 ${((maxConn / Math.max(1, target)) * 100).toFixed(1)}%`;
+              } else if (isFail) {
+                bannerClass = "fail";
+                verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
+                titleText = `最大并发连接数：未达标 (${maxConn} / ${target} 连接)`;
+                rateText = `达成率 ${((maxConn / Math.max(1, target)) * 100).toFixed(1)}%`;
+              } else if (capacityTaskBusy) {
+                bannerClass = "running";
+                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
+                titleText = "最大并发连接数：正在测量并发连接...";
+                rateText = `当前维持: ${maxConn}`;
+              } else {
+                titleText = `最大并发连接数：准备就绪 (目标: ${target} 连接)`;
+                rateText = "基准线";
+              }
+              descText = capacityResult?.explanation || `将在 ${capacityClientCount} 个隧道客户端内并发发起并保持 ${target} 条长连接。`;
+            } else {
+              const target = capacityTask?.target || capacityInputTarget;
+              const cpsPeak = Number(businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak || 0);
+              const isPass = capacityResult?.state === "pass";
+              const isFail = capacityResult?.state === "fail";
+              if (isPass) {
+                bannerClass = "pass";
+                verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
+                titleText = `新建连接数/秒：达标 (${cpsPeak.toFixed(0)} / ${target} CPS)`;
+                rateText = `达成率 ${((cpsPeak / Math.max(1, target)) * 100).toFixed(1)}%`;
+              } else if (isFail) {
+                bannerClass = "fail";
+                verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
+                titleText = `新建连接数/秒：未达标 (${cpsPeak.toFixed(0)} / ${target} CPS)`;
+                rateText = `达成率 ${((cpsPeak / Math.max(1, target)) * 100).toFixed(1)}%`;
+              } else if (capacityTaskBusy) {
+                bannerClass = "running";
+                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
+                titleText = "新建连接数/秒：正在持续测量瞬时新建速率...";
+                rateText = `当前峰值: ${cpsPeak.toFixed(0)} CPS`;
+              } else {
+                titleText = `新建连接数/秒：准备就绪 (目标: ${target} CPS)`;
+                rateText = "基准线";
+              }
+              descText = capacityResult?.explanation || `将在 ${capacityClientCount} 个隧道客户端内关闭连接复用发起持续新建请求，评估网关 CPS 极限。`;
+            }
+
+            return (
+              <div className={`acceptance-kpi-banner ${bannerClass}`}>
+                <div style={{ flex: 1 }}>
+                  <Space size={8} align="center">
+                    {verdictTag}
+                    <Typography.Text strong style={{ fontSize: 15 }}>
+                      {titleText}
+                    </Typography.Text>
+                  </Space>
+                  <Typography.Paragraph type="secondary" style={{ margin: "6px 0 0 0", fontSize: 13 }}>
+                    {descText}
+                  </Typography.Paragraph>
+                </div>
+                {rateText ? (
+                  <Tag color={bannerClass === "pass" ? "green" : bannerClass === "fail" ? "red" : bannerClass === "running" ? "blue" : "default"} style={{ fontSize: 14, padding: "4px 12px", height: "auto" }}>
+                    {rateText}
+                  </Tag>
+                ) : null}
+              </div>
+            );
+          })()}
+
+          {/* 2. 统一收敛的核心 KPI 矩阵 (5 个核心 Tile，杜绝任何重复) */}
           <Section title="核心指标与结论" description="所有结论均基于服务端接收侧汇总或实际连接峰值核验。">
             {acceptanceMetric === "tunnel" ? (
-              <>
-                <MetricGrid className="acceptance-metric-grid" minTileWidth={110}>
-                  <MetricTile label={acceptanceMode === "peak" ? "当前探测档" : "任务目标"} value={activeTargetMbps} suffix="Mbps" />
-                  <MetricTile label={taskResult.measurement === "offered" ? "当前发送" : "接收实测"} value={taskResult.actualMbps === undefined ? "-" : taskResult.actualMbps.toFixed(1)} suffix="Mbps" tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : "default"} footnote={taskResult.measurement === "offered" ? "运行中观测" : "以接收汇总判定"} />
-                  <MetricTile label={acceptanceMode === "peak" ? "探测状态" : "任务状态"} value={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : stateLabel(taskResult.state)} tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "running" ? "warning" : "default"} />
-                  <MetricTile label="执行耗时" value={tunnelTiming?.value || "-"} footnote={tunnelTiming?.footnote} />
-                </MetricGrid>
-                <Alert
-                  showIcon
-                  style={{ marginTop: 12 }}
-                  type={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "inconclusive" ? "warning" : "info"}
-                  message={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : taskResult.state === "not_measured" ? "准备开始" : stateLabel(taskResult.state)}
-                  description={acceptanceMode === "peak" && peakProbe ? peakProbe.explanation : taskResult.explanation}
+              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
+                <MetricTile label={acceptanceMode === "peak" ? "当前探测档" : "任务目标"} value={activeTargetMbps} suffix="Mbps" />
+                <MetricTile
+                  label={taskResult.measurement === "offered" ? "当前发送" : "接收实测"}
+                  value={taskResult.actualMbps === undefined ? "-" : taskResult.actualMbps.toFixed(1)}
+                  suffix="Mbps"
+                  tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : "default"}
+                  footnote={taskResult.measurement === "offered" ? "运行中观测" : "以接收汇总判定"}
                 />
-                {(() => {
-                  const failedJob = tunnelJobs.find((j) => j.status === "failed" || j.error);
-                  if (!failedJob && taskResult.state !== "fail") return null;
-
-                  const rawError = failedJob?.error
-                    ? String(failedJob.error)
-                    : (taskResult.state === "fail" ? taskResult.explanation : "");
-                  if (!rawError && taskResult.state !== "fail") return null;
-
-                  const effectiveServer = (model.tunnel.autoServerEnabled
-                    ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
-                    : model.tunnel.server).trim();
-                  const effectivePort = model.tunnel.port || 5201;
-                  const allowedIps = contextStats?.allowedIps || [];
-
-                  const diag = diagnoseTunnelConnectivity({
-                    serverIp: effectiveServer,
-                    serverPort: effectivePort,
-                    allowedIps,
-                    username: effectiveUsername,
-                    rawError: rawError || undefined
-                  });
-
-                  return (
-                    <div
-                      style={{
-                        marginTop: 12,
-                        padding: "12px 16px",
-                        borderRadius: 6,
-                        border: `1px solid ${diag.category === "server_not_listening" ? "#ffd591" : "#ffccc7"}`,
-                        background: diag.category === "server_not_listening" ? "#fffbe6" : "#fff2f0"
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
-                        <Space direction="vertical" size={4} style={{ flex: 1 }}>
-                          <Space size={8}>
-                            <Tag color={diag.category === "server_not_listening" ? "warning" : "error"}>
-                              {diag.category === "server_not_listening" ? "服务进程未监听" : diag.category === "rbac_unauthorized" ? "RBAC 未授权" : "异常中断"}
-                            </Tag>
-                            <Typography.Text strong style={{ fontSize: 14 }}>{diag.title}</Typography.Text>
-                          </Space>
-                          <Typography.Paragraph type="secondary" style={{ margin: "4px 0 0 0", fontSize: 13 }}>
-                            {diag.summary}
-                          </Typography.Paragraph>
-                        </Space>
-                        <Space style={{ flexShrink: 0 }}>
-                          <Button
-                            type="primary"
-                            size="small"
-                            icon={<SearchOutlined />}
-                            onClick={() => {
-                              setDiagnosticResult(diag);
-                              setDiagnosticModalOpen(true);
-                            }}
-                          >
-                            查看逐层定界诊断
-                          </Button>
-                          <Button
-                            size="small"
-                            icon={<ThunderboltOutlined />}
-                            loading={probingServer}
-                            onClick={handleProbeServer}
-                          >
-                            重新探测
-                          </Button>
-                        </Space>
-                      </div>
-                    </div>
-                  );
-                })()}
-              </>
-            ) : (
-              <>
-                <MetricGrid className="acceptance-metric-grid" minTileWidth={110}>
-                  <MetricTile label="任务目标" value={capacityTask?.target || capacityInputTarget} suffix={capacityMetricUnit(acceptanceMetric)} />
-                  <MetricTile label={acceptanceMetric === "online_users" ? "已就绪用户" : acceptanceMetric === "concurrent_connections" ? "连接峰值" : "同秒建连峰值"} value={capacityResult?.actual === undefined ? "-" : capacityResult.actual.toFixed(acceptanceMetric === "new_connections" ? 1 : 0)} suffix={capacityMetricUnit(acceptanceMetric)} tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"} />
-                  <MetricTile label="任务状态" value={capacityTaskBusy ? (capacityTask?.stage === "waiting_business" || capacityTask?.stage === "launching_business" ? "连接测量中" : capacityTask?.stage === "observing_online" ? `稳态观测中 (${capacityTask.observeRemainingSec || 0}s)` : "创建客户端中") : stateLabel(capacityResult?.state || "not_measured")} tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"} />
-                  <MetricTile label={acceptanceMetric === "online_users" ? "计划用户" : "参与用户"} value={capacityTask?.clientCount || (acceptanceMetric === "online_users" ? onlineUsersTarget : capacityClientCount)} suffix="用户" />
-                </MetricGrid>
-                <Alert
-                  showIcon
-                  style={{ marginTop: 12 }}
-                  type={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityResult?.state === "inconclusive" || capacityTask?.stage === "failed" ? "warning" : "info"}
-                  message={capacityTask?.stage === "failed" ? "任务未形成完整证据" : capacityTask?.stage === "observing_online" ? `正在稳态保持期观测中 (剩余 ${capacityTask.observeRemainingSec || 0} 秒)` : capacityTaskBusy ? "正在执行目标验收" : stateLabel(capacityResult?.state || "not_measured")}
-                  description={capacityTask?.stage === "failed" ? "客户端池或连接测量没有完整成功结束，请检查任务日志和执行节点后重新执行。" : capacityTask?.stage === "observing_online" ? `已就绪 ${wireGuardClientReadyCount}/${capacityTask.target} 个客户端。系统正以 20s 周期调度 refreshToken 维持在线并监测心跳，稳态期结束后自动给出最终判定。` : capacityResult?.explanation || "确认前提后即可启动。"}
+                <MetricTile
+                  label="达成率"
+                  value={taskResult.actualMbps ? `${((taskResult.actualMbps / activeTargetMbps) * 100).toFixed(1)}%` : "-"}
+                  tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : "default"}
                 />
-              </>
-            )}
-          </Section>
-
-          {/* 并发连接数专项监控与双端对齐图表 */}
-          {acceptanceMetric === "concurrent_connections" ? (
-            <Section
-              title="最大并发连接专项监控与双端对齐分析"
-              description="实时监控客户端发起的跨隧道并发连接维持、双端对齐、新建速率 (CPS) 与连接稳定性。"
-            >
-              <MetricGrid className="acceptance-metric-grid" minTileWidth={100} style={{ marginBottom: 12 }}>
+                <MetricTile
+                  label={acceptanceMode === "peak" ? "探测状态" : "任务状态"}
+                  value={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : stateLabel(taskResult.state)}
+                  tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "running" ? "warning" : "default"}
+                />
+                <MetricTile label="执行耗时" value={tunnelTiming?.value || "-"} footnote={tunnelTiming?.footnote} />
+              </MetricGrid>
+            ) : acceptanceMetric === "online_users" ? (
+              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
+                <MetricTile label="目标在线用户" value={capacityTask?.target || onlineUsersTarget} suffix="用户" />
+                <MetricTile
+                  label="实测就绪在线"
+                  value={wireGuardClientReadyCount}
+                  suffix="用户"
+                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"}
+                />
+                <MetricTile
+                  label="在线达成率"
+                  value={`${((wireGuardClientReadyCount / Math.max(1, capacityTask?.target || onlineUsersTarget)) * 100).toFixed(1)}%`}
+                  tone={capacityResult?.state === "pass" ? "success" : "default"}
+                />
+                <MetricTile
+                  label="稳态保持状态"
+                  value={capacityTask?.stage === "observing_online" ? "稳态保持中" : stateLabel(capacityResult?.state || "not_measured")}
+                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"}
+                />
+                <MetricTile
+                  label="剩余观测时长"
+                  value={capacityTask?.observeRemainingSec ?? (capacityTask?.durationSec || 60)}
+                  suffix="秒"
+                />
+              </MetricGrid>
+            ) : acceptanceMetric === "concurrent_connections" ? (
+              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
                 <MetricTile label="目标并发连接" value={capacityTask?.target || capacityInputTarget} suffix="连接" />
                 <MetricTile
                   label="发压端维持峰值"
@@ -1745,48 +2259,8 @@ export function AcceptanceTaskView() {
                   suffix="用户"
                 />
               </MetricGrid>
-
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-                <div style={{ background: "#fff", padding: "12px 16px", borderRadius: 6, border: "1px solid #f0f0f0" }}>
-                  <Typography.Text strong style={{ fontSize: 13, marginBottom: 8, display: "block" }}>
-                    📈 并发活跃连接维持趋势（发压端 vs 后端双端对齐）
-                  </Typography.Text>
-                  {connectionPoints.length ? (
-                    <ReactECharts
-                      style={{ height: 260 }}
-                      option={concurrentConnectionsTrendOption(connectionPoints, capacityTask?.target || capacityInputTarget)}
-                      notMerge
-                    />
-                  ) : (
-                    <Alert type="info" showIcon message="暂无连接维持采样数据，启动并发连接验收后实时展示。" />
-                  )}
-                </div>
-
-                <div style={{ background: "#fff", padding: "12px 16px", borderRadius: 6, border: "1px solid #f0f0f0" }}>
-                  <Typography.Text strong style={{ fontSize: 13, marginBottom: 8, display: "block" }}>
-                    📊 新建连接速率 (CPS) 与连接质量
-                  </Typography.Text>
-                  {connectionPoints.length ? (
-                    <ReactECharts
-                      style={{ height: 260 }}
-                      option={connectionRateAndQualityOption(connectionPoints)}
-                      notMerge
-                    />
-                  ) : (
-                    <Alert type="info" showIcon message="暂无新建连接采样数据，任务运行后显示。" />
-                  )}
-                </div>
-              </div>
-            </Section>
-          ) : null}
-
-          {/* 新建连接数/秒专项监控与分析图表 */}
-          {acceptanceMetric === "new_connections" ? (
-            <Section
-              title="新建连接速率 (CPS) 专项监控与质量分析"
-              description="实时监控客户端发起的跨隧道瞬时新建连接速率 (CPS)、目标基准线、建连质量与握手时延。"
-            >
-              <MetricGrid className="acceptance-metric-grid" minTileWidth={100} style={{ marginBottom: 12 }}>
+            ) : (
+              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
                 <MetricTile label="目标新建速率" value={capacityTask?.target || capacityInputTarget} suffix="CPS" />
                 <MetricTile
                   label="实测新建峰值"
@@ -1803,36 +2277,78 @@ export function AcceptanceTaskView() {
                 ) : null}
                 <MetricTile
                   label="建连成功率"
-                  value={
-                    businessSummaryRaw?.total_requests
-                      ? `${((businessSummaryRaw.successful_count / businessSummaryRaw.total_requests) * 100).toFixed(1)}%`
-                      : "-"
-                  }
-                  tone={
-                    businessSummaryRaw?.total_requests && businessSummaryRaw.successful_count === businessSummaryRaw.total_requests
-                      ? "success"
-                      : "default"
-                  }
+                  value={businessSummaryRaw?.total_requests ? `${((businessSummaryRaw.successful_count / businessSummaryRaw.total_requests) * 100).toFixed(1)}%` : "-"}
+                  tone={businessSummaryRaw?.total_requests && businessSummaryRaw.successful_count === businessSummaryRaw.total_requests ? "success" : "default"}
                 />
                 <MetricTile
-                  label="平均建连/响应耗时"
-                  value={
-                    businessSummaryRaw?.business_scenarios
-                      ? (Object.values(businessSummaryRaw.business_scenarios)[0] as any)?.avg_ms ?? "-"
-                      : "-"
-                  }
+                  label="平均响应时延"
+                  value={businessSummaryRaw?.business_scenarios ? (Object.values(businessSummaryRaw.business_scenarios)[0] as any)?.avg_ms ?? "-" : "-"}
                   suffix="ms"
                 />
               </MetricGrid>
+            )}
+          </Section>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-                <div style={{ background: "#fff", padding: "12px 16px", borderRadius: 6, border: "1px solid #f0f0f0" }}>
-                  <Typography.Text strong style={{ fontSize: 13, marginBottom: 8, display: "block" }}>
-                    📈 新建连接速率 (CPS) 实时趋势与目标达标线
-                  </Typography.Text>
+          {/* 3. 宽幅时序图表 (每幅 100% 宽度，上下垂直排布，消除水平挤压) */}
+          {acceptanceMetric === "concurrent_connections" ? (
+            <Section title="专项监控与双端对齐分析" description="实时监控客户端发起的跨隧道并发连接维持、双端对齐、新建速率 (CPS) 与连接稳定性。">
+              <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                <div className="acceptance-chart-card">
+                  <div className="acceptance-chart-header">
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      📈 并发活跃连接维持趋势（发压端 vs 后端双端对齐）
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      实测客户端维持 vs 后端业务端口接收维持
+                    </Typography.Text>
+                  </div>
                   {connectionPoints.length ? (
                     <ReactECharts
-                      style={{ height: 260 }}
+                      style={{ height: 240, width: "100%" }}
+                      option={concurrentConnectionsTrendOption(connectionPoints, capacityTask?.target || capacityInputTarget)}
+                      notMerge
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="暂无连接维持采样数据，启动并发连接验收后实时展示。" />
+                  )}
+                </div>
+
+                <div className="acceptance-chart-card">
+                  <div className="acceptance-chart-header">
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      📊 新建连接速率 (CPS) 与连接质量
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      瞬时建连速率与失败数分布
+                    </Typography.Text>
+                  </div>
+                  {connectionPoints.length ? (
+                    <ReactECharts
+                      style={{ height: 240, width: "100%" }}
+                      option={connectionRateAndQualityOption(connectionPoints)}
+                      notMerge
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="暂无新建连接采样数据，任务运行后显示。" />
+                  )}
+                </div>
+              </div>
+            </Section>
+          ) : acceptanceMetric === "new_connections" ? (
+            <Section title="新建连接速率 (CPS) 专项监控与分析" description="实时监控客户端发起的跨隧道瞬时新建连接速率 (CPS)、目标基准线、建连质量与握手时延。">
+              <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                <div className="acceptance-chart-card">
+                  <div className="acceptance-chart-header">
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      📈 新建连接速率 (CPS) 实时趋势与目标达标线
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      实测新建 CPS 与目标 CPS 标定线
+                    </Typography.Text>
+                  </div>
+                  {connectionPoints.length ? (
+                    <ReactECharts
+                      style={{ height: 240, width: "100%" }}
                       option={newConnectionsRateTrendOption(connectionPoints, capacityTask?.target || capacityInputTarget)}
                       notMerge
                     />
@@ -1841,13 +2357,18 @@ export function AcceptanceTaskView() {
                   )}
                 </div>
 
-                <div style={{ background: "#fff", padding: "12px 16px", borderRadius: 6, border: "1px solid #f0f0f0" }}>
-                  <Typography.Text strong style={{ fontSize: 13, marginBottom: 8, display: "block" }}>
-                    📊 新建连接质量与失败统计
-                  </Typography.Text>
+                <div className="acceptance-chart-card">
+                  <div className="acceptance-chart-header">
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      📊 新建连接质量与失败统计
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      短连接交互成功率与建连失败分布
+                    </Typography.Text>
+                  </div>
                   {connectionPoints.length ? (
                     <ReactECharts
-                      style={{ height: 260 }}
+                      style={{ height: 240, width: "100%" }}
                       option={connectionRateAndQualityOption(connectionPoints)}
                       notMerge
                     />
@@ -1857,9 +2378,172 @@ export function AcceptanceTaskView() {
                 </div>
               </div>
             </Section>
-          ) : null}
+          ) : acceptanceMetric === "tunnel" ? (
+            <Section title="隧道吞吐量与质量时序监控" description="基于 iperf3 实时采样的发送/接收带宽、丢包率与抖动 (Jitter) 时序曲线。">
+              <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                <div className="acceptance-chart-card">
+                  <div className="acceptance-chart-header">
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      📈 隧道吞吐量时序趋势（发送 vs 接收）
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      发送端 Offered 带宽与接收端实测吞吐
+                    </Typography.Text>
+                  </div>
+                  {tunnelDisplayRows.length ? (
+                    <ReactECharts
+                      style={{ height: 240, width: "100%" }}
+                      option={tunnelThroughputChartOption(tunnelDisplayRows.slice(-300) as any)}
+                      notMerge
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="暂无隧道采样数据，启动隧道吞吐验收后实时展示。" />
+                  )}
+                </div>
 
-          {/* 探测记录 / 任务进度与日志 */}
+                <div className="acceptance-chart-card">
+                  <div className="acceptance-chart-header">
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      📊 丢包率与抖动 (Jitter) 时序分析
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      UDP 测试显示丢包率与 Jitter；TCP 测试该图为空
+                    </Typography.Text>
+                  </div>
+                  {tunnelDisplayRows.length ? (
+                    <ReactECharts
+                      style={{ height: 240, width: "100%" }}
+                      option={tunnelLossChartOption(tunnelDisplayRows.slice(-300) as any)}
+                      notMerge
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="暂无丢包率采样数据，启动网络链路测试后显示。" />
+                  )}
+                </div>
+              </div>
+            </Section>
+          ) : (
+            <Section title="客户端在线爬升与稳态保持监控" description="实时监控 WireGuard 虚拟隧道客户端从初始化、就绪到 20s 周期 refreshToken 稳态保持的全周期状态。">
+              <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                <div className="acceptance-chart-card">
+                  <div className="acceptance-chart-header">
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      📈 客户端在线爬升与稳态保持趋势
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      实测在线客户端数与目标在线用户线
+                    </Typography.Text>
+                  </div>
+                  <ReactECharts
+                    style={{ height: 240, width: "100%" }}
+                    option={onlineUsersTrendOption(wireGuardClientReadyCount, capacityTask?.target || onlineUsersTarget, capacityTask?.durationSec || 60, capacityTask?.observeRemainingSec)}
+                    notMerge
+                  />
+                </div>
+
+                <div className="acceptance-chart-card">
+                  <div className="acceptance-chart-header">
+                    <Typography.Text strong style={{ fontSize: 13 }}>
+                      📊 客户端就绪与健康状态明细
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      各独立命名空间客户端就绪状态与分配 IP
+                    </Typography.Text>
+                  </div>
+                  {wireGuardClientHealthRows.length ? (
+                    <Table
+                      size="small"
+                      pagination={{ pageSize: 5 }}
+                      rowKey="key"
+                      dataSource={wireGuardClientHealthRows}
+                      columns={[
+                        { title: "序号", dataIndex: "index", width: 60 },
+                        { title: "命名空间", dataIndex: "namespace" },
+                        { title: "隧道接口", dataIndex: "interface" },
+                        { title: "分配 IP", dataIndex: "address" },
+                        { title: "状态", dataIndex: "ready", render: (ready: boolean) => <Tag color={ready ? "green" : "orange"}>{ready ? "在线已就绪" : "准备中"}</Tag> }
+                      ]}
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="任务启动后将实时列出各客户端命名空间及隧道就绪状态。" />
+                  )}
+                </div>
+              </div>
+            </Section>
+          )}
+
+          {/* 4. 异常定界、峰值探测记录与运行日志 */}
+          {acceptanceMetric === "tunnel" && (() => {
+            const failedJob = tunnelJobs.find((j) => j.status === "failed" || j.error);
+            if (!failedJob && taskResult.state !== "fail") return null;
+
+            const rawError = failedJob?.error
+              ? String(failedJob.error)
+              : (taskResult.state === "fail" ? taskResult.explanation : "");
+            if (!rawError && taskResult.state !== "fail") return null;
+
+            const effectiveServer = (model.tunnel.autoServerEnabled
+              ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
+              : model.tunnel.server).trim();
+            const effectivePort = model.tunnel.port || 5201;
+            const allowedIps = contextStats?.allowedIps || [];
+
+            const diag = diagnoseTunnelConnectivity({
+              serverIp: effectiveServer,
+              serverPort: effectivePort,
+              allowedIps,
+              username: effectiveUsername,
+              rawError: rawError || undefined
+            });
+
+            return (
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: "12px 16px",
+                  borderRadius: 6,
+                  border: `1px solid ${diag.category === "server_not_listening" ? "#ffd591" : "#ffccc7"}`,
+                  background: diag.category === "server_not_listening" ? "#fffbe6" : "#fff2f0"
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                  <Space direction="vertical" size={4} style={{ flex: 1 }}>
+                    <Space size={8}>
+                      <Tag color={diag.category === "server_not_listening" ? "warning" : "error"}>
+                        {diag.category === "server_not_listening" ? "服务进程未监听" : diag.category === "rbac_unauthorized" ? "RBAC 未授权" : "异常中断"}
+                      </Tag>
+                      <Typography.Text strong style={{ fontSize: 14 }}>{diag.title}</Typography.Text>
+                    </Space>
+                    <Typography.Paragraph type="secondary" style={{ margin: "4px 0 0 0", fontSize: 13 }}>
+                      {diag.summary}
+                    </Typography.Paragraph>
+                  </Space>
+                  <Space style={{ flexShrink: 0 }}>
+                    <Button
+                      type="primary"
+                      size="small"
+                      icon={<SearchOutlined />}
+                      onClick={() => {
+                        setDiagnosticResult(diag);
+                        setDiagnosticModalOpen(true);
+                      }}
+                    >
+                      查看逐层定界诊断
+                    </Button>
+                    <Button
+                      size="small"
+                      icon={<ThunderboltOutlined />}
+                      loading={probingServer}
+                      onClick={handleProbeServer}
+                    >
+                      重新探测
+                    </Button>
+                  </Space>
+                </div>
+              </div>
+            );
+          })()}
+
           {acceptanceMetric === "tunnel" && acceptanceMode === "peak" && peakProbe ? (
             <Section title="峰值探测记录" description="结论取最高通过档的接收侧汇总。">
               <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
