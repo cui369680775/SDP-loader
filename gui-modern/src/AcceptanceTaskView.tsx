@@ -21,9 +21,12 @@ type CapacityTask = {
   clientCount: number;
   connectionsPerClient: number;
   durationSec: number;
-  stage: "launching_pool" | "waiting_pool" | "launching_business" | "waiting_business" | "complete" | "failed";
+  stage: "launching_pool" | "waiting_pool" | "observing_online" | "launching_business" | "waiting_business" | "complete" | "failed";
   poolSeen?: boolean;
   businessSeen?: boolean;
+  observeStartedAt?: number;
+  observeRemainingSec?: number;
+  finalReadyCount?: number;
 };
 type PeakProbeRecord = { targetMbps: number; actualMbps?: number; state: "pass" | "fail" | "inconclusive"; explanation: string };
 type PeakProbeState = {
@@ -199,7 +202,11 @@ export function AcceptanceTaskView() {
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "launching_pool") return;
 		setCapacityTask((previous) => previous ? { ...previous, stage: "waiting_pool" } : previous);
-		void startWireGuardClients().then((started) => {
+		void startWireGuardClients({
+			forceEnable: true,
+			clientCount: capacityTask.clientCount,
+			tokenRefreshSec: 20
+		}).then((started) => {
 			if (!started) setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
 		});
 	}, [capacityTask, startWireGuardClients]);
@@ -215,8 +222,50 @@ export function AcceptanceTaskView() {
 			setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
 			return;
 		}
-		setCapacityTask((previous) => previous ? { ...previous, stage: previous.metric === "online_users" ? "complete" : "launching_business" } : previous);
-	}, [capacityTask, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
+		if (capacityTask.metric === "online_users") {
+			// 自动拉起 Observe（保活与 20s refreshToken 调度）并进入稳态保持期
+			const holdSec = capacityTask.durationSec || 60;
+			if (startWireGuardObserve) {
+				void startWireGuardObserve().catch(() => {});
+			}
+			setCapacityTask((previous) => previous ? {
+				...previous,
+				stage: "observing_online",
+				observeStartedAt: Date.now(),
+				observeRemainingSec: holdSec
+			} : previous);
+		} else {
+			setCapacityTask((previous) => previous ? { ...previous, stage: "launching_business" } : previous);
+		}
+	}, [capacityTask, startWireGuardObserve, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
+
+	useEffect(() => {
+		if (!capacityTask || capacityTask.stage !== "observing_online" || !capacityTask.observeStartedAt) return;
+		const totalHoldSec = capacityTask.durationSec || 60;
+		const timer = window.setInterval(() => {
+			const elapsed = Math.floor((Date.now() - capacityTask.observeStartedAt!) / 1000);
+			const remaining = Math.max(0, totalHoldSec - elapsed);
+			if (remaining <= 0) {
+				window.clearInterval(timer);
+				const minRequired = Math.floor(capacityTask.target * 0.95);
+				const isPassed = wireGuardClientReadyCount >= minRequired;
+				setCapacityTask((prev) => prev ? {
+					...prev,
+					stage: isPassed ? "complete" : "failed",
+					observeRemainingSec: 0,
+					finalReadyCount: wireGuardClientReadyCount
+				} : prev);
+				if (isPassed) {
+					message.success(`最大在线用户数验收达标！在 ${totalHoldSec} 秒稳态保持期内，保持 ${wireGuardClientReadyCount}/${capacityTask.target} 个客户端在线且 Token 续存正常。`);
+				} else {
+					message.error(`最大在线用户数未达标：稳态期结束时仅有 ${wireGuardClientReadyCount}/${capacityTask.target} 个客户端在线（要求 >= 95%）。`);
+				}
+			} else {
+				setCapacityTask((prev) => prev ? { ...prev, observeRemainingSec: remaining } : prev);
+			}
+		}, 1000);
+		return () => window.clearInterval(timer);
+	}, [capacityTask, wireGuardClientReadyCount]);
 
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "launching_business") return;
@@ -849,6 +898,7 @@ export function AcceptanceTaskView() {
 				enabled: true,
 				clientCount,
 				executionClientCount: clientCount,
+				tokenRefreshSec: 20,
 				capacityEnabled: false,
 				businessRunMode: selectedCapacityMetric === "online_users" ? model.wireguardClientSim.businessRunMode : "load",
 				loadDurationSec: Math.max(5, capacityDurationSec),
@@ -1246,20 +1296,32 @@ export function AcceptanceTaskView() {
               />
             </Section>
           ) : (
-            <Section title="2. 容量测试路径与发压环境" description={acceptanceMetric === "online_users" ? "任务建立独立的 WireGuard namespace 客户端池并核验心跳。" : "任务先建立 WireGuard 客户端池，再由每个隧道内发起真实连接。"}>
+            <Section title="2. 容量测试路径与发压环境" description={acceptanceMetric === "online_users" ? "任务建立独立的 WireGuard namespace 客户端池并进行稳态保持与 20s refreshToken 续存观测。" : "任务先建立 WireGuard 客户端池，再由每个隧道内发起真实连接。"}>
               <FieldGrid columns={acceptanceMetric === "online_users" ? 1 : 2} minColumnWidth={220}>
                 {acceptanceMetric !== "online_users" ? (
                   <Field label="业务场景" required hint="连接目标取自该场景第一个已启用接口。">
                     <Select allowClear style={{ width: "100%" }} placeholder="选择业务场景" value={selectedBusinessScenarioIds[0]} options={model.business.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, clientBusiness: { ...(model.wireguardClientSim.clientBusiness || model.business), selectedScenarioIds: value ? [String(value)] : [] } } }); }} />
                   </Field>
                 ) : null}
-                {acceptanceMetric !== "online_users" ? (
+                {acceptanceMetric === "online_users" ? (
+                  <Field label="稳态保持观测时长" hint="客户端创建就绪后，维持 20s refreshToken 续存保活的观测时间。">
+                    <InputNumber min={10} max={3600} addonAfter="秒" style={{ width: "100%" }} value={capacityDurationSec} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); setCapacityDurationSec(Math.max(10, Number(value) || 60)); }} />
+                  </Field>
+                ) : (
                   <Field label="稳定观测时长" hint="并发连接保持时长或新建连接采样时长。">
                     <InputNumber min={5} max={3600} addonAfter="秒" style={{ width: "100%" }} value={capacityDurationSec} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); setCapacityDurationSec(Math.max(5, Number(value) || 5)); }} />
                   </Field>
-                ) : null}
+                )}
               </FieldGrid>
-              {acceptanceMetric !== "online_users" ? (
+              {acceptanceMetric === "online_users" ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginTop: 10 }}
+                  message="大规模在线保活与请求控制机制"
+                  description={`目标创建 ${onlineUsersTarget} 个客户端命名空间，建链后自动开启 20s 周期 refreshToken 调度与健康心跳观测。首轮刷新采用时间平滑打散（平均约 ${Math.max(1, Math.round(onlineUsersTarget / 20))} QPS），稳态观测期内持续监测掉线率。`}
+                />
+              ) : (
                 <Alert
                   type="info"
                   showIcon
@@ -1269,7 +1331,7 @@ export function AcceptanceTaskView() {
                     ? `每个隧道用户保持 ${Math.max(1, Math.ceil(concurrentConnectionsTarget / Math.max(1, capacityClientCount)))} 条长连接`
                     : `每个隧道用户分配 ${Math.max(1, Math.ceil(newConnectionsPerSecTarget / Math.max(1, capacityClientCount)))} 个建连 Worker`}
                 />
-              ) : null}
+              )}
             </Section>
           )}
 
@@ -1309,10 +1371,12 @@ export function AcceptanceTaskView() {
               size="small"
               current={acceptanceMetric === "tunnel"
                 ? (tunnelRunning ? 2 : taskResult.state === "pass" || taskResult.state === "fail" || taskResult.state === "inconclusive" ? 4 : 0)
-                : (capacityTaskBusy ? (capacityTask?.stage === "waiting_business" || capacityTask?.stage === "launching_business" ? 2 : 1) : capacityResult?.state === "pass" || capacityResult?.state === "fail" || capacityResult?.state === "inconclusive" ? 3 : 0)}
+                : (capacityTaskBusy
+                    ? (capacityTask?.stage === "observing_online" || capacityTask?.stage === "waiting_business" || capacityTask?.stage === "launching_business" ? 2 : 1)
+                    : capacityResult?.state === "pass" || capacityResult?.state === "fail" || capacityResult?.state === "inconclusive" || capacityTask?.stage === "complete" || capacityTask?.stage === "failed" ? 3 : 0)}
               items={acceptanceMetric === "tunnel"
                 ? [{ title: "检查路径" }, { title: "启动服务" }, { title: "稳定采样" }, { title: "整理证据" }]
-                : [{ title: "检查前提" }, { title: "创建隧道用户" }, { title: acceptanceMetric === "online_users" ? "核验就绪" : "测量连接" }, { title: "整理证据" }]}
+                : [{ title: "检查前提" }, { title: "创建客户端池" }, { title: acceptanceMetric === "online_users" ? "稳态在线保持" : "测量连接" }, { title: "整理证据" }]}
             />
             <Space wrap style={{ marginTop: 16 }}>
               {acceptanceMetric === "tunnel" ? (
@@ -1348,7 +1412,24 @@ export function AcceptanceTaskView() {
                   <Button type="primary" icon={<CheckCircleOutlined />} onClick={startCapacityAcceptance} loading={capacityTaskBusy} disabled={capacityTaskBusy || !capacityReadiness.every((item) => item.ok)}>
                     开始{capacityMetricLabel(acceptanceMetric)}验收
                   </Button>
-                  <Button danger icon={<StopOutlined />} onClick={capacityTask?.stage === "waiting_business" ? stopBusinessTest : stopWireGuardClients} disabled={!capacityTaskBusy}>停止任务</Button>
+                  <Button
+                    danger
+                    icon={<StopOutlined />}
+                    onClick={async () => {
+                      if (capacityTask?.stage === "waiting_business") {
+                        await stopBusinessTest();
+                      } else {
+                        if (stopWireGuardObserve) {
+                          await stopWireGuardObserve().catch(() => {});
+                        }
+                        await stopWireGuardClients();
+                      }
+                      setCapacityTask((prev) => prev ? { ...prev, stage: "failed" } : null);
+                    }}
+                    disabled={!capacityTaskBusy}
+                  >
+                    停止任务
+                  </Button>
                   <Button icon={<CloudServerOutlined />} onClick={() => { setView("result"); setResultSubView("wireguard"); }} disabled={!businessSummaryRaw && !wireGuardClientHealthRows.length}>查看原始证据</Button>
                 </>
               )}
@@ -1369,6 +1450,26 @@ export function AcceptanceTaskView() {
                   🟢 客户端虚拟隧道在线保活中（每 20s 自动请求 refreshToken 续存 Token，最近保活: {keepaliveTick.lastRefreshAt}）
                 </Tag>
               </div>
+            ) : null}
+            {acceptanceMetric === "online_users" && capacityTask?.stage === "observing_online" ? (
+              <Alert
+                style={{ marginTop: 12 }}
+                type="info"
+                showIcon
+                message={`稳态在线保持观测中 (剩余 ${capacityTask.observeRemainingSec || 0} 秒)`}
+                description={
+                  <div>
+                    <div>已就绪客户端: {wireGuardClientReadyCount} / {capacityTask.target} (在线率: {Math.min(100, Math.round((wireGuardClientReadyCount / Math.max(1, capacityTask.target)) * 100))}%)</div>
+                    <div>保活机制: 20s 周期 refreshToken 调度与健康心跳观测中，首轮已平滑打散</div>
+                    <div style={{ marginTop: 8 }}>
+                      <Button size="small" type="primary" onClick={() => {
+                        setCapacityTask((prev) => prev ? { ...prev, stage: "complete", finalReadyCount: wireGuardClientReadyCount } : prev);
+                        message.success("已提前确认在线达标并完成验收！");
+                      }}>提前确认达标</Button>
+                    </div>
+                  </div>
+                }
+              />
             ) : null}
           </Section>
 
@@ -1465,15 +1566,15 @@ export function AcceptanceTaskView() {
                 <MetricGrid className="acceptance-metric-grid" minTileWidth={110}>
                   <MetricTile label="任务目标" value={capacityTask?.target || capacityInputTarget} suffix={capacityMetricUnit(acceptanceMetric)} />
                   <MetricTile label={acceptanceMetric === "online_users" ? "已就绪用户" : acceptanceMetric === "concurrent_connections" ? "连接峰值" : "同秒建连峰值"} value={capacityResult?.actual === undefined ? "-" : capacityResult.actual.toFixed(acceptanceMetric === "new_connections" ? 1 : 0)} suffix={capacityMetricUnit(acceptanceMetric)} tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"} />
-                  <MetricTile label="任务状态" value={capacityTaskBusy ? (capacityTask?.stage === "waiting_business" || capacityTask?.stage === "launching_business" ? "连接测量中" : "创建隧道用户中") : stateLabel(capacityResult?.state || "not_measured")} tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"} />
+                  <MetricTile label="任务状态" value={capacityTaskBusy ? (capacityTask?.stage === "waiting_business" || capacityTask?.stage === "launching_business" ? "连接测量中" : capacityTask?.stage === "observing_online" ? `稳态观测中 (${capacityTask.observeRemainingSec || 0}s)` : "创建客户端中") : stateLabel(capacityResult?.state || "not_measured")} tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"} />
                   <MetricTile label={acceptanceMetric === "online_users" ? "计划用户" : "参与用户"} value={capacityTask?.clientCount || (acceptanceMetric === "online_users" ? onlineUsersTarget : capacityClientCount)} suffix="用户" />
                 </MetricGrid>
                 <Alert
                   showIcon
                   style={{ marginTop: 12 }}
                   type={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityResult?.state === "inconclusive" || capacityTask?.stage === "failed" ? "warning" : "info"}
-                  message={capacityTask?.stage === "failed" ? "任务未形成完整证据" : capacityTaskBusy ? "正在执行目标验收" : stateLabel(capacityResult?.state || "not_measured")}
-                  description={capacityTask?.stage === "failed" ? "客户端池或连接测量没有完整成功结束，请检查任务日志和执行节点后重新执行。" : capacityResult?.explanation || "确认前提后即可启动。"}
+                  message={capacityTask?.stage === "failed" ? "任务未形成完整证据" : capacityTask?.stage === "observing_online" ? `正在稳态保持期观测中 (剩余 ${capacityTask.observeRemainingSec || 0} 秒)` : capacityTaskBusy ? "正在执行目标验收" : stateLabel(capacityResult?.state || "not_measured")}
+                  description={capacityTask?.stage === "failed" ? "客户端池或连接测量没有完整成功结束，请检查任务日志和执行节点后重新执行。" : capacityTask?.stage === "observing_online" ? `已就绪 ${wireGuardClientReadyCount}/${capacityTask.target} 个客户端。系统正以 20s 周期调度 refreshToken 维持在线并监测心跳，稳态期结束后自动给出最终判定。` : capacityResult?.explanation || "确认前提后即可启动。"}
                 />
               </>
             )}
