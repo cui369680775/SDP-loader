@@ -10,7 +10,7 @@ import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
 import ReactECharts from "echarts-for-react";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
-import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption } from "./connectionMonitoring";
+import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption, newConnectionsRateTrendOption } from "./connectionMonitoring";
 import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
@@ -219,10 +219,11 @@ export function AcceptanceTaskView() {
   }, [model.business.contextContent]);
 
   const [backendActiveConns, setBackendActiveConns] = useState<number | undefined>(undefined);
+  const [backendTotalAccepted, setBackendTotalAccepted] = useState<number | undefined>(undefined);
 
-  // Poll backend mock server active connections during concurrent connections run
+  // Poll backend mock server active connections during concurrent or new connections run
   useEffect(() => {
-    if (!capacityTaskBusy || acceptanceMetric !== "concurrent_connections") return;
+    if (!capacityTaskBusy || (acceptanceMetric !== "concurrent_connections" && acceptanceMetric !== "new_connections")) return;
     const serverTarget = availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId);
     if (!serverTarget?.base_url || !proxyAgent) return;
 
@@ -231,6 +232,7 @@ export function AcceptanceTaskView() {
         .then((res: any) => {
           if (res && res.running) {
             setBackendActiveConns(Number(res.active_connections ?? 0));
+            setBackendTotalAccepted(Number(res.total_accepted ?? 0));
           }
         })
         .catch(() => {});
@@ -1772,6 +1774,85 @@ export function AcceptanceTaskView() {
                     />
                   ) : (
                     <Alert type="info" showIcon message="暂无新建连接采样数据，任务运行后显示。" />
+                  )}
+                </div>
+              </div>
+            </Section>
+          ) : null}
+
+          {/* 新建连接数/秒专项监控与分析图表 */}
+          {acceptanceMetric === "new_connections" ? (
+            <Section
+              title="新建连接速率 (CPS) 专项监控与质量分析"
+              description="实时监控客户端发起的跨隧道瞬时新建连接速率 (CPS)、目标基准线、建连质量与握手时延。"
+            >
+              <MetricGrid className="acceptance-metric-grid" minTileWidth={100} style={{ marginBottom: 12 }}>
+                <MetricTile label="目标新建速率" value={capacityTask?.target || capacityInputTarget} suffix="CPS" />
+                <MetricTile
+                  label="实测新建峰值"
+                  value={Number(businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak || 0).toFixed(0)}
+                  suffix="CPS"
+                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"}
+                />
+                {backendTotalAccepted !== undefined ? (
+                  <MetricTile
+                    label="后端接收总连接"
+                    value={backendTotalAccepted}
+                    suffix="连接"
+                  />
+                ) : null}
+                <MetricTile
+                  label="建连成功率"
+                  value={
+                    businessSummaryRaw?.total_requests
+                      ? `${((businessSummaryRaw.successful_count / businessSummaryRaw.total_requests) * 100).toFixed(1)}%`
+                      : "-"
+                  }
+                  tone={
+                    businessSummaryRaw?.total_requests && businessSummaryRaw.successful_count === businessSummaryRaw.total_requests
+                      ? "success"
+                      : "default"
+                  }
+                />
+                <MetricTile
+                  label="平均建连/响应耗时"
+                  value={
+                    businessSummaryRaw?.business_scenarios
+                      ? (Object.values(businessSummaryRaw.business_scenarios)[0] as any)?.avg_ms ?? "-"
+                      : "-"
+                  }
+                  suffix="ms"
+                />
+              </MetricGrid>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+                <div style={{ background: "#fff", padding: "12px 16px", borderRadius: 6, border: "1px solid #f0f0f0" }}>
+                  <Typography.Text strong style={{ fontSize: 13, marginBottom: 8, display: "block" }}>
+                    📈 新建连接速率 (CPS) 实时趋势与目标达标线
+                  </Typography.Text>
+                  {connectionPoints.length ? (
+                    <ReactECharts
+                      style={{ height: 260 }}
+                      option={newConnectionsRateTrendOption(connectionPoints, capacityTask?.target || capacityInputTarget)}
+                      notMerge
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="暂无新建连接速率采样数据，启动新建连接验收后实时展示。" />
+                  )}
+                </div>
+
+                <div style={{ background: "#fff", padding: "12px 16px", borderRadius: 6, border: "1px solid #f0f0f0" }}>
+                  <Typography.Text strong style={{ fontSize: 13, marginBottom: 8, display: "block" }}>
+                    📊 新建连接质量与失败统计
+                  </Typography.Text>
+                  {connectionPoints.length ? (
+                    <ReactECharts
+                      style={{ height: 260 }}
+                      option={connectionRateAndQualityOption(connectionPoints)}
+                      notMerge
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="暂无连接质量采样数据，任务运行后显示。" />
                   )}
                 </div>
               </div>

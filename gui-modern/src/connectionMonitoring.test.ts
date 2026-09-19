@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   reconstructConnectionTimeline,
   concurrentConnectionsTrendOption,
-  connectionRateAndQualityOption
+  connectionRateAndQualityOption,
+  newConnectionsRateTrendOption
 } from "./connectionMonitoring";
 
 describe("connectionMonitoring", () => {
@@ -65,5 +66,10 @@ describe("connectionMonitoring", () => {
 
     const rateOpt = connectionRateAndQualityOption(points);
     expect(rateOpt.series[0].name).toBe("新建速率(CPS)");
+
+    const cpsTrendOpt = newConnectionsRateTrendOption(points, 100);
+    expect(cpsTrendOpt.series.length).toBeGreaterThanOrEqual(2);
+    expect(cpsTrendOpt.legend.data).toContain("实测新建速率(CPS)");
+    expect(cpsTrendOpt.legend.data).toContain("目标CPS基准线");
   });
 });

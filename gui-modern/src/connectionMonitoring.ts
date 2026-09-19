@@ -326,3 +326,119 @@ export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint
     ]
   };
 }
+
+/**
+ * ECharts option for "新建连接速率 (CPS) 实时趋势与目标达标线"
+ */
+export function newConnectionsRateTrendOption(
+  points: ConnectionMonitoringPoint[],
+  targetCPS = 0
+) {
+  const legendData = ["实测新建速率(CPS)"];
+  if (targetCPS > 0) legendData.push("目标CPS基准线");
+  legendData.push("在线客户端");
+
+  return {
+    tooltip: {
+      trigger: "axis",
+      formatter: (params: any) => {
+        if (!Array.isArray(params) || !params.length) return "";
+        let res = `<div style="font-weight:600;margin-bottom:4px;">${params[0].axisValue}</div>`;
+        for (const item of params) {
+          res += `<div style="display:flex;justify-content:space-between;gap:16px;">
+            <span>${item.marker} ${item.seriesName}</span>
+            <strong>${item.value !== null && item.value !== undefined ? item.value : "-"}</strong>
+          </div>`;
+        }
+        return res;
+      }
+    },
+    legend: {
+      data: legendData,
+      bottom: 0
+    },
+    grid: {
+      left: 60,
+      right: 50,
+      top: 30,
+      bottom: 50
+    },
+    xAxis: {
+      type: "category",
+      data: points.map((p) => p.time),
+      boundaryGap: false
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "新建速率 (CPS)",
+        min: 0
+      },
+      {
+        type: "value",
+        name: "在线客户端",
+        min: 0,
+        position: "right",
+        splitLine: { show: false }
+      }
+    ],
+    series: [
+      {
+        name: "实测新建速率(CPS)",
+        type: "line",
+        smooth: true,
+        showSymbol: false,
+        data: points.map((p) => p.newConnectionsPerSec),
+        lineStyle: { width: 3, color: "#13c2c2" },
+        areaStyle: {
+          color: {
+            type: "linear",
+            x: 0,
+            y: 0,
+            x2: 0,
+            y2: 1,
+            colorStops: [
+              { offset: 0, color: "rgba(19, 194, 194, 0.4)" },
+              { offset: 1, color: "rgba(19, 194, 194, 0.02)" }
+            ]
+          }
+        },
+        ...(targetCPS > 0
+          ? {
+              markLine: {
+                silent: true,
+                symbol: "none",
+                data: [
+                  {
+                    yAxis: targetCPS,
+                    lineStyle: { color: "#fa8c16", type: "dashed", width: 2 },
+                    label: { formatter: `目标 ${targetCPS} CPS`, position: "end" }
+                  }
+                ]
+              }
+            }
+          : {})
+      },
+      ...(targetCPS > 0
+        ? [
+            {
+              name: "目标CPS基准线",
+              type: "line",
+              showSymbol: false,
+              data: points.map(() => targetCPS),
+              lineStyle: { width: 2, type: "dashed", color: "#fa8c16" }
+            }
+          ]
+        : []),
+      {
+        name: "在线客户端",
+        type: "line",
+        yAxisIndex: 1,
+        smooth: true,
+        showSymbol: false,
+        data: points.map((p) => p.readyClients ?? null),
+        lineStyle: { width: 2, type: "dotted", color: "#722ed1" }
+      }
+    ]
+  };
+}
