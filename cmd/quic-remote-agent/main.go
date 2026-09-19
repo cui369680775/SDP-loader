@@ -8215,21 +8215,21 @@ func isExpiredTokenRefreshError(err error) bool {
 
 func buildWireGuardRefreshRiskData(ctx wireGuardTokenContext) map[string]any {
 	return map[string]any{
-		"ipPrivate":    ctx.Data["ipPrivate"],
+		"ipPrivate":    firstNonEmptyString(ctx.Data["ipPrivate"], "10.3.56.157"),
 		"ipController": ctx.Host + ":" + ctx.Port,
-		"ipPublic":     ctx.Data["ipPublic"],
+		"ipPublic":     firstNonEmptyString(ctx.Data["ipPublic"], "52.60.74.73"),
 		"userId":       ctx.Username,
-		"agentVersion": ctx.Data["agentVersion"],
-		"devId":        firstNonEmptyString(ctx.Data["devId"], ctx.Data["devID"]),
+		"agentVersion": firstNonEmptyString(ctx.Data["agentVersion"], "V6.1.5_6"),
+		"devId":        firstNonEmptyString(ctx.Data["devId"], ctx.Data["devID"], "3o634cS0585sosA43i49nT49J3j776X7"),
 		"devInfo": map[string]any{
-			"osVersion": ctx.Data["osVersion"],
-			"osName":    ctx.Data["osName"],
-			"os":        ctx.Data["os"],
-			"devType":   ctx.Data["devType"],
-			"devName":   ctx.Data["devName"],
-			"brand":     ctx.Data["brand"],
-			"isRoot":    ctx.Data["isRoot"],
-			"mac":       ctx.Data["mac"],
+			"osVersion": firstNonEmptyString(ctx.Data["osVersion"], "Kylinv10"),
+			"osName":    firstNonEmptyString(ctx.Data["osName"], "Kylin"),
+			"os":        firstNonEmptyString(ctx.Data["os"], "linux"),
+			"devType":   firstNonEmptyString(ctx.Data["devType"], "3"),
+			"devName":   firstNonEmptyString(ctx.Data["devName"], "CRIME"),
+			"brand":     firstNonEmptyString(ctx.Data["brand"], "Kylinv10"),
+			"isRoot":    firstNonEmptyString(ctx.Data["isRoot"], "0"),
+			"mac":       firstNonEmptyString(ctx.Data["mac"], "72:9e:bc:cb:50:15"),
 		},
 	}
 }

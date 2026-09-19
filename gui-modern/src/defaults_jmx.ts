@@ -72,7 +72,7 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
     path: "/controller/strategy/collectPolicy",
     headers: JSON_HEADER,
     bodyTemplate:
-      "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"},\"extData\":{\"token\":\"${token}\"}}",
+      "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\",\"devInfo\":{\"osVersion\":\"${osVersion}\",\"osName\":\"${osName}\",\"os\":\"${os}\",\"devType\":\"${devType}\",\"devName\":\"${devName}\",\"brand\":\"${brand}\",\"isRoot\":\"${isRoot}\",\"mac\":\"${mac}\"}},\"extData\":{\"token\":\"${token}\"}}",
     extractors: []
   },
   {
@@ -164,7 +164,7 @@ export const DEFAULT_MODEL: AppModel = {
     enabled: false,
     executionMode: "local",
     agentId: "",
-    adminBaseUrl: "https://192.168.91.249:65443",
+    adminBaseUrl: "https://192.168.91.243:65443",
     authMode: "password",
     adminUsername: "SuperAdmin",
     adminPassword: "",
@@ -201,7 +201,7 @@ export const DEFAULT_MODEL: AppModel = {
   },
   environment: {
     name: "默认测试环境",
-    controllerHost: "192.168.91.249",
+    controllerHost: "192.168.91.243",
     controllerPort: 60001,
     controllerScheme: "https",
     businessBaseUrl: "https://10.0.0.10",
@@ -214,7 +214,7 @@ export const DEFAULT_MODEL: AppModel = {
     remoteEnabled: false,
     remotePullSec: 5,
     variables: {
-      IP: "192.168.91.249",
+      IP: "192.168.91.243",
       ControllerPort: "60001",
       password: "Trusfort@20151010",
       agentVersion: "7.2.1",
@@ -261,7 +261,7 @@ export const DEFAULT_MODEL: AppModel = {
     }
   ],
   run: {
-    host: "192.168.91.249",
+    host: "192.168.91.243",
     port: 60001,
     publicKey: "4WS0nBKgaVhXraEXPTb1TqIbI/fZvLeS4TuQyMcENVM=",
     wireGuardKeyStrategy: "per_user",
