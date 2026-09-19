@@ -116,15 +116,17 @@ export function MetricGrid({
   children,
   minTileWidth = 150,
   className,
+  style,
 }: {
   children: ReactNode;
   minTileWidth?: number;
   className?: string;
+  style?: CSSProperties;
 }) {
   return (
     <div
       className={className ? `ui-metric-grid ${className}` : "ui-metric-grid"}
-      style={{ gridTemplateColumns: `repeat(auto-fit, minmax(${minTileWidth}px, 1fr))` }}
+      style={{ gridTemplateColumns: `repeat(auto-fit, minmax(${minTileWidth}px, 1fr))`, ...style }}
     >
       {children}
     </div>

@@ -7,8 +7,10 @@ import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
 import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
-import { checkIperfServerRbac } from "./rbacCheck";
+import ReactECharts from "echarts-for-react";
+import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
+import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption } from "./connectionMonitoring";
 import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
@@ -193,10 +195,89 @@ export function AcceptanceTaskView() {
 	const capacityTaskBusy = Boolean(capacityTask && !["complete", "failed"].includes(capacityTask.stage));
 	const resetCapacityTask = () => setCapacityTask(null);
 	const selectedBusinessScenarioIds = model.wireguardClientSim.clientBusiness?.selectedScenarioIds || model.wireguardClientSim.businessScenarioIds || [];
+
+  const effectiveUsername = useMemo(() => {
+    return (model.tunnel.username?.trim()) || model.environment?.defaultUsername || "测试账号";
+  }, [model.tunnel.username, model.environment?.defaultUsername]);
+
+  const effectivePassword = useMemo(() => {
+    return (model.tunnel.password?.trim()) || model.environment?.defaultPassword || "";
+  }, [model.tunnel.password, model.environment?.defaultPassword]);
+
+  const effectiveControllerHost = useMemo(() => {
+    return (model.tunnel.controllerHost?.trim()) || model.environment?.controllerHost || "";
+  }, [model.tunnel.controllerHost, model.environment?.controllerHost]);
+
+  const effectiveControllerPort = useMemo(() => {
+    return model.tunnel.controllerPort || model.environment?.controllerPort || 443;
+  }, [model.tunnel.controllerPort, model.environment?.controllerPort]);
+
+  const contextStats = useMemo(() => {
+    return model.business.contextContent?.trim()
+      ? summarizeWireGuardContextContent(model.business.contextContent)
+      : null;
+  }, [model.business.contextContent]);
+
+  const [backendActiveConns, setBackendActiveConns] = useState<number | undefined>(undefined);
+
+  // Poll backend mock server active connections during concurrent connections run
+  useEffect(() => {
+    if (!capacityTaskBusy || acceptanceMetric !== "concurrent_connections") return;
+    const serverTarget = availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId);
+    if (!serverTarget?.base_url || !proxyAgent) return;
+
+    const timer = window.setInterval(() => {
+      proxyAgent(serverTarget.base_url, "/api/mock/status", "GET")
+        .then((res: any) => {
+          if (res && res.running) {
+            setBackendActiveConns(Number(res.active_connections ?? 0));
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+
+    return () => window.clearInterval(timer);
+  }, [availableServerAgents, capacityTaskBusy, acceptanceMetric, model.tunnel.serverAgentId, proxyAgent]);
+
+  const connectionPoints = useMemo(() => {
+    if (acceptanceMetric !== "concurrent_connections" && acceptanceMetric !== "new_connections") return [];
+    const basePoints = reconstructConnectionTimeline(
+      businessSummaryRaw?.capacity,
+      capacityTask?.target || capacityInputTarget,
+      wireGuardClientReadyCount
+    );
+    if (backendActiveConns !== undefined && basePoints.length > 0) {
+      return basePoints.map((p) => ({
+        ...p,
+        backendConnections: p.clientConnections > 0 ? backendActiveConns : 0
+      }));
+    }
+    return basePoints;
+  }, [acceptanceMetric, backendActiveConns, businessSummaryRaw?.capacity, capacityInputTarget, capacityTask?.target, wireGuardClientReadyCount]);
 	const capacityReadiness = selectedCapacityMetric ? [
 		{ label: "客户端执行端", ok: remote && Boolean(model.wireguardClientSim.selectedAgentIds?.length), detail: remote ? model.wireguardClientSim.selectedAgentIds?.length ? "已选择远程 WireGuard 客户端 Agent" : "请选择至少一个远程 WireGuard 客户端 Agent" : "容量验收必须使用远程 Linux Agent" },
 		{ label: "用户上下文", ok: Boolean(model.business.contextContent?.trim()), detail: model.business.contextContent?.trim() ? "已缓存 user_contexts.jsonl，将按任务数量切分" : "请先执行控制层登录/策略链路生成用户上下文" },
-		...(selectedCapacityMetric === "online_users" ? [] : [{ label: "隧道内业务目标", ok: Boolean(model.business.scenarios.length && selectedBusinessScenarioIds.length), detail: model.business.scenarios.length && selectedBusinessScenarioIds.length ? "已选择业务场景，连接将通过隧道访问该目标" : "请选择一个已配置的业务场景" }])
+		...(selectedCapacityMetric === "online_users" ? [] : [{ label: "隧道内业务目标", ok: Boolean(model.business.scenarios.length && selectedBusinessScenarioIds.length), detail: model.business.scenarios.length && selectedBusinessScenarioIds.length ? "已选择业务场景，连接将通过隧道访问该目标" : "请选择一个已配置的业务场景" }]),
+		...(selectedCapacityMetric !== "online_users" && contextStats?.allowedIps?.length ? (() => {
+			const sc = model.business.scenarios.find((s) => s.id === selectedBusinessScenarioIds[0]);
+			const step = sc?.steps?.[0];
+			const iface = model.business.interfaces.find((i) => i.id === step?.interface_id);
+			const targetUrl = iface?.url || "";
+			if (!targetUrl) return [];
+			const rbac = checkTargetRbac({
+				target: targetUrl,
+				allowedIps: contextStats.allowedIps,
+				username: effectiveUsername,
+				targetName: iface?.name ? `业务接口【${iface.name}】` : "目标业务服务"
+			});
+			return [{
+				label: "RBAC 策略授权",
+				ok: rbac.ok,
+				detail: rbac.ok
+					? `已核验 AllowedIPs 包含目标业务 ${rbac.serverIp}:${rbac.serverPort}`
+					: `目标 ${rbac.serverIp}:${rbac.serverPort} 未在当前账号 AllowedIPs 授权范围内（将被网关拦截）`
+			}];
+		})() : [])
 	] : [];
 
 	useEffect(() => {
@@ -297,24 +378,18 @@ export function AcceptanceTaskView() {
   const [rbacModalState, setRbacModalState] = useState<{
     open: boolean;
     serverIp: string;
-    serverPort: number;
+    serverPort?: number;
     username: string;
     allowedIps: string[];
+    targetType?: string;
   }>({
     open: false,
     serverIp: "",
     serverPort: 5201,
     username: "",
-    allowedIps: []
+    allowedIps: [],
+    targetType: "业务服务"
   });
-
-  const effectiveUsername = useMemo(() => {
-    return (model.tunnel.username?.trim()) || model.environment?.defaultUsername || "测试账号";
-  }, [model.tunnel.username, model.environment?.defaultUsername]);
-
-  const effectivePassword = useMemo(() => {
-    return (model.tunnel.password?.trim()) || model.environment?.defaultPassword || "";
-  }, [model.tunnel.password, model.environment?.defaultPassword]);
 
   useEffect(() => {
     return () => {
@@ -324,20 +399,6 @@ export function AcceptanceTaskView() {
       }
     };
   }, []);
-
-  const effectiveControllerHost = useMemo(() => {
-    return (model.tunnel.controllerHost?.trim()) || model.environment?.controllerHost || "";
-  }, [model.tunnel.controllerHost, model.environment?.controllerHost]);
-
-  const effectiveControllerPort = useMemo(() => {
-    return model.tunnel.controllerPort || model.environment?.controllerPort || 443;
-  }, [model.tunnel.controllerPort, model.environment?.controllerPort]);
-
-  const contextStats = useMemo(() => {
-    return model.business.contextContent?.trim()
-      ? summarizeWireGuardContextContent(model.business.contextContent)
-      : null;
-  }, [model.business.contextContent]);
 
   const serverPort = model.tunnel.port || 5201;
 
@@ -388,7 +449,8 @@ export function AcceptanceTaskView() {
         serverIp: effectiveServer,
         serverPort: effectivePort,
         username: effectiveUsername,
-        allowedIps: rbac.parsedAllowedIps
+        allowedIps: rbac.parsedAllowedIps,
+        targetType: "iperf server"
       });
       return false;
     }
@@ -871,12 +933,44 @@ export function AcceptanceTaskView() {
 
 	const startCapacityAcceptance = () => {
 		if (!selectedCapacityMetric || !capacityReadiness.every((item) => item.ok)) return;
+
+		// 若为并发连接或新建连接，且存在已下发的 AllowedIPs，执行前置 RBAC 授权核验与拦截
+		if (selectedCapacityMetric !== "online_users") {
+			const selectedScenarioId = selectedBusinessScenarioIds[0];
+			const scenario = model.business.scenarios.find((s) => s.id === selectedScenarioId);
+			const step = scenario?.steps?.[0];
+			const iface = model.business.interfaces.find((i) => i.id === step?.interface_id);
+			const targetUrl = iface?.url || "";
+
+			const allowedIps = contextStats?.allowedIps || [];
+			if (targetUrl && allowedIps.length > 0) {
+				const rbac = checkTargetRbac({
+					target: targetUrl,
+					allowedIps,
+					username: effectiveUsername,
+					targetName: iface?.name ? `业务接口【${iface.name}】` : "目标业务服务"
+				});
+				if (!rbac.ok) {
+					setRbacModalState({
+						open: true,
+						serverIp: rbac.serverIp,
+						serverPort: rbac.serverPort,
+						username: effectiveUsername,
+						allowedIps: rbac.parsedAllowedIps,
+						targetType: rbac.targetName
+					});
+					return;
+				}
+			}
+		}
+
 		const target = Math.max(1, Number(capacityInputTarget) || 1);
 		const selectedCapacityScenarioIds = selectedCapacityMetric === "online_users" ? [] : selectedBusinessScenarioIds.slice(0, 1);
 		const clientCount = selectedCapacityMetric === "online_users"
 			? target
 			: Math.max(1, Number(capacityClientCount) || 1);
 		const connectionsPerClient = Math.max(1, Math.ceil(target / clientCount));
+		const connectionMode = model.wireguardClientSim.clientBusiness?.connectionMode || (selectedCapacityMetric === "concurrent_connections" ? "hold_open" : "request");
 		const nextSpecification = {
 			...model.specification,
 			enabled: true,
@@ -893,7 +987,8 @@ export function AcceptanceTaskView() {
 				...model.wireguardClientSim,
 				clientBusiness: selectedCapacityMetric === "online_users" ? model.wireguardClientSim.clientBusiness : {
 					...(model.wireguardClientSim.clientBusiness || model.business),
-					selectedScenarioIds: selectedCapacityScenarioIds
+					selectedScenarioIds: selectedCapacityScenarioIds,
+					connectionMode
 				},
 				enabled: true,
 				clientCount,
@@ -1303,6 +1398,32 @@ export function AcceptanceTaskView() {
                     <Select allowClear style={{ width: "100%" }} placeholder="选择业务场景" value={selectedBusinessScenarioIds[0]} options={model.business.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, clientBusiness: { ...(model.wireguardClientSim.clientBusiness || model.business), selectedScenarioIds: value ? [String(value)] : [] } } }); }} />
                   </Field>
                 ) : null}
+                {acceptanceMetric === "concurrent_connections" ? (
+                  <Field label="连接模型" hint="默认长连接挂起（低频心跳保活），可选持续业务交互">
+                    <Segmented
+                      block
+                      value={model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open"}
+                      options={[
+                        { label: "长连接挂起 (默认保活)", value: "hold_open" },
+                        { label: "持续业务交互 (活跃请求)", value: "request" }
+                      ]}
+                      disabled={capacityTaskBusy}
+                      onChange={(value) => {
+                        resetCapacityTask();
+                        patchModel({
+                          ...model,
+                          wireguardClientSim: {
+                            ...model.wireguardClientSim,
+                            clientBusiness: {
+                              ...(model.wireguardClientSim.clientBusiness || model.business),
+                              connectionMode: value as "hold_open" | "request"
+                            }
+                          }
+                        });
+                      }}
+                    />
+                  </Field>
+                ) : null}
                 {acceptanceMetric === "online_users" ? (
                   <Field label="稳态保持观测时长" hint="客户端创建就绪后，维持 20s refreshToken 续存保活的观测时间。">
                     <InputNumber min={10} max={3600} addonAfter="秒" style={{ width: "100%" }} value={capacityDurationSec} disabled={capacityTaskBusy} onChange={(value) => { resetCapacityTask(); setCapacityDurationSec(Math.max(10, Number(value) || 60)); }} />
@@ -1313,6 +1434,15 @@ export function AcceptanceTaskView() {
                   </Field>
                 )}
               </FieldGrid>
+              {acceptanceMetric === "concurrent_connections" && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginTop: 10 }}
+                  message="SDP RBAC 策略授权前置要求与说明引导"
+                  description="SDP 网关基于零信任 RBAC 策略放行流量。启动并发连接验收前，请确保在 SDP 管理控制台中已为当前测试账号授权目标业务 IP 及端口（即下发的 AllowedIPs 包含该目标网段/IP）。端口完全由您自定义配置，若未授权流量将被 SDP 网关或隧道直接拦截。"
+                />
+              )}
               {acceptanceMetric === "online_users" ? (
                 <Alert
                   type="info"
@@ -1328,7 +1458,7 @@ export function AcceptanceTaskView() {
                   style={{ marginTop: 10 }}
                   message="自动分摊计算"
                   description={acceptanceMetric === "concurrent_connections"
-                    ? `每个隧道用户保持 ${Math.max(1, Math.ceil(concurrentConnectionsTarget / Math.max(1, capacityClientCount)))} 条长连接`
+                    ? `每个隧道用户保持 ${Math.max(1, Math.ceil(concurrentConnectionsTarget / Math.max(1, capacityClientCount)))} 条长连接 (${(model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open") === "hold_open" ? "长连接挂起低频保活模式" : "持续业务交互活跃模式"})`
                     : `每个隧道用户分配 ${Math.max(1, Math.ceil(newConnectionsPerSecTarget / Math.max(1, capacityClientCount)))} 个建连 Worker`}
                 />
               )}
@@ -1580,6 +1710,74 @@ export function AcceptanceTaskView() {
             )}
           </Section>
 
+          {/* 并发连接数专项监控与双端对齐图表 */}
+          {acceptanceMetric === "concurrent_connections" ? (
+            <Section
+              title="最大并发连接专项监控与双端对齐分析"
+              description="实时监控客户端发起的跨隧道并发连接维持、双端对齐、新建速率 (CPS) 与连接稳定性。"
+            >
+              <MetricGrid className="acceptance-metric-grid" minTileWidth={100} style={{ marginBottom: 12 }}>
+                <MetricTile label="目标并发连接" value={capacityTask?.target || capacityInputTarget} suffix="连接" />
+                <MetricTile
+                  label="发压端维持峰值"
+                  value={Number(businessSummaryRaw?.capacity?.max_business_tcp_tls_connections || 0)}
+                  suffix="连接"
+                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"}
+                />
+                {backendActiveConns !== undefined ? (
+                  <MetricTile
+                    label="后端实时维持"
+                    value={backendActiveConns}
+                    suffix="连接"
+                    tone={backendActiveConns >= (capacityTask?.target || capacityInputTarget) * 0.95 ? "success" : "default"}
+                  />
+                ) : null}
+                <MetricTile
+                  label="新建连接峰值"
+                  value={Number(businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak || 0).toFixed(0)}
+                  suffix="CPS"
+                />
+                <MetricTile
+                  label="参与客户端数"
+                  value={wireGuardClientReadyCount}
+                  suffix="用户"
+                />
+              </MetricGrid>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+                <div style={{ background: "#fff", padding: "12px 16px", borderRadius: 6, border: "1px solid #f0f0f0" }}>
+                  <Typography.Text strong style={{ fontSize: 13, marginBottom: 8, display: "block" }}>
+                    📈 并发活跃连接维持趋势（发压端 vs 后端双端对齐）
+                  </Typography.Text>
+                  {connectionPoints.length ? (
+                    <ReactECharts
+                      style={{ height: 260 }}
+                      option={concurrentConnectionsTrendOption(connectionPoints, capacityTask?.target || capacityInputTarget)}
+                      notMerge
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="暂无连接维持采样数据，启动并发连接验收后实时展示。" />
+                  )}
+                </div>
+
+                <div style={{ background: "#fff", padding: "12px 16px", borderRadius: 6, border: "1px solid #f0f0f0" }}>
+                  <Typography.Text strong style={{ fontSize: 13, marginBottom: 8, display: "block" }}>
+                    📊 新建连接速率 (CPS) 与连接质量
+                  </Typography.Text>
+                  {connectionPoints.length ? (
+                    <ReactECharts
+                      style={{ height: 260 }}
+                      option={connectionRateAndQualityOption(connectionPoints)}
+                      notMerge
+                    />
+                  ) : (
+                    <Alert type="info" showIcon message="暂无新建连接采样数据，任务运行后显示。" />
+                  )}
+                </div>
+              </div>
+            </Section>
+          ) : null}
+
           {/* 探测记录 / 任务进度与日志 */}
           {acceptanceMetric === "tunnel" && acceptanceMode === "peak" && peakProbe ? (
             <Section title="峰值探测记录" description="结论取最高通过档的接收侧汇总。">
@@ -1631,6 +1829,7 @@ export function AcceptanceTaskView() {
         serverPort={rbacModalState.serverPort}
         username={rbacModalState.username}
         allowedIps={rbacModalState.allowedIps}
+        targetType={rbacModalState.targetType}
         controllerHost={effectiveControllerHost}
         controllerPort={effectiveControllerPort}
       />

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkIperfServerRbac, isIpInCidr, splitAllowedIps } from "./rbacCheck";
+import { checkIperfServerRbac, checkTargetRbac, isIpInCidr, parseTargetHostPort, splitAllowedIps } from "./rbacCheck";
 
 describe("rbacCheck", () => {
   describe("isIpInCidr", () => {
@@ -84,4 +84,61 @@ describe("rbacCheck", () => {
       expect(res.reason).toContain("未获取到任何 AllowedIPs 业务路由");
     });
   });
+
+  describe("parseTargetHostPort", () => {
+    it("parses full URL with custom port", () => {
+      expect(parseTargetHostPort("http://10.255.255.10:8080/api/test")).toEqual({
+        host: "10.255.255.10",
+        port: 8080
+      });
+    });
+
+    it("parses HTTPS URL with default 443", () => {
+      expect(parseTargetHostPort("https://10.255.255.10/api/test")).toEqual({
+        host: "10.255.255.10",
+        port: 443
+      });
+    });
+
+    it("parses host:port", () => {
+      expect(parseTargetHostPort("10.255.255.10:9000")).toEqual({
+        host: "10.255.255.10",
+        port: 9000
+      });
+    });
+
+    it("parses raw host with custom fallback defaultPort", () => {
+      expect(parseTargetHostPort("10.255.255.10", 3000)).toEqual({
+        host: "10.255.255.10",
+        port: 3000
+      });
+    });
+  });
+
+  describe("checkTargetRbac", () => {
+    it("checks target URL directly", () => {
+      const res = checkTargetRbac({
+        target: "http://10.255.255.10:8080/api/test",
+        allowedIps: "10.255.255.0/24",
+        username: "user_test_01",
+        targetName: "业务服务"
+      });
+      expect(res.ok).toBe(true);
+      expect(res.serverIp).toBe("10.255.255.10");
+      expect(res.serverPort).toBe(8080);
+      expect(res.targetName).toBe("业务服务");
+    });
+
+    it("blocks unauthorized target URL and includes targetName in reason", () => {
+      const res = checkTargetRbac({
+        target: "http://192.168.99.1:8080/api/test",
+        allowedIps: "10.255.255.0/24",
+        username: "user_test_01",
+        targetName: "业务服务"
+      });
+      expect(res.ok).toBe(false);
+      expect(res.reason).toContain("业务服务（192.168.99.1:8080）");
+    });
+  });
 });
+

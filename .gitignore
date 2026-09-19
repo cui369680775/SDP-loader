@@ -1,4 +1,5 @@
 # Build outputs
+bin/
 dist/
 results/
 result/
@@ -11,6 +12,7 @@ exports/
 .worktrees/
 docs/superpowers/
 users-*.csv
+scripts/user_contexts_*.jsonl
 
 # Frontend artifacts
 gui-modern/dist/

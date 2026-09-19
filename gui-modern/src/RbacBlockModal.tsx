@@ -7,9 +7,10 @@ export interface RbacBlockModalProps {
   open: boolean;
   onClose: () => void;
   serverIp: string;
-  serverPort: number;
+  serverPort?: number;
   username: string;
   allowedIps: string[];
+  targetType?: string;
   controllerHost?: string;
   controllerPort?: number;
   onGoToAuthSettings?: () => void;
@@ -22,11 +23,13 @@ export function RbacBlockModal({
   serverPort,
   username,
   allowedIps,
+  targetType = "业务服务",
   controllerHost,
   controllerPort,
   onGoToAuthSettings
 }: RbacBlockModalProps) {
-  const targetText = `${serverIp || "未配置"}:${serverPort || 5201}`;
+  const portText = serverPort && serverPort > 0 ? `:${serverPort}` : "";
+  const targetText = `${serverIp || "未配置"}${portText}`;
 
   return (
     <Modal
@@ -36,7 +39,7 @@ export function RbacBlockModal({
       title={
         <Space>
           <ExclamationCircleOutlined style={{ color: "#ff4d4f", fontSize: 20 }} />
-          <Text strong style={{ fontSize: 16 }}>SDP RBAC 权限拦截：未授权访问 iperf server</Text>
+          <Text strong style={{ fontSize: 16 }}>SDP RBAC 权限拦截：未授权访问 {targetType}</Text>
         </Space>
       }
       footer={[
@@ -54,10 +57,10 @@ export function RbacBlockModal({
         <Alert
           type="error"
           showIcon
-          message="流量未被 SDP 隧道授权，已前置拦截执行"
+          message="流量未被 SDP 策略授权，已前置拦截执行"
           description={
             <span>
-              检测到目标 iperf3 服务端地址 <strong>{targetText}</strong> 不在当前测试账号 <strong>{username}</strong> 的 SDP 策略授权范围内（未下发对应 AllowedIPs 业务路由）。若强行打流，流量将在客户端或 SDP 网关处被完全阻断。
+              检测到目标{targetType}地址 <strong>{targetText}</strong> 不在当前测试账号 <strong>{username}</strong> 的 SDP 策略授权范围内（未下发对应 AllowedIPs 业务路由）。若强行建连发流，流量将在客户端或 SDP 网关处被完全阻断。
             </span>
           }
         />
@@ -106,11 +109,11 @@ export function RbacBlockModal({
                 登录 SDP 管理控制台{controllerHost ? `（例如 http://${controllerHost}）` : ""}；
               </li>
               <li>
-                进入 <strong>【应用管理】</strong>，新增或修改名为 <strong>iperf server</strong> 的应用：
+                进入 <strong>【应用管理】</strong>，新增或修改名为 <strong>{targetType}</strong> 的应用：
                 <ul>
-                  <li>协议类型：勾选 <strong>UDP</strong> 与 <strong>TCP</strong>；</li>
-                  <li>应用地址/IP：配置为 <strong>{serverIp || "iperf3 服务端 IP"}</strong>；</li>
-                  <li>应用端口：配置为 <strong>{serverPort || 5201}</strong>；</li>
+                  <li>协议类型：根据测试业务类型配置（如 <strong>TCP</strong> 或 <strong>HTTP</strong>）；</li>
+                  <li>应用地址/IP：配置为 <strong>{serverIp || "目标业务 IP"}</strong>；</li>
+                  <li>应用端口：配置为目标业务端口{serverPort ? `（${serverPort}）` : "（自定义业务端口）"}；</li>
                 </ul>
               </li>
               <li>

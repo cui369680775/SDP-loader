@@ -49,9 +49,42 @@ export function splitAllowedIps(raw: unknown): string[] {
     .filter(Boolean);
 }
 
+export function parseTargetHostPort(rawTarget: string, defaultPort = 80): { host: string; port: number } {
+  const trimmed = (rawTarget || "").trim();
+  if (!trimmed) return { host: "", port: defaultPort };
+
+  try {
+    if (trimmed.includes("://")) {
+      const parsed = new URL(trimmed);
+      const port = parsed.port
+        ? Number(parsed.port)
+        : parsed.protocol === "https:"
+          ? 443
+          : 80;
+      return { host: parsed.hostname, port: Number.isInteger(port) && port > 0 ? port : defaultPort };
+    }
+  } catch {
+    // Fall back to host:port parsing
+  }
+
+  // Handle host:port
+  if (trimmed.includes(":")) {
+    const lastColon = trimmed.lastIndexOf(":");
+    const host = trimmed.slice(0, lastColon).replace(/^\[|\]$/g, "").trim();
+    const portNum = Number(trimmed.slice(lastColon + 1).trim());
+    if (Number.isInteger(portNum) && portNum > 0 && portNum <= 65535) {
+      return { host, port: portNum };
+    }
+  }
+
+  return { host: trimmed, port: defaultPort };
+}
+
 export interface RbacCheckParams {
-  serverIp: string;
-  serverPort: number;
+  serverIp?: string;
+  serverPort?: number;
+  target?: string;
+  targetName?: string;
   allowedIps: unknown;
   username?: string;
 }
@@ -62,25 +95,37 @@ export interface RbacCheckResult {
   serverIp: string;
   serverPort: number;
   username: string;
+  targetName: string;
   parsedAllowedIps: string[];
 }
 
-export function checkIperfServerRbac({
+export function checkTargetRbac({
   serverIp,
   serverPort,
+  target,
+  targetName = "业务服务",
   allowedIps,
   username = "测试账号"
 }: RbacCheckParams): RbacCheckResult {
-  const cleanIp = serverIp.trim();
+  let effectiveIp = (serverIp || "").trim();
+  let effectivePort = serverPort || 0;
+
+  if (target) {
+    const parsed = parseTargetHostPort(target, effectivePort || 80);
+    if (!effectiveIp) effectiveIp = parsed.host;
+    if (!effectivePort) effectivePort = parsed.port;
+  }
+
   const parsedAllowedIps = splitAllowedIps(allowedIps);
 
-  if (!cleanIp) {
+  if (!effectiveIp) {
     return {
       ok: false,
-      reason: "未配置 iperf3 Server 地址",
-      serverIp: cleanIp,
-      serverPort,
+      reason: `未配置${targetName}地址`,
+      serverIp: effectiveIp,
+      serverPort: effectivePort,
       username,
+      targetName,
       parsedAllowedIps
     };
   }
@@ -89,30 +134,40 @@ export function checkIperfServerRbac({
     return {
       ok: false,
       reason: `当前账号【${username}】未获取到任何 AllowedIPs 业务路由，控制器策略未下发授权应用。`,
-      serverIp: cleanIp,
-      serverPort,
+      serverIp: effectiveIp,
+      serverPort: effectivePort,
       username,
+      targetName,
       parsedAllowedIps
     };
   }
 
-  const matched = parsedAllowedIps.some((cidr) => isIpInCidr(cleanIp, cidr));
+  const matched = parsedAllowedIps.some((cidr) => isIpInCidr(effectiveIp, cidr));
   if (!matched) {
     return {
       ok: false,
-      reason: `当前账号【${username}】未被授权访问 iperf server（${cleanIp}:${serverPort}）。控制器下发的 AllowedIPs 路由表中未包含该地址。`,
-      serverIp: cleanIp,
-      serverPort,
+      reason: `当前账号【${username}】未被授权访问${targetName}（${effectiveIp}:${effectivePort}）。控制器下发的 AllowedIPs 路由表中未包含该地址。`,
+      serverIp: effectiveIp,
+      serverPort: effectivePort,
       username,
+      targetName,
       parsedAllowedIps
     };
   }
 
   return {
     ok: true,
-    serverIp: cleanIp,
-    serverPort,
+    serverIp: effectiveIp,
+    serverPort: effectivePort,
     username,
+    targetName,
     parsedAllowedIps
   };
+}
+
+export function checkIperfServerRbac(params: RbacCheckParams): RbacCheckResult {
+  return checkTargetRbac({
+    ...params,
+    targetName: params.targetName || "iperf server"
+  });
 }

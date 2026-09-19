@@ -155,7 +155,10 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 }
 
 func writeLiveBusinessSummary(cfg BusinessConfig, base BusinessRunResult, metrics *businessMetricAccumulator, stats *runtimeStats, start, now time.Time) {
-	if cfg.OutputDir == "" || metrics.snapshot().scenarioAll.Total == 0 {
+	if cfg.OutputDir == "" {
+		return
+	}
+	if cfg.ConnectionMode != "hold_open" && (metrics == nil || metrics.snapshot().scenarioAll.Total == 0) {
 		return
 	}
 	snapshot := BusinessRunResult{
@@ -172,6 +175,20 @@ func writeLiveBusinessSummary(cfg BusinessConfig, base BusinessRunResult, metric
 			NewBusinessConnectionsPerSecBuckets: stats.connectionRateBuckets(),
 			ConnectionMode:                      cfg.ConnectionMode,
 		},
+	}
+	if cfg.ConnectionMode == "hold_open" {
+		if snapshot.Capacity.MaxBusinessUsers == 0 {
+			snapshot.Capacity.MaxBusinessUsers = atomic.LoadInt64(&stats.maxConn)
+		}
+		snapshot.Capacity.ConnectionPeakBasis = "overlapping_hold_open_windows"
+		active := atomic.LoadInt64(&stats.activeConn)
+		if active > 0 {
+			snapshot.Capacity.HoldOpenConnectionWindows = []HoldOpenConnectionWindow{{
+				StartedAtUnixMS: start.UnixMilli(),
+				EndedAtUnixMS:   now.UnixMilli(),
+				Connections:     active,
+			}}
+		}
 	}
 	if cfg.WGInterface != "" {
 		if end, err := readWGInterfaceStats(cfg.WGInterface); err == nil {

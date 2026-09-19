@@ -16,6 +16,13 @@ import (
 // planned duration ends, so max_conn is a real hold-open observation.
 func runBusinessHoldOpen(cfg BusinessConfig, scenarioFile BusinessScenarioFile, contexts []UserContext) BusinessRunResult {
 	result := BusinessRunResult{metricState: newBusinessMetricAccumulator()}
+	if cfg.WGInterface != "" {
+		if start, err := readWGInterfaceStats(cfg.WGInterface); err == nil {
+			result.WGStart = start
+		} else {
+			result.WGStatsError = err.Error()
+		}
+	}
 	stats := &runtimeStats{
 		failureLimit:      cfg.FailureSampleLimit,
 		failureSamples:    make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),
@@ -30,6 +37,27 @@ func runBusinessHoldOpen(cfg BusinessConfig, scenarioFile BusinessScenarioFile, 
 	if cfg.Duration <= 0 {
 		cfg.Duration = time.Minute
 	}
+
+	runStartedAt := time.Now()
+	stopLive := make(chan struct{})
+	var liveWG sync.WaitGroup
+	if cfg.OutputDir != "" {
+		liveWG.Add(1)
+		go func() {
+			defer liveWG.Done()
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopLive:
+					return
+				case <-ticker.C:
+					writeLiveBusinessSummary(cfg, result, result.metricState, stats, runStartedAt, time.Now())
+				}
+			}
+		}()
+	}
+
 	connections := make([]net.Conn, 0, cfg.Concurrency)
 	var connMu sync.Mutex
 	dialWorkers := cfg.Concurrency
@@ -86,6 +114,18 @@ func runBusinessHoldOpen(cfg BusinessConfig, scenarioFile BusinessScenarioFile, 
 	observationEnded := observationStarted.Add(cfg.Duration)
 	if len(connections) > 0 {
 		time.Sleep(time.Until(observationEnded))
+	}
+	if cfg.OutputDir != "" {
+		close(stopLive)
+		liveWG.Wait()
+		writeLiveBusinessSummary(cfg, result, result.metricState, stats, runStartedAt, time.Now())
+	}
+	if cfg.WGInterface != "" {
+		if end, err := readWGInterfaceStats(cfg.WGInterface); err == nil {
+			result.WGEnd = end
+		} else if result.WGStatsError == "" {
+			result.WGStatsError = err.Error()
+		}
 	}
 	for _, conn := range connections {
 		_ = conn.Close()

@@ -1,0 +1,328 @@
+// Connection monitoring data models and ECharts options for SDP Max Concurrent Connections
+
+export interface ConnectionMonitoringPoint {
+  time: string;
+  timestamp: number;
+  clientConnections: number;
+  backendConnections?: number;
+  targetConnections: number;
+  newConnectionsPerSec: number;
+  readyClients?: number;
+  failedConnections?: number;
+  closedConnections?: number;
+}
+
+export function shortTimeFormat(timeStrOrMs: string | number): string {
+  if (!timeStrOrMs) return "-";
+  const date = typeof timeStrOrMs === "number" ? new Date(timeStrOrMs) : new Date(timeStrOrMs);
+  return Number.isNaN(date.getTime()) ? String(timeStrOrMs) : date.toLocaleTimeString();
+}
+
+/**
+ * Reconstructs a high-precision time series of concurrent connections and CPS
+ * from hold_open_connection_windows and new_business_connections_per_sec_buckets.
+ */
+export function reconstructConnectionTimeline(
+  capacity: any,
+  targetConnections = 0,
+  readyClients = 0
+): ConnectionMonitoringPoint[] {
+  if (!capacity || typeof capacity !== "object") return [];
+
+  const windows: Array<{ started_at_unix_ms: number; ended_at_unix_ms: number; connections: number }> =
+    Array.isArray(capacity.hold_open_connection_windows)
+      ? capacity.hold_open_connection_windows.filter((item: any) => item && item.started_at_unix_ms && item.ended_at_unix_ms)
+      : [];
+
+  const rateBuckets: Record<string, number> =
+    capacity.new_business_connections_per_sec_buckets && typeof capacity.new_business_connections_per_sec_buckets === "object"
+      ? capacity.new_business_connections_per_sec_buckets
+      : {};
+
+  // If no windows and no rate buckets, but max connections is recorded
+  const maxConn = Number(capacity.max_business_tcp_tls_connections || 0);
+  if (!windows.length && !Object.keys(rateBuckets).length) {
+    if (maxConn <= 0) return [];
+    const now = Date.now();
+    return [
+      {
+        time: shortTimeFormat(now - 60000),
+        timestamp: now - 60000,
+        clientConnections: 0,
+        targetConnections,
+        newConnectionsPerSec: 0,
+        readyClients
+      },
+      {
+        time: shortTimeFormat(now - 30000),
+        timestamp: now - 30000,
+        clientConnections: maxConn,
+        targetConnections,
+        newConnectionsPerSec: Number(capacity.new_business_connections_per_sec || 0),
+        readyClients
+      },
+      {
+        time: shortTimeFormat(now),
+        timestamp: now,
+        clientConnections: maxConn,
+        targetConnections,
+        newConnectionsPerSec: 0,
+        readyClients
+      }
+    ];
+  }
+
+  // Find min and max timestamp across windows and rate buckets
+  let minMs = Number.MAX_SAFE_INTEGER;
+  let maxMs = 0;
+
+  for (const w of windows) {
+    if (w.started_at_unix_ms < minMs) minMs = w.started_at_unix_ms;
+    if (w.ended_at_unix_ms > maxMs) maxMs = w.ended_at_unix_ms;
+  }
+
+  for (const secKey of Object.keys(rateBuckets)) {
+    const sec = Number(secKey);
+    if (!Number.isNaN(sec) && sec > 0) {
+      const ms = sec > 10000000000 ? sec : sec * 1000;
+      if (ms < minMs) minMs = ms;
+      if (ms > maxMs) maxMs = ms;
+    }
+  }
+
+  if (minMs >= maxMs) {
+    minMs = Date.now() - 60000;
+    maxMs = Date.now();
+  }
+
+  // Sample second by second (or bucketed if span > 300s)
+  const spanSec = Math.max(1, Math.ceil((maxMs - minMs) / 1000));
+  const stepSec = spanSec > 300 ? Math.ceil(spanSec / 150) : 1;
+  const points: ConnectionMonitoringPoint[] = [];
+
+  for (let t = minMs; t <= maxMs + 1000; t += stepSec * 1000) {
+    // Count active connections at timestamp t
+    let active = 0;
+    for (const w of windows) {
+      if (t >= w.started_at_unix_ms && t <= w.ended_at_unix_ms) {
+        active += Number(w.connections || 0);
+      }
+    }
+
+    // Find CPS for this second
+    const secUnix = Math.floor(t / 1000);
+    const cps = Number(rateBuckets[String(secUnix)] || rateBuckets[String(t)] || 0);
+
+    points.push({
+      time: shortTimeFormat(t),
+      timestamp: t,
+      clientConnections: active,
+      targetConnections,
+      newConnectionsPerSec: cps,
+      readyClients
+    });
+  }
+
+  return points;
+}
+
+/**
+ * ECharts option for "并发活跃连接维持与双端对齐时序图"
+ */
+export function concurrentConnectionsTrendOption(
+  points: ConnectionMonitoringPoint[],
+  targetConnections = 0
+) {
+  const hasBackend = points.some((p) => p.backendConnections !== undefined && p.backendConnections > 0);
+
+  const legendData = ["客户端维持连接"];
+  if (hasBackend) legendData.push("后端维持连接");
+  if (targetConnections > 0) legendData.push("目标并发连接");
+  legendData.push("在线客户端用户");
+
+  return {
+    tooltip: {
+      trigger: "axis",
+      formatter: (params: any) => {
+        if (!Array.isArray(params) || !params.length) return "";
+        let res = `<div style="font-weight:bold;margin-bottom:4px;">${params[0].name}</div>`;
+        for (const item of params) {
+          res += `<div style="display:flex;justify-content:space-between;gap:16px;">
+            <span>${item.marker} ${item.seriesName}</span>
+            <strong>${item.value !== null && item.value !== undefined ? item.value : "-"}</strong>
+          </div>`;
+        }
+        return res;
+      }
+    },
+    legend: {
+      data: legendData,
+      bottom: 0
+    },
+    grid: {
+      left: 60,
+      right: 50,
+      top: 30,
+      bottom: 50
+    },
+    xAxis: {
+      type: "category",
+      data: points.map((p) => p.time),
+      boundaryGap: false
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "并发连接数",
+        min: 0
+      },
+      {
+        type: "value",
+        name: "在线客户端",
+        min: 0,
+        position: "right",
+        splitLine: { show: false }
+      }
+    ],
+    series: [
+      {
+        name: "客户端维持连接",
+        type: "line",
+        smooth: true,
+        showSymbol: false,
+        data: points.map((p) => p.clientConnections),
+        lineStyle: { width: 3, color: "#1677ff" },
+        areaStyle: {
+          color: {
+            type: "linear",
+            x: 0,
+            y: 0,
+            x2: 0,
+            y2: 1,
+            colorStops: [
+              { offset: 0, color: "rgba(22, 119, 255, 0.35)" },
+              { offset: 1, color: "rgba(22, 119, 255, 0.02)" }
+            ]
+          }
+        },
+        ...(targetConnections > 0
+          ? {
+              markLine: {
+                silent: true,
+                symbol: "none",
+                data: [
+                  {
+                    yAxis: targetConnections,
+                    lineStyle: { color: "#fa8c16", type: "dashed", width: 2 },
+                    label: { formatter: `目标 ${targetConnections} 连接`, position: "end" }
+                  }
+                ]
+              }
+            }
+          : {})
+      },
+      ...(hasBackend
+        ? [
+            {
+              name: "后端维持连接",
+              type: "line",
+              smooth: true,
+              showSymbol: false,
+              data: points.map((p) => p.backendConnections ?? null),
+              lineStyle: { width: 3, color: "#52c41a" }
+            }
+          ]
+        : []),
+      ...(targetConnections > 0
+        ? [
+            {
+              name: "目标并发连接",
+              type: "line",
+              showSymbol: false,
+              data: points.map(() => targetConnections),
+              lineStyle: { width: 2, type: "dashed", color: "#fa8c16" }
+            }
+          ]
+        : []),
+      {
+        name: "在线客户端用户",
+        type: "line",
+        yAxisIndex: 1,
+        smooth: true,
+        showSymbol: false,
+        data: points.map((p) => p.readyClients ?? null),
+        lineStyle: { width: 2, type: "dotted", color: "#722ed1" }
+      }
+    ]
+  };
+}
+
+/**
+ * ECharts option for "新建连接速率 (CPS) 与连接质量"
+ */
+export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint[]) {
+  const hasFailures = points.some((p) => p.failedConnections && p.failedConnections > 0);
+
+  const legendData = ["新建速率(CPS)"];
+  if (hasFailures) legendData.push("建连失败数");
+
+  return {
+    tooltip: {
+      trigger: "axis"
+    },
+    legend: {
+      data: legendData,
+      bottom: 0
+    },
+    grid: {
+      left: 60,
+      right: 50,
+      top: 30,
+      bottom: 50
+    },
+    xAxis: {
+      type: "category",
+      data: points.map((p) => p.time),
+      boundaryGap: true
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "新建速率 (CPS)",
+        min: 0
+      },
+      ...(hasFailures
+        ? [
+            {
+              type: "value",
+              name: "失败数",
+              min: 0,
+              position: "right",
+              splitLine: { show: false }
+            }
+          ]
+        : [])
+    ],
+    series: [
+      {
+        name: "新建速率(CPS)",
+        type: "bar",
+        barMaxWidth: 24,
+        data: points.map((p) => p.newConnectionsPerSec),
+        itemStyle: { color: "#13c2c2" }
+      },
+      ...(hasFailures
+        ? [
+            {
+              name: "建连失败数",
+              type: "bar",
+              yAxisIndex: 1,
+              barMaxWidth: 16,
+              data: points.map((p) => p.failedConnections || 0),
+              itemStyle: { color: "#ff4d4f" }
+            }
+          ]
+        : [])
+    ]
+  };
+}

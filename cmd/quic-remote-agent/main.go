@@ -423,6 +423,7 @@ type Server struct {
 	jobs        map[string]*Job
 	order       []string
 	runtimeJobs map[string]agentRuntimeSnapshot
+	mockServer  *managedMockServer
 }
 
 func main() {
@@ -521,6 +522,9 @@ func buildAgentMux(s *Server) *http.ServeMux {
 	mux.HandleFunc("/api/monitor/categraf/start", guard(s.handleCategrafStart))
 	mux.HandleFunc("/api/monitor/categraf/stop", guard(s.handleCategrafStop))
 	mux.HandleFunc("/api/monitor/categraf/status", guard(s.handleCategrafStatus))
+	mux.HandleFunc("/api/mock/start", guard(s.handleMockStart))
+	mux.HandleFunc("/api/mock/status", guard(s.handleMockStatus))
+	mux.HandleFunc("/api/mock/stop", guard(s.handleMockStop))
 	mux.HandleFunc("/api/self/update/preflight", guard(s.handleSelfUpdatePreflight))
 	mux.HandleFunc("/api/self/update", guard(s.handleSelfUpdate))
 	return mux

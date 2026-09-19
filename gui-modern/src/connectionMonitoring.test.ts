@@ -1,0 +1,69 @@
+import { describe, expect, it } from "vitest";
+import {
+  reconstructConnectionTimeline,
+  concurrentConnectionsTrendOption,
+  connectionRateAndQualityOption
+} from "./connectionMonitoring";
+
+describe("connectionMonitoring", () => {
+  it("reconstructs timeline from hold_open_connection_windows", () => {
+    const capacity = {
+      max_business_tcp_tls_connections: 500,
+      hold_open_connection_windows: [
+        { started_at_unix_ms: 100000, ended_at_unix_ms: 120000, connections: 250 },
+        { started_at_unix_ms: 105000, ended_at_unix_ms: 125000, connections: 250 }
+      ],
+      new_business_connections_per_sec_buckets: {
+        "100": 50,
+        "105": 50
+      }
+    };
+
+    const points = reconstructConnectionTimeline(capacity, 500, 10);
+    expect(points.length).toBeGreaterThan(0);
+
+    // At 100s, only first window is active: 250
+    const pointAt100 = points.find((p) => p.timestamp === 100000);
+    expect(pointAt100?.clientConnections).toBe(250);
+
+    // At 110s, both windows are active: 500
+    const pointAt110 = points.find((p) => p.timestamp === 110000);
+    expect(pointAt110?.clientConnections).toBe(500);
+
+    // Check target and readyClients
+    expect(pointAt110?.targetConnections).toBe(500);
+    expect(pointAt110?.readyClients).toBe(10);
+  });
+
+  it("handles fallback when only max_business_tcp_tls_connections is present", () => {
+    const capacity = {
+      max_business_tcp_tls_connections: 1000,
+      new_business_connections_per_sec: 100
+    };
+    const points = reconstructConnectionTimeline(capacity, 1000, 20);
+    expect(points.length).toBe(3);
+    expect(points[1].clientConnections).toBe(1000);
+  });
+
+  it("generates valid ECharts options", () => {
+    const points = [
+      {
+        time: "12:00:00",
+        timestamp: 1000,
+        clientConnections: 100,
+        backendConnections: 98,
+        targetConnections: 100,
+        newConnectionsPerSec: 50,
+        readyClients: 5
+      }
+    ];
+
+    const trendOpt = concurrentConnectionsTrendOption(points, 100);
+    expect(trendOpt.series.length).toBeGreaterThanOrEqual(3);
+    expect(trendOpt.legend.data).toContain("客户端维持连接");
+    expect(trendOpt.legend.data).toContain("后端维持连接");
+
+    const rateOpt = connectionRateAndQualityOption(points);
+    expect(rateOpt.series[0].name).toBe("新建速率(CPS)");
+  });
+});
