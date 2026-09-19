@@ -434,6 +434,7 @@ func main() {
 		log.Fatalf("invalid Agent configuration: %v", err)
 	}
 	cfg := options.Config
+	autoTuneLinuxKernelParameters()
 	managerURL := ""
 	if len(cfg.Manager.URLs) > 0 {
 		managerURL = cfg.Manager.URLs[0]
@@ -7203,7 +7204,7 @@ func createWireGuardClientBatch(job *Job, instances []WireGuardClientInstance, r
 		instance WireGuardClientInstance
 		err      error
 	}
-	workers := minInt(12, maxInt(1, len(instances)))
+	workers := minInt(32, maxInt(4, minInt(len(instances), maxInt(12, runtime.NumCPU()*3))))
 	work := make(chan WireGuardClientInstance)
 	results := make(chan result, workers)
 	var workerWG sync.WaitGroup

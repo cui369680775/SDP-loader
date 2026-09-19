@@ -106,6 +106,90 @@ install_network_tools() {
 }
 install_network_tools
 
+tune_kernel_parameters() {
+  echo "Applying Linux kernel network and high-concurrency tuning..."
+  local sysctl_conf="/etc/sysctl.d/99-sdp-perf-agent.conf"
+  mkdir -p /etc/sysctl.d /etc/security/limits.d
+
+  cat > "$sysctl_conf" <<'EOF'
+# SDP Performance Agent - High Concurrency & Network Namespace Tuning
+# Network namespaces for client pools (10,000+ clients)
+user.max_net_namespaces = 65536
+
+# File descriptor and open file limits
+fs.file-max = 2097152
+fs.nr_open = 2097152
+
+# Inotify watches for netns and job directories
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 8192
+
+# Connection tracking for tens of thousands of WireGuard / TCP / UDP connections
+net.netfilter.nf_conntrack_max = 1048576
+net.nf_conntrack_max = 1048576
+net.netfilter.nf_conntrack_tcp_timeout_established = 600
+net.netfilter.nf_conntrack_udp_timeout = 30
+net.netfilter.nf_conntrack_udp_timeout_stream = 60
+
+# Network socket buffers & queues
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 65535
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 16777216
+net.core.wmem_default = 16777216
+
+# TCP memory & connection handling
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.ip_local_port_range = 1024 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_rmem = 4096 87380 33554432
+net.ipv4.tcp_wmem = 4096 65536 33554432
+
+# Virtual memory
+vm.max_map_count = 262144
+EOF
+
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -p "$sysctl_conf" 2>/dev/null || sysctl --system 2>/dev/null || true
+  fi
+
+  for kv in \
+    "user/max_net_namespaces:65536" \
+    "fs/file-max:2097152" \
+    "fs/nr_open:2097152" \
+    "fs/inotify/max_user_watches:524288" \
+    "fs/inotify/max_user_instances:8192" \
+    "net/netfilter/nf_conntrack_max:1048576" \
+    "net/core/somaxconn:65535" \
+    "net/core/netdev_max_backlog:65535" \
+    "net/core/rmem_max:67108864" \
+    "net/core/wmem_max:67108864" \
+    "net/ipv4/tcp_max_syn_backlog:65535" \
+    "net/ipv4/ip_local_port_range:1024 65535" \
+    "net/ipv4/tcp_tw_reuse:1" \
+    "vm/max_map_count:262144"; do
+    key="${kv%%:*}"
+    val="${kv#*:}"
+    if [ -w "/proc/sys/$key" ]; then
+      echo "$val" > "/proc/sys/$key" 2>/dev/null || true
+    fi
+  done
+
+  cat > /etc/security/limits.d/99-sdp-agent.conf <<'EOF'
+* soft nofile 1048576
+* hard nofile 1048576
+* soft nproc 512000
+* hard nproc 512000
+root soft nofile 1048576
+root hard nofile 1048576
+root soft nproc 512000
+root hard nproc 512000
+EOF
+}
+tune_kernel_parameters
+
 mkdir -p "$INSTALL_DIR" "$(dirname "$CONFIG_PATH")" "$INSTALL_DIR/remote-jobs"
 systemctl stop sdp-perf-agent 2>/dev/null || true
 systemctl stop quic-remote-agent 2>/dev/null || true
@@ -215,6 +299,8 @@ TimeoutStopSec=20
 Restart=always
 RestartSec=5
 LimitNOFILE=1048576
+LimitNPROC=512000
+LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=multi-user.target
