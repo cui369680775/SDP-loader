@@ -1,8 +1,9 @@
 import { Alert, Card, Collapse, Select, Space, Tag, Tooltip, Typography } from "antd";
 import { MonitorOutlined, QuestionCircleOutlined } from "@ant-design/icons";
-import ReactECharts from "echarts-for-react";
 import { useMemo, useState } from "react";
 import type { MonitoringPoint, MonitoringSeries, MonitoringSnapshot } from "./monitoringTypes";
+import { PersistentHoverChart } from "./ui/PersistentHoverChart";
+import { commonChartTooltip } from "./appShellChartOptions";
 
 const { Text } = Typography;
 
@@ -102,8 +103,7 @@ export function buildMetricTrendOption(lines: ChartLine[], aggregation: Aggregat
     animation: false,
     grid: { top: 20, right: yAxes.length > 1 ? 64 : 12, bottom: 28, left: 56, containLabel: true },
     tooltip: {
-      trigger: "axis",
-      confine: true,
+      ...commonChartTooltip,
       formatter: (params: any) => {
         if (!Array.isArray(params) || !params.length) return "";
         const timeStr = params[0].axisValueLabel || params[0].name || (Array.isArray(params[0].value) ? String(params[0].value[0]) : "");
@@ -141,7 +141,7 @@ export function buildMetricTrendOption(lines: ChartLine[], aggregation: Aggregat
 
 function MetricTrend({ lines, aggregation, axes = [] }: { lines: ChartLine[]; aggregation: Aggregation; axes?: AxisSpec[] }) {
   const option = useMemo(() => buildMetricTrendOption(lines, aggregation, axes), [aggregation, axes, lines]);
-  return <ReactECharts className="resource-metric-chart" option={option} notMerge lazyUpdate />;
+  return <PersistentHoverChart className="resource-metric-chart" option={option} />;
 }
 
 function ResourcePanelCard({ panel, series, aggregation }: { panel: typeof RESOURCE_PANELS[number]; series: MonitoringSeries[]; aggregation: Aggregation }) {

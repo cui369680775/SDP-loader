@@ -27,7 +27,7 @@ import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
 import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
-import ReactECharts from "echarts-for-react";
+import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
 import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption, newConnectionsRateTrendOption, onlineUsersTrendOption } from "./connectionMonitoring";
@@ -2332,10 +2332,9 @@ export function AcceptanceTaskView() {
                     </Typography.Text>
                   </div>
                   {connectionPoints.length ? (
-                    <ReactECharts
+                    <PersistentHoverChart
                       style={{ height: 240, width: "100%" }}
                       option={concurrentConnectionsTrendOption(connectionPoints, capacityTask?.target || capacityInputTarget)}
-                      notMerge
                     />
                   ) : (
                     <Alert type="info" showIcon message="暂无连接维持采样数据，启动并发连接验收后实时展示。" />
@@ -2353,10 +2352,9 @@ export function AcceptanceTaskView() {
                     </Typography.Text>
                   </div>
                   {connectionPoints.length ? (
-                    <ReactECharts
+                    <PersistentHoverChart
                       style={{ height: 240, width: "100%" }}
                       option={connectionRateAndQualityOption(connectionPoints)}
-                      notMerge
                     />
                   ) : (
                     <Alert type="info" showIcon message="暂无新建连接采样数据，任务运行后显示。" />
@@ -2378,10 +2376,9 @@ export function AcceptanceTaskView() {
                     </Typography.Text>
                   </div>
                   {connectionPoints.length ? (
-                    <ReactECharts
+                    <PersistentHoverChart
                       style={{ height: 240, width: "100%" }}
                       option={newConnectionsRateTrendOption(connectionPoints, capacityTask?.target || capacityInputTarget)}
-                      notMerge
                     />
                   ) : (
                     <Alert type="info" showIcon message="暂无新建连接速率采样数据，启动新建连接验收后实时展示。" />
@@ -2399,10 +2396,9 @@ export function AcceptanceTaskView() {
                     </Typography.Text>
                   </div>
                   {connectionPoints.length ? (
-                    <ReactECharts
+                    <PersistentHoverChart
                       style={{ height: 240, width: "100%" }}
                       option={connectionRateAndQualityOption(connectionPoints)}
-                      notMerge
                     />
                   ) : (
                     <Alert type="info" showIcon message="暂无连接质量采样数据，任务运行后显示。" />
@@ -2424,10 +2420,9 @@ export function AcceptanceTaskView() {
                     </Typography.Text>
                   </div>
                   {tunnelDisplayRows.length ? (
-                    <ReactECharts
+                    <PersistentHoverChart
                       style={{ height: 240, width: "100%" }}
                       option={tunnelThroughputChartOption(tunnelDisplayRows.slice(-300) as any)}
-                      notMerge
                     />
                   ) : (
                     <Alert
@@ -2459,10 +2454,9 @@ export function AcceptanceTaskView() {
                     </Typography.Text>
                   </div>
                   {tunnelDisplayRows.length ? (
-                    <ReactECharts
+                    <PersistentHoverChart
                       style={{ height: 240, width: "100%" }}
                       option={tunnelLossChartOption(tunnelDisplayRows.slice(-300) as any)}
-                      notMerge
                     />
                   ) : (
                     <Alert type="info" showIcon message="暂无丢包率采样数据，启动网络链路测试后显示。" />
@@ -2483,10 +2477,9 @@ export function AcceptanceTaskView() {
                       实测在线客户端数与目标在线用户线
                     </Typography.Text>
                   </div>
-                  <ReactECharts
+                  <PersistentHoverChart
                     style={{ height: 240, width: "100%" }}
                     option={onlineUsersTrendOption(wireGuardClientReadyCount, capacityTask?.target || onlineUsersTarget, capacityTask?.durationSec || 60, capacityTask?.observeRemainingSec)}
-                    notMerge
                   />
                 </div>
 

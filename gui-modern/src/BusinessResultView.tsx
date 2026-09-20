@@ -1,5 +1,5 @@
-import { Alert, Card, Input, Space, Table, Tag, Typography } from "antd";
-import ReactECharts from "echarts-for-react";
+import { Alert, Card, Space, Table, Tag, Typography } from "antd";
+import { PersistentHoverChart as ReactECharts } from "./ui/PersistentHoverChart";
 import { SectionTitle } from "./AppShellPrimitives";
 import type { ResultViewProps } from "./resultViewTypes";
 

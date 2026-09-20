@@ -13,9 +13,17 @@ function roundNumber(value: unknown, digits = 3): number {
   return Number.isFinite(number) ? Number(number.toFixed(digits)) : 0;
 }
 
+export const commonChartTooltip = {
+  trigger: "axis" as const,
+  confine: true,
+  enterable: true,
+  hideDelay: 500,
+  transitionDuration: 0
+};
+
 export function controlLatencyChartOption(points: TrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "平均(ms)", "P95(ms)"], bottom: 0 },
     grid: { left: 44, right: 50, top: 24, bottom: 44 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: true },
@@ -30,7 +38,7 @@ export function controlLatencyChartOption(points: TrendPoint[]) {
 
 export function controlThroughputChartOption(points: TrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "并发数"], bottom: 0 },
     grid: { left: 44, right: 44, top: 24, bottom: 44 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
@@ -44,7 +52,7 @@ export function controlThroughputChartOption(points: TrendPoint[]) {
 
 export function tunnelThroughputChartOption(samples: TunnelSampleRecord[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["发送 Mbps", "接收 Mbps"], bottom: 0 },
     grid: { left: 54, right: 18, top: 24, bottom: 44 },
     xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
@@ -58,7 +66,7 @@ export function tunnelThroughputChartOption(samples: TunnelSampleRecord[]) {
 
 export function tunnelLossChartOption(samples: TunnelSampleRecord[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["丢包率(%)", "Jitter(ms)"], bottom: 0 },
     grid: { left: 54, right: 44, top: 24, bottom: 44 },
     xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
@@ -73,7 +81,7 @@ export function tunnelLossChartOption(samples: TunnelSampleRecord[]) {
 export function businessThroughputChartOption(summary: any) {
   const scenarios = businessGroupRows(summary?.business_scenarios, "scenario").slice(0, 20);
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["RPS", "下载 Mbps", "上传 Mbps"], bottom: 0 },
     grid: { left: 54, right: 24, top: 24, bottom: 58 },
     xAxis: { type: "category", data: scenarios.map((item) => item.name) },
@@ -88,7 +96,7 @@ export function businessThroughputChartOption(summary: any) {
 
 export function businessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["平均(ms)", "P95(ms)", "P99(ms)", "失败数"], bottom: 0 },
     grid: { left: 54, right: 44, top: 24, bottom: 44 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
@@ -104,7 +112,7 @@ export function businessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
 
 export function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["业务RPS", "下载 Mbps", "上传 Mbps", "连接数"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 54 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
@@ -120,7 +128,7 @@ export function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
 
 export function realBusinessStageCapacityChartOption(rows: Array<{ name: string; concurrency: number; completedUsers: number; failedUsers: number; readyClients: number }>) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["阶段并发", "完成场景", "Ready客户端", "失败场景"], bottom: 0 },
     grid: { left: 54, right: 24, top: 24, bottom: 52 },
     xAxis: { type: "category", data: rows.map((item) => item.name) },
@@ -136,11 +144,11 @@ export function realBusinessStageCapacityChartOption(rows: Array<{ name: string;
 
 export function realBusinessStageQualityChartOption(rows: Array<{ name: string; businessRps: number; businessP95: number; failedUsers: number; totalUsers: number }>) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["业务RPS", "业务P95(ms)", "失败率(%)"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 52 },
     xAxis: { type: "category", data: rows.map((item) => item.name) },
-    yAxis: [{ type: "value", name: "RPS/ms" }, { type: "value", name: "失败率" }],
+    yAxis: [{ type: "value", name: "TPS/ms" }, { type: "value", name: "失败率" }],
     series: [
       { name: "业务RPS", type: "line", smooth: true, data: rows.map((item) => roundNumber(item.businessRps, 2)), lineStyle: { width: 3 } },
       { name: "业务P95(ms)", type: "line", smooth: true, data: rows.map((item) => roundNumber(item.businessP95, 2)), lineStyle: { width: 3 } },
@@ -151,7 +159,7 @@ export function realBusinessStageQualityChartOption(rows: Array<{ name: string; 
 
 export function realBusinessBottleneckChartOption(rows: Array<{ domain: string; success: number; fail: number }>) {
   return {
-    tooltip: { trigger: "item" },
+    tooltip: { ...commonChartTooltip, trigger: "item" },
     legend: { bottom: 0 },
     series: [{
       name: "失败归因",
@@ -166,7 +174,7 @@ export function realBusinessBottleneckChartOption(rows: Array<{ domain: string; 
 
 export function realBusinessScenarioAttributionChartOption(rows: Array<{ name: string; completedUsers: number; failedUsers: number; readyClients: number }>) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { top: 0 },
     grid: { left: 48, right: 24, top: 48, bottom: 42 },
     xAxis: { type: "category", data: rows.map((row) => row.name), axisLabel: { interval: 0, overflow: "truncate", width: 120 } },

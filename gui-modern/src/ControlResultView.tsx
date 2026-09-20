@@ -1,5 +1,5 @@
 import { Alert, Card, Input, Space, Table, Typography } from "antd";
-import ReactECharts from "echarts-for-react";
+import { PersistentHoverChart as ReactECharts } from "./ui/PersistentHoverChart";
 import type { TrendPoint } from "./runHistory";
 import { ResizableHeaderCell } from "./AppShellPrimitives";
 import type { ResultViewProps } from "./resultViewTypes";

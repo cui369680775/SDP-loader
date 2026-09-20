@@ -1,5 +1,5 @@
-import { Alert, Card, Progress, Space, Table, Tag, Typography } from "antd";
-import ReactECharts from "echarts-for-react";
+import { Alert, Card, Input, Progress, Space, Table, Tag, Typography } from "antd";
+import { PersistentHoverChart as ReactECharts } from "./ui/PersistentHoverChart";
 import type { ReportMetricMappingRow } from "./reportExport";
 import type { ResultViewProps } from "./resultViewTypes";
 

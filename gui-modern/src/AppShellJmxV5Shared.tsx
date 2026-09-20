@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Button, Card, Checkbox, Collapse, DatePicker, Dropdown, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Radio, Segmented, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Tree, Typography, message } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
-import ReactECharts from "echarts-for-react";
+import { PersistentHoverChart as ReactECharts } from "./ui/PersistentHoverChart";
 import { ApiOutlined, ApartmentOutlined, BarChartOutlined, ClearOutlined, CloudServerOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, FundProjectionScreenOutlined, HistoryOutlined, MonitorOutlined, ReloadOutlined, RocketOutlined, StopOutlined, SyncOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { Resizable } from "react-resizable";
 import "react-resizable/css/styles.css";
@@ -48,7 +48,10 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import { APP_VERSION_LABEL as generatedAppVersionLabel, EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { semanticVersionAtLeast } from "./version";
 import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
+import { commonChartTooltip } from "./appShellChartOptions";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
+
+export { commonChartTooltip };
 
 export const { Sider, Content } = Layout;
 
@@ -1957,7 +1960,7 @@ export function buildCsvContentShards(content: string, weights: number[]): CsvSh
 
 export function controlLatencyChartOption(points: TrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "平均(ms)", "P95(ms)"], bottom: 0 },
     grid: { left: 44, right: 50, top: 24, bottom: 44 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: true },
@@ -1972,7 +1975,7 @@ export function controlLatencyChartOption(points: TrendPoint[]) {
 
 export function controlThroughputChartOption(points: TrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "并发数"], bottom: 0 },
     grid: { left: 44, right: 44, top: 24, bottom: 44 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
@@ -1990,7 +1993,7 @@ export function tunnelThroughputChartOption(samples: TunnelSampleRow[]) {
   const factor = useGbps ? 1000 : 1;
   const unit = useGbps ? "Gbps" : "Mbps";
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: [`发送 ${unit}`, `接收 ${unit}`], bottom: 0 },
     grid: { left: 54, right: 18, top: 24, bottom: 44 },
     xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
@@ -2035,7 +2038,7 @@ export function formatExactCount(value: unknown): string {
 
 export function tunnelLossChartOption(samples: TunnelSampleRow[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["丢包率(%)", "Jitter(ms)"], bottom: 0 },
     grid: { left: 54, right: 44, top: 24, bottom: 44 },
     xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
@@ -2049,7 +2052,7 @@ export function tunnelLossChartOption(samples: TunnelSampleRow[]) {
 
 export function tunnelTcpReliabilityChartOption(samples: TunnelSampleRow[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["TCP 重传", "发送/接收差值 Mbps"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 44 },
     xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
@@ -2064,7 +2067,7 @@ export function tunnelTcpReliabilityChartOption(samples: TunnelSampleRow[]) {
 export function businessThroughputChartOption(summary: any) {
   const scenarios = businessGroupRows(summary?.business_scenarios, "scenario").slice(0, 20);
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "下载 Mbps", "上传 Mbps"], bottom: 0 },
     grid: { left: 54, right: 24, top: 24, bottom: 58 },
     xAxis: { type: "category", data: scenarios.map((item) => item.name) },
@@ -2079,7 +2082,7 @@ export function businessThroughputChartOption(summary: any) {
 
 export function businessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["平均(ms)", "并发量"], bottom: 0 },
     grid: { left: 54, right: 44, top: 24, bottom: 44 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
@@ -2093,7 +2096,7 @@ export function businessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
 
 export function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["业务TPS", "下载 Mbps", "上传 Mbps", "连接数"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 54 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
@@ -2110,7 +2113,7 @@ export function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
 
 export function realBusinessStageCapacityChartOption(rows: Array<{ name: string; concurrency: number; completedUsers: number; failedUsers: number; readyClients: number }>) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["阶段并发", "完成场景", "Ready客户端", "失败场景"], bottom: 0 },
     grid: { left: 54, right: 24, top: 24, bottom: 52 },
     xAxis: { type: "category", data: rows.map((item) => item.name) },
@@ -2127,7 +2130,7 @@ export function realBusinessStageCapacityChartOption(rows: Array<{ name: string;
 /** 客户端验证只表达响应时间；namespace 内固定单并发，不能伪造并发趋势。 */
 export function wireGuardBusinessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["平均(ms)"], bottom: 0 },
     grid: { left: 54, right: 24, top: 24, bottom: 44 },
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
@@ -2140,7 +2143,7 @@ export function wireGuardBusinessLatencyTrendChartOption(points: BusinessTrendPo
 
 export function realBusinessStageQualityChartOption(rows: Array<{ name: string; businessRps: number; businessP95: number; failedUsers: number; totalUsers: number }>) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { data: ["业务TPS", "业务P95(ms)", "失败率(%)"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 52 },
     xAxis: { type: "category", data: rows.map((item) => item.name) },
@@ -2155,7 +2158,7 @@ export function realBusinessStageQualityChartOption(rows: Array<{ name: string; 
 
 export function realBusinessBottleneckChartOption(rows: Array<{ domain: string; success: number; fail: number }>) {
   return {
-    tooltip: { trigger: "item" },
+    tooltip: { ...commonChartTooltip, trigger: "item" },
     legend: { bottom: 0 },
     series: [{
       name: "失败归因",
@@ -2170,7 +2173,7 @@ export function realBusinessBottleneckChartOption(rows: Array<{ domain: string; 
 
 export function realBusinessScenarioAttributionChartOption(rows: Array<{ name: string; completedUsers: number; failedUsers: number; readyClients: number }>) {
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: { ...commonChartTooltip },
     legend: { top: 0 },
     grid: { left: 48, right: 24, top: 48, bottom: 42 },
     xAxis: { type: "category", data: rows.map((row) => row.name), axisLabel: { interval: 0, overflow: "truncate", width: 120 } },

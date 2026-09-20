@@ -1,5 +1,7 @@
 // Connection monitoring data models and ECharts options for SDP Max Concurrent Connections
 
+import { commonChartTooltip } from "./appShellChartOptions";
+
 export interface ConnectionMonitoringPoint {
   time: string;
   timestamp: number;
@@ -142,7 +144,7 @@ export function concurrentConnectionsTrendOption(
 
   return {
     tooltip: {
-      trigger: "axis",
+      ...commonChartTooltip,
       formatter: (params: any) => {
         if (!Array.isArray(params) || !params.length) return "";
         let res = `<div style="font-weight:bold;margin-bottom:4px;">${params[0].name}</div>`;
@@ -268,7 +270,7 @@ export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint
 
   return {
     tooltip: {
-      trigger: "axis"
+      ...commonChartTooltip
     },
     legend: {
       data: legendData,
@@ -340,7 +342,7 @@ export function newConnectionsRateTrendOption(
 
   return {
     tooltip: {
-      trigger: "axis",
+      ...commonChartTooltip,
       formatter: (params: any) => {
         if (!Array.isArray(params) || !params.length) return "";
         let res = `<div style="font-weight:600;margin-bottom:4px;">${params[0].axisValue}</div>`;
@@ -472,7 +474,7 @@ export function onlineUsersTrendOption(
 
   return {
     tooltip: {
-      trigger: "axis"
+      ...commonChartTooltip
     },
     legend: {
       data: ["实测在线用户", "目标在线用户"],

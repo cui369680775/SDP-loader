@@ -1,5 +1,5 @@
 import { Alert, Button, Card, Input, Space, Table, Tag, Typography } from "antd";
-import ReactECharts from "echarts-for-react";
+import { PersistentHoverChart as ReactECharts } from "./ui/PersistentHoverChart";
 import type { ResultViewProps } from "./resultViewTypes";
 
 type TunnelSampleRow = any;
