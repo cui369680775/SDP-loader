@@ -1133,7 +1133,15 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		"-t", fmt.Sprintf("%d", req.DurationSec),
 	}
 	if req.Protocol == "udp" {
-		args = append(args, "-u", "-b", req.Bandwidth)
+		bw := req.Bandwidth
+		if strings.TrimSpace(bw) == "" {
+			bw = "100M"
+		}
+		args = append(args, "-u", "-b", bw)
+		custom := req.CustomArgs
+		if !strings.Contains(custom, "-l") && !strings.Contains(custom, "--length") {
+			args = append(args, "-l", "1280")
+		}
 	}
 	if req.Parallel > 1 {
 		args = append(args, "-P", fmt.Sprintf("%d", req.Parallel))

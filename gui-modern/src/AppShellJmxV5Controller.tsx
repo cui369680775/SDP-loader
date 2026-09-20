@@ -355,7 +355,7 @@ export function useAppShellJmxV5Controller() {
     setDebugResult, setStepConfigOpen, setEditingStepIndex, editingStepIndex, setEditingStepDraft,
     editingStepDraft, setBindingSource, bindingSource, setBindingTarget, bindingTarget,
     agents, setAgents, wireGuardAgentSelectionInitializedRef, executionJobs, monitoringServiceNodes,
-    selectedMonitoringNodeIds, monitoringServiceOptions, tunnelRunning, businessJobs, businessRunning,
+    selectedMonitoringNodeIds, monitoringServiceOptions, tunnelRunning, tunnelJobs, businessJobs, businessRunning,
     setBusinessLog, wireGuardClientsJobs, wireGuardClientsRunning, wireGuardObserveJobs, compositeRunning,
     setEditingBusinessInterface, editingBusinessInterface, setBusinessInterfaceModalOpen, businessDebugTarget, businessDebugContextIds,
     setBusinessDebugResult, businessDebugLoading, setBusinessDebugLoading, businessContextGenerating, setBusinessContextGenerating,

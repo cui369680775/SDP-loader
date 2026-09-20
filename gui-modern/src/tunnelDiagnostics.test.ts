@@ -99,5 +99,20 @@ describe("diagnoseTunnelConnectivity", () => {
     const isLeased = errMsg.includes("409") || errMsg.includes("already leased") || errMsg.includes("already running");
     expect(isLeased).toBe(true);
   });
+
+  it("identifies stream_socket_error when UDP stream read fails", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "10.255.255.10",
+      serverPort: 5201,
+      allowedIps: ["10.255.255.0/24"],
+      username: "test_user_01",
+      rawError: "exit status 1: unable to read from stream socket: Resource temporarily unavailable"
+    });
+    expect(res.category).toBe("stream_socket_error");
+    expect(res.title).toContain("UDP 数据流传输异常");
+    expect(res.summary).toContain("SDP 控制台应用协议未放行 UDP");
+    expect(res.actionSuggestions.some((s) => s.includes("应用管理"))).toBe(true);
+    expect(res.actionSuggestions.some((s) => s.includes("-l 1280"))).toBe(true);
+  });
 });
 

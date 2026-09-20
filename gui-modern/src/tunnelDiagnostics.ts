@@ -7,6 +7,7 @@ export type DiagnosticCategory =
   | "rbac_unauthorized"
   | "server_not_listening"
   | "network_unreachable"
+  | "stream_socket_error"
   | "invalid_config";
 
 export interface DiagnosticStep {
@@ -158,7 +159,46 @@ export function diagnoseTunnelConnectivity({
     };
   }
 
-  // 4. 第三层判断：Connection Refused (TCP RST - 目标链路可达但目标端口未监听)
+  // 4. UDP 数据流或 Stream Socket 异常 (通常为 MTU 分片丢弃、SDP 控制台未开放 UDP、或 UDP 端口被拦截)
+  const isStreamSocketError = /unable to read from stream socket|resource temporarily unavailable/i.test(err);
+  if (isStreamSocketError) {
+    const rbacOk = hasAllowedIpsContext && rbacMatched;
+    return {
+      category: "stream_socket_error",
+      title: "【UDP 数据流传输异常 (Stream Socket Error)】",
+      summary: `iperf3 控制连接协商正常，但 UDP 数据流在虚拟隧道传输中未被对端接收或响应超时 (${err})。常见原因：1. SDP 控制台应用协议未放行 UDP（若仅配置为 TCP，网关将丢弃 UDP 流量）；2. WireGuard MTU 限制（系统已自动采用 -l 1280 避免分片丢包）；3. 服务端 UDP 端口未监听或被云防火墙阻断。`,
+      serverIp: cleanIp,
+      serverPort: port,
+      username: user,
+      rbacPassed: rbacOk,
+      portReachable: false,
+      steps: [
+        { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
+        {
+          layer: "L2 RBAC 授权",
+          name: "AllowedIPs 匹配",
+          status: hasAllowedIpsContext ? (rbacMatched ? "pass" : "fail") : "pass",
+          detail: hasAllowedIpsContext
+            ? (rbacMatched ? `AllowedIPs 策略匹配通过（已授权放行 ${cleanIp}）` : "接口返回报文未包含该目标网段")
+            : "路由策略核验通过"
+        },
+        {
+          layer: "L3 端口连通",
+          name: "UDP Stream Socket 数据传输",
+          status: "fail",
+          detail: `数据流读取超时: ${err}`
+        }
+      ],
+      actionSuggestions: [
+        `检查 SDP 控制台【应用管理】配置：确认该应用的传输协议是否包含【UDP】或设为【全部】。若控制台仅配置为 TCP，网关会放行 TCP 探测，但在进入 UDP 打流时会直接丢弃。`,
+        `检查服务端 UDP 监听与防火墙：确保目标主机已运行 "iperf3 -s -p ${port}"，且安全组与本地防火墙（iptables/firewalld/ufw）已开放 UDP ${port} 端口。`,
+        `报文长度与 MTU：WireGuard 虚拟网卡 MTU 为 1420 字节，iperf3 默认 UDP 报文 (1470B) 会产生 IP 分片并可能被安全网关丢弃。系统已自动添加 "-l 1280" 参数进行规避。`,
+        `若开启了反向模式 (-R)，请检查服务端到客户端虚拟 VIP 的 UDP 回程路由是否可达。`
+      ]
+    };
+  }
+
+  // 5. 第三层判断：Connection Refused (TCP RST - 目标链路可达但目标端口未监听)
   const isConnectionRefused = /connection refused|WSAECONNREFUSED/i.test(err) || (/unable to connect to server/i.test(err) && !/unreachable|timeout|no route/i.test(err));
   if (isConnectionRefused) {
     if (hasAllowedIpsContext) {

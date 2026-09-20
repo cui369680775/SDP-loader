@@ -35,6 +35,7 @@ import { tunnelThroughputChartOption, tunnelLossChartOption } from "./appShellCh
 import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
+import { effectiveControlScenarioSteps } from "./scenarioBuilder";
 
 type AcceptanceMode = "guarantee" | "peak";
 type AcceptanceMetric = "tunnel" | CapacityAcceptanceMetric;
@@ -44,7 +45,8 @@ type CapacityTask = {
   clientCount: number;
   connectionsPerClient: number;
   durationSec: number;
-  stage: "launching_pool" | "waiting_pool" | "observing_online" | "launching_business" | "waiting_business" | "complete" | "failed";
+  stage: "generating_context" | "launching_pool" | "waiting_pool" | "observing_online" | "launching_business" | "waiting_business" | "complete" | "failed";
+  contextGenStartedAt?: number;
   poolSeen?: boolean;
   businessSeen?: boolean;
   observeStartedAt?: number;
@@ -151,6 +153,15 @@ export function AcceptanceTaskView() {
 	stopBusinessTest,
 	acceptanceSubMetric,
 	setAcceptanceSubMetric,
+	handleWireGuardContextScenarioChange,
+	wireGuardContextScenario,
+	wireGuardContextGenerating,
+	wireGuardContextTarget,
+	wireGuardTokenKeepaliveTotals,
+	wireGuardClientAgentCounts,
+	wireGuardObserveJobs,
+	pollWireGuardClientsJobs,
+	pollWireGuardObserveJobs,
   } = useAppShellJmxV5Context();
   const [diagnosticModalOpen, setDiagnosticModalOpen] = useState(false);
   const [diagnosticResult, setDiagnosticResult] = useState<TunnelDiagnosticResult | null>(null);
@@ -161,6 +172,7 @@ export function AcceptanceTaskView() {
   const [pipelineStage, setPipelineStage] = useState<string>("");
   const [keepaliveTick, setKeepaliveTick] = useState<{ active: boolean; lastRefreshAt: string }>({ active: false, lastRefreshAt: "" });
   const keepaliveTimerRef = useRef<number | null>(null);
+  const [, setLocalClockTick] = useState(0);
   const [profileId, setProfileId] = useState<SpecificationProfileId>(model.specification.profileId);
   const [protocol, setProtocol] = useState<"udp" | "tcp">(model.tunnel.protocol || "udp");
   const [durationSec, setDurationSec] = useState(Math.max(10, Number(model.tunnel.durationSec || 60)));
@@ -307,8 +319,24 @@ export function AcceptanceTaskView() {
     return basePoints;
   }, [acceptanceMetric, backendActiveConns, businessSummaryRaw?.capacity, capacityInputTarget, capacityTask?.target, wireGuardClientReadyCount]);
 	const capacityReadiness = selectedCapacityMetric ? [
-		{ label: "客户端执行端", ok: remote && Boolean(model.wireguardClientSim.selectedAgentIds?.length), detail: remote ? model.wireguardClientSim.selectedAgentIds?.length ? "已选择远程 WireGuard 客户端 Agent" : "请选择至少一个远程 WireGuard 客户端 Agent" : "容量验收必须使用远程 Linux Agent" },
-		{ label: "用户上下文", ok: Boolean(model.business.contextContent?.trim()), detail: model.business.contextContent?.trim() ? "已缓存 user_contexts.jsonl，将按任务数量切分" : "请先执行控制层登录/策略链路生成用户上下文" },
+		{
+			label: "客户端执行端",
+			ok: remote ? Boolean(model.wireguardClientSim.selectedAgentIds?.length) : true,
+			detail: remote
+				? (model.wireguardClientSim.selectedAgentIds?.length
+					? `已选择 ${model.wireguardClientSim.selectedAgentIds.length} 个远程 Linux Agent`
+					: "请选择至少一个远程 WireGuard 客户端 Agent")
+				: "容量验收支持远程或本地 Agent"
+		},
+		{
+			label: "用户上下文",
+			ok: selectedCapacityMetric === "online_users" ? true : Boolean(model.business.contextContent?.trim()),
+			detail: selectedCapacityMetric === "online_users"
+				? (contextStats?.rows && contextStats.rows >= (capacityTask?.target || onlineUsersTarget)
+					? `已就绪（缓存 ${contextStats.rows} 条，满足目标 ${capacityTask?.target || onlineUsersTarget} 用户）`
+					: `点击验收时自动生成（当前 ${contextStats?.rows || 0}/${capacityTask?.target || onlineUsersTarget} 条，将根据所选场景自动执行）`)
+				: (model.business.contextContent?.trim() ? "已缓存 user_contexts.jsonl，将按任务数量切分" : "请先执行控制层登录/策略链路生成用户上下文")
+		},
 		...(selectedCapacityMetric === "online_users" ? [] : [{ label: "隧道内业务目标", ok: Boolean(model.business.scenarios.length && selectedBusinessScenarioIds.length), detail: model.business.scenarios.length && selectedBusinessScenarioIds.length ? "已选择业务场景，连接将通过隧道访问该目标" : "请选择一个已配置的业务场景" }]),
 		...(selectedCapacityMetric !== "online_users" && contextStats?.allowedIps?.length ? (() => {
 			const sc = model.business.scenarios.find((s) => s.id === selectedBusinessScenarioIds[0]);
@@ -332,17 +360,71 @@ export function AcceptanceTaskView() {
 		})() : [])
 	] : [];
 
+	// 本地 1 秒时钟，保障运行中已耗时与倒计时实时跳动
+	useEffect(() => {
+		if (!tunnelRunning && !pipelineRunning && !peakProbe && !capacityTaskBusy) return;
+		const timer = window.setInterval(() => setLocalClockTick((t) => (t + 1) % 10000), 1000);
+		return () => window.clearInterval(timer);
+	}, [tunnelRunning, pipelineRunning, peakProbe, capacityTaskBusy]);
+
+	// 最大在线用户数：3秒动态轮询驱动（实时刷新客户端就绪数、健康状态与 refreshToken 保活数据）
+	useEffect(() => {
+		if (!capacityTaskBusy || acceptanceMetric !== "online_users") return;
+		const timer = window.setInterval(() => {
+			if (wireGuardClientsJobsRef?.current?.length && pollWireGuardClientsJobs) {
+				void pollWireGuardClientsJobs(wireGuardClientsJobsRef.current).catch(() => {});
+			}
+			if (wireGuardObserveJobs?.length && pollWireGuardObserveJobs) {
+				void pollWireGuardObserveJobs(wireGuardObserveJobs).catch(() => {});
+			}
+		}, 3000);
+		return () => window.clearInterval(timer);
+	}, [capacityTaskBusy, acceptanceMetric, pollWireGuardClientsJobs, pollWireGuardObserveJobs, wireGuardClientsJobsRef, wireGuardObserveJobs]);
+
+	// 阶段一：自动生成客户端上下文（执行场景）
+	useEffect(() => {
+		if (!capacityTask || capacityTask.stage !== "generating_context") return;
+		let cancelled = false;
+		const runGen = async () => {
+			if (setWireGuardContextTarget) {
+				setWireGuardContextTarget(capacityTask.target);
+			}
+			if (generateWireGuardContexts) {
+				try {
+					const res = await generateWireGuardContexts();
+					if (cancelled) return;
+					if (res?.ok) {
+						message.success(`上下文生成完成，正在自动进入创建 ${capacityTask.clientCount} 个 WireGuard 客户端隧道...`);
+						setCapacityTask((prev) => prev ? { ...prev, stage: "launching_pool" } : prev);
+					} else {
+						message.error(`客户端上下文自动生成失败: ${res?.error || "请检查控制层配置"}`);
+						setCapacityTask((prev) => prev ? { ...prev, stage: "failed" } : prev);
+					}
+				} catch (err: any) {
+					if (cancelled) return;
+					message.error(`生成异常: ${err?.message || String(err)}`);
+					setCapacityTask((prev) => prev ? { ...prev, stage: "failed" } : prev);
+				}
+			} else {
+				setCapacityTask((prev) => prev ? { ...prev, stage: "launching_pool" } : prev);
+			}
+		};
+		void runGen();
+		return () => { cancelled = true; };
+	}, [capacityTask?.clientCount, capacityTask?.stage, capacityTask?.target, generateWireGuardContexts, setWireGuardContextTarget]);
+
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "launching_pool") return;
 		setCapacityTask((previous) => previous ? { ...previous, stage: "waiting_pool" } : previous);
 		void startWireGuardClients({
 			forceEnable: true,
 			clientCount: capacityTask.clientCount,
+			selectedAgentIds: model.wireguardClientSim.selectedAgentIds?.length ? model.wireguardClientSim.selectedAgentIds : undefined,
 			tokenRefreshSec: 20
 		}).then((started) => {
 			if (!started) setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
 		});
-	}, [capacityTask, startWireGuardClients]);
+	}, [capacityTask, model.wireguardClientSim.selectedAgentIds, startWireGuardClients]);
 
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "waiting_pool") return;
@@ -571,7 +653,7 @@ export function AcceptanceTaskView() {
       const probePayload = {
         server: effectiveServer,
         port: effectivePort,
-        protocol: "tcp",
+        protocol: protocol,
         duration_sec: 1,
         parallel: 1,
         bandwidth: "1M",
@@ -614,7 +696,7 @@ export function AcceptanceTaskView() {
       username: effectiveUsername,
       rawError: probeError
     });
-  }, [availableServerAgents, contextStats?.allowedIps, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, model.wireguardClientSim.namespacePrefix, onlineClients, pressureTestAgents, proxyAgent, remote, wireGuardClientHealthRows]);
+  }, [availableServerAgents, contextStats?.allowedIps, effectiveUsername, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, model.wireguardClientSim.namespacePrefix, onlineClients, pressureTestAgents, protocol, proxyAgent, remote, wireGuardClientHealthRows]);
 
   const handleProbeServer = useCallback(async () => {
     setProbingServer(true);
@@ -656,34 +738,30 @@ export function AcceptanceTaskView() {
         const res = await proxyAgent(targetAgent.base_url, "/api/tunnel/iperf3/server/start", "POST", { port }) as { job_id?: string; status?: string; error?: string };
         if (res?.job_id) {
           setServerRunningInfo({ agentLabel: label, port, startedAt: new Date().toLocaleTimeString() });
-          message.success(`iperf server 服务已在节点【${label}】成功启动 (端口 ${port})，正在监听！`);
-        } else {
-          throw new Error(res?.error || "执行端未返回任务ID");
         }
-      } catch (reqErr: any) {
-        const msg = reqErr?.message || String(reqErr);
+      } catch (err: any) {
+        const msg = err?.message || String(err);
         if (msg.includes("409") || msg.includes("already leased") || msg.includes("already running")) {
           setServerRunningInfo({ agentLabel: label, port, startedAt: "已处于运行监听状态" });
-          message.success(`iperf server 服务已在节点【${label}】处于运行监听状态 (端口 ${port})`);
         } else {
-          throw reqErr;
+          message.error(`下发启动指令失败: ${msg}`);
         }
       }
-
-      if (diagnosticModalOpen) {
-        void probeServerConnectivity().then((diag) => setDiagnosticResult(diag));
-      }
-    } catch (err: any) {
-      message.error(`启动 iperf server 失败: ${err?.message || String(err)}`);
     } finally {
       setStartingServer(false);
     }
-  }, [availableServerAgents, diagnosticModalOpen, matchServerAgent, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, probeServerConnectivity, proxyAgent]);
+  }, [availableServerAgents, matchServerAgent, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, proxyAgent]);
 
   const readiness = [
-    { label: "执行端", ok: !remote || onlineClients.length > 0, detail: remote ? `${onlineClients.length} 个在线客户端 Agent` : "使用本机托管 Agent" },
     {
-      label: "Server",
+      label: "执行端环境",
+      ok: remote ? onlineClients.length > 0 : true,
+      detail: remote
+        ? (onlineClients.length ? `已就绪（${onlineClients.map(agentName).join(", ")}）` : "未找到在线的客户端 Agent")
+        : "本机环境就绪"
+    },
+    {
+      label: "目标服务",
       ok: Boolean(model.tunnel.autoServerEnabled ? model.tunnel.serverAgentId : customServer),
       detail: model.tunnel.autoServerEnabled
         ? (model.tunnel.serverAgentId ? `使用已有 Agent 自动启动 Server (端口 ${serverPort})` : "请在测试路径中选择 Server Agent")
@@ -715,6 +793,10 @@ export function AcceptanceTaskView() {
       || wireGuardClientHealthRows.find((r) => r.ready)?.namespace
       || wireGuardClientHealthRows[0]?.namespace
       || (remote ? `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001` : undefined);
+    let customArgs = model.tunnel.customArgs?.trim() || "";
+    if (protocol === "udp" && !customArgs.includes("-l") && !customArgs.includes("--length")) {
+      customArgs = customArgs ? `${customArgs} -l 1280` : "-l 1280";
+    }
     return {
       ...model.tunnel,
       enabled: true,
@@ -727,7 +809,7 @@ export function AcceptanceTaskView() {
       parallel,
       bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
       clientAgentIds: clientIds,
-      customArgs: model.tunnel.customArgs?.trim() || undefined,
+      customArgs: customArgs || undefined,
       namespace: activeNamespace
     };
   }, [clientIds, customServer, durationSec, executionAgentCount, model.tunnel, model.wireguardClientSim.namespacePrefix, parallel, protocol, remote, wireGuardClientHealthRows]);
@@ -1071,13 +1153,15 @@ export function AcceptanceTaskView() {
 				loadTargetRps: selectedCapacityMetric === "new_connections" ? target : 0
 			}
 		});
+		const needsContextGen = selectedCapacityMetric === "online_users" && (!contextStats?.rows || contextStats.rows < target);
 		setCapacityTask({
 			metric: selectedCapacityMetric,
 			target,
 			clientCount,
 			connectionsPerClient,
 			durationSec: Math.max(5, capacityDurationSec),
-			stage: "launching_pool"
+			stage: needsContextGen ? "generating_context" : "launching_pool",
+			contextGenStartedAt: needsContextGen ? Date.now() : undefined
 		});
 	};
 
@@ -1667,8 +1751,71 @@ export function AcceptanceTaskView() {
                 ? "任务建立独立的 WireGuard namespace 客户端池并进行稳态保持与 20s refreshToken 续存观测。"
                 : "任务先建立 WireGuard 客户端池，再由每个隧道内发起真实业务连接。"}
             >
-              <FieldGrid columns={acceptanceMetric === "online_users" ? 1 : 2} minColumnWidth={220}>
-                {acceptanceMetric !== "online_users" ? (
+              <FieldGrid columns={2} minColumnWidth={220}>
+                {acceptanceMetric === "online_users" ? (
+                  <>
+                    <Field label="控制器场景" span={2} required hint="点击验收时将自动根据此场景执行登录并获取策略，生成用户上下文">
+                      <Select
+                        style={{ width: "100%" }}
+                        disabled={capacityTaskBusy}
+                        value={wireGuardContextScenario?.id || model.wireguardClientSim.contextControlScenarioId || model.scenarios[0]?.id}
+                        options={model.scenarios.map((s) => {
+                          const steps = effectiveControlScenarioSteps(s);
+                          const hasLogin = steps.some((st) => st.templateId === "login" || st.alias === "login");
+                          const hasAP = steps.some((st) => st.templateId === "accessPolicy" || st.alias === "accessPolicy");
+                          let tag = "";
+                          if (hasLogin && hasAP) {
+                            tag = " [推荐: 完整认证]";
+                          } else if (!hasLogin && !hasAP) {
+                            tag = " [缺登录与策略]";
+                          } else if (!hasLogin) {
+                            tag = " [缺少登录]";
+                          } else if (!hasAP) {
+                            tag = " [缺少策略]";
+                          }
+                          return {
+                            label: `${s.name || s.id}${tag}`,
+                            value: s.id
+                          };
+                        })}
+                        onChange={(value) => {
+                          resetCapacityTask();
+                          if (handleWireGuardContextScenarioChange) {
+                            handleWireGuardContextScenarioChange(value);
+                          } else {
+                            patchModel({
+                              ...model,
+                              wireguardClientSim: {
+                                ...model.wireguardClientSim,
+                                contextControlScenarioId: value
+                              }
+                            });
+                          }
+                        }}
+                      />
+                    </Field>
+                    {wireGuardContextScenario && !effectiveControlScenarioSteps(wireGuardContextScenario).some((st) => st.templateId === "login" || st.alias === "login") ? (
+                      <div style={{ gridColumn: "span 2" }}>
+                        <Alert
+                          type="warning"
+                          showIcon
+                          message="所选场景缺少登录认证（login）步骤"
+                          description="该场景未执行 login 换取最新 Token，可能因 Token 过期导致建链失败。建议选择包含登录的完整链路场景。"
+                        />
+                      </div>
+                    ) : null}
+                    {wireGuardContextScenario && !effectiveControlScenarioSteps(wireGuardContextScenario).some((st) => st.templateId === "accessPolicy" || st.alias === "accessPolicy") ? (
+                      <div style={{ gridColumn: "span 2" }}>
+                        <Alert
+                          type="error"
+                          showIcon
+                          message="所选场景缺少策略获取（accessPolicy）步骤"
+                          description="WireGuard 隧道所需 VIP、公钥与 allowIps 均由 accessPolicy 接口提取，当前场景无法生成有效 WireGuard 上下文。"
+                        />
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
                   <Field label="业务场景" required hint="连接目标取自该场景第一个已启用接口。">
                     <Select
                       allowClear
@@ -1692,7 +1839,43 @@ export function AcceptanceTaskView() {
                       }}
                     />
                   </Field>
-                ) : null}
+                )}
+
+                <Field label="客户端执行 Agent" span={2} required hint="支持选择多个在线 Linux Agent 协同分摊创建客户端池，共同承载目标在线用户数。">
+                  {remote ? (
+                    <div>
+                      <Select
+                        mode="multiple"
+                        allowClear
+                        style={{ width: "100%" }}
+                        placeholder="选择一个或多个在线客户端 Agent"
+                        value={model.wireguardClientSim.selectedAgentIds || []}
+                        options={pressureTestAgents.map((agent) => ({
+                          label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : agent.status || "未知"} (${agent.host || agent.base_url})`,
+                          value: agent.id,
+                          disabled: agent.status !== "online"
+                        }))}
+                        onChange={(value) => {
+                          resetCapacityTask();
+                          patchModel({
+                            ...model,
+                            wireguardClientSim: {
+                              ...model.wireguardClientSim,
+                              selectedAgentIds: value as string[]
+                            }
+                          });
+                        }}
+                      />
+                      {(model.wireguardClientSim.selectedAgentIds?.length || 0) > 0 && (
+                        <div style={{ fontSize: 12, color: "#1677ff", marginTop: 4 }}>
+                          已选 {model.wireguardClientSim.selectedAgentIds?.length} 个 Agent 协同执行，每个 Agent 平均分摊约 {Math.ceil((capacityTask?.target || capacityInputTarget) / Math.max(1, model.wireguardClientSim.selectedAgentIds?.length || 1))} 个客户端。
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <Typography.Text type="secondary">本机 Agent 会作为 WireGuard Client 执行。</Typography.Text>
+                  )}
+                </Field>
 
                 {/* 连接模型选择器：由拥挤的 Segmented 升级为现代直观的 Radio 卡片 */}
                 {acceptanceMetric === "concurrent_connections" ? (
@@ -1774,7 +1957,7 @@ export function AcceptanceTaskView() {
                 ) : null}
 
                 {acceptanceMetric === "online_users" ? (
-                  <Field label="稳态保持观测时长" hint="客户端创建就绪后，维持 20s refreshToken 续存保活的观测时间。">
+                  <Field label="稳态保持观测时长" span={2} hint="客户端创建就绪后，维持 20s refreshToken 续存保活的观测时间。">
                     <InputNumber
                       min={10}
                       max={3600}
@@ -1968,14 +2151,32 @@ export function AcceptanceTaskView() {
                 </div>
               ) : null}
 
-              {capacityTaskBusy && capacityTask?.stage !== "observing_online" ? (
+              {capacityTask?.stage === "generating_context" ? (
+                <div style={{ padding: "12px 14px", background: "#f0f5ff", border: "1px solid #adc6ff", borderRadius: 6 }}>
+                  <Space direction="vertical" style={{ width: "100%" }} size={6}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <Typography.Text strong style={{ color: "#1d39c4" }}>
+                        <SyncOutlined spin style={{ marginRight: 6 }} />
+                        阶段 1/2: 正在自动生成用户上下文...
+                      </Typography.Text>
+                      <Tag color="blue">目标: {capacityTask.target} 用户</Tag>
+                    </div>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      正在根据场景「{wireGuardContextScenario?.name || wireGuardContextScenario?.id || "控制器场景"}」自动执行登录认证并换取 WireGuard 策略路由，生成完成后自动进入阶段 2 建立客户端池。
+                    </Typography.Text>
+                    <Progress percent={65} status="active" strokeColor="#1677ff" showInfo={false} />
+                  </Space>
+                </div>
+              ) : null}
+
+              {capacityTaskBusy && capacityTask?.stage !== "observing_online" && capacityTask?.stage !== "generating_context" ? (
                 <Alert
                   type="info"
                   showIcon
                   icon={<SyncOutlined spin />}
                   message="正在执行目标验收"
                   description={capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool"
-                    ? "正在批量创建 WireGuard 隧道客户端池并等待就绪..."
+                    ? "阶段 2/2: 正在批量创建 WireGuard 隧道客户端池并等待就绪..."
                     : "正在通过虚拟隧道向业务目标发起连接测量..."}
                 />
               ) : null}
@@ -2010,7 +2211,9 @@ export function AcceptanceTaskView() {
                       onClick={isTunnel ? (acceptanceMode === "peak" ? startPeakProbe : startAcceptance) : startCapacityAcceptance}
                     >
                       {isRunning
-                        ? (isTunnel ? (pipelineRunning ? (pipelineStage || "准备全链路环境...") : "打流采样中...") : "任务执行中...")
+                        ? (isTunnel
+                            ? (pipelineRunning ? (pipelineStage || "准备全链路环境...") : "打流采样中...")
+                            : (capacityTask?.stage === "generating_context" ? "生成上下文中..." : "任务执行中..."))
                         : (isTunnel
                             ? (acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收")
                             : `开始${capacityMetricLabel(acceptanceMetric)}验收`)}
@@ -2136,6 +2339,12 @@ export function AcceptanceTaskView() {
                 titleText = `最大在线用户数：未达标 (${wireGuardClientReadyCount} / ${target} 用户)`;
                 rateText = `在线率 ${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
                 descText = `稳态期结束时仅有 ${wireGuardClientReadyCount}/${target} 个客户端在线（要求 >= 95%）。`;
+              } else if (capacityTask?.stage === "generating_context") {
+                bannerClass = "running";
+                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>上下文生成中 RUNNING</Tag>;
+                titleText = `最大在线用户数：正在自动生成用户上下文 (目标: ${target} 用户)`;
+                rateText = "阶段 1/2";
+                descText = `正在根据场景「${wireGuardContextScenario?.name || "控制器场景"}」自动执行登录认证并生成 ${target} 个用户上下文，生成完成后自动无缝建立 WireGuard 虚拟网卡池。`;
               } else if (capacityTaskBusy) {
                 bannerClass = "running";
                 verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
@@ -2262,14 +2471,16 @@ export function AcceptanceTaskView() {
                   tone={capacityResult?.state === "pass" ? "success" : "default"}
                 />
                 <MetricTile
-                  label="稳态保持状态"
-                  value={capacityTask?.stage === "observing_online" ? "稳态保持中" : stateLabel(capacityResult?.state || "not_measured")}
-                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"}
+                  label="Token 续存率"
+                  value={wireGuardTokenKeepaliveTotals.attempts > 0 ? `${((wireGuardTokenKeepaliveTotals.succeeded / wireGuardTokenKeepaliveTotals.attempts) * 100).toFixed(1)}%` : (capacityTask?.stage === "observing_online" ? "100%" : "-")}
+                  tone={wireGuardTokenKeepaliveTotals.failed > 0 ? "error" : wireGuardTokenKeepaliveTotals.succeeded > 0 ? "success" : "default"}
+                  footnote={wireGuardTokenKeepaliveTotals.attempts > 0 ? `成功 ${wireGuardTokenKeepaliveTotals.succeeded} / 失败 ${wireGuardTokenKeepaliveTotals.failed}` : "每 20s 自动刷新"}
                 />
                 <MetricTile
-                  label="剩余观测时长"
-                  value={capacityTask?.observeRemainingSec ?? (capacityTask?.durationSec || 60)}
-                  suffix="秒"
+                  label="稳态保持状态"
+                  value={capacityTask?.stage === "generating_context" ? "生成上下文中" : capacityTask?.stage === "observing_online" ? "稳态保持中" : stateLabel(capacityResult?.state || "not_measured")}
+                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"}
+                  footnote={capacityTask?.stage === "observing_online" ? `剩余 ${capacityTask?.observeRemainingSec ?? 0} 秒` : undefined}
                 />
               </MetricGrid>
             ) : acceptanceMetric === "concurrent_connections" ? (
@@ -2497,14 +2708,25 @@ export function AcceptanceTaskView() {
                 </div>
 
                 <div className="acceptance-chart-card">
-                  <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
-                      <BarChartOutlined style={{ color: "#13c2c2", marginRight: 6 }} />
-                      客户端就绪与健康状态明细
-                    </Typography.Text>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      各独立命名空间客户端就绪状态与分配 IP
-                    </Typography.Text>
+                  <div className="acceptance-chart-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <div>
+                      <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                        <BarChartOutlined style={{ color: "#13c2c2", marginRight: 6 }} />
+                        客户端就绪与健康状态明细
+                      </Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                        各独立命名空间客户端就绪状态、所属 Agent 与 refreshToken 续存数据
+                      </Typography.Text>
+                    </div>
+                    <Space wrap size={6}>
+                      <Tag icon={<SyncOutlined spin={capacityTaskBusy} />}>3s 动态刷新</Tag>
+                      {wireGuardClientAgentCounts ? <Tag color="blue">{wireGuardClientAgentCounts}</Tag> : null}
+                      {wireGuardTokenKeepaliveTotals.attempts > 0 ? (
+                        <Tag color={wireGuardTokenKeepaliveTotals.failed > 0 ? "error" : "green"}>
+                          Token续存: {wireGuardTokenKeepaliveTotals.succeeded}/{wireGuardTokenKeepaliveTotals.attempts} 成功{wireGuardTokenKeepaliveTotals.failed > 0 ? `，${wireGuardTokenKeepaliveTotals.failed} 失败` : ""}
+                        </Tag>
+                      ) : null}
+                    </Space>
                   </div>
                   {wireGuardClientHealthRows.length ? (
                     <Table
@@ -2514,10 +2736,33 @@ export function AcceptanceTaskView() {
                       dataSource={wireGuardClientHealthRows}
                       columns={[
                         { title: "序号", dataIndex: "index", width: 60 },
-                        { title: "命名空间", dataIndex: "namespace" },
-                        { title: "隧道接口", dataIndex: "interface" },
-                        { title: "分配 IP", dataIndex: "address" },
-                        { title: "状态", dataIndex: "ready", render: (ready: boolean) => <Tag color={ready ? "green" : "orange"}>{ready ? "在线已就绪" : "准备中"}</Tag> }
+                        { title: "所属 Agent", dataIndex: "agent", width: 140, render: (agent: string) => <Tag color="geekblue">{agent || "默认节点"}</Tag> },
+                        { title: "命名空间", dataIndex: "namespace", width: 140 },
+                        { title: "隧道接口", dataIndex: "interface", width: 90 },
+                        { title: "分配 IP", dataIndex: "address", width: 130 },
+                        {
+                          title: "Token 续存 (refreshToken)",
+                          dataIndex: "tokenKeepalive",
+                          width: 200,
+                          render: (val: string, record: any) => {
+                            if (record.tokenKeepaliveAttempts > 0) {
+                              return (
+                                <Space size={4}>
+                                  <Tag color={record.tokenKeepaliveFailed > 0 ? "error" : "green"}>
+                                    {record.tokenKeepaliveSucceeded}/{record.tokenKeepaliveAttempts} 成功
+                                  </Tag>
+                                  {record.latestHandshakeAgeSec !== undefined ? (
+                                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                      {record.latestHandshakeAgeSec}s 前握手
+                                    </Typography.Text>
+                                  ) : null}
+                                </Space>
+                              );
+                            }
+                            return <Tag color="default">{val || "未启动"}</Tag>;
+                          }
+                        },
+                        { title: "状态", dataIndex: "ready", width: 100, render: (ready: boolean) => <Tag color={ready ? "green" : "orange"}>{ready ? "在线已就绪" : "准备中"}</Tag> }
                       ]}
                     />
                   ) : (

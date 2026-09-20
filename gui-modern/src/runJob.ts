@@ -283,8 +283,12 @@ export function summarizeJobTiming(
     const endMs = job.finishedAt ? new Date(job.finishedAt).getTime() : nowMs;
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return 0;
     if (endMs < startMs) {
-      // 跨机时钟漂移容错：如果还在运行中，使用本地当前时间进行保底计算
-      return !job.finishedAt ? 0 : 0;
+      // 跨机时钟漂移容错：如果还在运行中，使用本地启动时间或当前时间进行保底计算
+      if (!job.finishedAt) {
+        const baseStart = job.localStartedAtMs && Number.isFinite(job.localStartedAtMs) ? job.localStartedAtMs : (Number.isFinite(startMs) ? startMs : nowMs);
+        return Math.max(0, Math.floor((nowMs - baseStart) / 1000));
+      }
+      return 0;
     }
     return Math.floor((endMs - startMs) / 1000);
   }));

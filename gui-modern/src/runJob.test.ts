@@ -104,6 +104,23 @@ describe("summarizeJobTiming", () => {
     });
   });
 
+  it("calculates elapsed time using localStartedAtMs when remote clock drifts into the future", () => {
+    const localStart = Date.now() - 25000;
+    const jobs = [{
+      status: "running",
+      startedAt: new Date(Date.now() + 60000).toISOString(), // 远程 Agent 时钟超前 1 分钟
+      localStartedAtMs: localStart,
+      durationSec: 60
+    }];
+
+    const timing = summarizeJobTiming(jobs, Date.now());
+    expect(timing.elapsedSec).toBeGreaterThanOrEqual(24);
+    expect(timing.elapsedSec).toBeLessThanOrEqual(26);
+    expect(timing.plannedSec).toBe(60);
+    expect(timing.remainingSec).toBeLessThanOrEqual(36);
+    expect(timing.running).toBe(true);
+  });
+
   it("freezes terminal elapsed time at the Agent finish timestamp", () => {
     const jobs = [{
       status: "done",

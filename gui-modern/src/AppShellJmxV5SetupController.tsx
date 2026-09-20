@@ -318,6 +318,7 @@ type AppShellJmxV5SetupControllerDependencies = Pick<
   | "wireGuardClientsJobs"
   | "wireGuardClientsRunning"
   | "wireGuardObserveJobs"
+  | "tunnelJobs"
   | "compositeRunning"
   | "setEditingBusinessInterface"
   | "editingBusinessInterface"
@@ -381,7 +382,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
     setDebugResult, setStepConfigOpen, setEditingStepIndex, editingStepIndex, setEditingStepDraft,
     editingStepDraft, setBindingSource, bindingSource, setBindingTarget, bindingTarget,
     agents, setAgents, wireGuardAgentSelectionInitializedRef, executionJobs, monitoringServiceNodes,
-    selectedMonitoringNodeIds, monitoringServiceOptions, tunnelRunning, businessJobs, businessRunning,
+    selectedMonitoringNodeIds, monitoringServiceOptions, tunnelRunning, tunnelJobs, businessJobs, businessRunning,
     setBusinessLog, wireGuardClientsJobs, wireGuardClientsRunning, wireGuardObserveJobs, compositeRunning,
     setEditingBusinessInterface, editingBusinessInterface, setBusinessInterfaceModalOpen, businessDebugTarget, businessDebugContextIds,
     setBusinessDebugResult, businessDebugLoading, setBusinessDebugLoading, businessContextGenerating, setBusinessContextGenerating,
@@ -1072,12 +1073,13 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
   useEffect(() => {
     const hasLiveTask = running || businessRunning || tunnelRunning || wireGuardClientsRunning || compositeRunning
       || businessJobs.some((job) => !isTerminalJobStatus(job.status))
-      || wireGuardObserveJobs.some((job) => !isTerminalJobStatus(job.status));
+      || wireGuardObserveJobs.some((job) => !isTerminalJobStatus(job.status))
+      || (Array.isArray(tunnelJobs) && tunnelJobs.some((job) => !isTerminalJobStatus(job.status)));
     if (!hasLiveTask) return;
     setLiveClockTick(Date.now());
     const timer = window.setInterval(() => setLiveClockTick(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [businessJobs, businessRunning, compositeRunning, running, tunnelRunning, wireGuardClientsRunning, wireGuardObserveJobs]);
+  }, [businessJobs, businessRunning, compositeRunning, running, tunnelJobs, tunnelRunning, wireGuardClientsRunning, wireGuardObserveJobs]);
 
   useEffect(() => {
     return () => {
