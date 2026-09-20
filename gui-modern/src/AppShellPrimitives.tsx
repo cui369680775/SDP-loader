@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Alert, Button, Collapse, Input, InputNumber, Select, Space, Switch, Tag, Tooltip, Tree, Typography, message } from "antd";
+import { SyncOutlined } from "@ant-design/icons";
 import { Resizable } from "react-resizable";
 import "react-resizable/css/styles.css";
 import type { RealBusinessFlowNode } from "./types";
@@ -151,6 +152,7 @@ export function RunDomainLabel({ title, desc }: { title: string; desc: string })
 }
 
 export function agentStatusTag(status?: string) {
+  if (status === "connecting") return <Tag color="processing" icon={<SyncOutlined spin />}>等待回连</Tag>;
   if (status === "online") return <Tag color="green">在线</Tag>;
   if (status === "offline") return <Tag color="red">离线</Tag>;
   return <Tag color="orange">{status || "未知"}</Tag>;

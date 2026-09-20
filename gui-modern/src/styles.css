@@ -1035,9 +1035,13 @@ body,
   margin-block: var(--ui-space-lg);
 }
 
-/* 在线/离线终端行底色（rowClassName 注入） */
+/* 在线/离线/连接中终端行底色（rowClassName 注入） */
 .agent-row-online > td {
   background: var(--ui-success-surface) !important;
+}
+
+.agent-row-connecting > td {
+  background: var(--ui-brand-surface) !important;
 }
 
 .agent-row-offline > td {

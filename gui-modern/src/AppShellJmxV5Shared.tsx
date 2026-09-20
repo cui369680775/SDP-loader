@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Button, Card, Checkbox, Collapse, DatePicker, Dropdown, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Radio, Segmented, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Tree, Typography, message } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
 import ReactECharts from "echarts-for-react";
-import { ApiOutlined, ApartmentOutlined, BarChartOutlined, ClearOutlined, CloudServerOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, FundProjectionScreenOutlined, HistoryOutlined, MonitorOutlined, ReloadOutlined, RocketOutlined, StopOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { ApiOutlined, ApartmentOutlined, BarChartOutlined, ClearOutlined, CloudServerOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, FundProjectionScreenOutlined, HistoryOutlined, MonitorOutlined, ReloadOutlined, RocketOutlined, StopOutlined, SyncOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { Resizable } from "react-resizable";
 import "react-resizable/css/styles.css";
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
@@ -1098,7 +1098,8 @@ export function newSSHAgentForm(): SSHAgentForm {
 }
 
 export function agentStatusTag(status?: string, checking = false) {
-  if (checking) return <Tag color="orange">探测中</Tag>;
+  if (checking) return <Tag color="orange" icon={<SyncOutlined spin />}>探测中</Tag>;
+  if (status === "connecting") return <Tag color="processing" icon={<SyncOutlined spin />}>等待回连</Tag>;
   if (status === "online") return <Tag color="green">在线</Tag>;
   if (status === "offline") return <Tag color="red">离线</Tag>;
   return <Tag color="orange">{status || "未知"}</Tag>;

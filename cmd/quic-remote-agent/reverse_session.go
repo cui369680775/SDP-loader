@@ -135,11 +135,13 @@ func uploadReverseResult(client *http.Client, endpoint string, result agentgatew
 }
 
 func reverseBackoff(failures int) time.Duration {
-	seconds := failures
-	if seconds > 30 {
-		seconds = 30
+	if failures <= 1 {
+		return 1 * time.Second
 	}
-	return time.Duration(seconds) * time.Second
+	if failures == 2 {
+		return 2 * time.Second
+	}
+	return 3 * time.Second
 }
 
 func (s *Server) registrationSnapshot() map[string]any {

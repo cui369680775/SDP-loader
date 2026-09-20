@@ -1180,11 +1180,34 @@ export function AppShellJmxV5ContentB() {
                     title={<SectionTitle title="终端管理" help="终端管理用于管理远程 Agent、确认节点在线状态、版本、namespace/WireGuard 能力、iperf3 能力，并配置多 Agent 分压比例。" />}
                   >
                     <Stack gap="md">
+                      {agents.some((agent) => agent.status === "connecting") ? (
+                        <Alert
+                          type="info"
+                          showIcon
+                          message={`系统正在等待 ${agents.filter((agent) => agent.status === "connecting").length} 个反向 Agent 建立连接（心跳周期 1~3 秒内自动连入），请稍候...`}
+                        />
+                      ) : null}
                       <MetricGrid className="agent-summary-grid">
                         <MetricTile
                           label="在线节点"
-                          value={agentsRefreshing ? "探测中" : `${agents.filter((agent) => agent.status === "online").length}/${agents.length}`}
-                          tone={agentsRefreshing ? "warning" : agents.length && agents.every((agent) => agent.status === "online") ? "success" : agents.some((agent) => agent.status === "online") ? "warning" : "error"}
+                          value={
+                            agentsRefreshing
+                              ? "探测中"
+                              : agents.some((agent) => agent.status === "connecting")
+                                ? `${agents.filter((agent) => agent.status === "online").length}/${agents.length} (${agents.filter((agent) => agent.status === "connecting").length} 回连中)`
+                                : `${agents.filter((agent) => agent.status === "online").length}/${agents.length}`
+                          }
+                          tone={
+                            agentsRefreshing
+                              ? "warning"
+                              : agents.some((agent) => agent.status === "connecting")
+                                ? "warning"
+                                : agents.length && agents.every((agent) => agent.status === "online")
+                                  ? "success"
+                                  : agents.some((agent) => agent.status === "online")
+                                    ? "warning"
+                                    : "error"
+                          }
                         />
                         <MetricTile label="版本达标" value={`${agents.filter((agent) => agentUpdateState(agent).status === "latest").length}/${agents.length}`} />
                         <MetricTile label="多 WG 能力" value={`${agents.filter((agent) => agent.namespace_mode).length}/${agents.length}`} />
@@ -1220,7 +1243,7 @@ export function AppShellJmxV5ContentB() {
                         className="ui-table agent-table"
                         rowKey="id"
                         dataSource={agents}
-                        rowClassName={(agent: Agent) => agent.status === "online" ? "agent-row-online" : "agent-row-offline"}
+                        rowClassName={(agent: Agent) => agent.status === "online" ? "agent-row-online" : agent.status === "connecting" ? "agent-row-connecting" : "agent-row-offline"}
                         tableLayout="fixed"
                         columns={[
                           {
@@ -1237,7 +1260,13 @@ export function AppShellJmxV5ContentB() {
                                     onPressEnter={(e) => saveAgentDisplayName(agent, e.currentTarget.value)}
                                     onBlur={(e) => saveAgentDisplayName(agent, e.currentTarget.value)}
                                   />
-                                  {agentStatusTag(agent.status, agentsRefreshing)}
+                                  {agent.status === "connecting" ? (
+                                    <Tooltip title={`Manager 启动后正在等待该 Agent 发起反向心跳（预计数秒内自动连入）。${agent.last_seen ? `上次在线：${new Date(agent.last_seen).toLocaleString()}` : ""}`}>
+                                      {agentStatusTag(agent.status, agentsRefreshing)}
+                                    </Tooltip>
+                                  ) : (
+                                    agentStatusTag(agent.status, agentsRefreshing)
+                                  )}
                                   {agent.transport === "ssh_tunnel" ? <Tag color="geekblue">SSH托管</Tag> : null}
                                   {agent.auth_token ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
                                 </Space>
@@ -1311,7 +1340,11 @@ export function AppShellJmxV5ContentB() {
                             width: 150,
                             render: (_: unknown, agent: Agent) => (
                               <Space size={4}>
-                                {agent.status !== "online" && agent.base_url.startsWith("reverse://") ? (
+                                {agent.status === "connecting" ? (
+                                  <Tooltip title="Agent 正在等待反向心跳建立连接（预计数秒内自动连入），无需手动恢复">
+                                    <Button size="small" disabled loading>等待回连</Button>
+                                  </Tooltip>
+                                ) : agent.status !== "online" && agent.base_url.startsWith("reverse://") ? (
                                   <Tooltip title="清除 Manager 保存的过期凭据，等待仍在运行的 Agent 自动重新认证">
                                     <Button size="small" type="primary" onClick={() => recoverReverseAgentConnection(agent)}>恢复连接</Button>
                                   </Tooltip>
@@ -3565,11 +3598,30 @@ export function AppShellJmxV5ContentB() {
 {view === "agents" && (
             <Card bordered={false} title="Agent 管理">
               <Stack gap="md">
+                {agents.some((agent) => agent.status === "connecting") ? (
+                  <Alert
+                    type="info"
+                    showIcon
+                    message={`系统正在等待 ${agents.filter((agent) => agent.status === "connecting").length} 个反向 Agent 建立连接（心跳周期 1~3 秒内自动连入），请稍候...`}
+                  />
+                ) : null}
                 <MetricGrid className="history-summary-grid">
                   <MetricTile
                     label="在线节点"
-                    value={`${agents.filter((agent) => agent.status === "online").length}/${agents.length}`}
-                    tone={agents.length && agents.every((agent) => agent.status === "online") ? "success" : agents.some((agent) => agent.status === "online") ? "warning" : "error"}
+                    value={
+                      agents.some((agent) => agent.status === "connecting")
+                        ? `${agents.filter((agent) => agent.status === "online").length}/${agents.length} (${agents.filter((agent) => agent.status === "connecting").length} 回连中)`
+                        : `${agents.filter((agent) => agent.status === "online").length}/${agents.length}`
+                    }
+                    tone={
+                      agents.some((agent) => agent.status === "connecting")
+                        ? "warning"
+                        : agents.length && agents.every((agent) => agent.status === "online")
+                          ? "success"
+                          : agents.some((agent) => agent.status === "online")
+                            ? "warning"
+                            : "error"
+                    }
                   />
                   <MetricTile
                     label="版本达标"
@@ -3609,7 +3661,7 @@ export function AppShellJmxV5ContentB() {
                 className="ui-table agent-table"
                 rowKey="id"
                 dataSource={agents}
-                rowClassName={(agent: Agent) => agent.status === "online" ? "agent-row-online" : "agent-row-offline"}
+                rowClassName={(agent: Agent) => agent.status === "online" ? "agent-row-online" : agent.status === "connecting" ? "agent-row-connecting" : "agent-row-offline"}
                 tableLayout="fixed"
                 columns={[
                   {
@@ -3619,7 +3671,13 @@ export function AppShellJmxV5ContentB() {
                       <Space direction="vertical" size={2} style={{ width: "100%" }}>
                         <Space size={6} wrap>
                           <Text strong ellipsis style={{ maxWidth: 190 }}>{agentDisplayName(agent)}</Text>
-                          {agentStatusTag(agent.status, agentsRefreshing)}
+                          {agent.status === "connecting" ? (
+                            <Tooltip title={`Manager 启动后正在等待该 Agent 发起反向心跳（预计数秒内自动连入）。${agent.last_seen ? `上次在线：${new Date(agent.last_seen).toLocaleString()}` : ""}`}>
+                              {agentStatusTag(agent.status, agentsRefreshing)}
+                            </Tooltip>
+                          ) : (
+                            agentStatusTag(agent.status, agentsRefreshing)
+                          )}
                           {agent.transport === "ssh_tunnel" ? <Tag color="geekblue">SSH托管</Tag> : null}
                           {agent.auth_token ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
                         </Space>
@@ -3687,16 +3745,22 @@ export function AppShellJmxV5ContentB() {
                     width: 140,
                     render: (_: unknown, agent: Agent) => (
                       <Space size={4}>
-                        <Tooltip title={agent.status !== "online" && agentUpdateState(agent).status !== "latest" ? "Agent 当前离线；点击后会先重新探测，无法连接时将直接给出恢复建议" : undefined}>
-                          <Button
-                            size="small"
-                            type={agentUpdateState(agent).status === "latest" ? "default" : "primary"}
-                            disabled={agentUpdateState(agent).status === "latest"}
-                            onClick={() => updateRemoteAgent(agent)}
-                          >
-                            {agentUpdateState(agent).status === "latest" ? "已最新" : "更新"}
-                          </Button>
-                        </Tooltip>
+                        {agent.status === "connecting" ? (
+                          <Tooltip title="Agent 正在等待反向心跳建立连接（预计数秒内自动连入），无需操作">
+                            <Button size="small" disabled loading>等待回连</Button>
+                          </Tooltip>
+                        ) : (
+                          <Tooltip title={agent.status !== "online" && agentUpdateState(agent).status !== "latest" ? "Agent 当前离线；点击后会先重新探测，无法连接时将直接给出恢复建议" : undefined}>
+                            <Button
+                              size="small"
+                              type={agentUpdateState(agent).status === "latest" ? "default" : "primary"}
+                              disabled={agentUpdateState(agent).status === "latest"}
+                              onClick={() => updateRemoteAgent(agent)}
+                            >
+                              {agentUpdateState(agent).status === "latest" ? "已最新" : "更新"}
+                            </Button>
+                          </Tooltip>
+                        )}
                         <Dropdown
                           menu={{
                             items: [

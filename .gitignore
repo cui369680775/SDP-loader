@@ -48,3 +48,5 @@ tools/iperf3/src/
 *.go.[0-9]*
 *.previous.ico
 enrollment-token.txt
+~$*
+/*.docx

@@ -133,9 +133,11 @@ type SSHTunnel struct {
 }
 
 const reverseSessionStaleAfter = 90 * time.Second
+const reverseStartupGracePeriod = 35 * time.Second
 
 type Server struct {
 	mu                     sync.Mutex
+	startedAt              time.Time
 	agents                 map[string]Agent
 	localWorkDir           string
 	storePath              string
@@ -189,6 +191,7 @@ func main() {
 	}
 
 	s := &Server{
+		startedAt:              time.Now(),
 		agents:                 make(map[string]Agent),
 		localWorkDir:           *workDir,
 		storePath:              *storePath,
@@ -745,8 +748,9 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		s.applyBundleUpdateState(&a)
 		list = append(list, sanitizeAgentForResponse(a))
 	}
+	startupGrace := !s.startedAt.IsZero() && time.Since(s.startedAt) <= reverseStartupGracePeriod
 	s.mu.Unlock()
-	writeJSON(w, map[string]any{"agents": list})
+	writeJSON(w, map[string]any{"agents": list, "startup_grace": startupGrace})
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -2548,6 +2552,9 @@ func (s *Server) probeAgentHealth(a Agent) Agent {
 			a.HealthFailures = 0
 			a.SessionID = session.ID
 			a.SessionGeneration = session.Generation
+		} else if !s.startedAt.IsZero() && time.Since(s.startedAt) <= reverseStartupGracePeriod && (a.Status == "online" || a.Status == "connecting" || !a.LastSeen.IsZero()) && !a.CredentialReset {
+			a.Status = "connecting"
+			a.LastError = "waiting for initial reverse heartbeat after manager startup"
 		} else {
 			a.HealthFailures++
 			a.Status = "offline"

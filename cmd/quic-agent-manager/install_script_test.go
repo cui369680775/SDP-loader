@@ -198,6 +198,30 @@ func TestProbeReverseAgentHealthAllowsLongPollMargin(t *testing.T) {
 	}
 }
 
+func TestProbeReverseAgentHealthStartupGracePeriod(t *testing.T) {
+	server := &Server{
+		startedAt:       time.Now(),
+		reverseSessions: map[string]*reverseSession{},
+	}
+	agent := server.probeAgentHealth(Agent{
+		ID:        "agent-1",
+		BaseURL:   "reverse://agent-1",
+		Transport: "reverse",
+		LastSeen:  time.Now().Add(-10 * time.Minute),
+		Status:    "online",
+	})
+	if agent.Status != "connecting" {
+		t.Fatalf("expected connecting during startup grace period, got %q", agent.Status)
+	}
+
+	// Beyond startup grace period, agent without session should become offline
+	server.startedAt = time.Now().Add(-reverseStartupGracePeriod - time.Second)
+	agent = server.probeAgentHealth(agent)
+	if agent.Status != "offline" {
+		t.Fatalf("expected offline after startup grace period, got %q", agent.Status)
+	}
+}
+
 func TestAgentHealthClientDisablesKeepAlive(t *testing.T) {
 	client := newAgentHealthClient()
 	transport, ok := client.Transport.(*http.Transport)
