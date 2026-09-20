@@ -927,6 +927,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           ...job,
           status: data.status || job.status,
 			startedAt: data.started_at || job.startedAt,
+          localStartedAtMs: job.localStartedAtMs || (job.startedAt ? new Date(job.startedAt).getTime() : Date.now()),
           finishedAt: data.finished_at || job.finishedAt,
           error: errorDetail,
           command: data.command || job.command,
@@ -3517,6 +3518,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           jobId: data.job_id,
           status: data.status || "running",
 			startedAt: new Date().toISOString(),
+          localStartedAtMs: Date.now(),
           command: data.command,
           durationSec: tunnelConfig.durationSec
         });

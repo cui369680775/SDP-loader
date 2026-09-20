@@ -2430,7 +2430,21 @@ export function AcceptanceTaskView() {
                       notMerge
                     />
                   ) : (
-                    <Alert type="info" showIcon message="暂无隧道采样数据，启动隧道吞吐验收后实时展示。" />
+                    <Alert
+                      type={tunnelRunning ? "warning" : "info"}
+                      showIcon
+                      icon={tunnelRunning ? <SyncOutlined spin /> : undefined}
+                      message={
+                        tunnelRunning
+                          ? `正在与目标 Server (${model.tunnel.server || "目标服务器"}:${model.tunnel.port || 5201}) 建立连接并等待首个采样周期...`
+                          : "暂无隧道采样数据，启动隧道吞吐验收后实时展示。"
+                      }
+                      description={
+                        tunnelRunning
+                          ? "iperf3 正在网络命名空间内经由 WireGuard 虚拟隧道发起建链握手，首次建链成功后将每秒实时刷新吞吐曲线。若持续无数据，请确认目标服务器已有 iperf3 服务在指定端口监听。"
+                          : undefined
+                      }
+                    />
                   )}
                 </div>
 
@@ -2613,7 +2627,18 @@ export function AcceptanceTaskView() {
                 dataSource={tunnelJobs}
                 columns={[
                   { title: "执行端", dataIndex: "label" },
-                  { title: "状态", dataIndex: "status", render: (value: string) => <Tag color={value === "done" ? "green" : value === "failed" ? "red" : "blue"}>{phaseLabel(value)}</Tag> },
+                  {
+                    title: "状态",
+                    dataIndex: "status",
+                    render: (value: string) => {
+                      const isConnecting = tunnelRunning && value === "running" && !tunnelDisplayRows.length;
+                      return (
+                        <Tag color={value === "done" ? "green" : value === "failed" ? "red" : isConnecting ? "orange" : "blue"}>
+                          {isConnecting ? "连接建链中" : phaseLabel(value)}
+                        </Tag>
+                      );
+                    }
+                  },
                   { title: "错误", dataIndex: "error", render: (value: string) => value || "-" }
                 ]}
               />

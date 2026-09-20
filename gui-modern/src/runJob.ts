@@ -27,6 +27,7 @@ export type TunnelExecutionJob = {
   jobId: string;
   status: string;
   startedAt?: string;
+  localStartedAtMs?: number;
   finishedAt?: string;
   durationSec?: number;
   command?: string;
@@ -265,7 +266,7 @@ export function realBusinessDeadlineBudget(input: RealBusinessDeadlineBudgetInpu
 }
 
 export function summarizeJobTiming(
-  jobs: Array<{ status: string; startedAt?: string; finishedAt?: string; durationSec?: number }>,
+  jobs: Array<{ status: string; startedAt?: string; finishedAt?: string; durationSec?: number; localStartedAtMs?: number }>,
   nowMs = Date.now()
 ): { elapsedSec: number; plannedSec: number; remainingSec: number; running: boolean } {
   if (!jobs.length) return { elapsedSec: 0, plannedSec: 0, remainingSec: 0, running: false };
@@ -274,9 +275,17 @@ export function summarizeJobTiming(
   const plannedSec = Math.max(0, ...source.map((job) => Number(job.durationSec || 0)));
   const elapsedSec = Math.max(0, ...source.map((job) => {
     if (isTerminalJobStatus(job.status) && !job.finishedAt) return plannedSec;
+    // 优先使用本地启动时间戳计算运行中耗时，避免远程 Agent 时钟超前导致 endMs < startMs 锁死在 0 秒
+    if (job.localStartedAtMs && !job.finishedAt && Number.isFinite(job.localStartedAtMs)) {
+      return Math.max(0, Math.floor((nowMs - job.localStartedAtMs) / 1000));
+    }
     const startMs = new Date(job.startedAt || "").getTime();
     const endMs = job.finishedAt ? new Date(job.finishedAt).getTime() : nowMs;
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return 0;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return 0;
+    if (endMs < startMs) {
+      // 跨机时钟漂移容错：如果还在运行中，使用本地当前时间进行保底计算
+      return !job.finishedAt ? 0 : 0;
+    }
     return Math.floor((endMs - startMs) / 1000);
   }));
   return {

@@ -114,14 +114,17 @@ export function diagnoseTunnelConnectivity({
   // 3. 第二层判断：网络不可达 / 路由不可达 / 超时判定 (优先匹配具体的内核网络错误，如 netns 内无路由)
   const isTimeoutOrUnreachable = /network (is )?unreachable|no route to host|timed out|timeout/i.test(err);
   if (isTimeoutOrUnreachable) {
+    const rbacOk = hasAllowedIpsContext && rbacMatched;
     return {
       category: "network_unreachable",
       title: "【虚拟隧道未就绪或链路不可达】",
-      summary: `客户端向目标机器 (${cleanIp}:${port}) 发起连接失败 (Network unreachable / Timeout)。在网络命名空间隔离环境下，流量仅能经由 WireGuard 虚拟网卡 (wg0) 出网；若控制台未向当前用户下发包含 ${cleanIp} 的 AllowedIPs 策略路由，或虚拟隧道客户端未成功建链，内核将直接拦截并返回网络不可达。`,
+      summary: rbacOk
+        ? `控制器 AllowedIPs 路由策略已匹配放行目标 IP (${cleanIp})，但向目标端口 (${cleanIp}:${port}) 发起连接失败 (${err || "Connection timed out / Network unreachable"})。请排查目标服务是否在指定端口启动监听，以及控制台应用策略端口是否包含 ${port}。`
+        : `客户端向目标机器 (${cleanIp}:${port}) 发起连接失败 (Network unreachable / Timeout)。在网络命名空间隔离环境下，流量仅能经由 WireGuard 虚拟网卡 (wg0) 出网；若控制台未向当前用户下发包含 ${cleanIp} 的 AllowedIPs 策略路由，或虚拟隧道客户端未成功建链，内核将直接拦截并返回网络不可达。`,
       serverIp: cleanIp,
       serverPort: port,
       username: user,
-      rbacPassed: hasAllowedIpsContext && rbacMatched,
+      rbacPassed: rbacOk,
       portReachable: false,
       steps: [
         { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
@@ -130,21 +133,28 @@ export function diagnoseTunnelConnectivity({
           name: "AllowedIPs 匹配",
           status: hasAllowedIpsContext ? (rbacMatched ? "pass" : "fail") : "warn",
           detail: hasAllowedIpsContext
-            ? (rbacMatched ? "AllowedIPs 策略匹配通过" : "接口返回报文未包含该目标网段")
+            ? (rbacMatched ? `AllowedIPs 策略匹配通过（网段已授权放行 ${cleanIp}）` : "接口返回报文未包含该目标网段")
             : "尚未请求接口获取 AllowedIPs 策略路由（建链阶段动态核验）"
         },
         {
           layer: "L3 端口连通",
-          name: "服务进程监听",
+          name: "服务进程监听与端口可达",
           status: "fail",
-          detail: `向 ${cleanIp}:${port} 发起请求失败: ${err || "Network unreachable / Timeout"}`
+          detail: `向 ${cleanIp}:${port} 发起请求失败: ${err || "Connection timed out / Network unreachable"}`
         }
       ],
-      actionSuggestions: [
-        "确认 SDP 客户端虚拟隧道已成功创建并分配了虚拟 VIP（如 10.11.x.x）。",
-        `确认 SDP 控制器管理台上已将包含 ${cleanIp} 的网段授权给账号【${user}】，并下发至 AllowedIPs 策略中。`,
-        "确认执行端 Agent 具备 netns 权限，且 WireGuard 客户端维持 20s refreshToken 保活。"
-      ]
+      actionSuggestions: rbacOk
+        ? [
+            `确认目标机器 ${cleanIp} 已启动 iperf3 服务：登录该机器执行 "iperf3 -s -p ${port}" 并确认处于 LISTEN 监听状态。`,
+            `检查目标机器 ${cleanIp} 本地防火墙或安全组（iptables/firewalld），确保已放行 TCP/UDP ${port} 端口流量。`,
+            `检查 SDP 控制台【应用管理】中该应用的端口配置，确认授权给账号【${user}】的应用端口列表中包含了 ${port}（零信任网关会对非授权端口执行静默丢弃）。`,
+            `在客户端 Agent 机器上检查 WireGuard 握手状态：执行 "ip netns exec sdp-client-001 wg show"，确认 latest handshake 存在且持续更新。`
+          ]
+        : [
+            "确认 SDP 客户端虚拟隧道已成功创建并分配了虚拟 VIP（如 10.11.x.x）。",
+            `确认 SDP 控制器管理台上已将包含 ${cleanIp} 的网段授权给账号【${user}】，并下发至 AllowedIPs 策略中。`,
+            "确认执行端 Agent 具备 netns 权限，且 WireGuard 客户端维持 20s refreshToken 保活。"
+          ]
     };
   }
 
