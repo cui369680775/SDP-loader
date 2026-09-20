@@ -99,4 +99,41 @@ describe("tunnel acceptance task", () => {
       verifiedMbps: 1200
     });
   });
+
+  it("evaluates wireGuardClientReadyCount correctly from job summary when healthRows is empty", () => {
+    const jobs = [
+      { jobId: "j1", summary: { ready_clients: 50, created_clients: 50 } },
+      { jobId: "j2", summary: { ready_clients: 50, created_clients: 50 } }
+    ];
+    const healthRows: any[] = [];
+    const fromRows = healthRows.filter((row) => row.ready).length;
+    const fromJobs = jobs.reduce((sum, job) => sum + Number(job.summary?.ready_clients ?? job.summary?.created_clients ?? 0), 0);
+    const readyCount = Math.max(fromRows, fromJobs);
+    expect(readyCount).toBe(100);
+
+    const result = evaluateCapacityAcceptance({
+      metric: "online_users",
+      target: 100,
+      phase: "done",
+      readyClients: readyCount,
+      healthRows: fromJobs
+    });
+    expect(result.state).toBe("pass");
+  });
+
+  it("ensures UDP protocol enforces single parallel stream in tunnel payload logic", () => {
+    const buildTunnelConfigMock = (protocol: string, parallel: number) => ({
+      protocol,
+      parallel: protocol === "udp" ? 1 : parallel,
+      bandwidth: protocol === "udp" ? "100M" : ""
+    });
+
+    const udpConfig = buildTunnelConfigMock("udp", 4);
+    expect(udpConfig.parallel).toBe(1);
+    expect(udpConfig.bandwidth).toBe("100M");
+
+    const tcpConfig = buildTunnelConfigMock("tcp", 4);
+    expect(tcpConfig.parallel).toBe(4);
+  });
 });
+

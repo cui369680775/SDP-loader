@@ -1124,34 +1124,7 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	args := []string{
-		"--json-stream",
-		"--forceflush",
-		"-i", "1",
-		"-c", req.Server,
-		"-p", fmt.Sprintf("%d", req.Port),
-		"-t", fmt.Sprintf("%d", req.DurationSec),
-	}
-	if req.Protocol == "udp" {
-		bw := req.Bandwidth
-		if strings.TrimSpace(bw) == "" {
-			bw = "100M"
-		}
-		args = append(args, "-u", "-b", bw)
-		custom := req.CustomArgs
-		if !strings.Contains(custom, "-l") && !strings.Contains(custom, "--length") {
-			args = append(args, "-l", "1280")
-		}
-	}
-	if req.Parallel > 1 && req.Protocol != "udp" {
-		args = append(args, "-P", fmt.Sprintf("%d", req.Parallel))
-	}
-	if req.Reverse {
-		args = append(args, "-R")
-	}
-	if strings.TrimSpace(req.CustomArgs) != "" {
-		args = append(args, splitCommandLineArgs(req.CustomArgs)...)
-	}
+	args := buildIperf3ClientArgs(req)
 
 	iperf3 := s.resolveIperf3()
 	if !iperf3.Available {
@@ -1235,6 +1208,38 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		Status:  "running",
 		Command: job.Command,
 	})
+}
+
+func buildIperf3ClientArgs(req TunnelStartRequest) []string {
+	args := []string{
+		"--json-stream",
+		"--forceflush",
+		"-i", "1",
+		"-c", req.Server,
+		"-p", fmt.Sprintf("%d", req.Port),
+		"-t", fmt.Sprintf("%d", req.DurationSec),
+	}
+	if req.Protocol == "udp" {
+		bw := req.Bandwidth
+		if strings.TrimSpace(bw) == "" {
+			bw = "100M"
+		}
+		args = append(args, "-u", "-b", bw)
+		custom := req.CustomArgs
+		if !strings.Contains(custom, "-l") && !strings.Contains(custom, "--length") {
+			args = append(args, "-l", "1280")
+		}
+	}
+	if req.Parallel > 1 && req.Protocol != "udp" {
+		args = append(args, "-P", fmt.Sprintf("%d", req.Parallel))
+	}
+	if req.Reverse {
+		args = append(args, "-R")
+	}
+	if strings.TrimSpace(req.CustomArgs) != "" {
+		args = append(args, splitCommandLineArgs(req.CustomArgs)...)
+	}
+	return args
 }
 
 func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Request) {

@@ -365,3 +365,56 @@ func TestReadIperf3ClientLog(t *testing.T) {
 		t.Fatalf("truncated log should include final event: %q", logText)
 	}
 }
+
+func TestBuildIperf3ClientArgs_UDPNeverPassesParallel(t *testing.T) {
+	req := TunnelStartRequest{
+		Server:      "192.168.1.100",
+		Port:        5201,
+		Protocol:    "udp",
+		DurationSec: 10,
+		Parallel:    4,
+		Bandwidth:   "100M",
+	}
+	args := buildIperf3ClientArgs(req)
+	for _, arg := range args {
+		if arg == "-P" {
+			t.Fatalf("-P must never be passed in UDP mode, got args: %v", args)
+		}
+	}
+	foundU := false
+	foundL := false
+	for i, arg := range args {
+		if arg == "-u" {
+			foundU = true
+		}
+		if arg == "-l" && i+1 < len(args) && args[i+1] == "1280" {
+			foundL = true
+		}
+	}
+	if !foundU {
+		t.Fatalf("-u must be present in UDP mode: %v", args)
+	}
+	if !foundL {
+		t.Fatalf("-l 1280 must be present in UDP mode: %v", args)
+	}
+
+	// In TCP mode, -P 4 must be preserved
+	tcpReq := TunnelStartRequest{
+		Server:      "192.168.1.100",
+		Port:        5201,
+		Protocol:    "tcp",
+		DurationSec: 10,
+		Parallel:    4,
+	}
+	tcpArgs := buildIperf3ClientArgs(tcpReq)
+	foundP := false
+	for i, arg := range tcpArgs {
+		if arg == "-P" && i+1 < len(tcpArgs) && tcpArgs[i+1] == "4" {
+			foundP = true
+		}
+	}
+	if !foundP {
+		t.Fatalf("-P 4 must be present in TCP mode when Parallel=4: %v", tcpArgs)
+	}
+}
+
