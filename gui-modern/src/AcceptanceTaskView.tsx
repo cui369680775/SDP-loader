@@ -36,6 +36,7 @@ import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunne
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 import { effectiveControlScenarioSteps } from "./scenarioBuilder";
+import { jobsTimingTile } from "./AppShellJmxV5Shared";
 
 type AcceptanceMode = "guarantee" | "peak";
 type AcceptanceMetric = "tunnel" | CapacityAcceptanceMetric;
@@ -172,7 +173,7 @@ export function AcceptanceTaskView() {
   const [pipelineStage, setPipelineStage] = useState<string>("");
   const [keepaliveTick, setKeepaliveTick] = useState<{ active: boolean; lastRefreshAt: string }>({ active: false, lastRefreshAt: "" });
   const keepaliveTimerRef = useRef<number | null>(null);
-  const [, setLocalClockTick] = useState(0);
+  const [localClockTick, setLocalClockTick] = useState(0);
   const [profileId, setProfileId] = useState<SpecificationProfileId>(model.specification.profileId);
   const [protocol, setProtocol] = useState<"udp" | "tcp">(model.tunnel.protocol || "udp");
   const [durationSec, setDurationSec] = useState(Math.max(10, Number(model.tunnel.durationSec || 60)));
@@ -232,6 +233,11 @@ export function AcceptanceTaskView() {
     phase: tunnelPhase,
     rows: tunnelRows
   }), [activeTargetMbps, tunnelPhase, tunnelRows]);
+
+  const liveTunnelTiming = useMemo(() => {
+    if (!tunnelJobs || !tunnelJobs.length) return tunnelTiming;
+    return jobsTimingTile(tunnelJobs, Date.now());
+  }, [tunnelJobs, localClockTick, tunnelTiming]);
 
   const peakMeasuredMbps = useMemo(() => Math.max(0, ...((peakProbe?.records || [])
     .filter((record) => record.state === "pass")
@@ -362,10 +368,11 @@ export function AcceptanceTaskView() {
 
 	// 本地 1 秒时钟，保障运行中已耗时与倒计时实时跳动
 	useEffect(() => {
-		if (!tunnelRunning && !pipelineRunning && !peakProbe && !capacityTaskBusy) return;
+		const hasActiveTunnelJob = Array.isArray(tunnelJobs) && tunnelJobs.some((j) => !["done", "failed", "stopped"].includes(j.status));
+		if (!tunnelRunning && !pipelineRunning && !peakProbe && !capacityTaskBusy && !hasActiveTunnelJob) return;
 		const timer = window.setInterval(() => setLocalClockTick((t) => (t + 1) % 10000), 1000);
 		return () => window.clearInterval(timer);
-	}, [tunnelRunning, pipelineRunning, peakProbe, capacityTaskBusy]);
+	}, [tunnelRunning, pipelineRunning, peakProbe, capacityTaskBusy, tunnelJobs]);
 
 	// 最大在线用户数：3秒动态轮询驱动（实时刷新客户端就绪数、健康状态与 refreshToken 保活数据）
 	useEffect(() => {
@@ -658,30 +665,46 @@ export function AcceptanceTaskView() {
         parallel: 1,
         bandwidth: "1M",
         reverse: false,
-        namespace: remote ? activeNs : undefined
+        namespace: remote ? activeNs : undefined,
+        custom_args: protocol === "udp" ? "-l 1280" : undefined
       };
       const startRes = await proxyAgent(targetAgent.base_url, "/api/tunnel/iperf3/start", "POST", probePayload, 5000) as { job_id?: string; error?: string };
       if (!startRes?.job_id) {
         probeError = startRes?.error || "执行端未返回探测任务ID";
       } else {
         const jobId = startRes.job_id;
-        for (let i = 0; i < 6; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
+        let completed = false;
+        // 轮询等待探测真正完成：1s 探测加上套接字响应，通常耗时 1.5~3s，最多等待 12 轮 (约 4.8s)
+        for (let i = 0; i < 12; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
           try {
-            const statusRes = await proxyAgent(targetAgent.base_url, `/api/tunnel/iperf3/${jobId}/status`, "GET", undefined, 3000) as { status?: string; error?: string };
+            const statusRes = await proxyAgent(targetAgent.base_url, `/api/tunnel/iperf3/${jobId}/status?log_tail=30`, "GET", undefined, 3000) as { status?: string; error?: string; logs?: string };
             if (statusRes?.status === "failed") {
-              probeError = statusRes.error || "连接探测失败";
+              probeError = statusRes.error || (statusRes.logs ? statusRes.logs.trim().split("\n").pop() : "") || "连接探测失败";
+              completed = true;
               break;
             }
-            if (statusRes?.status === "done" || (statusRes?.status === "running" && i >= 3)) {
-              if (statusRes?.status === "running") {
-                void proxyAgent(targetAgent.base_url, `/api/tunnel/iperf3/${jobId}/stop`, "POST").catch(() => {});
+            if (statusRes?.status === "done") {
+              if (statusRes.error) {
+                probeError = statusRes.error;
+              } else {
+                probeError = "";
               }
-              probeError = "";
+              completed = true;
               break;
             }
           } catch {
             // 继续轮询
+          }
+        }
+        // 若超过等待时间仍未结束，主动调用 stop 并捕获最终状态/日志
+        if (!completed) {
+          try {
+            await proxyAgent(targetAgent.base_url, `/api/tunnel/iperf3/${jobId}/stop`, "POST");
+            const finalRes = await proxyAgent(targetAgent.base_url, `/api/tunnel/iperf3/${jobId}/status?log_tail=30`, "GET", undefined, 3000) as { status?: string; error?: string; logs?: string };
+            probeError = finalRes?.error || (finalRes?.logs ? finalRes.logs.trim().split("\n").pop() : "") || "连接探测超时：未在 5 秒内收到服务端响应";
+          } catch {
+            probeError = "连接探测超时：未在 5 秒内收到服务端响应";
           }
         }
       }
@@ -2187,7 +2210,7 @@ export function AcceptanceTaskView() {
                   showIcon
                   icon={<SyncOutlined spin />}
                   message="正在打流采样中"
-                  description={tunnelTiming?.value ? `执行耗时: ${tunnelTiming.value}` : "持续采样中..."}
+                  description={liveTunnelTiming?.value ? `执行耗时: ${liveTunnelTiming.value}` : "持续采样中..."}
                 />
               ) : null}
 
@@ -2317,7 +2340,7 @@ export function AcceptanceTaskView() {
                 bannerClass = "running";
                 verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
                 titleText = `最大隧道吞吐量：正在采样... (目标保证线: ${activeTargetMbps} Mbps)`;
-                rateText = tunnelTiming?.value ? `已耗时 ${tunnelTiming.value}` : "采样中";
+                rateText = liveTunnelTiming?.value ? `已耗时 ${liveTunnelTiming.value}` : "采样中";
               } else {
                 titleText = `最大隧道吞吐量：准备就绪 (保证线: ${activeTargetMbps} Mbps)`;
                 rateText = "基准线";
@@ -2454,7 +2477,7 @@ export function AcceptanceTaskView() {
                   value={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : stateLabel(taskResult.state)}
                   tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "running" ? "warning" : "default"}
                 />
-                <MetricTile label="执行耗时" value={tunnelTiming?.value || "-"} footnote={tunnelTiming?.footnote} />
+                <MetricTile label="执行耗时" value={liveTunnelTiming?.value || "-"} footnote={liveTunnelTiming?.footnote} />
               </MetricGrid>
             ) : acceptanceMetric === "online_users" ? (
               <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
@@ -2811,7 +2834,7 @@ export function AcceptanceTaskView() {
                   <Space direction="vertical" size={4} style={{ flex: 1 }}>
                     <Space size={8}>
                       <Tag color={diag.category === "server_not_listening" ? "warning" : "error"}>
-                        {diag.category === "server_not_listening" ? "服务进程未监听" : diag.category === "rbac_unauthorized" ? "RBAC 未授权" : "异常中断"}
+                        {diag.category === "server_not_listening" ? "服务进程未监听" : diag.category === "rbac_unauthorized" ? "RBAC 未授权" : diag.category === "stream_socket_error" ? "UDP 传输异常" : "异常中断"}
                       </Tag>
                       <Typography.Text strong style={{ fontSize: 14 }}>{diag.title}</Typography.Text>
                     </Space>

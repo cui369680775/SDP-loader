@@ -3472,7 +3472,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           baseUrl: serverTarget.baseUrl,
           jobId: serverData.job_id,
           status: serverData.status || "running",
-			startedAt: new Date().toISOString(),
+          startedAt: new Date().toISOString(),
+          localStartedAtMs: Date.now(),
           command: serverData.command,
           durationSec: tunnelConfig.durationSec
         };

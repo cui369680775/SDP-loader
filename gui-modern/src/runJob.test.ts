@@ -136,6 +136,38 @@ describe("summarizeJobTiming", () => {
       running: false
     });
   });
+
+  it("handles clock drift for finished jobs using localStartedAtMs or falling back to plannedSec", () => {
+    // 跨机时间漂移导致 finishedAt < startedAt，但有 localStartedAtMs
+    const localStart = Date.parse("2026-08-17T00:00:00.000Z");
+    const driftedJobsWithLocal = [{
+      status: "done",
+      startedAt: "2026-08-17T00:05:00.000Z",
+      finishedAt: "2026-08-17T00:00:50.000Z",
+      localStartedAtMs: localStart,
+      durationSec: 60
+    }];
+    expect(summarizeJobTiming(driftedJobsWithLocal, localStart + 50000)).toEqual({
+      elapsedSec: 50,
+      plannedSec: 60,
+      remainingSec: 0,
+      running: false
+    });
+
+    // 跨机时间漂移导致 finishedAt < startedAt，无 localStartedAtMs，但为 done 终态回退至计划时长
+    const driftedJobsWithoutLocal = [{
+      status: "done",
+      startedAt: "2026-08-17T00:05:00.000Z",
+      finishedAt: "2026-08-17T00:00:50.000Z",
+      durationSec: 60
+    }];
+    expect(summarizeJobTiming(driftedJobsWithoutLocal, Date.parse("2026-08-17T00:06:00.000Z"))).toEqual({
+      elapsedSec: 60,
+      plannedSec: 60,
+      remainingSec: 0,
+      running: false
+    });
+  });
 });
 
 describe("guardWireGuardLoadCompletion", () => {

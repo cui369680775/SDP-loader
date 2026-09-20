@@ -288,6 +288,13 @@ export function summarizeJobTiming(
         const baseStart = job.localStartedAtMs && Number.isFinite(job.localStartedAtMs) ? job.localStartedAtMs : (Number.isFinite(startMs) ? startMs : nowMs);
         return Math.max(0, Math.floor((nowMs - baseStart) / 1000));
       }
+      // 已结束任务若因跨机时钟漂移导致 endMs < startMs，done 状态回退至计划时长，有本地打点则使用本地时长
+      if (job.localStartedAtMs && Number.isFinite(job.localStartedAtMs)) {
+        return Math.max(0, Math.floor((endMs - job.localStartedAtMs) / 1000));
+      }
+      if (job.status === "done" && plannedSec > 0) {
+        return plannedSec;
+      }
       return 0;
     }
     return Math.floor((endMs - startMs) / 1000);
