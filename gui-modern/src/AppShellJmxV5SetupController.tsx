@@ -2140,7 +2140,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     port: model.tunnel.port,
     protocol: model.tunnel.protocol,
     duration_sec: model.tunnel.durationSec,
-    parallel: model.tunnel.parallel,
+    parallel: model.tunnel.protocol === "udp" ? 1 : model.tunnel.parallel,
     bandwidth: model.tunnel.protocol === "udp" ? (model.tunnel.bandwidth.trim() || "100M") : "",
     reverse: model.tunnel.reverse
   });

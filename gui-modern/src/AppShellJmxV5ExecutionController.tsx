@@ -3434,7 +3434,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         port: tunnelConfig.port,
         protocol: tunnelConfig.protocol,
         duration_sec: tunnelConfig.durationSec,
-        parallel: tunnelConfig.parallel,
+        parallel: tunnelConfig.protocol === "udp" ? 1 : tunnelConfig.parallel,
         bandwidth: tunnelConfig.protocol === "udp" ? (tunnelConfig.bandwidth.trim() || "100M") : "",
         reverse: tunnelConfig.reverse,
         namespace: tunnelConfig.namespace?.trim() || undefined,

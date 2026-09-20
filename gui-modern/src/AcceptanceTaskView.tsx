@@ -194,6 +194,10 @@ export function AcceptanceTaskView() {
 	const [capacityDurationSec, setCapacityDurationSec] = useState(60);
 	const [capacityTask, setCapacityTask] = useState<CapacityTask | null>(null);
 	const [onlineUsersPoints, setOnlineUsersPoints] = useState<OnlineUsersPoint[]>([]);
+	const [capacityTargetMode, setCapacityTargetMode] = useState<"mock" | "business">("mock");
+	const [mockServerAgentId, setMockServerAgentId] = useState<string>(() => model.tunnel.serverAgentId || "");
+	const [mockServerPort, setMockServerPort] = useState<number>(() => model.tunnel.port || 19090);
+	const [contextGenElapsedSec, setContextGenElapsedSec] = useState<number>(0);
   const [peakCeilingMbps, setPeakCeilingMbps] = useState(() => Math.max(profile.encryptedTrafficPressureMbps || 0, targetMbps * 2));
   const [peakResolutionMbps, setPeakResolutionMbps] = useState(50);
   const [peakProbe, setPeakProbe] = useState<PeakProbeState | null>(null);
@@ -222,6 +226,24 @@ export function AcceptanceTaskView() {
       )
     );
   }, [availableServerAgents]);
+
+  const effectiveMockAgentId = mockServerAgentId || model.tunnel.serverAgentId || availableServerAgents[0]?.id || "";
+  const targetMockAgent = useMemo(() => {
+    return availableServerAgents.find((a) => a.id === effectiveMockAgentId)
+      || availableServerAgents.find((a) => a.status === "online")
+      || availableServerAgents[0];
+  }, [availableServerAgents, effectiveMockAgentId]);
+
+  useEffect(() => {
+    if (!capacityTask || capacityTask.stage !== "generating_context") {
+      setContextGenElapsedSec(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setContextGenElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [capacityTask?.stage]);
 
   const customServer = model.tunnel.server.trim();
   const executionAgentCount = remote ? onlineClients.length : 1;
@@ -337,25 +359,44 @@ export function AcceptanceTaskView() {
 		},
 		{
 			label: "用户上下文",
-			ok: selectedCapacityMetric === "online_users" ? true : Boolean(model.business.contextContent?.trim()),
-			detail: selectedCapacityMetric === "online_users"
-				? (contextStats?.rows && contextStats.rows >= (capacityTask?.target || onlineUsersTarget)
-					? `已就绪（缓存 ${contextStats.rows} 条，满足目标 ${capacityTask?.target || onlineUsersTarget} 用户）`
-					: `点击验收时自动生成（当前 ${contextStats?.rows || 0}/${capacityTask?.target || onlineUsersTarget} 条，将根据所选场景自动执行）`)
-				: (model.business.contextContent?.trim() ? "已缓存 user_contexts.jsonl，将按任务数量切分" : "请先执行控制层登录/策略链路生成用户上下文")
+			ok: true,
+			detail: contextStats?.rows && contextStats.rows >= (selectedCapacityMetric === "online_users" ? (capacityTask?.target || onlineUsersTarget) : capacityClientCount)
+				? `已就绪（缓存 ${contextStats.rows} 条，满足 ${selectedCapacityMetric === "online_users" ? (capacityTask?.target || onlineUsersTarget) : capacityClientCount} 个用户）`
+				: `启动时若不足将自动生成（当前 ${contextStats?.rows || 0} 条）`
 		},
-		...(selectedCapacityMetric === "online_users" ? [] : [{ label: "隧道内业务目标", ok: Boolean(model.business.scenarios.length && selectedBusinessScenarioIds.length), detail: model.business.scenarios.length && selectedBusinessScenarioIds.length ? "已选择业务场景，连接将通过隧道访问该目标" : "请选择一个已配置的业务场景" }]),
+		...(selectedCapacityMetric === "online_users" ? [] : [{
+			label: capacityTargetMode === "mock" ? "Mock 服务端 Agent" : "隧道内业务目标",
+			ok: capacityTargetMode === "mock"
+				? Boolean(targetMockAgent && targetMockAgent.status === "online")
+				: Boolean(model.business.scenarios.length && selectedBusinessScenarioIds.length),
+			detail: capacityTargetMode === "mock"
+				? (targetMockAgent && targetMockAgent.status === "online"
+					? `已选择 ${agentName(targetMockAgent)} (${targetMockAgent.host || targetMockAgent.base_url}) 作为 Mock 终点`
+					: "请选择在线的 Mock 服务端 Agent")
+				: (model.business.scenarios.length && selectedBusinessScenarioIds.length
+					? "已选择业务场景，连接将通过隧道访问该目标"
+					: "请选择一个已配置的业务场景")
+		}]),
 		...(selectedCapacityMetric !== "online_users" && contextStats?.allowedIps?.length ? (() => {
-			const sc = model.business.scenarios.find((s) => s.id === selectedBusinessScenarioIds[0]);
-			const step = sc?.steps?.[0];
-			const iface = model.business.interfaces.find((i) => i.id === step?.interface_id);
-			const targetUrl = iface?.url || "";
+			let targetUrl = "";
+			let targetName = "";
+			if (capacityTargetMode === "mock") {
+				const host = targetMockAgent?.host || "127.0.0.1";
+				targetUrl = `http://${host}:${mockServerPort}/test`;
+				targetName = `Mock 服务 (${host}:${mockServerPort})`;
+			} else {
+				const sc = model.business.scenarios.find((s) => s.id === selectedBusinessScenarioIds[0]);
+				const step = sc?.steps?.[0];
+				const iface = model.business.interfaces.find((i) => i.id === step?.interface_id);
+				targetUrl = iface?.url || "";
+				targetName = iface?.name ? `业务接口【${iface.name}】` : "目标业务服务";
+			}
 			if (!targetUrl) return [];
 			const rbac = checkTargetRbac({
 				target: targetUrl,
 				allowedIps: contextStats.allowedIps,
 				username: effectiveUsername,
-				targetName: iface?.name ? `业务接口【${iface.name}】` : "目标业务服务"
+				targetName
 			});
 			return [{
 				label: "RBAC 策略授权",
@@ -476,7 +517,12 @@ export function AcceptanceTaskView() {
 			if (!capacityTask.poolSeen) setCapacityTask((previous) => previous ? { ...previous, poolSeen: true } : previous);
 			return;
 		}
-		if (!capacityTask.poolSeen) return;
+		if (!capacityTask.poolSeen) {
+			if (wireGuardClientReadyCount >= capacityTask.clientCount || wireGuardClientsPhase === "done") {
+				setCapacityTask((previous) => previous ? { ...previous, poolSeen: true } : previous);
+			}
+			return;
+		}
 		if (wireGuardClientsPhase !== "done" || wireGuardClientReadyCount < capacityTask.clientCount) {
 			setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
 			return;
@@ -866,7 +912,7 @@ export function AcceptanceTaskView() {
       port: model.tunnel.port || 5201,
       protocol,
       durationSec,
-      parallel,
+      parallel: protocol === "udp" ? 1 : parallel,
       bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
       clientAgentIds: clientIds,
       customArgs: customArgs || undefined,
@@ -1070,12 +1116,12 @@ export function AcceptanceTaskView() {
     const isCustom = !model.tunnel.autoServerEnabled;
     const effectiveServer = (isCustom ? model.tunnel.server : (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
 
-    // 自定义 Server 模式下预检
-    if (isCustom && effectiveServer && !serverRunningInfo) {
+    // 自定义 Server 模式或 UDP 模式下预检连通性
+    if (effectiveServer && (!serverRunningInfo || protocol === "udp")) {
       setProbingServer(true);
       try {
         const preflight = await probeServerConnectivity();
-        if (preflight.category === "server_not_listening" || preflight.category === "rbac_unauthorized") {
+        if (preflight.category === "server_not_listening" || preflight.category === "rbac_unauthorized" || preflight.category === "stream_socket_error") {
           setDiagnosticResult(preflight);
           setDiagnosticModalOpen(true);
           return;
@@ -1116,11 +1162,11 @@ export function AcceptanceTaskView() {
     const isCustom = !model.tunnel.autoServerEnabled;
     const effectiveServer = (isCustom ? model.tunnel.server : (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
 
-    if (isCustom && effectiveServer && !serverRunningInfo) {
+    if (effectiveServer && (!serverRunningInfo || protocol === "udp")) {
       setProbingServer(true);
       try {
         const preflight = await probeServerConnectivity();
-        if (preflight.category === "server_not_listening" || preflight.category === "rbac_unauthorized") {
+        if (preflight.category === "server_not_listening" || preflight.category === "rbac_unauthorized" || preflight.category === "stream_socket_error") {
           setDiagnosticResult(preflight);
           setDiagnosticModalOpen(true);
           return;
@@ -1144,46 +1190,132 @@ export function AcceptanceTaskView() {
     await launchPeakStep(initial.currentTargetMbps, prep.namespace);
   };
 
-	const startCapacityAcceptance = () => {
-		if (!selectedCapacityMetric || !capacityReadiness.every((item) => item.ok)) return;
+	const startCapacityAcceptance = async () => {
+		if (!selectedCapacityMetric) {
+			message.warning("请选择要验收的容量指标");
+			return;
+		}
+		const unready = capacityReadiness.find((item) => !item.ok);
+		if (unready) {
+			message.warning(`前置条件未就绪: 【${unready.label}】${unready.detail}`);
+			return;
+		}
 
-		// 若为并发连接或新建连接，且存在已下发的 AllowedIPs，执行前置 RBAC 授权核验与拦截
+		const mockScenarioId = "capacity-mock-scenario";
+		const mockIfaceId = "capacity-mock-iface";
+		let currentInterfaces = [...model.business.interfaces];
+		let currentScenarios = [...model.business.scenarios];
+
+		// 若为并发连接或新建连接，执行目标服务就绪与前置 RBAC 授权核验
 		if (selectedCapacityMetric !== "online_users") {
-			const selectedScenarioId = selectedBusinessScenarioIds[0];
-			const scenario = model.business.scenarios.find((s) => s.id === selectedScenarioId);
-			const step = scenario?.steps?.[0];
-			const iface = model.business.interfaces.find((i) => i.id === step?.interface_id);
-			const targetUrl = iface?.url || "";
-
-			const allowedIps = contextStats?.allowedIps || [];
-			if (targetUrl && allowedIps.length > 0) {
-				const rbac = checkTargetRbac({
-					target: targetUrl,
-					allowedIps,
-					username: effectiveUsername,
-					targetName: iface?.name ? `业务接口【${iface.name}】` : "目标业务服务"
-				});
-				if (!rbac.ok) {
-					setRbacModalState({
-						open: true,
-						serverIp: rbac.serverIp,
-						serverPort: rbac.serverPort,
-						username: effectiveUsername,
-						allowedIps: rbac.parsedAllowedIps,
-						targetType: rbac.targetName
-					});
+			if (capacityTargetMode === "mock") {
+				if (!targetMockAgent || !targetMockAgent.base_url) {
+					message.error("未找到可用的 Mock 服务端 Agent，请先连接或配置 Agent。");
 					return;
+				}
+				const mockHost = targetMockAgent.host || "127.0.0.1";
+				const mockPort = mockServerPort || 19090;
+				try {
+					await proxyAgent(targetMockAgent.base_url, "/api/mock/start", "POST", {
+						port: mockPort,
+						protocol: "http"
+					});
+				} catch (err: any) {
+					console.warn("启动 Agent Mock 服务提示:", err);
+				}
+
+				const allowedIps = contextStats?.allowedIps || [];
+				if (allowedIps.length > 0) {
+					const rbac = checkTargetRbac({
+						target: `http://${mockHost}:${mockPort}/test`,
+						allowedIps,
+						username: effectiveUsername,
+						targetName: `Mock 服务 (${mockHost}:${mockPort})`
+					});
+					if (!rbac.ok) {
+						setRbacModalState({
+							open: true,
+							serverIp: rbac.serverIp,
+							serverPort: rbac.serverPort,
+							username: effectiveUsername,
+							allowedIps: rbac.parsedAllowedIps,
+							targetType: `Mock 服务 (${mockHost}:${mockPort})`
+						});
+						return;
+					}
+				}
+
+				// 自动注入/更新 Mock 业务接口与场景
+				const ifaceIdx = currentInterfaces.findIndex((i) => i.id === mockIfaceId);
+				const mockIface = {
+					id: mockIfaceId,
+					name: "Agent内置Mock服务",
+					kind: "http" as const,
+					url: `http://${mockHost}:${mockPort}/test`,
+					method: "GET" as const,
+					headers: {},
+					body: "",
+					content_type: "none" as const
+				};
+				if (ifaceIdx >= 0) {
+					currentInterfaces[ifaceIdx] = mockIface;
+				} else {
+					currentInterfaces.push(mockIface);
+				}
+				const scenIdx = currentScenarios.findIndex((s) => s.id === mockScenarioId);
+				const mockScenario = {
+					id: mockScenarioId,
+					name: "Agent内置Mock高并发场景",
+					mode: "sequence" as const,
+					weight: 1,
+					think_ms: 0,
+					steps: [{ interface_id: mockIfaceId, enabled: true }]
+				};
+				if (scenIdx >= 0) {
+					currentScenarios[scenIdx] = mockScenario;
+				} else {
+					currentScenarios.push(mockScenario);
+				}
+			} else {
+				const selectedScenarioId = selectedBusinessScenarioIds[0];
+				const scenario = model.business.scenarios.find((s) => s.id === selectedScenarioId);
+				const step = scenario?.steps?.[0];
+				const iface = model.business.interfaces.find((i) => i.id === step?.interface_id);
+				const targetUrl = iface?.url || "";
+
+				const allowedIps = contextStats?.allowedIps || [];
+				if (targetUrl && allowedIps.length > 0) {
+					const rbac = checkTargetRbac({
+						target: targetUrl,
+						allowedIps,
+						username: effectiveUsername,
+						targetName: iface?.name ? `业务接口【${iface.name}】` : "目标业务服务"
+					});
+					if (!rbac.ok) {
+						setRbacModalState({
+							open: true,
+							serverIp: rbac.serverIp,
+							serverPort: rbac.serverPort,
+							username: effectiveUsername,
+							allowedIps: rbac.parsedAllowedIps,
+							targetType: rbac.targetName
+						});
+						return;
+					}
 				}
 			}
 		}
 
 		const target = Math.max(1, Number(capacityInputTarget) || 1);
-		const selectedCapacityScenarioIds = selectedCapacityMetric === "online_users" ? [] : selectedBusinessScenarioIds.slice(0, 1);
 		const clientCount = selectedCapacityMetric === "online_users"
 			? target
 			: Math.max(1, Number(capacityClientCount) || 1);
 		const connectionsPerClient = Math.max(1, Math.ceil(target / clientCount));
 		const connectionMode = model.wireguardClientSim.clientBusiness?.connectionMode || (selectedCapacityMetric === "concurrent_connections" ? "hold_open" : "request");
+		const selectedCapacityScenarioIds = selectedCapacityMetric === "online_users"
+			? []
+			: (capacityTargetMode === "mock" ? [mockScenarioId] : selectedBusinessScenarioIds.slice(0, 1));
+
 		const nextSpecification = {
 			...model.specification,
 			enabled: true,
@@ -1193,13 +1325,18 @@ export function AcceptanceTaskView() {
 			concurrentConnectionsTarget,
 			newConnectionsPerSecTarget
 		};
+		const nextBusiness = {
+			...model.business,
+			...(capacityTargetMode === "mock" ? { interfaces: currentInterfaces, scenarios: currentScenarios } : {})
+		};
 		patchModel({
 			...model,
+			business: nextBusiness,
 			specification: nextSpecification,
 			wireguardClientSim: {
 				...model.wireguardClientSim,
 				clientBusiness: selectedCapacityMetric === "online_users" ? model.wireguardClientSim.clientBusiness : {
-					...(model.wireguardClientSim.clientBusiness || model.business),
+					...(model.wireguardClientSim.clientBusiness || nextBusiness),
 					selectedScenarioIds: selectedCapacityScenarioIds,
 					connectionMode
 				},
@@ -1213,12 +1350,20 @@ export function AcceptanceTaskView() {
 				loadTargetRps: selectedCapacityMetric === "new_connections" ? target : 0
 			}
 		});
-		const needsContextGen = selectedCapacityMetric === "online_users" && (!contextStats?.rows || contextStats.rows < target);
+
+		const needsContextGen = (contextStats?.rows || 0) < clientCount;
+		const needsPoolCreate = wireGuardClientReadyCount < clientCount;
+		const initialStage: CapacityTask["stage"] = needsContextGen
+			? "generating_context"
+			: needsPoolCreate
+				? "launching_pool"
+				: (selectedCapacityMetric === "online_users" ? "waiting_pool" : "launching_business");
+
 		if (selectedCapacityMetric === "online_users") {
 			setOnlineUsersPoints([
 				{
 					time: new Date().toLocaleTimeString(),
-					online: 0,
+					online: wireGuardClientReadyCount,
 					target
 				}
 			]);
@@ -1229,8 +1374,9 @@ export function AcceptanceTaskView() {
 			clientCount,
 			connectionsPerClient,
 			durationSec: Math.max(5, capacityDurationSec),
-			stage: needsContextGen ? "generating_context" : "launching_pool",
-			contextGenStartedAt: needsContextGen ? Date.now() : undefined
+			stage: initialStage,
+			contextGenStartedAt: needsContextGen ? Date.now() : undefined,
+			poolSeen: !needsPoolCreate
 		});
 	};
 
@@ -1885,29 +2031,82 @@ export function AcceptanceTaskView() {
                     ) : null}
                   </>
                 ) : (
-                  <Field label="业务场景" required hint="连接目标取自该场景第一个已启用接口。">
-                    <Select
-                      allowClear
-                      style={{ width: "100%" }}
-                      placeholder="选择业务场景"
-                      value={selectedBusinessScenarioIds[0]}
-                      options={model.business.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
-                      disabled={capacityTaskBusy}
-                      onChange={(value) => {
-                        resetCapacityTask();
-                        patchModel({
-                          ...model,
-                          wireguardClientSim: {
-                            ...model.wireguardClientSim,
-                            clientBusiness: {
-                              ...(model.wireguardClientSim.clientBusiness || model.business),
-                              selectedScenarioIds: value ? [String(value)] : []
-                            }
-                          }
-                        });
-                      }}
-                    />
-                  </Field>
+                  <>
+                    <Field label="目标服务模式" span={2} hint="并发连接与新建连接需目标服务端承载。默认推荐使用 Agent 内置高性能 Mock 服务，亦可选择自定义真实业务场景。">
+                      <Segmented
+                        block
+                        value={capacityTargetMode}
+                        options={[
+                          { label: "Agent 内置高性能 Mock 服务 (默认推荐)", value: "mock" },
+                          { label: "自定义业务场景 (真实业务接口)", value: "business" }
+                        ]}
+                        disabled={capacityTaskBusy}
+                        onChange={(val) => {
+                          resetCapacityTask();
+                          setCapacityTargetMode(val as "mock" | "business");
+                        }}
+                      />
+                    </Field>
+
+                    {capacityTargetMode === "mock" ? (
+                      <>
+                        <Field label="Mock 服务端 Agent" required hint="将在该 Agent 上自动拉起高速 HTTP/TCP Mock 服务，轻松承载海量长连接与高频新建连接。">
+                          <Select
+                            style={{ width: "100%" }}
+                            placeholder="选择 Mock 服务端 Agent"
+                            value={targetMockAgent?.id}
+                            disabled={capacityTaskBusy}
+                            options={availableServerAgents.map((agent) => ({
+                              label: `${agentName(agent)} · ${agent.status === "online" ? "在线" : agent.status || "未知"} (${agent.host || agent.base_url})`,
+                              value: agent.id,
+                              disabled: agent.status !== "online"
+                            }))}
+                            onChange={(value) => {
+                              resetCapacityTask();
+                              setMockServerAgentId(String(value));
+                            }}
+                          />
+                        </Field>
+                        <Field label="Mock 服务监听端口" required hint="完全由您自定义，请确保与 SDP 管理控制台授权策略中的 AllowedIPs 端口保持一致。">
+                          <InputNumber
+                            min={1}
+                            max={65535}
+                            style={{ width: "100%" }}
+                            value={mockServerPort}
+                            disabled={capacityTaskBusy}
+                            onChange={(value) => {
+                              resetCapacityTask();
+                              setMockServerPort(Math.max(1, Number(value) || 19090));
+                            }}
+                          />
+                        </Field>
+                      </>
+                    ) : (
+                      <Field label="业务场景" required hint="连接目标取自该场景第一个已启用接口。">
+                        <Select
+                          allowClear
+                          style={{ width: "100%" }}
+                          placeholder="选择业务场景"
+                          value={selectedBusinessScenarioIds[0]}
+                          options={model.business.scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
+                          disabled={capacityTaskBusy}
+                          onChange={(value) => {
+                            resetCapacityTask();
+                            patchModel({
+                              ...model,
+                              wireguardClientSim: {
+                                ...model.wireguardClientSim,
+                                clientBusiness: {
+                                  ...(model.wireguardClientSim.clientBusiness || model.business),
+                                  selectedScenarioIds: value ? [String(value)] : []
+                                }
+                              }
+                            });
+                          }}
+                        />
+                      </Field>
+                    )}
+                  </>
                 )}
 
                 <Field label="客户端执行 Agent" span={2} required hint="支持选择多个在线 Linux Agent 协同分摊创建客户端池，共同承载目标在线用户数。">
@@ -2226,28 +2425,54 @@ export function AcceptanceTaskView() {
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                       <Typography.Text strong style={{ color: "#1d39c4" }}>
                         <SyncOutlined spin style={{ marginRight: 6 }} />
-                        阶段 1/2: 正在自动生成用户上下文...
+                        阶段 1/2: 正在自动生成用户上下文 (已耗时 {contextGenElapsedSec} 秒)...
                       </Typography.Text>
                       <Tag color="blue">目标: {capacityTask.target} 用户</Tag>
                     </div>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      正在根据场景「{wireGuardContextScenario?.name || wireGuardContextScenario?.id || "控制器场景"}」自动执行登录认证并换取 WireGuard 策略路由，生成完成后自动进入阶段 2 建立客户端池。
+                      已耗时 {contextGenElapsedSec} 秒。正在根据场景「{wireGuardContextScenario?.name || wireGuardContextScenario?.id || "控制器场景"}」自动执行登录认证并换取 WireGuard 策略路由，生成完成后自动进入阶段 2 建立客户端池。
                     </Typography.Text>
-                    <Progress percent={65} status="active" strokeColor="#1677ff" showInfo={false} />
+                    <Progress
+                      percent={Math.min(95, Math.floor((contextGenElapsedSec / Math.max(5, Math.ceil(capacityTask.target / 10))) * 90) + 5)}
+                      status="active"
+                      strokeColor="#1677ff"
+                    />
                   </Space>
                 </div>
               ) : null}
 
               {capacityTaskBusy && capacityTask?.stage !== "observing_online" && capacityTask?.stage !== "generating_context" ? (
-                <Alert
-                  type="info"
-                  showIcon
-                  icon={<SyncOutlined spin />}
-                  message="正在执行目标验收"
-                  description={capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool"
-                    ? "阶段 2/2: 正在批量创建 WireGuard 隧道客户端池并等待就绪..."
-                    : "正在通过虚拟隧道向业务目标发起连接测量..."}
-                />
+                <div style={{ padding: "12px 14px", background: "#f6ffed", border: "1px solid #b7eb8f", borderRadius: 6 }}>
+                  <Space direction="vertical" style={{ width: "100%" }} size={6}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <Typography.Text strong style={{ color: "#237804" }}>
+                        <SyncOutlined spin style={{ marginRight: 6 }} />
+                        {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool"
+                          ? "阶段 2/2: 正在拉起 WireGuard 隧道客户端池并接入网关..."
+                          : "正在通过虚拟隧道向目标服务发起连接与业务测量..."}
+                      </Typography.Text>
+                      {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" ? (
+                        <Tag color="green">就绪: {wireGuardClientReadyCount} / {capacityTask.clientCount}</Tag>
+                      ) : null}
+                    </div>
+                    {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" ? (
+                      <>
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          正在为每个虚拟客户端创建网络命名空间、配置 WireGuard 接口与密钥对，并建立加密隧道。
+                        </Typography.Text>
+                        <Progress
+                          percent={Math.min(100, Math.round((wireGuardClientReadyCount / Math.max(1, capacityTask.clientCount)) * 100))}
+                          status="active"
+                          strokeColor="#52c41a"
+                        />
+                      </>
+                    ) : (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        已就绪 {wireGuardClientReadyCount} 个隧道客户端，正在进行连接保持与业务打流测量...
+                      </Typography.Text>
+                    )}
+                  </Space>
+                </div>
               ) : null}
 
               {tunnelRunning && !pipelineRunning ? (
@@ -2277,12 +2502,12 @@ export function AcceptanceTaskView() {
                       icon={<CheckCircleOutlined />}
                       loading={isTunnel ? (tunnelPhase === "starting" || peakProbe?.status === "launching" || pipelineRunning) : capacityTaskBusy}
                       disabled={!isRunning && !allReady}
-                      onClick={isTunnel ? (acceptanceMode === "peak" ? startPeakProbe : startAcceptance) : startCapacityAcceptance}
+                      onClick={isTunnel ? (acceptanceMode === "peak" ? startPeakProbe : startAcceptance) : () => { void startCapacityAcceptance(); }}
                     >
                       {isRunning
                         ? (isTunnel
                             ? (pipelineRunning ? (pipelineStage || "准备全链路环境...") : "打流采样中...")
-                            : (capacityTask?.stage === "generating_context" ? "生成上下文中..." : "任务执行中..."))
+                            : (capacityTask?.stage === "generating_context" ? `生成上下文中 (${contextGenElapsedSec}s)...` : "任务执行中..."))
                         : (isTunnel
                             ? (acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收")
                             : `开始${capacityMetricLabel(acceptanceMetric)}验收`)}
@@ -2410,18 +2635,22 @@ export function AcceptanceTaskView() {
                 descText = `稳态期结束时仅有 ${wireGuardClientReadyCount}/${target} 个客户端在线（要求 >= 95%）。`;
               } else if (capacityTask?.stage === "generating_context") {
                 bannerClass = "running";
-                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>上下文生成中 RUNNING</Tag>;
-                titleText = `最大在线用户数：正在自动生成用户上下文 (目标: ${target} 用户)`;
-                rateText = "阶段 1/2";
-                descText = `正在根据场景「${wireGuardContextScenario?.name || "控制器场景"}」自动执行登录认证并生成 ${target} 个用户上下文，生成完成后自动无缝建立 WireGuard 虚拟网卡池。`;
+                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>上下文生成中 ({contextGenElapsedSec}s)</Tag>;
+                titleText = `最大在线用户数：正在自动批量生成上下文 (${contextGenElapsedSec}s)`;
+                rateText = `已耗时 ${contextGenElapsedSec}s · 阶段 1/2`;
+                descText = `正在根据场景「${wireGuardContextScenario?.name || "控制器场景"}」自动并发执行登录认证并生成 ${target} 个用户上下文，完成后自动无缝拉起客户端隧道池。`;
               } else if (capacityTaskBusy) {
                 bannerClass = "running";
-                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
+                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>
+                  {capacityTask?.stage === "observing_online" ? "稳态保持中 RUNNING" : "客户端池拉起中 RUNNING"}
+                </Tag>;
                 titleText = capacityTask?.stage === "observing_online"
                   ? `最大在线用户数：稳态保持观测中 (剩余 ${capacityTask.observeRemainingSec || 0} 秒)`
-                  : "最大在线用户数：正在批量建立客户端池...";
-                rateText = `当前在线: ${wireGuardClientReadyCount}`;
-                descText = `正在维持 ${wireGuardClientReadyCount}/${target} 个虚拟隧道客户端在线，20s 周期 refreshToken 持续保活调度中。`;
+                  : `最大在线用户数：正在批量拉起客户端池 (${wireGuardClientReadyCount} / ${target})`;
+                rateText = `当前就绪: ${wireGuardClientReadyCount} (${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%)`;
+                descText = capacityTask?.stage === "observing_online"
+                  ? `正在维持 ${wireGuardClientReadyCount}/${target} 个虚拟隧道客户端在线，20s 周期 refreshToken 持续保活调度中。`
+                  : `正在为每个虚拟客户端创建网络命名空间并建立加密隧道，当前已就绪 ${wireGuardClientReadyCount} 个客户端。`;
               } else {
                 titleText = `最大在线用户数：准备就绪 (目标: ${target} 用户)`;
                 rateText = "基准线";

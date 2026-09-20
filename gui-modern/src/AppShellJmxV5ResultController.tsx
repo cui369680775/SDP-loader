@@ -710,9 +710,14 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 			return previous.current <= lastPage ? previous : { ...previous, current: lastPage };
 		});
 	}, [wireGuardClientHealthRows.length]);
-  const wireGuardClientReadyCount = useMemo(() => (
-    wireGuardClientHealthRows.filter((row) => row.ready).length
-  ), [wireGuardClientHealthRows]);
+  const wireGuardClientReadyCount = useMemo(() => {
+    const fromRows = wireGuardClientHealthRows.filter((row) => row.ready).length;
+    const fromJobs = wireGuardClientsJobs.reduce(
+      (sum, job) => sum + Number(job.summary?.ready_clients ?? job.summary?.created_clients ?? 0),
+      0
+    );
+    return Math.max(fromRows, fromJobs);
+  }, [wireGuardClientHealthRows, wireGuardClientsJobs]);
   const wireGuardTokenKeepaliveTotals = useMemo(() => wireGuardClientHealthRows.reduce((totals, row) => ({
     attempts: totals.attempts + Number(row.tokenKeepaliveAttempts || 0),
     succeeded: totals.succeeded + Number(row.tokenKeepaliveSucceeded || 0),

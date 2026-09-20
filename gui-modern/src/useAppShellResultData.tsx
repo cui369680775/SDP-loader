@@ -216,9 +216,14 @@ export function useAppShellResultData(context: ResultDataContext) {
       });
     })
   ), [wireGuardClientsJobs]);
-  const wireGuardClientReadyCount = useMemo(() => (
-    wireGuardClientHealthRows.filter((row) => row.ready).length
-  ), [wireGuardClientHealthRows]);
+  const wireGuardClientReadyCount = useMemo(() => {
+    const fromRows = wireGuardClientHealthRows.filter((row) => row.ready).length;
+    const fromJobs = wireGuardClientsJobs.reduce(
+      (sum, job) => sum + Number(job.summary?.ready_clients ?? job.summary?.created_clients ?? 0),
+      0
+    );
+    return Math.max(fromRows, fromJobs);
+  }, [wireGuardClientHealthRows, wireGuardClientsJobs]);
   const wireGuardClientAgentCounts = useMemo(() => {
     const counts = new Map<string, number>();
     wireGuardClientHealthRows.forEach((row) => counts.set(row.agent, (counts.get(row.agent) || 0) + 1));

@@ -1143,7 +1143,7 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 			args = append(args, "-l", "1280")
 		}
 	}
-	if req.Parallel > 1 {
+	if req.Parallel > 1 && req.Protocol != "udp" {
 		args = append(args, "-P", fmt.Sprintf("%d", req.Parallel))
 	}
 	if req.Reverse {
