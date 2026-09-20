@@ -24,8 +24,22 @@ export function percentileFromHistogram(histogram: LatencyHistogram | undefined,
   const total = histogram.buckets.reduce((sum, item) => sum + normalizeNumber(item.count), 0) + normalizeNumber(histogram.overflowCount);
   if (total <= 0) return 0;
   const rank = Math.max(1, Math.ceil(total * percentile));
+  let prevLe = 0;
+  let prevSeen = 0;
   let seen = 0;
-  for (const bucket of histogram.buckets) { seen += normalizeNumber(bucket.count); if (seen >= rank) return normalizeNumber(bucket.le); }
+  for (const bucket of histogram.buckets) {
+    const count = normalizeNumber(bucket.count);
+    seen += count;
+    const le = normalizeNumber(bucket.le);
+    if (seen >= rank) {
+      if (count <= 0) return le;
+      const fraction = (rank - prevSeen) / count;
+      const interpolated = prevLe + (le - prevLe) * Math.min(Math.max(fraction, 0), 1);
+      return Math.round(interpolated * 100) / 100;
+    }
+    prevLe = le;
+    prevSeen = seen;
+  }
   if (normalizeNumber(histogram.overflowCount) > 0) return Number.POSITIVE_INFINITY;
   return histogram.buckets.length ? normalizeNumber(histogram.buckets[histogram.buckets.length - 1].le) : 0;
 }
@@ -38,12 +52,26 @@ export function latencyStatsFromHistogram(basis: LatencyStats["basis"], histogra
   if (samples <= 0) return emptyLatencyStats(basis);
   const ranks = [.5, .9, .95, .99].map((percentile) => Math.max(1, Math.ceil(samples * percentile)));
   const values: Array<number | undefined> = [undefined, undefined, undefined, undefined];
+  let prevLe = 0;
+  let prevSeen = 0;
   let seen = 0;
   for (let index = 0; index < histogram.buckets.length; index += 1) {
-    seen += bucketCounts[index];
+    const count = bucketCounts[index];
+    seen += count;
+    const le = normalizeNumber(histogram.buckets[index].le);
     for (let rankIndex = 0; rankIndex < ranks.length; rankIndex += 1) {
-      if (values[rankIndex] === undefined && seen >= ranks[rankIndex]) values[rankIndex] = normalizeNumber(histogram.buckets[index].le);
+      if (values[rankIndex] === undefined && seen >= ranks[rankIndex]) {
+        if (count <= 0) {
+          values[rankIndex] = le;
+        } else {
+          const fraction = (ranks[rankIndex] - prevSeen) / count;
+          const interpolated = prevLe + (le - prevLe) * Math.min(Math.max(fraction, 0), 1);
+          values[rankIndex] = Math.round(interpolated * 100) / 100;
+        }
+      }
     }
+    prevLe = le;
+    prevSeen = seen;
   }
   const fallback = overflowCount > 0 ? Number.POSITIVE_INFINITY : (histogram.buckets.length ? normalizeNumber(histogram.buckets[histogram.buckets.length - 1].le) : 0);
   const resolved = values.map((value) => value === undefined ? fallback : value);

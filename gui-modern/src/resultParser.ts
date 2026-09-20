@@ -70,6 +70,8 @@ export function aggregateResultRows(key: string, label: string, rows: ResultRow[
     p99: 0
   };
   let avgWeightedSum = 0;
+  let p95WeightedSum = 0;
+  let p99WeightedSum = 0;
   for (const row of rows) {
     const samples = numberValue(row.samples);
     out.samples += samples;
@@ -77,11 +79,13 @@ export function aggregateResultRows(key: string, label: string, rows: ResultRow[
     out.fail += numberValue(row.fail);
     out.tps += numberValue(row.tps);
     avgWeightedSum += numberValue(row.avgMs) * samples;
-    out.p95 = Math.max(out.p95, numberValue(row.p95));
-    out.p99 = Math.max(out.p99, numberValue(row.p99));
+    p95WeightedSum += numberValue(row.p95) * samples;
+    p99WeightedSum += numberValue(row.p99) * samples;
     out.latencyPercentilesHidden = Boolean(out.latencyPercentilesHidden || row.latencyPercentilesHidden);
   }
   out.avgMs = out.samples > 0 ? avgWeightedSum / out.samples : 0;
+  out.p95 = out.samples > 0 ? p95WeightedSum / out.samples : 0;
+  out.p99 = out.samples > 0 ? p99WeightedSum / out.samples : 0;
   return normalizeResultRowMetrics(out);
 }
 
@@ -124,7 +128,7 @@ export function parseSummaryObject(summary: any): ResultRow[] {
     p99: Number(summary.latency_success?.p99_ms ?? summary.overall_p99_ms ?? 0),
     latencyPercentilesHidden: false
   });
-  const overall = stepRows.length ? aggregateResultRows("overall", "overall", stepRows) : backendOverall;
+  const overall = backendOverall.samples > 0 ? backendOverall : (stepRows.length ? aggregateResultRows("overall", "overall", stepRows) : backendOverall);
   return [overall, ...stepRows];
 }
 

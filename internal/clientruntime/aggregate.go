@@ -120,16 +120,36 @@ func PercentileMs(group GroupSnapshot, quantile float64) int64 {
 	// Nearest-rank percentiles use ceil(q*n). Truncating here biased every
 	// non-integral rank downward, which is especially misleading for small
 	// groups (for three samples, p95 incorrectly selected the second sample).
-	target := int64(math.Ceil(float64(group.Count) * quantile))
+	target := math.Ceil(float64(group.Count) * quantile)
 	if target < 1 {
 		target = 1
 	}
-	cumulative := int64(0)
+	var prevBound int64 = 0
+	var prevCumulative int64 = 0
+	var cumulative int64 = 0
 	for _, bound := range latencyBoundsMs {
-		cumulative += group.Histogram[bucketName(bound)]
-		if cumulative >= target {
-			return bound
+		count := group.Histogram[bucketName(bound)]
+		cumulative += count
+		if cumulative >= int64(target) {
+			if count <= 0 {
+				return bound
+			}
+			// Linearly interpolate within the bucket to avoid staircase jumps
+			fraction := (target - float64(prevCumulative)) / float64(count)
+			if fraction < 0 {
+				fraction = 0
+			} else if fraction > 1 {
+				fraction = 1
+			}
+			val := float64(prevBound) + float64(bound-prevBound)*fraction
+			res := int64(math.Round(val))
+			if res < 1 && group.LatencySum > 0 {
+				res = 1
+			}
+			return res
 		}
+		prevBound = bound
+		prevCumulative = cumulative
 	}
 	return latencyBoundsMs[len(latencyBoundsMs)-1]
 }

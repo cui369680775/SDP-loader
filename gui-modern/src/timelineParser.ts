@@ -118,7 +118,9 @@ export function parseControlTimelineCsv(
     const avgPriorSamples = priorSamples.reduce((a, b) => a + b, 0) / priorSamples.length;
 
     const isSeverelyTruncatedTime = actualDurationSec < effectiveBucketSec * 0.4;
-    const isSeverelyDepletedSamples = lastItem.samples < avgPriorSamples * 0.25 && lastItem.samples < 20;
+    const isSeverelyDepletedSamples =
+      lastItem.samples < avgPriorSamples * 0.35 ||
+      (lastItem.samples < 20 && lastItem.samples < avgPriorSamples * 0.7);
 
     if (isSeverelyTruncatedTime || isSeverelyDepletedSamples) {
       sortedBuckets = sortedBuckets.slice(0, -1);

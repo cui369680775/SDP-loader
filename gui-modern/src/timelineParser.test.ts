@@ -68,6 +68,26 @@ describe("parseControlTimelineCsv", () => {
     expect(points[points.length - 1].avgMs).toBe(15);
     expect(points[points.length - 1].p95).toBe(15);
   });
+
+  it("prunes high-concurrency tail drain artifact bucket even when sample count exceeds 20", () => {
+    const lines = ["at,scenario,step,action,success,latency_ms"];
+    const baseTime = new Date("2026-09-02T09:20:00.000Z").getTime();
+
+    // 3 normal 5s buckets with 1000 samples each
+    for (let b = 0; b < 3; b++) {
+      for (let i = 0; i < 1000; i++) {
+        lines.push(`${new Date(baseTime + (b * 5000) + (i * 4)).toISOString()},sc1,step1,login,true,10`);
+      }
+    }
+    // Tail bucket at 15.1s with 128 stranded samples (e.g. timeouts)
+    for (let i = 0; i < 128; i++) {
+      lines.push(`${new Date(baseTime + 15000 + (i * 15)).toISOString()},sc1,step1,login,true,30000`);
+    }
+
+    const points = parseControlTimelineCsv(lines.join("\n"), 5);
+    expect(points.length).toBe(3);
+    expect(points[points.length - 1].p95).toBe(10);
+  });
 });
 
 describe("mergeControlTrendSeries", () => {

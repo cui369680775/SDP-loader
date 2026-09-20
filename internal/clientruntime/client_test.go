@@ -50,6 +50,13 @@ func TestPercentileMsUsesNearestRank(t *testing.T) {
 	}
 }
 
+func TestPercentileMsLinearInterpolation(t *testing.T) {
+	group := GroupSnapshot{Count: 100, Histogram: map[string]int64{"1000": 90, "2500": 10}}
+	if got := PercentileMs(group, .95); got != 1750 {
+		t.Fatalf("p95 = %d, want linearly interpolated 1750", got)
+	}
+}
+
 func TestClientTokenAtomicUpdate(t *testing.T) {
 	state := &ClientState{}
 	state.SetToken("before")

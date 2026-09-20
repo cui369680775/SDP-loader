@@ -80,7 +80,9 @@ export function buildLayeredResultRows(rows: ResultRow[], scenarios: ScenarioMod
 
   const childRows = out.filter((row) => row.level === "scenario");
   const fallbackOverall = rows.find((row) => row.label === "overall") || rows[0];
-  const overall = childRows.length ? aggregateResultRows("overall", "总体汇总", childRows) : fallbackOverall;
+  const overall = fallbackOverall && fallbackOverall.label === "overall" && fallbackOverall.samples > 0
+    ? fallbackOverall
+    : (childRows.length ? aggregateResultRows("overall", "总体汇总", childRows) : fallbackOverall);
   return overall ? [{ ...overall, level: "overall", label: "总体汇总" }, ...out] : out;
 }
 
