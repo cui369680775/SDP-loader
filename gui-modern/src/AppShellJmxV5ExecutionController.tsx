@@ -1518,6 +1518,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     clientCount?: number;
     selectedAgentIds?: string[];
     tokenRefreshSec?: number;
+    contextContent?: string;
+    contextUpdatedAt?: string;
   }): Promise<boolean> => {
     if (wireGuardClientsRunning) return false;
     const isEnabled = override?.forceEnable ? true : model.wireguardClientSim.enabled;
@@ -1547,17 +1549,24 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       message.error("多 Agent 创建客户端池时，请在客户端池中配置分配比例，要求选中 Agent 权重均大于 0 且合计 100%");
 		return false;
     }
+    const effectiveContextContent = override?.contextContent !== undefined
+      ? override.contextContent
+      : model.business.contextContent;
+    const effectiveContextUpdatedAt = override?.contextUpdatedAt !== undefined
+      ? override.contextUpdatedAt
+      : model.business.contextUpdatedAt;
+
     const contextPath = wireGuardContextSourcePath();
-    if (!model.business.contextContent && !contextPath) {
+    if (!effectiveContextContent && !contextPath) {
       message.error("请先生成控制层上下文 user_contexts.jsonl，或填写/上传上下文文件");
 		return false;
     }
-    if (!model.business.contextContent && model.run.remoteEnabled) {
+    if (!effectiveContextContent && model.run.remoteEnabled) {
       message.error("远程 Linux Agent 需要 GUI 已缓存的 user_contexts.jsonl 内容。请先执行控制层专项测试刷新上下文。");
 		return false;
     }
-    const currentContextAgeMs = model.business.contextUpdatedAt ? Date.now() - Date.parse(model.business.contextUpdatedAt) : Number.POSITIVE_INFINITY;
-    if (model.business.contextContent && (!Number.isFinite(currentContextAgeMs) || currentContextAgeMs < 0 || currentContextAgeMs > WIREGUARD_CONTEXT_MAX_AGE_MS)) {
+    const currentContextAgeMs = effectiveContextUpdatedAt ? Date.now() - Date.parse(effectiveContextUpdatedAt) : Number.POSITIVE_INFINITY;
+    if (effectiveContextContent && (!Number.isFinite(currentContextAgeMs) || currentContextAgeMs < 0 || currentContextAgeMs > WIREGUARD_CONTEXT_MAX_AGE_MS)) {
       message.error("当前 user_contexts.jsonl 已超过 20 分钟或没有生成时间，登录 Token 可能已过期。请重新生成/刷新控制层上下文后再创建客户端池。");
 		return false;
     }
@@ -1565,7 +1574,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       message.error("创建客户端专项池需要控制层公钥策略使用“按用户/devId生成”，请切换后重新生成 user_contexts.jsonl。");
 		return false;
     }
-    const contextContent = model.business.contextContent;
+    const contextContent = effectiveContextContent;
     if (contextContent) {
       const validationError = validateWireGuardContextContent(contextContent);
       if (validationError) {

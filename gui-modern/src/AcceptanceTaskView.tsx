@@ -778,10 +778,14 @@ export function AcceptanceTaskView() {
       }
 
       let latestAllowedIps: string[] = contextStats?.allowedIps || [];
+      let latestContextContent: string | undefined = model.business.contextContent;
+      let latestContextUpdatedAt: string | undefined = model.business.contextUpdatedAt;
       if (generateWireGuardContexts) {
         try {
           const genRes = await generateWireGuardContexts();
           if (genRes?.ok && genRes?.contextContent) {
+            latestContextContent = genRes.contextContent;
+            latestContextUpdatedAt = new Date().toISOString();
             const newStats = summarizeWireGuardContextContent(genRes.contextContent);
             latestAllowedIps = newStats.allowedIps;
           } else if (!latestAllowedIps.length && genRes?.error) {
@@ -844,7 +848,9 @@ export function AcceptanceTaskView() {
           forceEnable: true,
           clientCount: 1,
           selectedAgentIds: selectedAgentId ? [selectedAgentId] : undefined,
-          tokenRefreshSec: 20
+          tokenRefreshSec: 20,
+          contextContent: latestContextContent,
+          contextUpdatedAt: latestContextUpdatedAt
         });
         if (!clientStarted && !wireGuardClientsRunning && !wireGuardClientReadyCount) {
           return { ok: false, error: "启动 WireGuard 虚拟隧道创建失败，请检查客户端 Agent 状态" };
@@ -1526,8 +1532,8 @@ export function AcceptanceTaskView() {
               </div>
 
               {/* 核心打流参数与快捷 Tags */}
-              <FieldGrid columns={3} minColumnWidth={160} style={{ marginTop: 12 }}>
-                <Field label="传输协议" hint="UDP 验证带宽线；TCP 验证拥塞">
+              <FieldGrid columns={2} minColumnWidth={180} style={{ marginTop: 12 }}>
+                <Field span={2} label="传输协议" hint="UDP 验证带宽线；TCP 验证拥塞">
                   <Segmented
                     block
                     value={protocol}
