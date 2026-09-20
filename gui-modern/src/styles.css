@@ -1226,6 +1226,7 @@ body,
 
 .resource-metric-chart {
   height: 208px;
+  min-height: 208px;
   width: 100%;
 }
 
@@ -1240,6 +1241,7 @@ body,
 
 .resource-metric-chart-section {
   min-width: 0;
+  min-height: 208px;
 }
 
 .resource-metric-chart-title {

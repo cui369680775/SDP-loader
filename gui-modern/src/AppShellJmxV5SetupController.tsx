@@ -2014,15 +2014,6 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     }
     setWireGuardContextGenerating(true);
     try {
-      patchModel({
-        ...model,
-        business: {
-          ...model.business,
-          contextContent: "",
-          contextPath: "",
-          contextUpdatedAt: ""
-        }
-      });
       const remoteContextAgent = model.run.remoteEnabled
         ? [...wireGuardSelectedAgents, ...pressureTestAgents].find((agent) => agent.status === "online" && agent.base_url)
         : undefined;

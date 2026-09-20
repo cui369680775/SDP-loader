@@ -404,7 +404,7 @@ export function useAppShellJmxV5Controller() {
 
   const executionFutureDependencies: { current: any } = { current: null };
   const executionState = useAppShellJmxV5ExecutionController({
-    model, setView, setRunDomain, runOrder, runEnabled,
+    view, model, setView, setRunDomain, runOrder, runEnabled,
     setExecutedControlScenarioIds, setRows, setSummaryRaw, summaryRaw, setRunAssessment,
     runAssessment, mixedLogDetailMode, setReportPreviewHtml, setRunning, running,
     setRunPhase, runPhase, setExecLog, setRemoteJobId, remoteJobId,

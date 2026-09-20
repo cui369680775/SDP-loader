@@ -777,9 +777,11 @@ export function AcceptanceTaskView() {
         setWireGuardContextTarget(1);
       }
 
-      let latestAllowedIps: string[] = contextStats?.allowedIps || [];
       let latestContextContent: string | undefined = model.business.contextContent;
       let latestContextUpdatedAt: string | undefined = model.business.contextUpdatedAt;
+      let latestAllowedIps: string[] = contextStats?.allowedIps?.length
+        ? contextStats.allowedIps
+        : (latestContextContent ? summarizeWireGuardContextContent(latestContextContent).allowedIps : []);
       if (generateWireGuardContexts) {
         try {
           const genRes = await generateWireGuardContexts();
@@ -788,11 +790,22 @@ export function AcceptanceTaskView() {
             latestContextUpdatedAt = new Date().toISOString();
             const newStats = summarizeWireGuardContextContent(genRes.contextContent);
             latestAllowedIps = newStats.allowedIps;
-          } else if (!latestAllowedIps.length && genRes?.error) {
+          } else if (latestContextContent && summarizeWireGuardContextContent(latestContextContent).rows > 0) {
+            // 已有可用上下文，刷新未成功时平滑降级复用，避免打断链路
+            if (!latestAllowedIps.length) {
+              latestAllowedIps = summarizeWireGuardContextContent(latestContextContent).allowedIps;
+            }
+            message.info("已平滑复用现有缓存的客户端隧道配置与 AllowedIPs 策略");
+          } else if (genRes?.error) {
             message.warning(`请求控制层刷新上下文提示: ${genRes.error}，将尝试使用已有配置`);
           }
         } catch (genErr: any) {
-          if (!latestAllowedIps.length) {
+          if (latestContextContent && summarizeWireGuardContextContent(latestContextContent).rows > 0) {
+            if (!latestAllowedIps.length) {
+              latestAllowedIps = summarizeWireGuardContextContent(latestContextContent).allowedIps;
+            }
+            message.info("已平滑复用现有缓存的客户端隧道配置");
+          } else if (!latestAllowedIps.length) {
             message.warning(`刷新上下文异常: ${genErr?.message || String(genErr)}`);
           }
         }

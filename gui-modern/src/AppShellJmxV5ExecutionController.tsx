@@ -260,6 +260,7 @@ import type { AppShellJmxV5SetupControllerValue } from "./AppShellJmxV5SetupCont
 
 type AppShellJmxV5ExecutionControllerDependencies = Pick<
   AppShellJmxV5BaseControllerValue & AppShellJmxV5SetupControllerValue,
+  | "view"
   | "model"
   | "setView"
   | "setRunDomain"
@@ -451,7 +452,7 @@ type WireGuardClientsBusinessStartOptions = {
 
 export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5ExecutionControllerDependencies, executionFutureDependencies: { current: AppShellJmxV5ExecutionFutureDependencies }) {
   const {
-    model, setView, setRunDomain, runOrder, runEnabled,
+    view, model, setView, setRunDomain, runOrder, runEnabled,
     setExecutedControlScenarioIds, setRows, setSummaryRaw, summaryRaw, setRunAssessment,
     runAssessment, mixedLogDetailMode, setReportPreviewHtml, setRunning, running,
     setRunPhase, runPhase, setExecLog, setRemoteJobId, remoteJobId,
@@ -782,6 +783,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
   };
 
   const showCompletionNotice = (domain: string, jobs: Array<{ jobId?: string; status: string }>, result: ResultSubView) => {
+    // 如果当前正在目标验收页面，不应被控制层压测完成弹窗打断或强制跳转
+    if (view === "acceptance" && result === "control") return;
+
     // 同一批任务的状态从 running 变为 done 不应重复弹出完成提示。
     const key = jobs.map((job) => job.jobId || "-").sort().join("|");
     if (!key || completionNoticeRef.current[domain] === key) return;

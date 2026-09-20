@@ -57,9 +57,11 @@ export const PersistentHoverChart = React.forwardRef<any, PersistentHoverChartPr
     };
   }, [option]);
 
+  const effectiveHeight = style?.height ?? (className ? undefined : 300);
+
   return (
     <div
-      style={{ position: "relative", width: "100%", height: style?.height || "100%", ...style }}
+      style={{ position: "relative", width: "100%", ...(effectiveHeight !== undefined ? { height: effectiveHeight } : {}), ...style }}
       className={className}
       onMouseMove={(e) => {
         const rect = e.currentTarget.getBoundingClientRect();
@@ -71,7 +73,7 @@ export const PersistentHoverChart = React.forwardRef<any, PersistentHoverChartPr
     >
       <ReactECharts
         ref={chartRef}
-        style={{ height: "100%", width: "100%" }}
+        style={{ height: effectiveHeight || "100%", width: style?.width || "100%" }}
         option={option}
         notMerge={notMerge}
         lazyUpdate={lazyUpdate}

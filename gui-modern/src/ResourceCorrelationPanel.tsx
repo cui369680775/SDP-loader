@@ -122,7 +122,15 @@ export function buildMetricTrendOption(lines: ChartLine[], aggregation: Aggregat
       }
     },
     xAxis: { type: "time", axisLabel: { fontSize: 11, hideOverlap: true, margin: 10 }, splitLine: { show: false } },
-    yAxis: yAxes.map((axis, index) => ({ type: "value", position: axis.position || (index ? "right" : "left"), min: axis.unit === "percent" ? 0 : undefined, max: axis.unit === "percent" ? 100 : undefined, axisLabel: { fontSize: 11, formatter: (value: number) => formatValue(value, axis.unit) }, splitLine: index ? { show: false } : { lineStyle: { color: "#edf0f5" } } })),
+    yAxis: yAxes.map((axis, index) => ({
+      type: "value",
+      position: axis.position || (index ? "right" : "left"),
+      min: axis.unit === "percent" ? 0 : undefined,
+      max: axis.unit === "percent" ? 100 : undefined,
+      splitNumber: 4,
+      axisLabel: { fontSize: 11, formatter: (value: number) => formatValue(value, axis.unit) },
+      splitLine: index ? { show: false } : { lineStyle: { color: "#edf0f5" } }
+    })),
     series: lines.map((line) => ({
       name: line.name,
       type: "line",
@@ -141,7 +149,7 @@ export function buildMetricTrendOption(lines: ChartLine[], aggregation: Aggregat
 
 function MetricTrend({ lines, aggregation, axes = [] }: { lines: ChartLine[]; aggregation: Aggregation; axes?: AxisSpec[] }) {
   const option = useMemo(() => buildMetricTrendOption(lines, aggregation, axes), [aggregation, axes, lines]);
-  return <PersistentHoverChart className="resource-metric-chart" option={option} />;
+  return <PersistentHoverChart className="resource-metric-chart" style={{ height: 208 }} option={option} />;
 }
 
 function ResourcePanelCard({ panel, series, aggregation }: { panel: typeof RESOURCE_PANELS[number]; series: MonitoringSeries[]; aggregation: Aggregation }) {
