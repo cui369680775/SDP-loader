@@ -1,6 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Collapse, Input, InputNumber, message, Popconfirm, Progress, Select, Segmented, Space, Steps, Table, Tag, Tooltip, Typography } from "antd";
-import { CheckCircleOutlined, CloseCircleOutlined, CloudServerOutlined, CodeOutlined, ExperimentOutlined, FieldTimeOutlined, InfoCircleOutlined, LinkOutlined, LockOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, StopOutlined, SyncOutlined, TeamOutlined, ThunderboltOutlined, UserOutlined } from "@ant-design/icons";
+import {
+  BarChartOutlined,
+  CheckCircleOutlined,
+  CloseCircleOutlined,
+  CloudServerOutlined,
+  CodeOutlined,
+  ExperimentOutlined,
+  FieldTimeOutlined,
+  InfoCircleOutlined,
+  LineChartOutlined,
+  LinkOutlined,
+  LockOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+  SettingOutlined,
+  StopOutlined,
+  SyncOutlined,
+  TeamOutlined,
+  ThunderboltOutlined,
+  UserOutlined
+} from "@ant-design/icons";
 import type { Agent } from "./managerClient";
 import type { TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
@@ -1491,11 +1511,11 @@ export function AcceptanceTaskView() {
                     loading={startingServer}
                     onClick={handleStartIperfServer}
                   >
-                    🚀 下发指令启动 iperf server 服务
+                    下发指令启动 iperf server 服务
                   </Button>
                   {serverRunningInfo ? (
-                    <Tag color="success">
-                      ✅ iperf3 Server 已在节点【{serverRunningInfo.agentLabel}】运行 (端口 {serverRunningInfo.port})
+                    <Tag color="success" icon={<CheckCircleOutlined />}>
+                      iperf3 Server 已在节点【{serverRunningInfo.agentLabel}】运行 (端口 {serverRunningInfo.port})
                     </Tag>
                   ) : (
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -1846,14 +1866,15 @@ export function AcceptanceTaskView() {
               })()}
 
               {/* 自动分摊与调度说明 */}
-              <div style={{ marginTop: 8, fontSize: 12, color: "#8c8c8c" }}>
-                {acceptanceMetric === "online_users" ? (
-                  `💡 目标创建 ${onlineUsersTarget} 个独立 WireGuard 客户端，建链后自动以 20s 周期调度 refreshToken 维持在线并监测心跳。`
-                ) : acceptanceMetric === "concurrent_connections" ? (
-                  `💡 自动分摊：${capacityClientCount} 个隧道用户，每个用户平均维持 ${Math.max(1, Math.ceil(concurrentConnectionsTarget / Math.max(1, capacityClientCount)))} 条长连接 (${(model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open") === "hold_open" ? "长连接挂起低频保活" : "持续业务交互活跃模式"})。`
-                ) : (
-                  `💡 自动分摊：${capacityClientCount} 个隧道用户，每个用户平均承担 ${Math.max(1, Math.ceil(newConnectionsPerSecTarget / Math.max(1, capacityClientCount)))} CPS 瞬时建连。`
-                )}
+              <div style={{ marginTop: 8, fontSize: 12, color: "#8c8c8c", display: "flex", alignItems: "center", gap: 6 }}>
+                <InfoCircleOutlined style={{ color: "#1677ff", flexShrink: 0 }} />
+                <span>
+                  {acceptanceMetric === "online_users"
+                    ? `目标创建 ${onlineUsersTarget} 个独立 WireGuard 客户端，建链后自动以 20s 周期调度 refreshToken 维持在线并监测心跳。`
+                    : acceptanceMetric === "concurrent_connections"
+                    ? `自动分摊：${capacityClientCount} 个隧道用户，每个用户平均维持 ${Math.max(1, Math.ceil(concurrentConnectionsTarget / Math.max(1, capacityClientCount)))} 条长连接 (${(model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open") === "hold_open" ? "长连接挂起低频保活" : "持续业务交互活跃模式"})。`
+                    : `自动分摊：${capacityClientCount} 个隧道用户，每个用户平均承担 ${Math.max(1, Math.ceil(newConnectionsPerSecTarget / Math.max(1, capacityClientCount)))} CPS 瞬时建连。`}
+                </span>
               </div>
             </Section>
           )}
@@ -1890,8 +1911,9 @@ export function AcceptanceTaskView() {
               ) : null}
 
               {acceptanceMetric === "tunnel" && keepaliveTick.active ? (
-                <Tag color="cyan">
-                  🟢 客户端虚拟隧道在线保活中（每 20s 自动请求 refreshToken 续存 Token，最近保活: {keepaliveTick.lastRefreshAt}）
+                <Tag color="cyan" style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "2px 8px" }}>
+                  <span className="pulse-dot-green" />
+                  <span>客户端虚拟隧道在线保活中（每 20s 自动请求 refreshToken 续存 Token，最近保活: {keepaliveTick.lastRefreshAt}）</span>
                 </Tag>
               ) : null}
 
@@ -2295,8 +2317,9 @@ export function AcceptanceTaskView() {
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13 }}>
-                      📈 并发活跃连接维持趋势（发压端 vs 后端双端对齐）
+                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                      <LineChartOutlined style={{ color: "#1677ff", marginRight: 6 }} />
+                      并发活跃连接维持趋势（发压端 vs 后端双端对齐）
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       实测客户端维持 vs 后端业务端口接收维持
@@ -2315,8 +2338,9 @@ export function AcceptanceTaskView() {
 
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13 }}>
-                      📊 新建连接速率 (CPS) 与连接质量
+                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                      <BarChartOutlined style={{ color: "#13c2c2", marginRight: 6 }} />
+                      新建连接速率 (CPS) 与连接质量
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       瞬时建连速率与失败数分布
@@ -2339,8 +2363,9 @@ export function AcceptanceTaskView() {
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13 }}>
-                      📈 新建连接速率 (CPS) 实时趋势与目标达标线
+                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                      <LineChartOutlined style={{ color: "#1677ff", marginRight: 6 }} />
+                      新建连接速率 (CPS) 实时趋势与目标达标线
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       实测新建 CPS 与目标 CPS 标定线
@@ -2359,8 +2384,9 @@ export function AcceptanceTaskView() {
 
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13 }}>
-                      📊 新建连接质量与失败统计
+                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                      <BarChartOutlined style={{ color: "#fa8c16", marginRight: 6 }} />
+                      新建连接质量与失败统计
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       短连接交互成功率与建连失败分布
@@ -2383,8 +2409,9 @@ export function AcceptanceTaskView() {
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13 }}>
-                      📈 隧道吞吐量时序趋势（发送 vs 接收）
+                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                      <LineChartOutlined style={{ color: "#1677ff", marginRight: 6 }} />
+                      隧道吞吐量时序趋势（发送 vs 接收）
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       发送端 Offered 带宽与接收端实测吞吐
@@ -2403,8 +2430,9 @@ export function AcceptanceTaskView() {
 
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13 }}>
-                      📊 丢包率与抖动 (Jitter) 时序分析
+                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                      <BarChartOutlined style={{ color: "#722ed1", marginRight: 6 }} />
+                      丢包率与抖动 (Jitter) 时序分析
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       UDP 测试显示丢包率与 Jitter；TCP 测试该图为空
@@ -2427,8 +2455,9 @@ export function AcceptanceTaskView() {
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13 }}>
-                      📈 客户端在线爬升与稳态保持趋势
+                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                      <LineChartOutlined style={{ color: "#1677ff", marginRight: 6 }} />
+                      客户端在线爬升与稳态保持趋势
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       实测在线客户端数与目标在线用户线
@@ -2443,8 +2472,9 @@ export function AcceptanceTaskView() {
 
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
-                    <Typography.Text strong style={{ fontSize: 13 }}>
-                      📊 客户端就绪与健康状态明细
+                    <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
+                      <BarChartOutlined style={{ color: "#13c2c2", marginRight: 6 }} />
+                      客户端就绪与健康状态明细
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       各独立命名空间客户端就绪状态与分配 IP

@@ -1,6 +1,7 @@
 import React from "react";
 import { Alert, Button, Card, Modal, Space, Tag, Typography, message } from "antd";
 import {
+  BulbOutlined,
   CheckCircleFilled,
   CloseCircleFilled,
   CloudServerOutlined,
@@ -171,8 +172,9 @@ export function TunnelDiagnosticModal({
 
         {/* 处置与排查建议 */}
         <div>
-          <Text strong style={{ fontSize: 14 }}>
-            💡 处置与排查建议：
+          <Text strong style={{ fontSize: 14, display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <BulbOutlined style={{ color: "#faad14" }} />
+            处置与排查建议：
           </Text>
           <ol style={{ paddingLeft: 20, margin: "8px 0 0 0", lineHeight: 1.8 }}>
             {result.actionSuggestions.map((action, idx) => (

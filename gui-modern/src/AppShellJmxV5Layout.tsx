@@ -1202,34 +1202,50 @@ export function AppShellJmxV5Layout() {
         </div>
         <div className="workbench-header-center">
           <div className="workbench-breadcrumb">
+            <RocketOutlined style={{ color: "#1677ff", fontSize: 13 }} />
             <span className="workbench-crumb-label">当前功能</span>
+            <span style={{ color: "#cbd5e1" }}>/</span>
             <span className="workbench-crumb-title">{workflowTitle}</span>
           </div>
         </div>
         <div className="workbench-header-right">
           <Space size={8}>
-            <Tag
-              icon={<CloudServerOutlined />}
-              color={onlineAgentCount > 0 ? "blue" : "default"}
-              style={{ cursor: "pointer", margin: 0, padding: "2px 8px" }}
-              onClick={() => {
-                setAssetMode("none");
-                setView("agents");
-              }}
-            >
-              Agent: {onlineAgentCount} 在线
-            </Tag>
+            <Tooltip title="点击进入终端管理，查看 Agent 详细健康状态与能力配置">
+              <div
+                className="status-pill"
+                style={{ cursor: "pointer" }}
+                onClick={() => {
+                  setAssetMode("none");
+                  setView("agents");
+                }}
+              >
+                <span className={onlineAgentCount > 0 ? "pulse-dot-green" : "pulse-dot-blue"} />
+                <span>Agent: <strong>{onlineAgentCount}</strong> 在线</span>
+              </div>
+            </Tooltip>
             {isAnyTestRunning ? (
-              <Tag color="processing" icon={<SyncOutlined spin />} style={{ margin: 0, padding: "2px 8px" }}>
-                任务执行中
-              </Tag>
+              <div className="status-pill" style={{ borderColor: "#91caff", background: "#f0f5ff" }}>
+                <SyncOutlined spin style={{ color: "#1677ff", fontSize: 12 }} />
+                <span style={{ color: "#0958d9", fontWeight: 600 }}>任务执行中</span>
+              </div>
             ) : (
-              <Tag color="default" style={{ margin: 0, padding: "2px 8px" }}>系统空闲</Tag>
+              <div className="status-pill">
+                <span style={{ color: "#8c8c8c" }}>系统空闲</span>
+              </div>
             )}
             {isAnyTestRunning && (
-              <Button size="small" danger icon={<StopOutlined />} onClick={stopAllActiveTasks}>
-                全局停止
-              </Button>
+              <Popconfirm
+                title="确定要全局停止所有任务吗？"
+                description="此操作将立即终止当前所有正在运行的压测任务与链路连接。"
+                okText="确认停止"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                onConfirm={stopAllActiveTasks}
+              >
+                <Button size="middle" danger type="primary" icon={<StopOutlined />}>
+                  全局停止
+                </Button>
+              </Popconfirm>
             )}
           </Space>
         </div>

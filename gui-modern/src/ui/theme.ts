@@ -139,8 +139,21 @@ export const antdTheme: ThemeConfig = {
       defaultColor: UI.textSecondary,
     },
     Button: {
-      paddingInline: UI.spaceMd,
+      controlHeight: 32,
+      controlHeightSM: 24,
+      controlHeightLG: 40,
+      paddingInline: 14,
+      paddingInlineSM: 8,
+      paddingInlineLG: 20,
       fontWeight: 500,
+      primaryShadow: "0 1px 2px rgba(22, 119, 255, 0.15)",
+    },
+    Segmented: {
+      trackBg: UI.surfaceSunken,
+      itemSelectedBg: UI.surface,
+      itemSelectedColor: UI.colorBrandStrong,
+      itemHoverColor: UI.colorBrand,
+      fontSize: UI.fontBody,
     },
     Collapse: {
       headerPadding: `${UI.spaceSm}px ${UI.spaceMd}px`,
@@ -152,9 +165,24 @@ export const antdTheme: ThemeConfig = {
       horizontalItemGutter: UI.spaceXl,
       titleFontSize: UI.fontBody,
     },
-    Input: { paddingInline: UI.spaceSm },
-    InputNumber: { paddingInline: UI.spaceSm },
-    Select: { optionFontSize: UI.fontBody },
+    Input: {
+      controlHeight: 32,
+      controlHeightSM: 24,
+      controlHeightLG: 40,
+      paddingInline: 10,
+    },
+    InputNumber: {
+      controlHeight: 32,
+      controlHeightSM: 24,
+      controlHeightLG: 40,
+      paddingInline: 10,
+    },
+    Select: {
+      controlHeight: 32,
+      controlHeightSM: 24,
+      controlHeightLG: 40,
+      optionFontSize: UI.fontBody,
+    },
     Descriptions: {
       labelBg: UI.surfaceMuted,
       titleMarginBottom: UI.spaceSm,
@@ -164,5 +192,6 @@ export const antdTheme: ThemeConfig = {
     },
     Modal: { titleFontSize: UI.fontTitle },
     Tooltip: { fontSize: UI.fontCaption },
+    Badge: { fontSize: UI.fontCaption },
   },
 };

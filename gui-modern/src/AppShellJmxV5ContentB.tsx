@@ -2005,8 +2005,8 @@ export function AppShellJmxV5ContentB() {
                                 optionType="button"
                                 buttonStyle="solid"
                               >
-                                <Radio.Button value="validation">🩺 连通与策略合规验收（快速巡检）</Radio.Button>
-                                <Radio.Button value="load">⚡ 真实多客户端业务压测（持续负载）</Radio.Button>
+                                <Radio.Button value="validation">连通与策略合规验收（快速巡检）</Radio.Button>
+                                <Radio.Button value="load">真实多客户端业务压测（持续负载）</Radio.Button>
                               </Radio.Group>
                             </Field>
 
@@ -2346,7 +2346,7 @@ export function AppShellJmxV5ContentB() {
                                 <Space size={8}>
                                   <Button danger onClick={stopWireGuardClients} loading={wireGuardClientsPhase === "stopping"} disabled={!wireGuardClientsRunning}>停止创建</Button>
                                   <Button onClick={cleanupWireGuardClients} disabled={!wireGuardClientsJobs.length}>清理客户端池</Button>
-                                  <Button type="primary" danger ghost onClick={triggerWireGuardReconnectStorm} loading={wireGuardStormRunning} disabled={!wireGuardClientsJobs.some(j => j.status === "done")}>⚡ 触发惊群重连风暴</Button>
+                                  <Button type="primary" danger ghost onClick={triggerWireGuardReconnectStorm} loading={wireGuardStormRunning} disabled={!wireGuardClientsJobs.some(j => j.status === "done")}>触发惊群重连风暴</Button>
                                 </Space>
                               }
                             />
@@ -2420,11 +2420,11 @@ export function AppShellJmxV5ContentB() {
                                   if (hasLogin && hasAP) {
                                     tag = " [推荐: 完整认证]";
                                   } else if (!hasLogin && !hasAP) {
-                                    tag = " [⚠️缺登录与策略]";
+                                    tag = " [缺登录与策略]";
                                   } else if (!hasLogin) {
-                                    tag = " [⚠️缺少登录]";
+                                    tag = " [缺少登录]";
                                   } else if (!hasAP) {
-                                    tag = " [⚠️缺少策略]";
+                                    tag = " [缺少策略]";
                                   }
                                   return {
                                     label: `${s.name || s.id}${tag}`,

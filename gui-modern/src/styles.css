@@ -85,25 +85,27 @@ body,
 }
 
 /* =============================================================
+/* =============================================================
    顶部品牌 + 流程指示
    ============================================================= */
 .app-command-header {
-  min-height: 76px;
-  padding: var(--ui-space-md) var(--ui-space-lg);
+  min-height: 64px;
+  padding: 0 var(--ui-space-lg);
   display: flex;
   align-items: center;
-  gap: var(--ui-space-xl);
+  justify-content: space-between;
+  gap: var(--ui-space-lg);
   box-sizing: border-box;
   flex: 0 0 auto;
   overflow: hidden;
-  background: var(--ui-surface);
+  background: linear-gradient(180deg, #ffffff 0%, #fafbfc 100%);
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-lg);
-  box-shadow: var(--ui-shadow-card);
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.05);
 }
 
 .brand-lockup {
-  flex: 0 0 244px;
+  flex: 0 0 auto;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -111,20 +113,21 @@ body,
 }
 
 .brand-mark-wrap {
-  width: 44px;
-  height: 44px;
-  flex: 0 0 44px;
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
   display: grid;
   place-items: center;
   overflow: hidden;
-  background: var(--ui-brand-surface);
-  border: 1px solid var(--ui-brand-border);
-  border-radius: var(--ui-radius-lg);
+  background: linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%);
+  border: 1px solid #bfdbfe;
+  border-radius: var(--ui-radius-md);
+  box-shadow: 0 1px 2px rgba(22, 119, 255, 0.08);
 }
 
 .app-brand-logo {
-  width: 38px;
-  height: 38px;
+  width: 32px;
+  height: 32px;
   display: block;
 }
 
@@ -132,7 +135,7 @@ body,
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
 .brand-title-row {
@@ -144,20 +147,22 @@ body,
 .brand-title {
   overflow: hidden;
   color: var(--ui-text-1);
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 24px;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 22px;
   white-space: nowrap;
   text-overflow: ellipsis;
+  letter-spacing: -0.01em;
 }
 
 .brand-version {
   flex: 0 0 auto;
   padding: 0 6px;
   color: var(--ui-brand-strong);
-  font-size: var(--ui-fs-caption);
+  font-size: 11px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  line-height: 18px;
+  line-height: 16px;
   background: var(--ui-brand-surface);
   border: 1px solid var(--ui-brand-border);
   border-radius: var(--ui-radius-sm);
@@ -165,8 +170,8 @@ body,
 
 .brand-caption {
   color: var(--ui-text-3);
-  font-size: var(--ui-fs-caption);
-  line-height: 18px;
+  font-size: 11px;
+  line-height: 14px;
   white-space: nowrap;
 }
 
@@ -175,85 +180,89 @@ body,
   flex: 1 1 auto;
   display: flex;
   align-items: center;
+  justify-content: center;
   padding: 0 var(--ui-space-md);
 }
 
 .workbench-breadcrumb {
-  display: flex;
-  align-items: baseline;
-  gap: var(--ui-space-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 20px;
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.02);
 }
 
 .workbench-crumb-label {
   color: var(--ui-text-3);
-  font-size: var(--ui-fs-caption);
+  font-size: 11px;
   line-height: 16px;
 }
 
 .workbench-crumb-title {
   color: var(--ui-brand-strong);
-  font-size: var(--ui-fs-strong);
+  font-size: 13px;
   font-weight: 600;
-  line-height: 20px;
+  line-height: 18px;
 }
 
 .workbench-header-right {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
+  gap: 8px;
 }
 
-.workflow-shell {
-  min-width: 0;
-  flex: 1 1 auto;
-  display: grid;
-  grid-template-columns: 84px minmax(600px, 1fr);
+.status-pill {
+  display: inline-flex;
   align-items: center;
-  gap: var(--ui-space-lg);
-}
-
-.workflow-context {
-  min-width: 0;
-  padding-right: var(--ui-space-lg);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  border-right: 1px solid var(--ui-border);
-}
-
-.workflow-context span {
-  color: var(--ui-text-3);
-  font-size: var(--ui-fs-caption);
-  line-height: 16px;
-}
-
-.workflow-context strong {
-  overflow: hidden;
-  color: var(--ui-brand-strong);
-  font-size: var(--ui-fs-strong);
-  font-weight: 600;
-  line-height: 20px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.app-workflow {
-  min-width: 600px;
-}
-
-.app-workflow .ant-steps-item-title {
-  padding-inline-end: 6px;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 14px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
   color: var(--ui-text-2);
-  white-space: nowrap;
+  transition: all 0.2s ease;
+  user-select: none;
 }
 
-.app-workflow .ant-steps-item-process .ant-steps-item-title {
-  color: var(--ui-brand-strong);
-  font-weight: 600;
+.status-pill:hover {
+  border-color: #cbd5e1;
+  background: #f8fafc;
 }
 
-.app-workflow .ant-steps-item-tail {
-  top: 12px;
+.pulse-dot-green {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7);
+  animation: pulse-green 2s infinite;
+}
+
+.pulse-dot-blue {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.7);
+  animation: pulse-blue 2s infinite;
+}
+
+@keyframes pulse-green {
+  0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.6); }
+  70% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+}
+
+@keyframes pulse-blue {
+  0% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.6); }
+  70% { box-shadow: 0 0 0 6px rgba(59, 130, 246, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
 }
 
 /* =============================================================
@@ -271,7 +280,7 @@ body,
 }
 
 .tree-sider {
-  background: var(--ui-surface-muted) !important;
+  background: #fcfdfe !important;
   border-right: 1px solid var(--ui-border);
   min-height: 0;
   overflow: hidden;
@@ -292,10 +301,33 @@ body,
 }
 
 .tree-sider .ant-menu-submenu-title {
-  color: var(--ui-text-3);
-  font-size: var(--ui-fs-caption);
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  color: #64748b !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.04em !important;
+  text-transform: uppercase !important;
+  margin-top: 4px;
+}
+
+.tree-sider .ant-menu-item {
+  border-radius: 6px !important;
+  margin: 2px 8px !important;
+  height: 34px !important;
+  line-height: 34px !important;
+  font-size: 13px !important;
+  transition: all 0.2s ease !important;
+}
+
+.tree-sider .ant-menu-item:hover {
+  background: #f1f5f9 !important;
+  color: #1677ff !important;
+}
+
+.tree-sider .ant-menu-item-selected {
+  background: #eff6ff !important;
+  color: #1677ff !important;
+  font-weight: 600 !important;
+  border-right: 3px solid #1677ff !important;
 }
 
 .tree-content {
@@ -317,6 +349,8 @@ body,
   display: flex;
   flex-direction: column;
   border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-lg);
+  box-shadow: var(--ui-shadow-card);
 }
 
 .tree-content > .ant-card > .ant-card-body {
@@ -326,6 +360,61 @@ body,
   flex-direction: column;
   min-height: 0;
   overflow: auto;
+}
+
+/* 全局滚动条样式美化 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 按钮微动效与阴影 */
+.ant-btn-primary {
+  box-shadow: 0 1px 2px rgba(22, 119, 255, 0.2) !important;
+  transition: all 0.2s cubic-bezier(0.645, 0.045, 0.355, 1) !important;
+}
+
+.ant-btn-primary:hover {
+  box-shadow: 0 3px 8px rgba(22, 119, 255, 0.35) !important;
+}
+
+.ant-btn-primary:active {
+  transform: translateY(1px);
+}
+
+.ant-btn-dangerous.ant-btn-primary {
+  box-shadow: 0 1px 2px rgba(239, 68, 68, 0.2) !important;
+}
+
+.ant-btn-dangerous.ant-btn-primary:hover {
+  box-shadow: 0 3px 8px rgba(239, 68, 68, 0.35) !important;
+}
+
+/* 输入框聚焦光晕 */
+.ant-input:focus,
+.ant-input-focused,
+.ant-input-number-focused,
+.ant-select-focused .ant-select-selector {
+  border-color: #3b82f6 !important;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.15) !important;
 }
 
 .acceptance-task-page {
