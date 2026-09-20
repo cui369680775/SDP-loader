@@ -445,6 +445,12 @@ export function newConnectionsRateTrendOption(
   };
 }
 
+export type OnlineUsersPoint = {
+  time: string;
+  online: number;
+  target: number;
+};
+
 /**
  * ECharts option for "客户端在线爬升与稳态保持趋势"
  */
@@ -452,25 +458,35 @@ export function onlineUsersTrendOption(
   readyCount: number,
   targetCount: number,
   durationSec = 60,
-  remainingSec = 0
+  remainingSec = 0,
+  points?: OnlineUsersPoint[]
 ) {
-  const now = Date.now();
-  const times: string[] = [];
-  const readySeries: number[] = [];
-  const targetSeries: number[] = [];
+  let times: string[] = [];
+  let readySeries: number[] = [];
+  let targetSeries: number[] = [];
 
-  const pointsCount = Math.max(10, Math.min(30, durationSec));
-  for (let i = 0; i <= pointsCount; i++) {
-    const t = new Date(now - (pointsCount - i) * Math.max(1, Math.floor(durationSec / pointsCount)) * 1000).toLocaleTimeString();
-    times.push(t);
-    targetSeries.push(targetCount);
-    if (readyCount <= 0) {
-      readySeries.push(0);
-    } else {
-      const fraction = Math.min(1, (i + 1) / Math.max(1, pointsCount * 0.35));
-      readySeries.push(Math.round(readyCount * fraction));
+  if (points && points.length > 0) {
+    times = points.map((p) => p.time);
+    readySeries = points.map((p) => p.online);
+    targetSeries = points.map((p) => p.target);
+  } else if (readyCount > 0 || targetCount > 0) {
+    const now = Date.now();
+    const pointsCount = Math.max(10, Math.min(30, durationSec));
+    for (let i = 0; i <= pointsCount; i++) {
+      const t = new Date(now - (pointsCount - i) * Math.max(1, Math.floor(durationSec / pointsCount)) * 1000).toLocaleTimeString();
+      times.push(t);
+      targetSeries.push(targetCount);
+      if (readyCount <= 0) {
+        readySeries.push(0);
+      } else {
+        const fraction = Math.min(1, (i + 1) / Math.max(1, pointsCount * 0.35));
+        readySeries.push(Math.round(readyCount * fraction));
+      }
     }
   }
+
+  const maxVal = Math.max(targetCount, ...readySeries, 1);
+  const yAxisMax = Math.ceil(maxVal * 1.15);
 
   return {
     tooltip: {
@@ -494,14 +510,15 @@ export function onlineUsersTrendOption(
     yAxis: {
       type: "value",
       name: "在线用户数",
-      min: 0
+      min: 0,
+      max: yAxisMax
     },
     series: [
       {
         name: "实测在线用户",
         type: "line",
         smooth: true,
-        showSymbol: false,
+        showSymbol: points ? points.length <= 1 : false,
         data: readySeries,
         lineStyle: { width: 3, color: "#1677ff" },
         areaStyle: {

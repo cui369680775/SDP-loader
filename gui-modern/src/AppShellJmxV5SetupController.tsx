@@ -1970,8 +1970,10 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     });
   };
 
-  const generateWireGuardContexts = async (): Promise<{ ok: boolean; contextContent?: string; error?: string }> => {
-    if (wireGuardContextGenerating) return { ok: false, error: "上下文生成正在进行中" };
+  const wireGuardContextGeneratingRef = useRef(false);
+
+  const generateWireGuardContexts = async (targetOverride?: number | unknown): Promise<{ ok: boolean; contextContent?: string; error?: string }> => {
+    if (wireGuardContextGeneratingRef.current || wireGuardContextGenerating) return { ok: false, error: "上下文生成正在进行中" };
     const scenario = wireGuardContextScenario;
     if (!scenario) {
       const err = "请先创建控制层登录/策略场景，才能生成客户端上下文";
@@ -2007,13 +2009,47 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       setCsvContent(generatedCsv);
       effectiveCsv = { content: generatedCsv, name: "auto_user.csv", path: "", displayName: "auto_user.csv", source: "uploaded" };
     }
-    const csvRows = Math.max(0, effectiveCsv.content.split(/\r?\n/).filter((line) => line.trim()).length - 1);
-    const target = Math.max(1, Math.floor(Number(wireGuardContextTarget) || 1));
+    const explicitTarget = typeof targetOverride === "number" && !Number.isNaN(targetOverride) && targetOverride > 0 ? Math.floor(targetOverride) : undefined;
+    const target = Math.max(1, explicitTarget ?? Math.floor(Number(wireGuardContextTarget) || 1));
+    const lines = effectiveCsv.content.split(/\r?\n/).filter((line) => line.trim());
+    const headerLine = lines[0] || "username,password";
+    const dataLines = lines.slice(1);
+    let csvRows = dataLines.length;
+
+    if (csvRows < target && csvRows > 0) {
+      // 自动循环补齐 CSV 数据行，并附加独立 devId 以确保 per_user 策略生成唯一 WireGuard 秘钥
+      const headers = headerLine.split(",").map((h) => h.trim());
+      let devIdIdx = headers.indexOf("devId");
+      if (devIdIdx === -1) devIdIdx = headers.indexOf("dev_id");
+
+      const newLines: string[] = [];
+      for (let i = 0; i < target; i++) {
+        const rawLine = dataLines[i % dataLines.length];
+        const cols = rawLine.split(",");
+        if (devIdIdx !== -1) {
+          cols[devIdIdx] = `${cols[devIdIdx] || "dev"}_${i + 1}`;
+          newLines.push(cols.join(","));
+        } else {
+          newLines.push(cols.join(","));
+        }
+      }
+      let expandedContent = "";
+      if (devIdIdx === -1) {
+        expandedContent = `${headerLine},devId\n` + newLines.map((line, idx) => `${line},dev_${idx + 1}`).join("\n") + "\n";
+      } else {
+        expandedContent = `${headerLine}\n` + newLines.join("\n") + "\n";
+      }
+      setCsvContent(expandedContent);
+      effectiveCsv = { ...effectiveCsv, content: expandedContent };
+      csvRows = target;
+    }
+
     if (csvRows < target) {
       const err = `CSV 只有 ${csvRows} 条数据，不足以生成 ${target} 个客户端上下文。`;
       message.error(err);
       return { ok: false, error: err };
     }
+    wireGuardContextGeneratingRef.current = true;
     setWireGuardContextGenerating(true);
     try {
       const remoteContextAgent = model.run.remoteEnabled
@@ -2028,6 +2064,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       const generationConcurrency = Math.min(20, target);
       const started = await proxyAgent(executionBaseUrl, "/api/run/start", "POST", {
         ...payload,
+        csv_content: effectiveCsv.content,
         duration: "1s",
         iterations: target,
         concurrency: generationConcurrency,
@@ -2093,6 +2130,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       message.error(`生成客户端上下文失败: ${detail}`);
       return { ok: false, error: detail };
     } finally {
+      wireGuardContextGeneratingRef.current = false;
       setWireGuardContextGenerating(false);
     }
   };

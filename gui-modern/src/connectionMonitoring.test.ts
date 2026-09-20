@@ -3,7 +3,8 @@ import {
   reconstructConnectionTimeline,
   concurrentConnectionsTrendOption,
   connectionRateAndQualityOption,
-  newConnectionsRateTrendOption
+  newConnectionsRateTrendOption,
+  onlineUsersTrendOption
 } from "./connectionMonitoring";
 
 describe("connectionMonitoring", () => {
@@ -71,5 +72,22 @@ describe("connectionMonitoring", () => {
     expect(cpsTrendOpt.series.length).toBeGreaterThanOrEqual(2);
     expect(cpsTrendOpt.legend.data).toContain("实测新建速率(CPS)");
     expect(cpsTrendOpt.legend.data).toContain("目标CPS基准线");
+  });
+
+  it("generates onlineUsersTrendOption with real points and empty fallback", () => {
+    const realPoints = [
+      { time: "18:00:00", online: 0, target: 500 },
+      { time: "18:00:03", online: 150, target: 500 },
+      { time: "18:00:06", online: 480, target: 500 }
+    ];
+    const optWithPoints = onlineUsersTrendOption(480, 500, 60, 50, realPoints);
+    expect(optWithPoints.xAxis.data).toEqual(["18:00:00", "18:00:03", "18:00:06"]);
+    expect(optWithPoints.series[0].data).toEqual([0, 150, 480]);
+    expect(optWithPoints.series[1].data).toEqual([500, 500, 500]);
+    expect(optWithPoints.yAxis.max).toBeGreaterThanOrEqual(500);
+
+    const optEmpty = onlineUsersTrendOption(0, 0, 60, 0, []);
+    expect(optEmpty.xAxis.data).toEqual([]);
+    expect(optEmpty.series[0].data).toEqual([]);
   });
 });

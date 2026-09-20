@@ -30,7 +30,7 @@ import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
-import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption, newConnectionsRateTrendOption, onlineUsersTrendOption } from "./connectionMonitoring";
+import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption, newConnectionsRateTrendOption, onlineUsersTrendOption, type OnlineUsersPoint } from "./connectionMonitoring";
 import { tunnelThroughputChartOption, tunnelLossChartOption } from "./appShellChartOptions";
 import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
@@ -193,6 +193,7 @@ export function AcceptanceTaskView() {
 	const [capacityClientCount, setCapacityClientCount] = useState(() => Math.max(1, Number(model.specification.onlineUsersTarget || profile.maxOnlineUsers)));
 	const [capacityDurationSec, setCapacityDurationSec] = useState(60);
 	const [capacityTask, setCapacityTask] = useState<CapacityTask | null>(null);
+	const [onlineUsersPoints, setOnlineUsersPoints] = useState<OnlineUsersPoint[]>([]);
   const [peakCeilingMbps, setPeakCeilingMbps] = useState(() => Math.max(profile.encryptedTrafficPressureMbps || 0, targetMbps * 2));
   const [peakResolutionMbps, setPeakResolutionMbps] = useState(50);
   const [peakProbe, setPeakProbe] = useState<PeakProbeState | null>(null);
@@ -374,6 +375,13 @@ export function AcceptanceTaskView() {
 		return () => window.clearInterval(timer);
 	}, [tunnelRunning, pipelineRunning, peakProbe, capacityTaskBusy, tunnelJobs]);
 
+	const wireGuardClientReadyCountRef = useRef(wireGuardClientReadyCount);
+	wireGuardClientReadyCountRef.current = wireGuardClientReadyCount;
+	const capacityTaskRef = useRef(capacityTask);
+	capacityTaskRef.current = capacityTask;
+	const onlineUsersTargetRef = useRef(onlineUsersTarget);
+	onlineUsersTargetRef.current = onlineUsersTarget;
+
 	// 最大在线用户数：3秒动态轮询驱动（实时刷新客户端就绪数、健康状态与 refreshToken 保活数据）
 	useEffect(() => {
 		if (!capacityTaskBusy || acceptanceMetric !== "online_users") return;
@@ -384,24 +392,51 @@ export function AcceptanceTaskView() {
 			if (wireGuardObserveJobs?.length && pollWireGuardObserveJobs) {
 				void pollWireGuardObserveJobs(wireGuardObserveJobs).catch(() => {});
 			}
+			if (capacityTaskRef.current?.metric === "online_users") {
+				const ready = wireGuardClientReadyCountRef.current;
+				const tgt = capacityTaskRef.current.target || onlineUsersTargetRef.current;
+				setOnlineUsersPoints((prev) => [
+					...prev.slice(-99),
+					{ time: new Date().toLocaleTimeString(), online: ready, target: tgt }
+				]);
+			}
 		}, 3000);
 		return () => window.clearInterval(timer);
 	}, [capacityTaskBusy, acceptanceMetric, pollWireGuardClientsJobs, pollWireGuardObserveJobs, wireGuardClientsJobsRef, wireGuardObserveJobs]);
 
 	// 阶段一：自动生成客户端上下文（执行场景）
+	const contextGenStartedAtRef = useRef<number | null>(null);
+	const generateWireGuardContextsRef = useRef(generateWireGuardContexts);
+	generateWireGuardContextsRef.current = generateWireGuardContexts;
+	const setWireGuardContextTargetRef = useRef(setWireGuardContextTarget);
+	setWireGuardContextTargetRef.current = setWireGuardContextTarget;
+
 	useEffect(() => {
-		if (!capacityTask || capacityTask.stage !== "generating_context") return;
+		if (!capacityTask || capacityTask.stage !== "generating_context") {
+			contextGenStartedAtRef.current = null;
+			return;
+		}
+		const startedAt = capacityTask.contextGenStartedAt || 1;
+		if (contextGenStartedAtRef.current === startedAt) {
+			return;
+		}
+		contextGenStartedAtRef.current = startedAt;
+
 		let cancelled = false;
+		const target = capacityTask.target;
+		const clientCount = capacityTask.clientCount;
+
 		const runGen = async () => {
-			if (setWireGuardContextTarget) {
-				setWireGuardContextTarget(capacityTask.target);
+			if (setWireGuardContextTargetRef.current) {
+				setWireGuardContextTargetRef.current(target);
 			}
-			if (generateWireGuardContexts) {
+			const genFn = generateWireGuardContextsRef.current;
+			if (genFn) {
 				try {
-					const res = await generateWireGuardContexts();
+					const res = await genFn(target);
 					if (cancelled) return;
 					if (res?.ok) {
-						message.success(`上下文生成完成，正在自动进入创建 ${capacityTask.clientCount} 个 WireGuard 客户端隧道...`);
+						message.success(`上下文生成完成，正在自动进入创建 ${clientCount} 个 WireGuard 客户端隧道...`);
 						setCapacityTask((prev) => prev ? { ...prev, stage: "launching_pool" } : prev);
 					} else {
 						message.error(`客户端上下文自动生成失败: ${res?.error || "请检查控制层配置"}`);
@@ -417,8 +452,10 @@ export function AcceptanceTaskView() {
 			}
 		};
 		void runGen();
-		return () => { cancelled = true; };
-	}, [capacityTask?.clientCount, capacityTask?.stage, capacityTask?.target, generateWireGuardContexts, setWireGuardContextTarget]);
+		return () => {
+			cancelled = true;
+		};
+	}, [capacityTask?.stage, capacityTask?.contextGenStartedAt, capacityTask?.target, capacityTask?.clientCount]);
 
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "launching_pool") return;
@@ -1177,6 +1214,15 @@ export function AcceptanceTaskView() {
 			}
 		});
 		const needsContextGen = selectedCapacityMetric === "online_users" && (!contextStats?.rows || contextStats.rows < target);
+		if (selectedCapacityMetric === "online_users") {
+			setOnlineUsersPoints([
+				{
+					time: new Date().toLocaleTimeString(),
+					online: 0,
+					target
+				}
+			]);
+		}
 		setCapacityTask({
 			metric: selectedCapacityMetric,
 			target,
@@ -2724,10 +2770,24 @@ export function AcceptanceTaskView() {
                       实测在线客户端数与目标在线用户线
                     </Typography.Text>
                   </div>
-                  <PersistentHoverChart
-                    style={{ height: 240, width: "100%" }}
-                    option={onlineUsersTrendOption(wireGuardClientReadyCount, capacityTask?.target || onlineUsersTarget, capacityTask?.durationSec || 60, capacityTask?.observeRemainingSec)}
-                  />
+                  {onlineUsersPoints.length > 0 ? (
+                    <PersistentHoverChart
+                      style={{ height: 240, width: "100%" }}
+                      option={onlineUsersTrendOption(
+                        wireGuardClientReadyCount,
+                        capacityTask?.target || onlineUsersTarget,
+                        capacityTask?.durationSec || 60,
+                        capacityTask?.observeRemainingSec,
+                        onlineUsersPoints
+                      )}
+                    />
+                  ) : (
+                    <Alert
+                      type="info"
+                      showIcon
+                      message="暂无在线客户端采样数据，启动最大在线用户数验收后实时展示客户端在线爬升与稳态保持曲线。"
+                    />
+                  )}
                 </div>
 
                 <div className="acceptance-chart-card">
