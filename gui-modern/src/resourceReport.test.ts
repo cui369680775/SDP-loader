@@ -12,13 +12,20 @@ describe("resource monitoring report data", () => {
     expect(averageMetricValue([{ at: "2026-01-01T00:00:00Z", value: null }])).toBeNull();
   });
 
-  it("keeps percent and bytes on separate axes", () => {
+  it("keeps percent and bytes on separate axes and formats tooltips correctly", () => {
     const option = buildMetricTrendOption([
       { name: "内存使用率", unit: "percent", color: "#1", points: [{ at: "2026-01-01T00:00:00Z", value: 50 }], yAxisIndex: 0 },
-      { name: "MemAvailable", unit: "bytes", color: "#2", points: [{ at: "2026-01-01T00:00:00Z", value: 1024 }], yAxisIndex: 1 }
+      { name: "MemAvailable", unit: "bytes", color: "#2", points: [{ at: "2026-01-01T00:00:00Z", value: 154517504 }], yAxisIndex: 1 }
     ], "raw", [{ unit: "percent", position: "left" }, { unit: "bytes", position: "right" }]);
     expect(option.yAxis).toHaveLength(2);
     expect(option.series.map((line) => line.yAxisIndex)).toEqual([0, 1]);
+    const tooltipHtml = (option.tooltip as any).formatter([
+      { seriesIndex: 0, seriesName: "内存使用率", value: ["2026-01-01T00:00:00Z", 84.9] },
+      { seriesIndex: 1, seriesName: "MemAvailable", value: ["2026-01-01T00:00:00Z", 154517504] }
+    ]);
+    expect(tooltipHtml).toContain("84.9%");
+    expect(tooltipHtml).toContain("147 MiB");
+    expect(tooltipHtml).not.toContain("154517504.0%");
   });
 
   it("renders saved resource series in the HTML report", () => {

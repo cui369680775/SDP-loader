@@ -104,7 +104,22 @@ export function buildMetricTrendOption(lines: ChartLine[], aggregation: Aggregat
     tooltip: {
       trigger: "axis",
       confine: true,
-      valueFormatter: (value: number, params?: { seriesIndex?: number }) => formatValue(Number(value), lines[params?.seriesIndex || 0]?.unit || yAxes[0].unit)
+      formatter: (params: any) => {
+        if (!Array.isArray(params) || !params.length) return "";
+        const timeStr = params[0].axisValueLabel || params[0].name || (Array.isArray(params[0].value) ? String(params[0].value[0]) : "");
+        const rows = params.map((item: any) => {
+          const lineIndex = typeof item.seriesIndex === "number" ? item.seriesIndex : 0;
+          const line = lines[lineIndex] || lines.find((l) => l.name === item.seriesName);
+          const rawVal = Array.isArray(item.value) ? item.value[1] : item.value;
+          const unit = line?.unit || (line?.yAxisIndex !== undefined ? yAxes[line.yAxisIndex]?.unit : yAxes[0]?.unit) || "count";
+          const formatted = formatValue(Number(rawVal), unit);
+          return `<div style="display:flex;align-items:center;justify-content:space-between;gap:16px;margin:2px 0;">
+            <span>${item.marker || ""} ${item.seriesName}</span>
+            <span style="font-weight:600">${formatted}</span>
+          </div>`;
+        }).join("");
+        return `<div><div style="margin-bottom:4px;color:#8c8c8c;font-size:12px">${timeStr}</div>${rows}</div>`;
+      }
     },
     xAxis: { type: "time", axisLabel: { fontSize: 11, hideOverlap: true, margin: 10 }, splitLine: { show: false } },
     yAxis: yAxes.map((axis, index) => ({ type: "value", position: axis.position || (index ? "right" : "left"), min: axis.unit === "percent" ? 0 : undefined, max: axis.unit === "percent" ? 100 : undefined, axisLabel: { fontSize: 11, formatter: (value: number) => formatValue(value, axis.unit) }, splitLine: index ? { show: false } : { lineStyle: { color: "#edf0f5" } } })),
@@ -116,6 +131,9 @@ export function buildMetricTrendOption(lines: ChartLine[], aggregation: Aggregat
       smooth: false,
       lineStyle: { width: 1.8 },
       emphasis: { focus: "series" },
+      tooltip: {
+        valueFormatter: (value: any) => formatValue(Number(value), line.unit)
+      },
       data: aggregatePoints(line.points, aggregation).map((point) => [point.at, point.value])
     }))
   };
