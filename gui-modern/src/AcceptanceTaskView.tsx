@@ -445,7 +445,7 @@ export function AcceptanceTaskView() {
 		}
 		setCleaningPool(true);
 		try {
-			await cleanupWireGuardClients();
+			await cleanupWireGuardClients({ skipConfirm: true });
 			resetCapacityTask();
 			setOnlineUsersPoints([]);
 		} finally {
@@ -565,7 +565,7 @@ export function AcceptanceTaskView() {
 		void (async () => {
 			if (!reuseExistingPool && wireGuardClientReadyCount > 0 && wireGuardClientsJobsRef?.current?.length) {
 				try {
-					await cleanupWireGuardClients();
+					await cleanupWireGuardClients({ skipConfirm: true });
 				} catch {}
 			}
 			const started = await startWireGuardClients({

@@ -1782,23 +1782,26 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
   };
 
-  const cleanupWireGuardClients = async () => {
+  const cleanupWireGuardClients = async (options?: { skipConfirm?: boolean } | unknown) => {
     if (!wireGuardClientsJobsRef.current.length) {
       message.warning("暂无 WireGuard 客户端任务可清理");
       return;
     }
-    const confirmed = await new Promise<boolean>((resolve) => {
-      Modal.confirm({
-        title: "确认清理客户端专项池？",
-        okText: "确认清理",
-        okButtonProps: { danger: true },
-        cancelText: "取消",
-        content: "将删除本次任务创建的 namespace、wg interface 和相关临时文件。",
-        onOk: () => resolve(true),
-        onCancel: () => resolve(false)
+    const shouldSkipConfirm = Boolean(options && typeof options === "object" && "skipConfirm" in options && (options as { skipConfirm?: boolean }).skipConfirm);
+    if (!shouldSkipConfirm) {
+      const confirmed = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: "确认清理客户端专项池？",
+          okText: "确认清理",
+          okButtonProps: { danger: true },
+          cancelText: "取消",
+          content: "将删除本次任务创建的 namespace、wg interface 和相关临时文件。",
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false)
+        });
       });
-    });
-    if (!confirmed) return;
+      if (!confirmed) return;
+    }
     setWireGuardClientsLog((prev) => [
       ...prev,
       `===== 客户端专项池清理 ${new Date().toLocaleString()} =====`,

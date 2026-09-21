@@ -108,7 +108,7 @@ type WireGuardClientViewProps = {
   businessLog: string[];
   startWireGuardClients: (override?: any) => Promise<any>;
   stopWireGuardClients: () => Promise<void>;
-  cleanupWireGuardClients: () => Promise<void>;
+  cleanupWireGuardClients: (options?: unknown) => Promise<void>;
   startWireGuardObserve: () => Promise<void>;
   stopWireGuardObserve: () => Promise<void>;
   pollWireGuardObserveJobs: () => Promise<unknown>;
