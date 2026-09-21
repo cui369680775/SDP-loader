@@ -466,9 +466,17 @@ export function onlineUsersTrendOption(
   let targetSeries: number[] = [];
 
   if (points && points.length > 0) {
-    times = points.map((p) => p.time);
-    readySeries = points.map((p) => p.online);
-    targetSeries = points.map((p) => p.target);
+    if (points.length === 1) {
+      const pt = points[0];
+      const t0 = new Date(Date.now() - 3000).toLocaleTimeString();
+      times = [t0, pt.time];
+      readySeries = [0, pt.online];
+      targetSeries = [pt.target, pt.target];
+    } else {
+      times = points.map((p) => p.time);
+      readySeries = points.map((p) => p.online);
+      targetSeries = points.map((p) => p.target);
+    }
   } else if (readyCount > 0 || targetCount > 0) {
     const now = Date.now();
     const pointsCount = Math.max(10, Math.min(30, durationSec));
@@ -518,7 +526,7 @@ export function onlineUsersTrendOption(
         name: "实测在线用户",
         type: "line",
         smooth: true,
-        showSymbol: points ? points.length <= 1 : false,
+        showSymbol: points ? points.length <= 15 : false,
         data: readySeries,
         lineStyle: { width: 3, color: "#1677ff" },
         areaStyle: {

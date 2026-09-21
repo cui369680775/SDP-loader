@@ -89,5 +89,10 @@ describe("connectionMonitoring", () => {
     const optEmpty = onlineUsersTrendOption(0, 0, 60, 0, []);
     expect(optEmpty.xAxis.data).toEqual([]);
     expect(optEmpty.series[0].data).toEqual([]);
+
+    const optSinglePoint = onlineUsersTrendOption(1000, 1000, 60, 60, [{ time: "22:38:33", online: 1000, target: 1000 }]);
+    expect(optSinglePoint.xAxis.data.length).toBe(2);
+    expect(optSinglePoint.series[0].data[1]).toBe(1000);
+    expect(optSinglePoint.series[0].showSymbol).toBe(true);
   });
 });

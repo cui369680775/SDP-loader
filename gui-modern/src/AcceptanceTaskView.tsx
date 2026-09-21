@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Collapse, Input, InputNumber, message, Popconfirm, Progress, Select, Segmented, Space, Steps, Table, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Checkbox, Collapse, Input, InputNumber, message, Popconfirm, Progress, Radio, Select, Segmented, Space, Steps, Table, Tag, Tooltip, Typography } from "antd";
 import {
   BarChartOutlined,
   CheckCircleOutlined,
+  ClearOutlined,
   CloseCircleOutlined,
   CloudServerOutlined,
   CodeOutlined,
+  DeleteOutlined,
   ExperimentOutlined,
   FieldTimeOutlined,
   InfoCircleOutlined,
@@ -139,6 +141,8 @@ export function AcceptanceTaskView() {
 	wireGuardClientReadyCount,
 	wireGuardClientHealthRows,
 	wireGuardClientsJobsRef,
+	wireGuardClientsJobs,
+	cleanupWireGuardClients,
 	startWireGuardClients,
 	stopWireGuardClients,
 	generateWireGuardContexts,
@@ -194,6 +198,11 @@ export function AcceptanceTaskView() {
 	const [capacityDurationSec, setCapacityDurationSec] = useState(60);
 	const [capacityTask, setCapacityTask] = useState<CapacityTask | null>(null);
 	const [onlineUsersPoints, setOnlineUsersPoints] = useState<OnlineUsersPoint[]>([]);
+	const [reuseExistingPool, setReuseExistingPool] = useState<boolean>(true);
+	const [cleaningPool, setCleaningPool] = useState<boolean>(false);
+	const [tableRefreshing, setTableRefreshing] = useState<boolean>(false);
+	const [selectedTableAgent, setSelectedTableAgent] = useState<string>("all");
+	const [tablePageSize, setTablePageSize] = useState<number>(10);
 	const [capacityTargetMode, setCapacityTargetMode] = useState<"mock" | "business">("mock");
 	const [mockServerAgentId, setMockServerAgentId] = useState<string>(() => model.tunnel.serverAgentId || "");
 	const [mockServerPort, setMockServerPort] = useState<number>(() => model.tunnel.port || 19090);
@@ -422,28 +431,80 @@ export function AcceptanceTaskView() {
 	capacityTaskRef.current = capacityTask;
 	const onlineUsersTargetRef = useRef(onlineUsersTarget);
 	onlineUsersTargetRef.current = onlineUsersTarget;
+	const pollWireGuardClientsJobsRef = useRef(pollWireGuardClientsJobs);
+	pollWireGuardClientsJobsRef.current = pollWireGuardClientsJobs;
+	const pollWireGuardObserveJobsRef = useRef(pollWireGuardObserveJobs);
+	pollWireGuardObserveJobsRef.current = pollWireGuardObserveJobs;
+	const wireGuardObserveJobsRef = useRef(wireGuardObserveJobs);
+	wireGuardObserveJobsRef.current = wireGuardObserveJobs;
+
+	const handleCleanupPool = async () => {
+		if (capacityTaskBusy || wireGuardClientsRunning) {
+			message.warning("任务正在运行中，请先停止任务再清理客户端池");
+			return;
+		}
+		setCleaningPool(true);
+		try {
+			await cleanupWireGuardClients();
+			resetCapacityTask();
+			setOnlineUsersPoints([]);
+		} finally {
+			setCleaningPool(false);
+		}
+	};
+
+	const handleManualRefresh = async () => {
+		setTableRefreshing(true);
+		try {
+			if (wireGuardClientsJobsRef.current?.length && pollWireGuardClientsJobsRef.current) {
+				await pollWireGuardClientsJobsRef.current(wireGuardClientsJobsRef.current);
+			}
+			if (wireGuardObserveJobsRef.current?.length && pollWireGuardObserveJobsRef.current) {
+				await pollWireGuardObserveJobsRef.current(wireGuardObserveJobsRef.current);
+			}
+			message.success("客户端状态明细已刷新");
+		} catch (err) {
+			message.error("刷新状态失败: " + (err as Error).message);
+		} finally {
+			setTableRefreshing(false);
+		}
+	};
+
+	const uniqueAgentsInRows = useMemo(() => {
+		const set = new Set<string>();
+		wireGuardClientHealthRows.forEach((r) => {
+			if (r.agent) set.add(r.agent);
+		});
+		return Array.from(set);
+	}, [wireGuardClientHealthRows]);
+
+	const filteredHealthRows = useMemo(() => {
+		if (selectedTableAgent === "all") return wireGuardClientHealthRows;
+		return wireGuardClientHealthRows.filter((r) => r.agent === selectedTableAgent);
+	}, [selectedTableAgent, wireGuardClientHealthRows]);
 
 	// 最大在线用户数：3秒动态轮询驱动（实时刷新客户端就绪数、健康状态与 refreshToken 保活数据）
+	// 注意：依赖仅为 [capacityTaskBusy, acceptanceMetric]，避免内部状态刷新或秒级计时器导致定时器被重复清除与重建
 	useEffect(() => {
 		if (!capacityTaskBusy || acceptanceMetric !== "online_users") return;
 		const timer = window.setInterval(() => {
-			if (wireGuardClientsJobsRef?.current?.length && pollWireGuardClientsJobs) {
-				void pollWireGuardClientsJobs(wireGuardClientsJobsRef.current).catch(() => {});
+			if (wireGuardClientsJobsRef?.current?.length && pollWireGuardClientsJobsRef.current) {
+				void pollWireGuardClientsJobsRef.current(wireGuardClientsJobsRef.current).catch(() => {});
 			}
-			if (wireGuardObserveJobs?.length && pollWireGuardObserveJobs) {
-				void pollWireGuardObserveJobs(wireGuardObserveJobs).catch(() => {});
+			if (wireGuardObserveJobsRef.current?.length && pollWireGuardObserveJobsRef.current) {
+				void pollWireGuardObserveJobsRef.current(wireGuardObserveJobsRef.current).catch(() => {});
 			}
 			if (capacityTaskRef.current?.metric === "online_users") {
 				const ready = wireGuardClientReadyCountRef.current;
 				const tgt = capacityTaskRef.current.target || onlineUsersTargetRef.current;
 				setOnlineUsersPoints((prev) => [
-					...prev.slice(-99),
+					...prev.slice(-199),
 					{ time: new Date().toLocaleTimeString(), online: ready, target: tgt }
 				]);
 			}
 		}, 3000);
 		return () => window.clearInterval(timer);
-	}, [capacityTaskBusy, acceptanceMetric, pollWireGuardClientsJobs, pollWireGuardObserveJobs, wireGuardClientsJobsRef, wireGuardObserveJobs]);
+	}, [capacityTaskBusy, acceptanceMetric]);
 
 	// 阶段一：自动生成客户端上下文（执行场景）
 	const contextGenStartedAtRef = useRef<number | null>(null);
@@ -501,15 +562,21 @@ export function AcceptanceTaskView() {
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "launching_pool") return;
 		setCapacityTask((previous) => previous ? { ...previous, stage: "waiting_pool" } : previous);
-		void startWireGuardClients({
-			forceEnable: true,
-			clientCount: capacityTask.clientCount,
-			selectedAgentIds: model.wireguardClientSim.selectedAgentIds?.length ? model.wireguardClientSim.selectedAgentIds : undefined,
-			tokenRefreshSec: 20
-		}).then((started) => {
+		void (async () => {
+			if (!reuseExistingPool && wireGuardClientReadyCount > 0 && wireGuardClientsJobsRef?.current?.length) {
+				try {
+					await cleanupWireGuardClients();
+				} catch {}
+			}
+			const started = await startWireGuardClients({
+				forceEnable: true,
+				clientCount: capacityTask.clientCount,
+				selectedAgentIds: model.wireguardClientSim.selectedAgentIds?.length ? model.wireguardClientSim.selectedAgentIds : undefined,
+				tokenRefreshSec: 20
+			});
 			if (!started) setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
-		});
-	}, [capacityTask, model.wireguardClientSim.selectedAgentIds, startWireGuardClients]);
+		})();
+	}, [capacityTask, model.wireguardClientSim.selectedAgentIds, startWireGuardClients, reuseExistingPool, wireGuardClientReadyCount, cleanupWireGuardClients]);
 
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "waiting_pool") return;
@@ -539,6 +606,10 @@ export function AcceptanceTaskView() {
 				observeStartedAt: Date.now(),
 				observeRemainingSec: holdSec
 			} : previous);
+			setOnlineUsersPoints((prev) => [
+				...prev.slice(-199),
+				{ time: new Date().toLocaleTimeString(), online: wireGuardClientReadyCount, target: capacityTask.target }
+			]);
 		} else {
 			setCapacityTask((previous) => previous ? { ...previous, stage: "launching_business" } : previous);
 		}
@@ -560,6 +631,10 @@ export function AcceptanceTaskView() {
 					observeRemainingSec: 0,
 					finalReadyCount: wireGuardClientReadyCount
 				} : prev);
+				setOnlineUsersPoints((prev) => [
+					...prev.slice(-199),
+					{ time: new Date().toLocaleTimeString(), online: wireGuardClientReadyCount, target: capacityTask.target }
+				]);
 				if (isPassed) {
 					message.success(`最大在线用户数验收达标！在 ${totalHoldSec} 秒稳态保持期内，保持 ${wireGuardClientReadyCount}/${capacityTask.target} 个客户端在线且 Token 续存正常。`);
 				} else {
@@ -1352,7 +1427,8 @@ export function AcceptanceTaskView() {
 		});
 
 		const needsContextGen = (contextStats?.rows || 0) < clientCount;
-		const needsPoolCreate = wireGuardClientReadyCount < clientCount;
+		const canReusePool = reuseExistingPool && wireGuardClientReadyCount >= clientCount;
+		const needsPoolCreate = !canReusePool;
 		const initialStage: CapacityTask["stage"] = needsContextGen
 			? "generating_context"
 			: needsPoolCreate
@@ -1363,7 +1439,7 @@ export function AcceptanceTaskView() {
 			setOnlineUsersPoints([
 				{
 					time: new Date().toLocaleTimeString(),
-					online: wireGuardClientReadyCount,
+					online: canReusePool ? wireGuardClientReadyCount : 0,
 					target
 				}
 			]);
@@ -1376,7 +1452,7 @@ export function AcceptanceTaskView() {
 			durationSec: Math.max(5, capacityDurationSec),
 			stage: initialStage,
 			contextGenStartedAt: needsContextGen ? Date.now() : undefined,
-			poolSeen: !needsPoolCreate
+			poolSeen: canReusePool
 		});
 	};
 
@@ -2125,11 +2201,20 @@ export function AcceptanceTaskView() {
                         }))}
                         onChange={(value) => {
                           resetCapacityTask();
+                          const ids = value as string[];
+                          const count = ids.length;
+                          const equalWeight = count ? Math.floor(100 / count) : 0;
+                          const remainder = count ? 100 - equalWeight * count : 0;
+                          const newWeights: Record<string, number> = {};
+                          ids.forEach((id, index) => {
+                            newWeights[id] = equalWeight + (index === 0 ? remainder : 0);
+                          });
                           patchModel({
                             ...model,
                             wireguardClientSim: {
                               ...model.wireguardClientSim,
-                              selectedAgentIds: value as string[]
+                              selectedAgentIds: ids,
+                              agentWeights: { ...model.wireguardClientSim.agentWeights, ...newWeights }
                             }
                           });
                         }}
@@ -2483,6 +2568,46 @@ export function AcceptanceTaskView() {
                   message="正在打流采样中"
                   description={liveTunnelTiming?.value ? `执行耗时: ${liveTunnelTiming.value}` : "持续采样中..."}
                 />
+              ) : null}
+
+              {/* 客户端池生命周期与复用控制面板 */}
+              {acceptanceMetric !== "tunnel" ? (
+                <div style={{ padding: "10px 14px", background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 6, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    <Typography.Text strong style={{ fontSize: 13 }}>客户端池生命周期:</Typography.Text>
+                    <Tag color={wireGuardClientReadyCount > 0 ? "blue" : "default"}>
+                      {wireGuardClientReadyCount > 0 ? `已就绪 ${wireGuardClientReadyCount} 个客户端` : "未建池（启动时自动建池）"}
+                    </Tag>
+                    {wireGuardClientReadyCount > 0 ? (
+                      <Checkbox
+                        checked={reuseExistingPool}
+                        onChange={(e) => setReuseExistingPool(e.target.checked)}
+                        disabled={capacityTaskBusy || wireGuardClientsRunning}
+                      >
+                        复用已有客户端池（免去重复建池）
+                      </Checkbox>
+                    ) : null}
+                  </div>
+                  <Popconfirm
+                    title="确认销毁/清理客户端池？"
+                    description="将清理所选 Agent 上的所有 WireGuard 网络命名空间、虚拟网卡接口及保活进程，释放系统资源。"
+                    okText="确认销毁"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    disabled={capacityTaskBusy || wireGuardClientsRunning || (!wireGuardClientsJobs.length && wireGuardClientReadyCount <= 0)}
+                    onConfirm={handleCleanupPool}
+                  >
+                    <Button
+                      danger
+                      size="small"
+                      icon={<DeleteOutlined />}
+                      loading={cleaningPool}
+                      disabled={capacityTaskBusy || wireGuardClientsRunning || (!wireGuardClientsJobs.length && wireGuardClientReadyCount <= 0)}
+                    >
+                      销毁客户端池
+                    </Button>
+                  </Popconfirm>
+                </div>
               ) : null}
 
               {/* 主操作按钮组 */}
@@ -3038,14 +3163,64 @@ export function AcceptanceTaskView() {
                           Token续存: {wireGuardTokenKeepaliveTotals.succeeded}/{wireGuardTokenKeepaliveTotals.attempts} 成功{wireGuardTokenKeepaliveTotals.failed > 0 ? `，${wireGuardTokenKeepaliveTotals.failed} 失败` : ""}
                         </Tag>
                       ) : null}
+                      <Button
+                        size="small"
+                        icon={<ReloadOutlined spin={tableRefreshing} />}
+                        loading={tableRefreshing}
+                        onClick={handleManualRefresh}
+                      >
+                        立即刷新
+                      </Button>
+                      <Popconfirm
+                        title="确认销毁/清理客户端池？"
+                        description="将清理所选 Agent 上的所有 WireGuard 网络命名空间与虚拟网卡，释放系统资源。"
+                        okText="确认销毁"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        disabled={capacityTaskBusy || wireGuardClientsRunning || (!wireGuardClientsJobs.length && wireGuardClientReadyCount <= 0)}
+                        onConfirm={handleCleanupPool}
+                      >
+                        <Button
+                          danger
+                          size="small"
+                          icon={<DeleteOutlined />}
+                          loading={cleaningPool}
+                          disabled={capacityTaskBusy || wireGuardClientsRunning || (!wireGuardClientsJobs.length && wireGuardClientReadyCount <= 0)}
+                        >
+                          销毁客户端池
+                        </Button>
+                      </Popconfirm>
                     </Space>
                   </div>
-                  {wireGuardClientHealthRows.length ? (
+                  {uniqueAgentsInRows.length > 1 ? (
+                    <div style={{ padding: "8px 16px", background: "#f8fafc", borderBottom: "1px solid #f0f0f0", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>筛选 Agent 客户端:</Typography.Text>
+                      <Radio.Group
+                        size="small"
+                        value={selectedTableAgent}
+                        onChange={(e) => setSelectedTableAgent(e.target.value)}
+                      >
+                        <Radio.Button value="all">全部 Agent ({wireGuardClientHealthRows.length})</Radio.Button>
+                        {uniqueAgentsInRows.map((agent) => (
+                          <Radio.Button key={agent} value={agent}>
+                            {agent} ({wireGuardClientHealthRows.filter((r) => r.agent === agent).length})
+                          </Radio.Button>
+                        ))}
+                      </Radio.Group>
+                    </div>
+                  ) : null}
+                  {filteredHealthRows.length ? (
                     <Table
                       size="small"
-                      pagination={{ pageSize: 5 }}
+                      pagination={{
+                        pageSize: tablePageSize,
+                        showSizeChanger: true,
+                        pageSizeOptions: ["10", "20", "50", "100"],
+                        onShowSizeChange: (_, size) => setTablePageSize(size),
+                        showTotal: (total) => `共 ${total} 条客户端`
+                      }}
                       rowKey="key"
-                      dataSource={wireGuardClientHealthRows}
+                      dataSource={filteredHealthRows}
                       columns={[
                         { title: "序号", dataIndex: "index", width: 60 },
                         { title: "所属 Agent", dataIndex: "agent", width: 140, render: (agent: string) => <Tag color="geekblue">{agent || "默认节点"}</Tag> },

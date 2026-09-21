@@ -1395,24 +1395,28 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     const targets = wireGuardSelectedAgents.filter((agent) => agent.status === "online");
     const clientTotal = Math.max(1, Number(model.wireguardClientSim.clientCount || 1));
     const activeTargets = targets.slice(0, Math.max(1, clientTotal));
-    const weights = activeTargets.map((target) => clampPercent(wireGuardAgentWeights[target.id] || 0));
-    const allocations = splitConcurrency(clientTotal, weights.some((item) => item > 0) ? weights : activeTargets.map(() => 1));
+    const targetWeights = activeTargets.map((target) => clampPercent(wireGuardAgentWeights[target.id] || 0));
+    const totalWeight = targetWeights.reduce((sum, w) => sum + w, 0);
+    const hasValidCustomWeights = totalWeight === 100 && targetWeights.every((w) => w > 0);
+    const effectiveWeights = hasValidCustomWeights ? targetWeights : activeTargets.map(() => 1);
+    const allocations = splitConcurrency(clientTotal, effectiveWeights);
     let offset = 0;
     return activeTargets.map((agent, index) => {
-      const count = Math.max(1, allocations[index] || 1);
+      const count = allocations[index] || 0;
+      if (count <= 0) return null;
       const start = offset;
       offset += count;
       return {
         key: agent.id,
         agent,
         label: agentDisplayName(agent),
-        weight: clampPercent(wireGuardAgentWeights[agent.id] || 0),
+        weight: effectiveWeights[index],
         clientCount: count,
         contextStart: start,
         contextEnd: start + count - 1,
         contextRange: `${start + 1}-${start + count}`
       };
-    });
+    }).filter((item): item is NonNullable<typeof item> => Boolean(item));
   }, [model.wireguardClientSim.clientCount, wireGuardAgentWeights, wireGuardSelectedAgents]);
   const wireGuardBusinessConfiguredPlanSec = useMemo(() => {
     const mode = model.wireguardClientSim.businessRunMode || "validation";
@@ -1592,24 +1596,28 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 
     const effectiveClientCount = Math.max(1, Number(override?.clientCount || model.wireguardClientSim.clientCount || 1));
     const activeTargets = targets.slice(0, Math.max(1, effectiveClientCount));
-    const weights = activeTargets.map((target) => clampPercent(wireGuardAgentWeights[target.id] || 0));
-    const allocations = splitConcurrency(effectiveClientCount, weights.some((item) => item > 0) ? weights : activeTargets.map(() => 1));
+    const targetWeights = activeTargets.map((target) => clampPercent(wireGuardAgentWeights[target.id] || 0));
+    const totalWeight = targetWeights.reduce((sum, w) => sum + w, 0);
+    const hasValidCustomWeights = !override?.selectedAgentIds && totalWeight === 100 && targetWeights.every((w) => w > 0);
+    const effectiveWeights = hasValidCustomWeights ? targetWeights : activeTargets.map(() => 1);
+    const allocations = splitConcurrency(effectiveClientCount, effectiveWeights);
     let offset = 0;
     const plan = activeTargets.map((agent, index) => {
-      const count = Math.max(1, allocations[index] || 1);
+      const count = allocations[index] || 0;
+      if (count <= 0) return null;
       const start = offset;
       offset += count;
       return {
         key: agent.id,
         agent,
         label: agentDisplayName(agent),
-        weight: clampPercent(wireGuardAgentWeights[agent.id] || 0),
+        weight: effectiveWeights[index],
         clientCount: count,
         contextStart: start,
         contextEnd: start + count - 1,
         contextRange: `${start + 1}-${start + count}`
       };
-    });
+    }).filter((item): item is NonNullable<typeof item> => Boolean(item));
 
     if (!plan.length) {
       message.error("客户端专项需要至少一个在线 Agent");

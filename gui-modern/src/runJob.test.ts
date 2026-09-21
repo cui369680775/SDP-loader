@@ -15,6 +15,18 @@ describe("splitConcurrency", () => {
     expect(splitConcurrency(1, [50, 50])).toEqual([1, 0]);
     expect(splitConcurrency(3, [50, 50])).toEqual([2, 1]);
   });
+
+  it("splits target equally across multiple agents and guarantees exact total sum", () => {
+    // 2 agents with equal weights [1, 1] or [50, 50]
+    const split2 = splitConcurrency(1000, [1, 1]);
+    expect(split2).toEqual([500, 500]);
+    expect(split2.reduce((a, b) => a + b, 0)).toBe(1000);
+
+    // 3 agents with equal weights [1, 1, 1]
+    const split3 = splitConcurrency(1000, [1, 1, 1]);
+    expect(split3).toEqual([334, 333, 333]);
+    expect(split3.reduce((a, b) => a + b, 0)).toBe(1000);
+  });
 });
 
 describe("splitRpsByClientCount", () => {
