@@ -3440,15 +3440,40 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         }
       }
       let clientTargets = targets;
-      const buildPayload = (serverOverride?: string) => ({
+      let serverHostOverride: string | undefined = undefined;
+
+      const resolveTargetNamespace = (target?: { id: string; label: string }) => {
+        if (tunnelConfig.namespace?.trim()) {
+          return tunnelConfig.namespace.trim();
+        }
+        if (!model.run.remoteEnabled) {
+          return undefined;
+        }
+        const healthRows = executionFutureDependencies.current.wireGuardClientHealthRows || [];
+        if (target) {
+          const matchRow = healthRows.find((r) => r.ready && (r.agent === target.label || r.agent === target.id))
+            || healthRows.find((r) => r.agent === target.label || r.agent === target.id);
+          if (matchRow?.namespace) {
+            return matchRow.namespace;
+          }
+        }
+        const firstReady = healthRows.find((r) => r.ready)?.namespace || healthRows[0]?.namespace;
+        if (firstReady) {
+          return firstReady;
+        }
+        const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
+        return `${prefix}-001`;
+      };
+
+      const buildPayload = (serverOverride?: string, target?: { id: string; label: string }) => ({
         server: (serverOverride || tunnelConfig.server).trim(),
         port: tunnelConfig.port,
         protocol: tunnelConfig.protocol,
         duration_sec: tunnelConfig.durationSec,
         parallel: tunnelConfig.protocol === "udp" ? 1 : tunnelConfig.parallel,
         bandwidth: tunnelConfig.protocol === "udp" ? (tunnelConfig.bandwidth.trim() || "100M") : "",
-        reverse: tunnelConfig.reverse,
-        namespace: tunnelConfig.namespace?.trim() || undefined,
+        reverse: tunnelConfig.protocol === "udp" ? false : Boolean(tunnelConfig.reverse),
+        namespace: resolveTargetNamespace(target),
         custom_args: tunnelConfig.customArgs?.trim() || undefined
       });
       let payload = buildPayload();
@@ -3493,11 +3518,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         if (!serverHost || serverHost.startsWith("agt-")) {
           throw new Error(`${serverTarget.label} 未上报可作为 iperf3 Server 的网络地址，请更新该 Agent 后刷新终端状态`);
         }
+        serverHostOverride = serverHost;
         payload = buildPayload(serverHost);
-        if (model.run.remoteEnabled && !payload.namespace) {
-          const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
-          payload.namespace = `${prefix}-001`;
-        }
         topologyLine = `自动 Server: ${serverTarget.label} (${serverHost}:${tunnelConfig.port})`;
         const nonServerTargets = targets.filter((target) => target.id !== serverTarget.id);
         clientTargets = nonServerTargets.length ? nonServerTargets : targets;
@@ -3508,20 +3530,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           `[${serverTarget.label} Server] ${serverData.command || ""}`
         ].slice(-200));
       }
-      if (model.run.remoteEnabled) {
-        if (!payload.namespace) {
-          const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
-          payload.namespace = `${prefix}-001`;
-        }
-        if (options.completionBehavior === "stay" && !payload.namespace) {
-          throw new Error("隧道吞吐量验收必须在 WireGuard 客户端网络命名空间中执行，未检测到可用命名空间，已终止执行以防物理机直连假达标。");
-        }
-      }
       const jobs: TunnelExecutionJob[] = [];
       for (const target of clientTargets) {
+        const targetPayload = buildPayload(serverHostOverride, target);
+        if (model.run.remoteEnabled && options.completionBehavior === "stay" && !targetPayload.namespace) {
+          throw new Error("隧道吞吐量验收必须在 WireGuard 客户端网络命名空间中执行，未检测到可用命名空间，已终止执行以防物理机直连假达标。");
+        }
         let data: RemoteStartResponse;
         try {
-          data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", payload) as RemoteStartResponse;
+          data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targetPayload) as RemoteStartResponse;
         } catch (startErr) {
           throw new Error(formatAgentRequestError((startErr as Error).message, target.label));
         }

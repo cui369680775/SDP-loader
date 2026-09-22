@@ -709,8 +709,8 @@ export function AcceptanceTaskView() {
     const proto = protocol;
     const bw = proto === "udp" ? `${perAgentTargetMbps}M` : "";
     const extra = (model.tunnel.customArgs || "").trim();
-    const activeNs = wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
-    const base = `iperf3 -c ${s} -p ${p} -t ${d}${proto === "udp" ? ` -u -b ${bw}` : ""}${par > 1 ? ` -P ${par}` : ""}${model.tunnel.reverse ? " -R" : ""}${extra ? ` ${extra}` : ""}`;
+    const activeNs = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
+    const base = `iperf3 -c ${s} -p ${p} -t ${d}${proto === "udp" ? ` -u -b ${bw}` : ""}${par > 1 && proto !== "udp" ? ` -P ${par}` : ""}${model.tunnel.reverse && proto !== "udp" ? " -R" : ""}${extra ? ` ${extra}` : ""}`;
     return remote ? `ip netns exec ${activeNs} ${base}` : base;
   }, [model.tunnel.server, model.tunnel.port, durationSec, parallel, protocol, perAgentTargetMbps, model.tunnel.customArgs, model.tunnel.reverse, remote, wireGuardClientHealthRows, model.wireguardClientSim.namespacePrefix]);
 
@@ -989,6 +989,7 @@ export function AcceptanceTaskView() {
       durationSec,
       parallel: protocol === "udp" ? 1 : parallel,
       bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
+      reverse: protocol === "udp" ? false : Boolean(model.tunnel.reverse),
       clientAgentIds: clientIds,
       customArgs: customArgs || undefined,
       namespace: activeNamespace
@@ -1926,8 +1927,21 @@ export function AcceptanceTaskView() {
                     block
                     value={protocol}
                     options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }]}
-                    onChange={(value) => setProtocol(value as "udp" | "tcp")}
+                    onChange={(value) => {
+                      const nextProto = value as "udp" | "tcp";
+                      setProtocol(nextProto);
+                      if (nextProto === "udp") {
+                        patchTunnel({ protocol: "udp", reverse: false });
+                      } else {
+                        patchTunnel({ protocol: "tcp" });
+                      }
+                    }}
                   />
+                  {protocol === "udp" ? (
+                    <Typography.Text type="secondary" style={{ fontSize: 12, display: "block", marginTop: 4 }}>
+                      提示：SDP 零信任架构下网关仅允许客户端主动出站（单向打流），UDP 模式已自动关闭反向模式（-R）；请确保 SDP 控制台策略已为目标服务端口授权 UDP 协议。
+                    </Typography.Text>
+                  ) : null}
                 </Field>
                 <Field label="压测采样时长" hint="持续打流时间（秒）">
                   <InputNumber

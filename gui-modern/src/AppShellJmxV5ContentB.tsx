@@ -3383,7 +3383,7 @@ export function AppShellJmxV5ContentB() {
                                 style={{ width: "100%" }}
                                 value={model.tunnel.protocol}
                                 options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }]}
-                                onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, protocol: v } })}
+                                onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, protocol: v, reverse: v === "udp" ? false : model.tunnel.reverse } })}
                               />
                             </Field>
                             <Field label="时长(s)">
@@ -3403,7 +3403,16 @@ export function AppShellJmxV5ContentB() {
                             ) : null}
                           </FieldGrid>
                           <Toolbar dense>
-                            <Checkbox checked={model.tunnel.reverse} onChange={(e) => patchModel({ ...model, tunnel: { ...model.tunnel, reverse: e.target.checked } })}>反向模式</Checkbox>
+                            <Checkbox
+                              checked={model.tunnel.protocol !== "udp" && model.tunnel.reverse}
+                              disabled={model.tunnel.protocol === "udp"}
+                              onChange={(e) => patchModel({ ...model, tunnel: { ...model.tunnel, reverse: e.target.checked } })}
+                            >反向模式</Checkbox>
+                            {model.tunnel.protocol === "udp" ? (
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                （UDP 模式下 SDP 零信任网关仅支持正向上行打流；反向打流需使用 TCP）
+                              </Typography.Text>
+                            ) : null}
                           </Toolbar>
                         </Stack>
                       </Section>

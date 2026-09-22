@@ -115,12 +115,16 @@ export function TunnelRunView({
                 {model.tunnel.autoServerEnabled && model.run.remoteEnabled && !selectedAgents.length ? <Text type="danger">请先在远程 Agent 列表中勾选至少一个节点</Text> : null}
               </Space>
               <Space wrap>
-                <Select style={{ width: 140 }} value={model.tunnel.protocol} options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }]} onChange={(value) => patchModel({ ...model, tunnel: { ...model.tunnel, protocol: value } })} />
+                <Select style={{ width: 140 }} value={model.tunnel.protocol} options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }]} onChange={(value) => patchModel({ ...model, tunnel: { ...model.tunnel, protocol: value, reverse: value === "udp" ? false : model.tunnel.reverse } })} />
                 <InputNumber addonBefore="端口" value={model.tunnel.port} style={{ width: 170 }} onChange={(value) => patchModel({ ...model, tunnel: { ...model.tunnel, port: Number(value) || 5201 } })} />
                 <InputNumber addonBefore="时长(s)" value={model.tunnel.durationSec} style={{ width: 180 }} onChange={(value) => patchModel({ ...model, tunnel: { ...model.tunnel, durationSec: Number(value) || 60 } })} />
                 <InputNumber addonBefore="并行流" value={model.tunnel.parallel} style={{ width: 170 }} onChange={(value) => patchModel({ ...model, tunnel: { ...model.tunnel, parallel: Number(value) || 1 } })} />
                 {model.tunnel.protocol === "udp" ? <Input addonBefore="带宽" value={model.tunnel.bandwidth} style={{ width: 180 }} placeholder="100M" onChange={(event) => patchModel({ ...model, tunnel: { ...model.tunnel, bandwidth: event.target.value } })} /> : null}
-                <Checkbox checked={model.tunnel.reverse} onChange={(event) => patchModel({ ...model, tunnel: { ...model.tunnel, reverse: event.target.checked } })}>反向模式</Checkbox>
+                <Checkbox
+                  checked={model.tunnel.protocol !== "udp" && model.tunnel.reverse}
+                  disabled={model.tunnel.protocol === "udp"}
+                  onChange={(event) => patchModel({ ...model, tunnel: { ...model.tunnel, reverse: event.target.checked } })}
+                >反向模式</Checkbox>
               </Space>
             </>
           )}

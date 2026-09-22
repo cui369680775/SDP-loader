@@ -2142,7 +2142,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     duration_sec: model.tunnel.durationSec,
     parallel: model.tunnel.protocol === "udp" ? 1 : model.tunnel.parallel,
     bandwidth: model.tunnel.protocol === "udp" ? (model.tunnel.bandwidth.trim() || "100M") : "",
-    reverse: model.tunnel.reverse
+    reverse: model.tunnel.protocol === "udp" ? false : Boolean(model.tunnel.reverse)
   });
 
   const businessScenarioOrder = model.business.scenarioOrder?.length ? model.business.scenarioOrder : model.business.scenarios.map((item) => item.id);

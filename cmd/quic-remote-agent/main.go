@@ -1233,7 +1233,7 @@ func buildIperf3ClientArgs(req TunnelStartRequest) []string {
 	if req.Parallel > 1 && req.Protocol != "udp" {
 		args = append(args, "-P", fmt.Sprintf("%d", req.Parallel))
 	}
-	if req.Reverse {
+	if req.Reverse && req.Protocol != "udp" {
 		args = append(args, "-R")
 	}
 	if strings.TrimSpace(req.CustomArgs) != "" {
