@@ -2,7 +2,6 @@ import type { Dispatch, RefObject, ReactNode, SetStateAction } from "react";
 import { Button, Card, Checkbox, Input, InputNumber, Popconfirm, Select, Space, Table, Tabs, Tag, Tooltip, Typography } from "antd";
 import type { AppModel, InterfaceTemplate, ScenarioModel, WireGuardKeyStrategy } from "./types";
 import { LoadPlanEditor } from "./loadPlanEditor";
-import { ControlScenarioStepOrderCell, ControlScenarioStepOrderModal } from "./ControlScenarioStepOrderEditor";
 import { ControlScenarioVariableFlowCell, ControlScenarioVariableFlowExpandedRow } from "./ControlScenarioVariableFlowView";
 import { RunDomainLabel, SectionTitle } from "./AppShellPrimitives";
 import { downloadText } from "./download";
@@ -23,8 +22,6 @@ type ControlRunViewProps = {
   csvVariableNames: string[];
   expandedControlScenarioRowKeys: string[];
   setExpandedControlScenarioRowKeys: Dispatch<SetStateAction<string[]>>;
-  orderingControlScenario: ScenarioModel | null;
-  setOrderingControlScenario: (value: ScenarioModel | null) => void;
   runRows: ScenarioModel[];
   controlSelectedScenarioIds: string[];
   controlLoadPlan: ControlLoadPlan;
@@ -40,7 +37,6 @@ type ControlRunViewProps = {
   removeInterfaceTemplate: (id: string) => void;
   createScenario: () => void;
   patchScenario: (scenario: ScenarioModel) => void;
-  updateControlScenarioInterfaces: (scenarioId: string, interfaceIds: string[]) => void;
   setEditingControlFlowScenarioId: (id: string) => void;
   deleteScenarioById: (id: string) => void;
 };
@@ -56,8 +52,6 @@ export function ControlRunView({
   csvVariableNames,
   expandedControlScenarioRowKeys,
   setExpandedControlScenarioRowKeys,
-  orderingControlScenario,
-  setOrderingControlScenario,
   runRows,
   controlSelectedScenarioIds,
   controlLoadPlan,
@@ -73,7 +67,6 @@ export function ControlRunView({
   removeInterfaceTemplate,
   createScenario,
   patchScenario,
-  updateControlScenarioInterfaces,
   setEditingControlFlowScenarioId,
   deleteScenarioById
 }: ControlRunViewProps) {
@@ -169,11 +162,6 @@ export function ControlRunView({
                 { title: "名称", width: 200, render: (_: unknown, row: ScenarioModel) => <Input value={row.name} onChange={(event) => patchScenario({ ...row, name: event.target.value })} /> },
                 { title: "模式", width: 110, render: () => <Tag color="blue">顺序执行</Tag> },
                 {
-                  title: "接口顺序",
-                  width: 440,
-                  render: (_: unknown, row: ScenarioModel) => <ControlScenarioStepOrderCell scenario={row} templates={model.templates} onOpenOrderModal={(scenario) => setOrderingControlScenario(scenario)} onUpdateInterfaces={(scenarioId, ids) => updateControlScenarioInterfaces(scenarioId, ids)} />
-                },
-                {
                   title: "变量流",
                   width: 280,
                   render: (_: unknown, row: ScenarioModel) => <ControlScenarioVariableFlowCell scenario={row} templates={model.templates} csvVariableNames={csvVariableNames} isRowExpanded={expandedControlScenarioRowKeys.includes(row.id)} onToggleRowExpand={(scenarioId) => setExpandedControlScenarioRowKeys((prev) => prev.includes(scenarioId) ? prev.filter((key) => key !== scenarioId) : [...prev, scenarioId])} />
@@ -192,21 +180,7 @@ export function ControlRunView({
                   )
                 }
               ]}
-              scroll={{ x: 1240 }}
-            />
-            <ControlScenarioStepOrderModal
-              open={Boolean(orderingControlScenario)}
-              scenario={orderingControlScenario}
-              templates={model.templates}
-              onClose={() => setOrderingControlScenario(null)}
-              onSave={(scenarioId, steps) => {
-                const scenario = model.scenarios.find((item) => item.id === scenarioId);
-                if (scenario) {
-                  const updated = { ...scenario, steps };
-                  patchScenario(updated);
-                  setOrderingControlScenario(updated);
-                }
-              }}
+              scroll={{ x: 800 }}
             />
             {assetMode === "none" ? (
               <Space wrap>

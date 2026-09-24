@@ -1,4 +1,5 @@
 import { Button, Card, Input, Space } from "antd";
+import { FolderOpenOutlined } from "@ant-design/icons";
 import { AgentSummaryCards, AgentTable } from "./AgentViews";
 import { SectionTitle } from "./AppShellPrimitives";
 import type { ResultViewProps } from "./resultViewTypes";
@@ -19,6 +20,7 @@ export function AgentEnvironmentPanel(props: ResultViewProps) {
     runRuntimeCheck,
     showInstallCommand,
     copyInstallCommand,
+    openOfflineBundleFolder,
     renderSSHManagedAgentPanel,
     agentHostName,
     agentDisplayName,
@@ -47,6 +49,7 @@ export function AgentEnvironmentPanel(props: ResultViewProps) {
           <Button loading={runtimeCheckLoading} onClick={runRuntimeCheck}>环境自检</Button>
           <Button onClick={showInstallCommand}>Agent手册</Button>
           <Button onClick={copyInstallCommand}>复制安装/更新命令</Button>
+          <Button icon={<FolderOpenOutlined />} onClick={openOfflineBundleFolder}>打开离线安装包目录</Button>
         </Space>
         {renderSSHManagedAgentPanel()}
         <AgentTable

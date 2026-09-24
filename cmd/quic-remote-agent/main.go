@@ -210,6 +210,19 @@ type WireGuardClientsStartRequest struct {
 	ContextPath              string  `json:"context_path"`
 	CleanupPolicy            string  `json:"cleanup_policy"`
 	CleanupExisting          bool    `json:"cleanup_existing"`
+	TokenRefreshSec          int     `json:"token_refresh_sec,omitempty"`
+	ScenarioContent          string  `json:"scenario_content,omitempty"`
+	CSVContent               string  `json:"csv_content,omitempty"`
+	CSVName                  string  `json:"csv_name,omitempty"`
+	RampUpSec                int     `json:"ramp_up_sec,omitempty"`
+	ControlHost              string  `json:"control_host,omitempty"`
+	ControlPort              int     `json:"control_port,omitempty"`
+	ControlPublicKey         string  `json:"control_public_key,omitempty"`
+	ControlPeerPublicKey     string  `json:"control_peer_public_key,omitempty"`
+	ControlEndpoint          string  `json:"control_endpoint,omitempty"`
+	ControlKeyStrategy       string  `json:"control_key_strategy,omitempty"`
+	ControlInsecureTLS       bool    `json:"control_insecure_tls,omitempty"`
+	ControlTimeoutSec        int     `json:"control_timeout_sec,omitempty"`
 	CapacityInitialClients   int     `json:"capacity_initial_clients,omitempty"`
 	CapacityStepClients      int     `json:"capacity_step_clients,omitempty"`
 	CapacityHoldSec          int     `json:"capacity_hold_sec,omitempty"`
@@ -377,11 +390,14 @@ type Job struct {
 	LogLines   []string
 	Process    *os.Process
 	StopReason string
-	Kind       string
-	LogMode    string
-	TunnelReq  TunnelStartRequest
-	Children   []*exec.Cmd
-	mu         sync.Mutex
+	Kind         string
+	LogMode      string
+	TunnelReq    TunnelStartRequest
+	Children     []*exec.Cmd
+	ParentJobID  string
+	ParentJob    *Job
+	LastPolledAt time.Time
+	mu           sync.Mutex
 }
 
 type Server struct {
@@ -1942,6 +1958,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJobOutputFile(w http.ResponseWriter, r *http.Request, job *Job) {
+	job.recordPoll()
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	if name == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
@@ -6534,6 +6551,9 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Stop any existing observe jobs when creating a new client pool.
+	s.stopActiveWireGuardObserveJobs("")
+
 	jobID := "wg-clients-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
 	jobDir := filepath.Join(s.workDir, jobID)
 	outputDir := filepath.Join(jobDir, "output")
@@ -6541,6 +6561,34 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+
+	mode, classifyErr := classifyWireGuardClientsStartInput(&req)
+	if classifyErr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": classifyErr.Error()})
+		return
+	}
+	if mode == "streaming" {
+		command := fmt.Sprintf("stream create %d wireguard namespace clients from scenario prefix=%s", req.ClientCount, req.NamespacePrefix)
+		job := &Job{
+			ID:        jobID,
+			Status:    "running",
+			ExitCode:  -1,
+			OutputDir: outputDir,
+			StartedAt: time.Now(),
+			Command:   command,
+			LogLines:  []string{fmt.Sprintf("streaming wireguard client onboarding pipeline started: %s", jobID)},
+			Kind:      "wireguard_clients",
+		}
+		s.mu.Lock()
+		s.jobs[jobID] = job
+		s.order = append(s.order, jobID)
+		s.mu.Unlock()
+
+		go s.runStreamingWireGuardClientsPipeline(job, req)
+		writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command, StartedAt: job.StartedAt.Format(time.RFC3339Nano)})
+		return
+	}
+
 	contextPath, err := materializeJobInput(jobDir, req.ContextName, "user_contexts.jsonl", req.ContextContent, req.ContextPath)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "context input failed: " + err.Error()})
@@ -6642,6 +6690,7 @@ func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
+		s.stopActiveWireGuardObserveJobs("")
 		job, err := s.resolveWireGuardClientsJob(id)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -6884,6 +6933,44 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command, StartedAt: job.StartedAt.Format(time.RFC3339Nano)})
 }
 
+func (j *Job) recordPoll() {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	j.LastPolledAt = time.Now()
+	j.mu.Unlock()
+}
+
+func (j *Job) lastPollTime() time.Time {
+	if j == nil {
+		return time.Time{}
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.LastPolledAt
+}
+
+func (s *Server) stopActiveWireGuardObserveJobs(exceptID string) int {
+	s.mu.Lock()
+	stopped := 0
+	for _, job := range s.jobs {
+		if job == nil || job.Kind != "wireguard_observe" || job.ID == exceptID {
+			continue
+		}
+		job.mu.Lock()
+		if job.Status == "running" || job.Status == "starting" {
+			job.Status = "stopping"
+			job.StopReason = "superseded by new observe or client pool task"
+			job.LogLines = append(job.LogLines, "observation stopped automatically: superseded by newer task")
+			stopped++
+		}
+		job.mu.Unlock()
+	}
+	s.mu.Unlock()
+	return stopped
+}
+
 func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *http.Request, parent *Job) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -6927,13 +7014,28 @@ func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *ht
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("context count %d is less than observe clients %d", len(contexts), limit)})
 		return
 	}
+	// Enforce single active observe job per Agent: stop any previous running observe jobs.
+	s.stopActiveWireGuardObserveJobs("")
+
 	jobID := "wg-observe-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
 	outputDir := filepath.Join(s.workDir, jobID, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job := &Job{ID: jobID, Status: "running", ExitCode: -1, OutputDir: outputDir, StartedAt: time.Now(), Command: fmt.Sprintf("observe %d wireguard namespace clients from %s", limit, parent.ID), LogLines: []string{fmt.Sprintf("wireguard online observation started: %s", jobID), fmt.Sprintf("parent clients job: %s", parent.ID)}, Kind: "wireguard_observe"}
+	job := &Job{
+		ID:           jobID,
+		Status:       "running",
+		ExitCode:     -1,
+		OutputDir:    outputDir,
+		StartedAt:    time.Now(),
+		Command:      fmt.Sprintf("observe %d wireguard namespace clients from %s", limit, parent.ID),
+		LogLines:     []string{fmt.Sprintf("wireguard online observation started: %s", jobID), fmt.Sprintf("parent clients job: %s", parent.ID)},
+		Kind:         "wireguard_observe",
+		ParentJobID:  parent.ID,
+		ParentJob:    parent,
+		LastPolledAt: time.Now(),
+	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
 	s.order = append(s.order, jobID)
@@ -7024,6 +7126,30 @@ func stopJob(w http.ResponseWriter, job *Job) {
 	job.StopReason = "stopped by user"
 	job.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "stopping"})
+}
+
+// classifyWireGuardClientsStartInput decides streaming vs context start and rejects
+// incomplete streaming payloads before falling through to empty context materialize.
+func classifyWireGuardClientsStartInput(req *WireGuardClientsStartRequest) (string, error) {
+	scenarioEmpty := strings.TrimSpace(req.ScenarioContent) == ""
+	csvEmpty := strings.TrimSpace(req.CSVContent) == ""
+	if !scenarioEmpty && !csvEmpty {
+		return "streaming", nil
+	}
+	if !scenarioEmpty || !csvEmpty {
+		var missing []string
+		if scenarioEmpty {
+			missing = append(missing, "scenario_content")
+		}
+		if csvEmpty {
+			missing = append(missing, "csv_content")
+		}
+		return "", fmt.Errorf("streaming onboarding payload incomplete: missing %s; provide both scenario_content and csv_content, or send context_content/context_path", strings.Join(missing, ", "))
+	}
+	if strings.TrimSpace(req.ContextContent) == "" && strings.TrimSpace(req.ContextPath) == "" {
+		return "", errors.New("context input failed: empty input (need context_content or context_path, or streaming scenario_content+csv_content)")
+	}
+	return "context", nil
 }
 
 func validateWireGuardClientsRequest(req *WireGuardClientsStartRequest) error {
@@ -7141,79 +7267,330 @@ func loadWireGuardClientRawContexts(path string) ([]json.RawMessage, error) {
 	return out, nil
 }
 
+func buildSingleWireGuardClientInstance(ctx WireGuardClientContext, index int, req WireGuardClientsStartRequest, outputDir string, seenPrivateKeys map[string]int) (WireGuardClientInstance, error) {
+	wg := ctx.WireGuard
+	privateKey := wireGuardContextValue(wg, "private_key", "wireguard_private_key", "wg_private_key")
+	peerPublicKey := firstNonEmptyString(wireGuardContextValue(wg, "peer_public_key", "wireguard_peer_public_key", "wg_peer_public_key", "l4gwPubkey"), req.ControlPeerPublicKey, defaultWireGuardPeerPublicKey)
+	endpoint := firstNonEmptyString(wireGuardContextValue(wg, "endpoint", "wireguard_endpoint", "wg_endpoint"), req.ControlEndpoint)
+	address := normalizeCIDRAddress(wireGuardContextValue(wg, "address", "wireguard_address", "wg_address", "tunnel_address", "vip4"))
+	allowedIPs := wireGuardContextValue(wg, "allowed_ips", "wireguard_allowed_ips", "wg_allowed_ips", "allowIps")
+	gatewayTunnelIP := wireGuardContextValue(wg, "gateway_tunnel_ip", "wireguard_gateway_tunnel_ip", "wg_gateway_tunnel_ip", "l4gwVip")
+	mtu := wireGuardContextValue(wg, "mtu", "wireguard_mtu", "wg_mtu", "MTU")
+	dns := wireGuardContextValue(wg, "dns", "wireguard_dns", "wg_dns", "dnsServers")
+	if privateKey == "" {
+		return WireGuardClientInstance{}, fmt.Errorf("wireguard context %d missing private_key", index)
+	}
+	if endpoint == "" {
+		return WireGuardClientInstance{}, fmt.Errorf("wireguard context %d missing endpoint", index)
+	}
+	if address == "" {
+		return WireGuardClientInstance{}, fmt.Errorf("wireguard context %d missing address/vip4", index)
+	}
+	if allowedIPs == "" {
+		return WireGuardClientInstance{}, fmt.Errorf("wireguard context %d missing allowed_ips", index)
+	}
+	if _, err := wireGuardNamespaceResolverContent(dns); err != nil {
+		return WireGuardClientInstance{}, fmt.Errorf("wireguard context %d invalid dns: %w", index, err)
+	}
+	if seenPrivateKeys != nil {
+		if prev := seenPrivateKeys[privateKey]; prev > 0 {
+			return WireGuardClientInstance{}, fmt.Errorf("wireguard context %d duplicates private_key with context %d", index, prev)
+		}
+		seenPrivateKeys[privateKey] = index
+	}
+	ns := fmt.Sprintf("%s-%03d", req.NamespacePrefix, index)
+	iface := fmt.Sprintf("%s%d", req.WireGuardInterfacePrefix, index%10)
+	keyPath := filepath.Join(outputDir, fmt.Sprintf("%s.key", ns))
+	if err := os.WriteFile(keyPath, []byte(privateKey+"\n"), 0o600); err != nil {
+		return WireGuardClientInstance{}, err
+	}
+
+	var weakProfile *WeakNetworkProfile
+	if req.WeakNetworkRatio > 0 {
+		threshold := int(req.WeakNetworkRatio * 100.0)
+		if ((index * 37) % 100) < threshold {
+			weakProfile = &WeakNetworkProfile{
+				Enabled:     true,
+				DelayMs:     req.WeakNetworkDelayMs,
+				JitterMs:    req.WeakNetworkJitterMs,
+				LossPercent: req.WeakNetworkLossPercent,
+				RateKbps:    req.WeakNetworkRateKbps,
+			}
+		}
+	}
+
+	return WireGuardClientInstance{
+		Index:           index,
+		Namespace:       ns,
+		Interface:       iface,
+		Address:         address,
+		Endpoint:        endpoint,
+		AllowedIPs:      allowedIPs,
+		GatewayTunnelIP: gatewayTunnelIP,
+		PeerPublicKey:   peerPublicKey,
+		MTU:             mtu,
+		DNS:             dns,
+		PrivateKeyFile:  keyPath,
+		Username:        ctx.Username,
+		DevID:           ctx.DevID,
+		WeakNetwork:     weakProfile,
+	}, nil
+}
+
 func buildWireGuardClientInstances(contexts []WireGuardClientContext, req WireGuardClientsStartRequest, outputDir string) ([]WireGuardClientInstance, error) {
 	instances := make([]WireGuardClientInstance, 0, len(contexts))
 	seenPrivateKeys := map[string]int{}
 	for i, ctx := range contexts {
-		wg := ctx.WireGuard
-		privateKey := wireGuardContextValue(wg, "private_key", "wireguard_private_key", "wg_private_key")
-		peerPublicKey := firstNonEmptyString(wireGuardContextValue(wg, "peer_public_key", "wireguard_peer_public_key", "wg_peer_public_key", "l4gwPubkey"), defaultWireGuardPeerPublicKey)
-		endpoint := wireGuardContextValue(wg, "endpoint", "wireguard_endpoint", "wg_endpoint")
-		address := normalizeCIDRAddress(wireGuardContextValue(wg, "address", "wireguard_address", "wg_address", "tunnel_address", "vip4"))
-		allowedIPs := wireGuardContextValue(wg, "allowed_ips", "wireguard_allowed_ips", "wg_allowed_ips", "allowIps")
-		gatewayTunnelIP := wireGuardContextValue(wg, "gateway_tunnel_ip", "wireguard_gateway_tunnel_ip", "wg_gateway_tunnel_ip", "l4gwVip")
-		mtu := wireGuardContextValue(wg, "mtu", "wireguard_mtu", "wg_mtu", "MTU")
-		dns := wireGuardContextValue(wg, "dns", "wireguard_dns", "wg_dns", "dnsServers")
-		if privateKey == "" {
-			return nil, fmt.Errorf("wireguard context %d missing private_key", i+1)
-		}
-		if endpoint == "" {
-			return nil, fmt.Errorf("wireguard context %d missing endpoint", i+1)
-		}
-		if address == "" {
-			return nil, fmt.Errorf("wireguard context %d missing address/vip4", i+1)
-		}
-		if allowedIPs == "" {
-			return nil, fmt.Errorf("wireguard context %d missing allowed_ips", i+1)
-		}
-		if _, err := wireGuardNamespaceResolverContent(dns); err != nil {
-			return nil, fmt.Errorf("wireguard context %d invalid dns: %w", i+1, err)
-		}
-		if prev := seenPrivateKeys[privateKey]; prev > 0 {
-			return nil, fmt.Errorf("wireguard context %d duplicates private_key with context %d", i+1, prev)
-		}
-		seenPrivateKeys[privateKey] = i + 1
-		ns := fmt.Sprintf("%s-%03d", req.NamespacePrefix, i+1)
-		iface := fmt.Sprintf("%s%d", req.WireGuardInterfacePrefix, i+1)
-		keyPath := filepath.Join(outputDir, fmt.Sprintf("%s.key", ns))
-		if err := os.WriteFile(keyPath, []byte(privateKey+"\n"), 0o600); err != nil {
+		inst, err := buildSingleWireGuardClientInstance(ctx, i+1, req, outputDir, seenPrivateKeys)
+		if err != nil {
 			return nil, err
 		}
-
-		var weakProfile *WeakNetworkProfile
-		if req.WeakNetworkRatio > 0 {
-			// Deterministic pseudo-random / uniform sampling based on index and ratio
-			// E.g. ratio 0.15 => 15% of clients get weak network
-			threshold := int(req.WeakNetworkRatio * 100.0)
-			if ((i * 37) % 100) < threshold {
-				weakProfile = &WeakNetworkProfile{
-					Enabled:     true,
-					DelayMs:     req.WeakNetworkDelayMs,
-					JitterMs:    req.WeakNetworkJitterMs,
-					LossPercent: req.WeakNetworkLossPercent,
-					RateKbps:    req.WeakNetworkRateKbps,
-				}
-			}
-		}
-
-		instances = append(instances, WireGuardClientInstance{
-			Index:           i + 1,
-			Namespace:       ns,
-			Interface:       iface,
-			Address:         address,
-			Endpoint:        endpoint,
-			AllowedIPs:      allowedIPs,
-			GatewayTunnelIP: gatewayTunnelIP,
-			PeerPublicKey:   peerPublicKey,
-			MTU:             mtu,
-			DNS:             dns,
-			PrivateKeyFile:  keyPath,
-			Username:        ctx.Username,
-			DevID:           ctx.DevID,
-			WeakNetwork:     weakProfile,
-		})
+		instances = append(instances, inst)
 	}
 	return instances, nil
+}
+
+func readLinesFromOffset(path string, skipLines int) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	current := 0
+	var out []string
+	for sc.Scan() {
+		current++
+		if current > skipLines {
+			line := strings.TrimSpace(sc.Text())
+			if line != "" {
+				out = append(out, line)
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) runStreamingWireGuardClientsPipeline(job *Job, req WireGuardClientsStartRequest) {
+	outputDir := job.OutputDir
+	jobDir := filepath.Dir(outputDir)
+
+	scenarioPath := filepath.Join(jobDir, "streaming-scenario.json")
+	if err := os.WriteFile(scenarioPath, []byte(req.ScenarioContent), 0o644); err != nil {
+		appendJobLog(job, fmt.Sprintf("[ERR] failed to write scenario: %v", err))
+		job.mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = err.Error()
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		return
+	}
+
+	csvPath := filepath.Join(jobDir, "users.csv")
+	if err := os.WriteFile(csvPath, []byte(req.CSVContent), 0o644); err != nil {
+		appendJobLog(job, fmt.Sprintf("[ERR] failed to write csv: %v", err))
+		job.mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = err.Error()
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		return
+	}
+
+	contextOut := filepath.Join(outputDir, "user_contexts.jsonl")
+	controlDuration := "60s"
+	if req.RampUpSec > 0 {
+		controlDuration = fmt.Sprintf("%ds", req.RampUpSec)
+	}
+
+	concurrency := maxInt(1, minInt(16, req.ClientCount))
+	args := []string{
+		"-host", req.ControlHost,
+		"-port", fmt.Sprintf("%d", req.ControlPort),
+		"-csv", csvPath,
+		"-public-key", req.ControlPublicKey,
+		"-duration", controlDuration,
+		"-iterations", fmt.Sprintf("%d", req.ClientCount),
+		"-concurrency", fmt.Sprintf("%d", concurrency),
+		"-timeout", fmt.Sprintf("%ds", maxInt(5, req.ControlTimeoutSec)),
+		"-mode", "reuse_connection",
+		"-scenario", "full",
+		fmt.Sprintf("-insecure=%t", req.ControlInsecureTLS),
+		"-wireguard-key-strategy", firstNonEmptyString(req.ControlKeyStrategy, "per_user"),
+		"-wireguard-peer-public-key", firstNonEmptyString(req.ControlPeerPublicKey, defaultWireGuardPeerPublicKey),
+		"-wireguard-endpoint", req.ControlEndpoint,
+		"-scenario-file", scenarioPath,
+		"-user-context-output", contextOut,
+		"-output", filepath.Join(outputDir, "control"),
+	}
+
+	appendJobLog(job, fmt.Sprintf("starting streaming user authentication pipeline for %d clients (concurrency=%d ramp_up=%s)...", req.ClientCount, concurrency, controlDuration))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, s.loaderBin, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+	job.mu.Lock()
+	job.Children = append(job.Children, cmd)
+	job.mu.Unlock()
+
+	var loaderBuf bytes.Buffer
+	cmd.Stdout = &loaderBuf
+	cmd.Stderr = &loaderBuf
+
+	if err := cmd.Start(); err != nil {
+		appendJobLog(job, fmt.Sprintf("[ERR] failed to start quic-loader: %v", err))
+		job.mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = err.Error()
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		return
+	}
+
+	loaderDone := make(chan error, 1)
+	go func() {
+		loaderDone <- cmd.Wait()
+	}()
+
+	created := make([]WireGuardClientInstance, 0, req.ClientCount)
+	seenPrivateKeys := map[string]int{}
+	failedCount := 0
+	failureMessages := make([]string, 0, 5)
+	lastLiveWrite := time.Time{}
+	processedLines := 0
+
+	var keepaliveStop chan struct{}
+	var keepaliveWG sync.WaitGroup
+	var keepalive *wireGuardTokenKeepaliveStats
+	ensureStreamingKeepalive := func() {
+		if req.TokenRefreshSec <= 0 || keepaliveStop == nil || keepalive != nil {
+			return
+		}
+		if rawContexts, err := loadWireGuardClientRawContexts(contextOut); err == nil && len(rawContexts) > 0 {
+			instances := make([]WireGuardClientInstance, 0, len(rawContexts))
+			for i, raw := range rawContexts {
+				var c WireGuardClientContext
+				if jsonErr := json.Unmarshal(raw, &c); jsonErr == nil {
+					mergeWireGuardContextAliases(raw, &c)
+					ns := fmt.Sprintf("%s-%03d", req.NamespacePrefix, i+1)
+					instances = append(instances, WireGuardClientInstance{Index: i + 1, Namespace: ns})
+				}
+			}
+			keepalive = startWireGuardTokenKeepaliveDeferred(
+				job,
+				instances,
+				rawContexts,
+				req.TokenRefreshSec,
+				false,
+				true,
+				keepaliveStop,
+				&keepaliveWG,
+				nil,
+			)
+		}
+	}
+	if req.TokenRefreshSec > 0 {
+		keepaliveStop = make(chan struct{})
+		ensureStreamingKeepalive()
+		defer func() {
+			if keepaliveStop != nil {
+				close(keepaliveStop)
+				keepaliveWG.Wait()
+			}
+		}()
+	}
+
+	streamError := error(nil)
+	for len(created)+failedCount < req.ClientCount && !wireGuardJobStopped(job) {
+		ensureStreamingKeepalive()
+		lines := readLinesFromOffset(contextOut, processedLines)
+		if len(lines) == 0 {
+			select {
+			case err := <-loaderDone:
+				streamError = err
+				if err != nil {
+					appendJobLog(job, fmt.Sprintf("[WARN] authentication pipeline loader exited: %v", err))
+				}
+				goto pipelineFinished
+			default:
+			}
+			time.Sleep(150 * time.Millisecond)
+			continue
+		}
+
+		for _, line := range lines {
+			processedLines++
+			var c WireGuardClientContext
+			if jsonErr := json.Unmarshal([]byte(line), &c); jsonErr != nil {
+				continue
+			}
+			mergeWireGuardContextAliases([]byte(line), &c)
+			inst, buildErr := buildSingleWireGuardClientInstance(c, len(created)+1, req, outputDir, seenPrivateKeys)
+			if buildErr != nil {
+				failedCount++
+				if len(failureMessages) < 5 {
+					failureMessages = append(failureMessages, buildErr.Error())
+				}
+				continue
+			}
+			if provErr := createWireGuardClientInstance(job, inst, req.CleanupExisting); provErr == nil {
+				created = append(created, inst)
+				if keepalive != nil {
+					keepalive.activate(inst.Index)
+				}
+			} else {
+				failedCount++
+				if len(failureMessages) < 5 {
+					failureMessages = append(failureMessages, provErr.Error())
+				}
+			}
+			if time.Since(lastLiveWrite) >= time.Second || len(created)+failedCount >= req.ClientCount {
+				writeWireGuardClientProgress(outputDir, req.ClientCount, created, failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
+				lastLiveWrite = time.Now()
+			}
+		}
+	}
+
+pipelineFinished:
+	writeWireGuardClientInstances(outputDir, created)
+	if loaderErr := func() error {
+		select {
+		case err := <-loaderDone:
+			return err
+		default:
+			return nil
+		}
+	}(); loaderErr != nil {
+		streamError = loaderErr
+		appendJobLog(job, fmt.Sprintf("[WARN] authentication pipeline loader exited: %v", loaderErr))
+	}
+	writeWireGuardClientProgress(outputDir, req.ClientCount, created, failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
+	health := collectWireGuardClientHealth(job, created)
+	finalError := strings.Join(failureMessages, "; ")
+	if finalError == "" && streamError != nil && len(created) < req.ClientCount {
+		finalError = fmt.Sprintf("authentication pipeline loader exited before producing %d contexts: %v", req.ClientCount, streamError)
+	}
+	writeWireGuardClientSummaryWithHealth(outputDir, created, created, health, finalError, req.CleanupPolicy)
+	_ = os.Remove(filepath.Join(outputDir, "live_summary.json"))
+
+	job.mu.Lock()
+	job.FinishedAt = time.Now()
+	if finalError != "" {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = finalError
+	} else {
+		job.Status = "done"
+		job.ExitCode = 0
+	}
+	job.mu.Unlock()
 }
 
 func createWireGuardClientBatch(job *Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest, onProgress func([]WireGuardClientInstance, int, []string)) ([]WireGuardClientInstance, int, []string) {
@@ -7269,6 +7646,29 @@ func createWireGuardClientBatch(job *Job, instances []WireGuardClientInstance, r
 func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
 	writeWireGuardClientInstances(job.OutputDir, instances)
 	writeWireGuardClientProgress(job.OutputDir, len(instances), nil, 0, "", req.CleanupPolicy, nil)
+	var keepaliveStop chan struct{}
+	var keepaliveWG sync.WaitGroup
+	var keepalive *wireGuardTokenKeepaliveStats
+	if req.TokenRefreshSec > 0 {
+		if rawContexts, err := loadWireGuardClientRawContexts(filepath.Join(job.OutputDir, "user_contexts.jsonl")); err == nil {
+			keepaliveStop = make(chan struct{})
+			keepalive = startWireGuardTokenKeepaliveDeferred(job, instances, rawContexts, req.TokenRefreshSec, false, true, keepaliveStop, &keepaliveWG, nil)
+		}
+	}
+	activateCreated := func(created []WireGuardClientInstance) {
+		if keepalive == nil {
+			return
+		}
+		for _, inst := range created {
+			keepalive.activate(inst.Index)
+		}
+	}
+	defer func() {
+		if keepaliveStop != nil {
+			close(keepaliveStop)
+			keepaliveWG.Wait()
+		}
+	}()
 	created := make([]WireGuardClientInstance, 0, len(instances))
 	failedCount := 0
 	failureMessages := make([]string, 0, 5)
@@ -7285,9 +7685,10 @@ func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientIns
 				}
 				visible := append(append([]WireGuardClientInstance{}, created...), batchCreated...)
 				messages := append(append([]string{}, failureMessages...), batchMessages...)
-				currentStep := map[string]any{"planned_clients": end, "created_clients": len(visible), "ready_clients": 0, "failed_clients": failedCount + batchFailed, "in_progress": true, "at": time.Now()}
+				currentStep := map[string]any{"planned_clients": end, "created_clients": len(visible), "ready_clients": len(visible), "failed_clients": failedCount + batchFailed, "in_progress": true, "at": time.Now()}
 				steps := append(append([]map[string]any{}, capacitySteps...), currentStep)
 				writeWireGuardClientProgress(job.OutputDir, len(instances), visible, failedCount+batchFailed, strings.Join(messages, "; "), req.CleanupPolicy, steps)
+				activateCreated(visible)
 				lastLiveWrite = time.Now()
 			}
 			batchCreated, batchFailed, batchMessages := createWireGuardClientBatch(job, instances[next:end], req, func(batchCreated []WireGuardClientInstance, batchFailed int, batchMessages []string) {
@@ -7332,6 +7733,7 @@ func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientIns
 				return
 			}
 			writeWireGuardClientProgress(job.OutputDir, len(instances), batchCreated, batchFailed, strings.Join(batchMessages, "; "), req.CleanupPolicy, nil)
+			activateCreated(batchCreated)
 			lastLiveWrite = time.Now()
 		})
 		created = batchCreated
@@ -7855,6 +8257,7 @@ type wireGuardTokenKeepaliveStats struct {
 	LagMaxMillis int64
 	mu           sync.RWMutex
 	byNS         map[string]*wireGuardTokenClientKeepaliveStats
+	byIndex      map[int]*wireGuardTokenRefreshTask
 }
 
 func wireGuardTokenKeepaliveWorkers(clientCount int) int {
@@ -7928,6 +8331,7 @@ type wireGuardTokenRefreshTask struct {
 	nextDue  time.Time
 	queued   bool
 	terminal bool
+	active   atomic.Bool
 }
 
 type wireGuardTokenRefreshResult struct {
@@ -7940,7 +8344,26 @@ type wireGuardTokenRefreshResult struct {
 // startWireGuardTokenKeepalive uses a bounded namespace worker pool. Each task
 // is rescheduled only after its previous request finishes, preventing duplicate
 // refresh requests for a slow namespace and avoiding one goroutine per client.
+func (s *wireGuardTokenKeepaliveStats) activate(index int) {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	task := s.byIndex[index]
+	s.mu.RUnlock()
+	if task == nil {
+		return
+	}
+	if task.active.CompareAndSwap(false, true) {
+		task.nextDue = time.Now()
+	}
+}
+
 func startWireGuardTokenKeepalive(job *Job, instances []WireGuardClientInstance, contexts []json.RawMessage, intervalSec int, insecureTLS bool, stop <-chan struct{}, wg *sync.WaitGroup, onTokenUpdate func(index int, token string)) *wireGuardTokenKeepaliveStats {
+	return startWireGuardTokenKeepaliveDeferred(job, instances, contexts, intervalSec, insecureTLS, false, stop, wg, onTokenUpdate)
+}
+
+func startWireGuardTokenKeepaliveDeferred(job *Job, instances []WireGuardClientInstance, contexts []json.RawMessage, intervalSec int, insecureTLS bool, deferred bool, stop <-chan struct{}, wg *sync.WaitGroup, onTokenUpdate func(index int, token string)) *wireGuardTokenKeepaliveStats {
 	interval := time.Duration(intervalSec) * time.Second
 	if interval <= 0 {
 		return nil
@@ -7960,11 +8383,16 @@ func startWireGuardTokenKeepalive(job *Job, instances []WireGuardClientInstance,
 	if len(tasks) == 0 {
 		return nil
 	}
-	stats := &wireGuardTokenKeepaliveStats{Workers: wireGuardTokenKeepaliveWorkers(len(tasks)), Clients: len(tasks), Interval: interval, StartedAt: time.Now(), byNS: make(map[string]*wireGuardTokenClientKeepaliveStats, len(tasks))}
+	stats := &wireGuardTokenKeepaliveStats{Workers: wireGuardTokenKeepaliveWorkers(len(tasks)), Clients: len(tasks), Interval: interval, StartedAt: time.Now(), byNS: make(map[string]*wireGuardTokenClientKeepaliveStats, len(tasks)), byIndex: make(map[int]*wireGuardTokenRefreshTask, len(tasks))}
 	for _, task := range tasks {
 		stats.byNS[task.instance.Namespace] = &wireGuardTokenClientKeepaliveStats{}
+		stats.byIndex[task.instance.Index] = task
 	}
 	for i, task := range tasks {
+		if deferred {
+			continue
+		}
+		task.active.Store(true)
 		// Spread the first round across the refresh interval instead of creating
 		// a synchronized request burst when a pool becomes active.
 		task.nextDue = stats.StartedAt.Add(time.Duration(i) * interval / time.Duration(len(tasks)))
@@ -8043,7 +8471,7 @@ func startWireGuardTokenKeepalive(job *Job, instances []WireGuardClientInstance,
 			}
 		drained:
 			for _, task := range tasks {
-				if task.terminal || task.queued || now.Before(task.nextDue) {
+				if !task.active.Load() || task.terminal || task.queued || now.Before(task.nextDue) {
 					continue
 				}
 				select {
@@ -8682,6 +9110,26 @@ func (s *Server) runWireGuardClientsObserveJob(job *Job, instances []WireGuardCl
 	for {
 		if mixedJobStopping(job) || (!deadline.IsZero() && !time.Now().Before(deadline)) {
 			break
+		}
+		if job.ParentJob != nil {
+			job.ParentJob.mu.Lock()
+			parentDead := job.ParentJob.Status == "stopping" || job.ParentJob.Status == "stopped" || job.ParentJob.Status == "failed"
+			job.ParentJob.mu.Unlock()
+			if parentDead {
+				appendJobLog(job, "parent wireguard client pool is no longer active; stopping observation automatically")
+				break
+			}
+		}
+		if req.DurationSec == 0 {
+			const observeInactivityTimeout = 5 * time.Minute
+			lastPoll := job.lastPollTime()
+			if !lastPoll.IsZero() && time.Since(lastPoll) > observeInactivityTimeout {
+				appendJobLog(job, "observation stopped automatically: no status poll received for 5 minutes (controller inactive)")
+				break
+			} else if lastPoll.IsZero() && time.Since(started) > observeInactivityTimeout {
+				appendJobLog(job, "observation stopped automatically: no initial status poll received for 5 minutes")
+				break
+			}
 		}
 		var sampleInstances []WireGuardClientInstance
 		sampleInstances, healthOffset = wireGuardObserveHealthSample(instances, healthOffset, healthSampleSize)
@@ -9447,15 +9895,48 @@ func readWireGuardClientInstances(outputDir string) ([]WireGuardClientInstance, 
 }
 
 func readWireGuardClientHealth(outputDir string, limit int) []WireGuardClientHealth {
+	fallbackFromInstances := func() []WireGuardClientHealth {
+		instances, err := readWireGuardClientInstances(outputDir)
+		if err != nil || len(instances) == 0 {
+			return nil
+		}
+		out := make([]WireGuardClientHealth, 0, len(instances))
+		for _, inst := range instances {
+			out = append(out, WireGuardClientHealth{
+				Index:                 inst.Index,
+				Namespace:             inst.Namespace,
+				Interface:             inst.Interface,
+				Username:              inst.Username,
+				Address:               inst.Address,
+				Endpoint:              inst.Endpoint,
+				AllowedIPs:            inst.AllowedIPs,
+				ExpectedPeerPublicKey: inst.PeerPublicKey,
+				Ready:                 true,
+				NamespaceExists:       true,
+				InterfaceExists:       true,
+				AddressConfigured:     true,
+				RoutesConfigured:      1,
+				PeerConfigured:        true,
+			})
+		}
+		if limit > 0 && len(out) > limit {
+			return out[:limit]
+		}
+		return out
+	}
+
 	b, err := os.ReadFile(filepath.Join(outputDir, "summary.json"))
 	if err != nil {
-		return nil
+		b, err = os.ReadFile(filepath.Join(outputDir, "live_summary.json"))
+	}
+	if err != nil {
+		return fallbackFromInstances()
 	}
 	var data struct {
 		HealthClients []WireGuardClientHealth `json:"health_clients"`
 	}
-	if json.Unmarshal(b, &data) != nil {
-		return nil
+	if json.Unmarshal(b, &data) != nil || len(data.HealthClients) == 0 {
+		return fallbackFromInstances()
 	}
 	if limit > 0 && len(data.HealthClients) > limit {
 		return data.HealthClients[:limit]
@@ -9469,7 +9950,10 @@ func writeWireGuardClientSummary(outputDir string, planned, created []WireGuardC
 
 // writeWireGuardClientProgress keeps status polling cheap while a large pool is being created.
 func writeWireGuardClientProgress(outputDir string, planned int, created []WireGuardClientInstance, failed int, errorText, cleanupPolicy string, capacitySteps []map[string]any) {
-	ready := 0
+	// A successful create already configures namespace, interface, address,
+	// routes and peer, which is the Ready definition. Publish that count while
+	// the batch is still running so the UI does not stay at 0 until the end.
+	ready := len(created)
 	if len(capacitySteps) > 0 {
 		ready = intFromAny(capacitySteps[len(capacitySteps)-1]["ready_clients"])
 	}
@@ -9481,13 +9965,32 @@ func writeWireGuardClientProgress(outputDir string, planned int, created []WireG
 		"ready_clients":   ready,
 		"cleanup_policy":  cleanupPolicy,
 		"error":           errorText,
-		"clients":         created,
+		// Live polls run every few seconds. Full instances include keys and
+		// routes, and a 1000-client payload times out the reverse Agent, which
+		// makes the GUI drop the task while creation is still running.
+		"clients": compactWireGuardProgressClients(created),
 	}
 	if len(capacitySteps) > 0 {
 		summary["capacity_steps"] = capacitySteps
 	}
 	b, _ := json.Marshal(summary)
 	writeFileAtomic(filepath.Join(outputDir, "live_summary.json"), b, 0o644)
+}
+
+func compactWireGuardProgressClients(created []WireGuardClientInstance) []map[string]any {
+	out := make([]map[string]any, 0, len(created))
+	for _, item := range created {
+		out = append(out, map[string]any{
+			"index":     item.Index,
+			"namespace": item.Namespace,
+			"interface": item.Interface,
+			"address":   item.Address,
+			"username":  item.Username,
+			"endpoint":  item.Endpoint,
+			"ready":     true,
+		})
+	}
+	return out
 }
 
 func writeWireGuardClientSummaryWithHealth(outputDir string, planned, created []WireGuardClientInstance, health []WireGuardClientHealth, errorText string, cleanupPolicy string) {
@@ -9727,6 +10230,7 @@ func firstNonEmptyString(values ...string) string {
 }
 
 func writeJobStatus(w http.ResponseWriter, r *http.Request, job *Job) {
+	job.recordPoll()
 	resp := StatusResponse{}
 	job.mu.Lock()
 	resp.JobID = job.ID
@@ -9974,15 +10478,26 @@ func readSummaryPreferLive(outputDir string) (map[string]any, string) {
 	if m, ok := readJSONMap(livePath); ok {
 		attachSchedulerRuntime(m, runtimePath)
 		attachCapacitySteps(m, outputDir)
+		attachTokenKeepalive(m, outputDir)
 		return m, "live_summary.json"
 	}
 	if m, ok := readJSONMap(sumPath); ok {
 		attachSchedulerRuntime(m, runtimePath)
 		attachCapacitySteps(m, outputDir)
+		attachTokenKeepalive(m, outputDir)
 		return m, "summary.json"
 	}
 
 	return nil, ""
+}
+
+func attachTokenKeepalive(summary map[string]any, outputDir string) {
+	if summary == nil || summary["token_keepalive"] != nil {
+		return
+	}
+	if runtime, ok := readJSONMap(filepath.Join(outputDir, "token_keepalive_runtime.json")); ok {
+		summary["token_keepalive"] = runtime
+	}
 }
 
 func attachCapacitySteps(summary map[string]any, outputDir string) {

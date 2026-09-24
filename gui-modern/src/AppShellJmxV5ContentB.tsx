@@ -62,6 +62,7 @@ export function AppShellJmxV5ContentB() {
     FieldGrid,
     FileTextOutlined,
     FlowConfigEditor,
+    FolderOpenOutlined,
     FundProjectionScreenOutlined,
     HISTORY_BASELINE_KEY,
     HelpTip,
@@ -991,6 +992,7 @@ export function AppShellJmxV5ContentB() {
     showCompletionNotice,
     showFailureContext,
     showInstallCommand,
+    openOfflineBundleFolder,
     showTunnelResourceTrends,
     signedNumber,
     sleep,
@@ -1084,7 +1086,6 @@ export function AppShellJmxV5ContentB() {
     updateBusinessScenarioInterfaces,
     updateBusinessScenarioMode,
     updateBusinessScenarioStepWeight,
-    updateControlScenarioInterfaces,
     updateEditingExtractor,
     updateEnvironmentCsvPath,
     updateFlowNode,
@@ -1235,6 +1236,7 @@ export function AppShellJmxV5ContentB() {
                         <Button loading={runtimeCheckLoading} onClick={runRuntimeCheck}>环境自检</Button>
                         <Button onClick={showInstallCommand}>Agent 手册</Button>
                         <Button onClick={copyInstallCommand}>复制安装 / 更新命令</Button>
+                        <Button icon={<FolderOpenOutlined />} onClick={openOfflineBundleFolder}>打开离线安装包目录</Button>
                       </Toolbar>
                       {!model.tunnel.reverse ? renderSSHManagedAgentPanel() : null}
                       <Table
@@ -2400,6 +2402,16 @@ export function AppShellJmxV5ContentB() {
                                 tagCol({ title: "状态", dataIndex: "status", width: 110, render: (value: string) => runtimeStatusTag(value) }),
                                 numCol({ title: "客户端", dataIndex: "plannedClients", width: 90, render: (value: number) => value || "-" }),
                                 numCol({ title: "创建进度", width: 130, render: (_: unknown, job: WireGuardClientsExecutionJob) => `${Number(job.summary?.created_clients || 0)}/${Number(job.summary?.planned_clients || job.plannedClients || 0)}` }),
+                                numCol({
+                                  title: "Ready",
+                                  width: 110,
+                                  render: (_: unknown, job: WireGuardClientsExecutionJob) => {
+                                    const planned = Number(job.summary?.planned_clients || job.plannedClients || 0);
+                                    const fromRows = wireGuardClientHealthRows.filter((row) => row.agent === job.label && row.ready).length;
+                                    return `${Math.max(Number(job.summary?.ready_clients || 0), fromRows)}/${planned}`;
+                                  }
+                                }),
+                                numCol({ title: "Refresh", width: 120, render: (_: unknown, job: WireGuardClientsExecutionJob) => `${Number(job.summary?.token_keepalive?.succeeded || 0)}/${Number(job.summary?.token_keepalive?.attempts || 0)}` }),
                                 numCol({ title: "上下文行", width: 120, render: (_: unknown, job: WireGuardClientsExecutionJob) => job.contextStart ? `${job.contextStart}-${job.contextEnd}` : "-" }),
                                 nameCol({ title: "输出目录", dataIndex: "outputDir" }),
                                 nameCol({ title: "错误", dataIndex: "error", render: (value: string) => value || "-" })
@@ -2505,7 +2517,7 @@ export function AppShellJmxV5ContentB() {
                         >
                         <Stack gap="sm">
                           <Section
-                            title={<SectionTitle title="客户端在线观测" help={`客户端池创建完成后自动开启在线观测；Agent 每 ${clientTokenRefreshSec} 秒执行一次 Token 刷新，页面每 ${Math.max(1, Number(model.run.remotePullSec || 5))} 秒拉取一次观测结果，两者互不影响。`} />}
+                            title={<SectionTitle title="客户端在线观测" help={`客户端建好一个就记为 Ready，并按 ${clientTokenRefreshSec} 秒开始 refreshToken，不必等整池创建结束。整池完成后会再切到全量在线观测。页面每 ${Math.max(1, Number(model.run.remotePullSec || 5))} 秒拉取一次结果。`} />}
                           >
                             {wireGuardObserveJobs.length ? <Table
                               {...dataTable()}
@@ -2521,7 +2533,16 @@ export function AppShellJmxV5ContentB() {
                                 { title: "最近更新", render: (_, row: any) => row.summary?.updated_at ? new Date(row.summary.updated_at).toLocaleTimeString() : "等待首轮采集" },
                                 numCol({ title: "失败样本", render: (_, row: any) => Number(row.summary?.failure_samples?.length || 0) })
                               ]}
-                            /> : <Text type="secondary">客户端池创建完成后会在这里显示在线观测结果。</Text>}
+                            /> : wireGuardClientsJobs.length ? (
+                              <Alert
+                                type="info"
+                                showIcon
+                                message={`创建中：Ready ${wireGuardClientReadyCount}/${Math.max(wireGuardClientHealthRows.length, wireGuardClientsJobs.reduce((sum, job) => sum + Number(job.plannedClients || job.summary?.planned_clients || 0), 0))}。已就绪客户端已开始 refreshToken。`}
+                                description={wireGuardTokenKeepaliveTotals.attempts > 0
+                                  ? `Token 续存 ${wireGuardTokenKeepaliveTotals.succeeded}/${wireGuardTokenKeepaliveTotals.attempts} 成功，失败 ${wireGuardTokenKeepaliveTotals.failed}。整池创建完成后继续全量在线观测。`
+                                  : "等待首个客户端就绪后发出 refreshToken。整池创建完成后继续全量在线观测。"}
+                              />
+                            ) : <Text type="secondary">创建客户端池后，已就绪客户端会立即开始 refreshToken，并在这里显示在线观测。</Text>}
                           </Section>
                           <Section
                             title={<SectionTitle title="客户端列表" help="Ready 表示 namespace、wg interface、隧道地址、路由和客户端侧 peer 均已配置；握手时间、RX/TX 用于判断隧道是否真实存活。当前没有服务端网关 peer 反查接口时，不会把服务端 peer 存活伪装成已验证。" />}
@@ -2758,7 +2779,7 @@ export function AppShellJmxV5ContentB() {
                   <Section title={assetMode === "none" ? "控制层场景编排" : undefined} extra={<Button size="small" type="primary" onClick={() => createScenario()}>新增场景</Button>}>
                     <Stack gap="sm">
                       <Table
-                        {...dataTable({ scrollX: 1050 })}
+                        {...dataTable({ scrollX: 740 })}
                         rowKey="id"
                         dataSource={model.scenarios}
                         columns={[
@@ -2769,18 +2790,6 @@ export function AppShellJmxV5ContentB() {
                             render: (_, row: ScenarioModel) => <Input value={row.name} onChange={(e) => patchScenario({ ...row, name: e.target.value })} />
                           },
                           { title: "模式", width: 140, render: () => <Tag color="blue">顺序执行</Tag> },
-                          {
-                            title: "接口顺序",
-                            render: (_, row: ScenarioModel) => (
-                              <Select
-                                mode="multiple"
-                                style={{ width: "100%" }}
-                                value={(row.steps || []).map((step) => step.templateId)}
-                                options={model.templates.map((item) => ({ label: `${item.name} (${item.id})`, value: item.id }))}
-                                onChange={(ids) => updateControlScenarioInterfaces(row.id, ids)}
-                              />
-                            )
-                          },
                           {
                             title: "变量流",
                             width: 230,

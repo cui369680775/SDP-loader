@@ -649,6 +649,9 @@ func TestNormalizeOfficialCategrafMetrics(t *testing.T) {
 		{"net_bits_recv", "network_rx_bps", map[string]string{"interface": "eth0"}},
 		{"net_bits_sent", "network_tx_bps", map[string]string{"interface": "eth0"}},
 		{"netstat_tcp_established", "tcp_established", nil},
+		{"cpu_usage_softirq", "cpu_softirq_pct", map[string]string{"cpu": "cpu-total"}},
+		{"cpu_usage_softirq", "cpu_softirq_pct_cpu0", map[string]string{"cpu": "cpu0"}},
+		{"conntrack_ip_conntrack_count", "nf_conntrack_count", nil},
 	}
 	for _, tc := range cases {
 		got, _, ok := normalizeRemoteMetric(tc.name, tc.labels)

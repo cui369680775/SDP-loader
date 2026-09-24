@@ -14,7 +14,8 @@ const metricLabel: Record<string, string> = {
   filesystem_used_pct: "文件系统使用率",
   disk_io_util_pct: "每 1 秒 I/O 操作耗时占比", disk_io_queue_depth: "队列长度", disk_read_latency_ms: "读延迟", disk_write_latency_ms: "写延迟", disk_io_await_ms: "平均 I/O 等待",
   disk_read_iops: "读取 IOPS", disk_write_iops: "写入 IOPS",
-  network_rx_bps: "接收带宽", network_tx_bps: "发送带宽"
+  network_rx_bps: "接收带宽", network_tx_bps: "发送带宽",
+  cpu_softirq_pct: "软中断总计", nf_conntrack_count: "连接跟踪表"
 };
 
 const RESOURCE_PANELS = [
@@ -23,8 +24,10 @@ const RESOURCE_PANELS = [
   { key: "memory", title: "可用内存", help: "MemAvailable 持续下降并伴随 Swap 使用率上升，可能引发页换入换出、GC 或 OOM 风险，常表现为响应时间抖动、超时或错误率上升。单次波动不能单独判定为根因。", charts: [{ axes: [{ unit: "percent", position: "left" }, { unit: "bytes", position: "right" }], metrics: [{ key: "memory_used_pct", axis: 0, color: "#52c41a" }, { key: "memory_swap_used_pct", axis: 0, color: "#fa8c16" }, { key: "memory_available_bytes", axis: 1, color: "#1677ff" }] }] },
   { key: "filesystem", title: "文件系统容量", help: "文件系统使用率持续接近容量上限时，日志、临时文件和数据写入可能失败；应结合测试期间的增长趋势判断是否存在容量风险。", charts: [{ unit: "percent", metrics: ["filesystem_used_pct"], colors: ["#d4380d"] }] },
   { key: "disk-pressure", title: "磁盘 I/O 压力", help: "I/O 操作耗时占比或读写延迟升高时，日志、数据库、缓存落盘等路径可能拖慢请求；若与 P95、超时或错误率同一时段恶化，需进一步检查具体进程和存储设备。", charts: [{ axes: [{ unit: "percent", position: "left" }, { unit: "ms", position: "right" }], metrics: [{ key: "disk_io_util_pct", axis: 0, color: "#2f54eb" }, { key: "disk_read_latency_ms", axis: 1, color: "#52c41a" }, { key: "disk_write_latency_ms", axis: 1, color: "#fa8c16" }, { key: "disk_io_await_ms", axis: 1, color: "#8c8c8c" }] }] },
-  { key: "disk-throughput", title: "磁盘吞吐量", help: "IOPS 的突增本身不一定异常；当 IOPS 增长同时延迟升高或业务性能下降，才说明存储路径可能接近瓶颈。", charts: [{ title: "读写 IOPS", unit: "iops", metrics: ["disk_read_iops", "disk_write_iops"], colors: ["#52c41a", "#722ed1"] }] },
-  { key: "network", title: "网络吞吐", help: "接收或发送带宽接近链路上限时，可能导致排队、重传和业务吞吐受限；应与业务并发、隧道吞吐和接口延迟同步判断。", charts: [{ title: "网络带宽", unit: "bps", metrics: ["network_rx_bps", "network_tx_bps"], colors: ["#1677ff", "#fa8c16"] }] }
+  { key: "disk-throughput", title: "磁盘吞吐量", help: "IOPS 的突增本身不一定异常；当 IOPS 增长同时延迟升高或业务性能下降，才说明存储路径可能接近瓶颈。", charts: [{ title: "读写 IOPS", unit: "iops", metrics: ["disk_read_iops", "disk_write_iops"], colors: ["#52c41a", "#722ed1"] }, { title: "读写带宽", unit: "MBps", metrics: ["disk_read_MBps", "disk_write_MBps"], colors: ["#1677ff", "#fa8c16"] }] },
+  { key: "network", title: "网络吞吐", help: "接收或发送带宽接近链路上限时，可能导致排队、重传和业务吞吐受限；应与业务并发、隧道吞吐和接口延迟同步判断。", charts: [{ title: "网络带宽", unit: "bps", metrics: ["network_rx_bps", "network_tx_bps"], colors: ["#1677ff", "#fa8c16"] }] },
+  { key: "softirq", title: "各核软中断", help: "单核 ksoftirqd 升高而总 CPU 不高时，网卡收包可能堆在一个核上，UDP 和 WireGuard 更容易丢包。", charts: [{ unit: "percent", metricPrefix: "cpu_softirq_pct", colors: ["#722ed1", "#1677ff", "#13c2c2", "#fa8c16", "#52c41a", "#eb2f96", "#2f54eb", "#faad14"] }] },
+  { key: "conntrack", title: "连接跟踪表", help: "nf_conntrack_count 接近上限时，新建 TCP/UDP 会被内核直接丢弃。并发连接和新建速率验收要对照这条曲线。", charts: [{ unit: "count", metrics: ["nf_conntrack_count"], colors: ["#d4380d"] }] }
 ] as const;
 
 type ChartLine = { name: string; unit: string; color: string; points: MonitoringPoint[]; yAxisIndex?: number };
@@ -152,21 +155,40 @@ function MetricTrend({ lines, aggregation, axes = [] }: { lines: ChartLine[]; ag
   return <PersistentHoverChart className="resource-metric-chart" style={{ height: 208 }} option={option} />;
 }
 
+function limitPrefixedSeries(series: MonitoringSeries[]): MonitoringSeries[] {
+  if (series.length <= 9) return series;
+  const last = (item: MonitoringSeries) => {
+    const point = [...item.points].reverse().find((entry) => typeof entry.value === "number");
+    return typeof point?.value === "number" ? point.value : 0;
+  };
+  const total = series.filter((item) => !item.metric.includes("_cpu"));
+  const cores = series.filter((item) => item.metric.includes("_cpu")).sort((a, b) => last(b) - last(a)).slice(0, 8);
+  return [...total, ...cores];
+}
+
 function ResourcePanelCard({ panel, series, aggregation }: { panel: typeof RESOURCE_PANELS[number]; series: MonitoringSeries[]; aggregation: Aggregation }) {
   const charts = panel.charts.map((chart, chartIndex) => ({
     ...chart,
     key: `${panel.key}-${chartIndex}`,
-    lines: chart.metrics.flatMap((metric, index) => {
+    lines: ("metricPrefix" in chart
+      ? limitPrefixedSeries(series.filter((item) => item.metric === chart.metricPrefix || item.metric.startsWith(`${chart.metricPrefix}_`))).map((item, index) => ({
+          name: item.metric === chart.metricPrefix ? (metricLabel[item.metric] || "总计") : item.metric.slice(chart.metricPrefix.length + 1),
+          unit: item.unit || chart.unit,
+          color: chart.colors[index % chart.colors.length],
+          points: item.points,
+          yAxisIndex: 0
+        }))
+      : chart.metrics.flatMap((metric, index) => {
       const definition: { key: string; axis: number; color: string } = "axes" in chart
         ? metric as { key: string; axis: number; color: string }
-        : { key: metric as string, axis: 0, color: chart.colors[index] };
+        : { key: metric as string, axis: 0, color: ("colors" in chart ? chart.colors[index] : "#1677ff") };
       const isMemMatch = (candidate: MonitoringSeries) => definition.key === "memory_available_bytes" && (candidate.metric === "mem_available" || candidate.metric === "memavailable" || candidate.metric === "node_memory_MemAvailable_bytes");
       const item = series.find((candidate) => candidate.metric === definition.key
         || candidate.metric.toLowerCase() === definition.key.toLowerCase()
         || isMemMatch(candidate));
       const unit = item?.unit || (definition.key === "memory_available_bytes" ? "bytes" : undefined) || ("axes" in chart ? chart.axes[definition.axis].unit : chart.unit);
       return item ? [{ name: metricLabel[definition.key] || item.metric || definition.key, unit, color: definition.color, points: item.points, yAxisIndex: definition.axis }] : [];
-    })
+    }))
   }));
   const lines = charts.flatMap((chart) => chart.lines);
 

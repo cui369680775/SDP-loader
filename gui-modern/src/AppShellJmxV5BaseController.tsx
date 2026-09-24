@@ -12,14 +12,14 @@ import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
-import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
+import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, openBundleFolder, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
 import { constrainMonitoringSnapshot, mergeMonitoringSnapshot } from "./monitoringClient";
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
-import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob, type WireGuardObserveExecutionJob } from "./runJob";
+import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob, type WireGuardObserveExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
@@ -519,6 +519,9 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const lastWireGuardClientsLogKeyRef = useRef<Record<string, string>>({});
   const wireGuardObserveAutoStartedRef = useRef(false);
   const autoBusinessStartedRef = useRef(false);
+  const wireGuardHoldMonitoringRef = useRef(false);
+  const tunnelHoldMonitoringRef = useRef(false);
+  const wireGuardPoolHistoryIdRef = useRef("");
   const managerBase = (model.run.remoteUrl || "http://127.0.0.1:18081").replace(/\/+$/, "");
   const activeEnvironment = model.environment;
   const environmentController = `${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.controllerPort}`;
@@ -1312,10 +1315,18 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     if (!model.monitoring.enabled) return true;
     if (activeMonitor) {
       if (historyId && monitoringRuntimeRef.current.historyId && monitoringRuntimeRef.current.historyId !== historyId) {
-        message.error("上一专项的资源监控仍在运行或归档中，请等待完成后再启动新专项");
-        return false;
+        try {
+          await finalizeMonitoringForWorkload();
+        } catch {
+          // fall through to re-check below
+        }
+        if (monitoringRuntimeRef.current.runId !== "") {
+          message.error("上一专项的资源监控仍在运行或归档中，请等待完成后再启动新专项");
+          return false;
+        }
+      } else {
+        return true;
       }
-      return true;
     }
     const workloadNodeIds = [...requestedNodeIds];
     if (!workloadNodeIds.length) {
@@ -1648,7 +1659,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
           ...job,
           status: data.status || job.status,
           startedAt: job.startedAt || data.started_at,
-          finishedAt: data.finished_at || job.finishedAt,
+          finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt(job.finishedAt),
           error: data.error || job.error || "",
           summary: data.summary || job.summary
         };
@@ -1697,7 +1708,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         const tunnelJobs = await Promise.all(record.tunnelJobs.map(async (job) => {
           try {
             const data = await proxyAgent(job.baseUrl, `/api/tunnel/iperf3/${job.jobId}/status?log_tail=0`) as RemoteStatusResponse;
-            return { ...job, status: data.status || job.status, startedAt: job.startedAt || data.started_at, finishedAt: data.finished_at || job.finishedAt, error: data.error || job.error || "", summary: data.summary || job.summary };
+            return { ...job, status: data.status || job.status, startedAt: job.startedAt || data.started_at, finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt(job.finishedAt), error: data.error || job.error || "", summary: data.summary || job.summary };
           } catch {
             return job;
           }
@@ -1836,6 +1847,55 @@ sudo rm -rf /etc/sdp-perf-agent`}
         </pre>
       )
     });
+  };
+
+  const openOfflineBundleFolder = async () => {
+    try {
+      if ((window as any).__TAURI_INTERNALS__ || (window as any).__TAURI__) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const folder = await invoke<string>("open_offline_bundle_folder");
+        message.success(`已在文件资源管理器中打开离线安装包目录：${folder}`);
+        return;
+      }
+    } catch (e) {
+      console.warn("Tauri open_offline_bundle_folder failed, trying manager API:", e);
+    }
+    try {
+      const res = await openBundleFolder(managerBase);
+      message.success(`已在资源管理器中打开离线安装包目录：${res.path}`);
+      return;
+    } catch {}
+    try {
+      const info = await fetchBundleInfo(managerBase);
+      Modal.info({
+        title: "Agent 离线安装包说明",
+        width: 680,
+        content: (
+          <Space direction="vertical" style={{ width: "100%" }} size={10}>
+            <Typography.Paragraph>
+              离线安装包位于桌面包目录：<code>{info.bundle_dir || "dist/quic-remote-bundle-linux-amd64"}</code>
+            </Typography.Paragraph>
+            <Typography.Paragraph>
+              压缩包文件名：<code>quic-remote-agent-linux-amd64.tar.gz</code>
+            </Typography.Paragraph>
+            <Typography.Paragraph>
+              <strong>Linux 部署方法：</strong>
+              <pre style={{ background: "#f5f5f5", padding: 10, borderRadius: 4 }}>
+{`# 1. 将 quic-remote-agent-linux-amd64.tar.gz 复制到目标服务器
+# 2. 解压安装包
+tar -xzf quic-remote-agent-linux-amd64.tar.gz
+cd quic-remote-bundle-linux-amd64
+
+# 3. 执行一键安装（内置标准凭证，免手动输入 Token）
+sudo ./install.sh http://<本机IP>:18081`}
+              </pre>
+            </Typography.Paragraph>
+          </Space>
+        )
+      });
+    } catch (err) {
+      message.error(`无法获取离线包信息: ${(err as Error).message}`);
+    }
   };
 
   const debugTemplate = async (template: InterfaceTemplate, scenario?: ScenarioModel, stepIndex?: number) => {
@@ -2071,6 +2131,7 @@ sudo rm -rf /etc/sdp-perf-agent`}
     businessStopRequestedRef, controlStopRequestedRef, businessAutoStoppedRef, businessTrendPointsRef, tunnelServerJobsRef,
     tunnelSamplesRef, trendPointsRef, activeHistoryIdRef, lastExecutionStatusKeyRef, lastTunnelStatusKeyRef,
     completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,
+    wireGuardHoldMonitoringRef, tunnelHoldMonitoringRef, wireGuardPoolHistoryIdRef,
     managerBase, activeEnvironment, environmentController, csvInputSummary, patchSeedData,
     patchEnvironment, clearUploadedCsvCache, updateEnvironmentCsvPath, getCachedCsv, getEffectiveCsvInput,
     isLocalAgentTarget, csvPathForAgentTarget, applyEnvironmentToExecution, applyEnvironmentToSeedData, seedPlanPreview,
@@ -2080,7 +2141,7 @@ sudo rm -rf /etc/sdp-perf-agent`}
     startMonitoringRun, ensureMonitoringForWorkload, refreshMonitoringRun, verifyMonitoringConfiguration, stopMonitoringAtAgent,
     finalizeMonitoringForWorkload, stopMonitoringTask, clearMonitoringLocalState, initializeMonitoringLocalState, stopMonitoringRun,
     businessJobApiPath, probeAgentOnline, formatAgentRequestError, fetchAgentHealth, hydrateWireGuardBusinessHistory,
-    refreshHistory, persistHistoryRecord, deployAgent, showInstallCommand, debugTemplate,
+    refreshHistory, persistHistoryRecord, deployAgent, showInstallCommand, openOfflineBundleFolder, debugTemplate,
     exportProject,
   };
 }

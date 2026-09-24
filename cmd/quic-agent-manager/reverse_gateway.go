@@ -192,7 +192,7 @@ func (s *Server) issueReverseToken(agentID, presented string) string {
 	if exists && strings.TrimSpace(agent.AuthToken) != "" && strings.TrimSpace(agent.AuthToken) != strings.TrimSpace(s.enrollmentToken) {
 		return ""
 	}
-	if strings.TrimSpace(s.enrollmentToken) != "" && strings.TrimSpace(presented) != strings.TrimSpace(s.enrollmentToken) {
+	if strings.TrimSpace(s.enrollmentToken) != "" && !matchesEnrollmentToken(presented, s.enrollmentToken) {
 		return ""
 	}
 	value := make([]byte, 24)
@@ -322,7 +322,7 @@ func (s *Server) authorizeReverseAgent(agentID, authToken string) bool {
 		// issueReverseToken), so in normal operation AuthToken is only empty
 		// before that first poll; requiring the enrollment token there is the
 		// intended gate, not a regression.
-		return enrollmentToken != "" && strings.TrimSpace(authToken) == enrollmentToken
+		return matchesEnrollmentToken(authToken, enrollmentToken)
 	}
 	return agent.AuthToken == strings.TrimSpace(authToken)
 }

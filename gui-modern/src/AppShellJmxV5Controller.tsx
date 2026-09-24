@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Button, Card, Checkbox, Collapse, DatePicker, Dropdown, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Radio, Segmented, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Tree, Typography, message } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
 import { PersistentHoverChart as ReactECharts } from "./ui/PersistentHoverChart";
-import { ApiOutlined, ApartmentOutlined, BarChartOutlined, ClearOutlined, CloudServerOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, FundProjectionScreenOutlined, HistoryOutlined, MonitorOutlined, ReloadOutlined, RocketOutlined, StopOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { ApiOutlined, ApartmentOutlined, BarChartOutlined, ClearOutlined, CloudServerOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, FolderOpenOutlined, FundProjectionScreenOutlined, HistoryOutlined, MonitorOutlined, ReloadOutlined, RocketOutlined, StopOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { Resizable } from "react-resizable";
 import "react-resizable/css/styles.css";
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
@@ -330,6 +330,7 @@ export function useAppShellJmxV5Controller() {
     businessStopRequestedRef, controlStopRequestedRef, businessAutoStoppedRef, businessTrendPointsRef, tunnelServerJobsRef,
     tunnelSamplesRef, trendPointsRef, activeHistoryIdRef, lastExecutionStatusKeyRef, lastTunnelStatusKeyRef,
     completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,
+    wireGuardHoldMonitoringRef, tunnelHoldMonitoringRef, wireGuardPoolHistoryIdRef,
     managerBase, activeEnvironment, environmentController, csvInputSummary, patchSeedData,
     patchEnvironment, clearUploadedCsvCache, updateEnvironmentCsvPath, getCachedCsv, getEffectiveCsvInput,
     isLocalAgentTarget, csvPathForAgentTarget, applyEnvironmentToExecution, applyEnvironmentToSeedData, seedPlanPreview,
@@ -339,7 +340,7 @@ export function useAppShellJmxV5Controller() {
     startMonitoringRun, ensureMonitoringForWorkload, refreshMonitoringRun, verifyMonitoringConfiguration, stopMonitoringAtAgent,
     finalizeMonitoringForWorkload, stopMonitoringTask, clearMonitoringLocalState, initializeMonitoringLocalState, stopMonitoringRun,
     businessJobApiPath, probeAgentOnline, formatAgentRequestError, fetchAgentHealth, hydrateWireGuardBusinessHistory,
-    refreshHistory, persistHistoryRecord, deployAgent, showInstallCommand, debugTemplate,
+    refreshHistory, persistHistoryRecord, deployAgent, showInstallCommand, openOfflineBundleFolder, debugTemplate,
     exportProject,
   } = baseState;
 
@@ -427,6 +428,7 @@ export function useAppShellJmxV5Controller() {
     businessStopRequestedRef, controlStopRequestedRef, businessAutoStoppedRef, businessTrendPointsRef, tunnelServerJobsRef,
     tunnelSamplesRef, trendPointsRef, activeHistoryIdRef, lastExecutionStatusKeyRef, lastTunnelStatusKeyRef,
     completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,
+    wireGuardHoldMonitoringRef, tunnelHoldMonitoringRef, wireGuardPoolHistoryIdRef,
     managerBase, activeEnvironment, csvInputSummary, getEffectiveCsvInput, csvPathForAgentTarget,
     proxyAgent, ensureMonitoringForWorkload, finalizeMonitoringForWorkload, businessJobApiPath, formatAgentRequestError,
     fetchAgentHealth, persistHistoryRecord, patchModel, controlLoadPlan, realBusinessUnifiedLoadPlan,
@@ -973,6 +975,7 @@ export function useAppShellJmxV5Controller() {
     flowNodeKeepsSelection,
     flowScopeLabel,
     flowTreeData,
+    FolderOpenOutlined,
     focusScenarioStepFromResult,
     focusTemplateFromResult,
     formatAgentRequestError,
@@ -1493,6 +1496,7 @@ export function useAppShellJmxV5Controller() {
     showCompletionNotice,
     showFailureContext,
     showInstallCommand,
+    openOfflineBundleFolder,
     showTunnelResourceTrends,
     signedNumber,
     sleep,

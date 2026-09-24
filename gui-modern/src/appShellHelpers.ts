@@ -4,7 +4,7 @@ import type { Agent } from "./managerClient";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import type { MonitoringSnapshot } from "./monitoringTypes";
 import type { AppModel, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessScenarioMetric } from "./types";
-import { isTerminalJobStatus } from "./runJob";
+import { isTerminalJobStatus, normalizeFinishedAt } from "./runJob";
 import { parseCsvLine } from "./appShellDataHelpers";
 
 const { Text } = Typography;
@@ -253,7 +253,8 @@ export function realBusinessScenarioMetrics(summary: any): RealBusinessScenarioM
 export function secondsBetween(start?: string, end?: string): number {
   if (!start) return 0;
   const startMs = new Date(start).getTime();
-  const endMs = end ? new Date(end).getTime() : Date.now();
+  // Go 零时间 finished_at（0001-01-01）视为未结束，回退到 nowMs，避免运行中耗时被钳到 0
+  const endMs = normalizeFinishedAt(end) ? new Date(String(end)).getTime() : Date.now();
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return 0;
   return Math.floor((endMs - startMs) / 1000);
 }

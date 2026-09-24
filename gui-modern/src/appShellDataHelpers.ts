@@ -382,6 +382,20 @@ export function buildCsvContentShards(content: string, weights: number[]): CsvSh
   });
 }
 
+// Streaming onboarding is opt-in via scenarioId/scenarioContent only. forceEnable
+// alone must keep the context path so capacity/tunnel never send empty context.
+export function resolveWireGuardStartMode(override?: { scenarioId?: string; scenarioContent?: string }) {
+  const explicitScenarioId = String(override?.scenarioId || "").trim();
+  const explicitScenarioContent = String(override?.scenarioContent || "").trim();
+  const wantsStreaming = Boolean(explicitScenarioId || explicitScenarioContent);
+  return { explicitScenarioId, explicitScenarioContent, wantsStreaming };
+}
+
+export function normalizeWireGuardContextContentInput(content: unknown): string {
+  const text = String(content || "");
+  return text.trim() ? text : "";
+}
+
 export type BusinessLoadPhase = {
   name: string;
   durationSec: number;

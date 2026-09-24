@@ -14,6 +14,7 @@ import {
   LineChartOutlined,
   LinkOutlined,
   LockOutlined,
+  MonitorOutlined,
   ReloadOutlined,
   SearchOutlined,
   SettingOutlined,
@@ -35,10 +36,12 @@ import { RbacBlockModal } from "./RbacBlockModal";
 import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption, newConnectionsRateTrendOption, onlineUsersTrendOption, type OnlineUsersPoint } from "./connectionMonitoring";
 import { tunnelThroughputChartOption, tunnelLossChartOption } from "./appShellChartOptions";
 import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
+import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 import { effectiveControlScenarioSteps } from "./scenarioBuilder";
-import { jobsTimingTile } from "./AppShellJmxV5Shared";
+import { jobsTimingTile, formatDurationSec } from "./AppShellJmxV5Shared";
+import { isTerminalJobStatus, summarizeJobTiming } from "./runJob";
 
 type AcceptanceMode = "guarantee" | "peak";
 type AcceptanceMetric = "tunnel" | CapacityAcceptanceMetric;
@@ -55,6 +58,7 @@ type CapacityTask = {
   observeStartedAt?: number;
   observeRemainingSec?: number;
   finalReadyCount?: number;
+  historyId?: string;
 };
 type PeakProbeRecord = { targetMbps: number; actualMbps?: number; state: "pass" | "fail" | "inconclusive"; explanation: string };
 type PeakProbeState = {
@@ -64,6 +68,7 @@ type PeakProbeState = {
   resolutionMbps: number;
   records: PeakProbeRecord[];
   explanation: string;
+  historyId?: string;
 };
 
 function agentName(agent: Agent): string {
@@ -134,6 +139,7 @@ export function AcceptanceTaskView() {
     tunnelDisplayRows,
     tunnelLog,
     tunnelTiming,
+    monitoringSnapshot,
     startTunnelTest,
 	stopTunnelTest,
 	wireGuardClientsPhase,
@@ -167,6 +173,10 @@ export function AcceptanceTaskView() {
 	wireGuardObserveJobs,
 	pollWireGuardClientsJobs,
 	pollWireGuardObserveJobs,
+	selectedMonitoringNodeIds,
+	finalizeMonitoringForWorkload,
+	activeHistoryIdRef,
+	ensureMonitoringForWorkload,
   } = useAppShellJmxV5Context();
   const [diagnosticModalOpen, setDiagnosticModalOpen] = useState(false);
   const [diagnosticResult, setDiagnosticResult] = useState<TunnelDiagnosticResult | null>(null);
@@ -175,8 +185,10 @@ export function AcceptanceTaskView() {
   const [serverRunningInfo, setServerRunningInfo] = useState<{ agentLabel: string; port: number; startedAt: string } | null>(null);
   const [pipelineRunning, setPipelineRunning] = useState(false);
   const [pipelineStage, setPipelineStage] = useState<string>("");
+  const [pipelineStartedAtMs, setPipelineStartedAtMs] = useState<number | null>(null);
   const [keepaliveTick, setKeepaliveTick] = useState<{ active: boolean; lastRefreshAt: string }>({ active: false, lastRefreshAt: "" });
   const keepaliveTimerRef = useRef<number | null>(null);
+  const tunnelAnchorRef = useRef<number | null>(null);
   const [localClockTick, setLocalClockTick] = useState(0);
   const [profileId, setProfileId] = useState<SpecificationProfileId>(model.specification.profileId);
   const [protocol, setProtocol] = useState<"udp" | "tcp">(model.tunnel.protocol || "udp");
@@ -271,6 +283,38 @@ export function AcceptanceTaskView() {
     return jobsTimingTile(tunnelJobs, Date.now());
   }, [tunnelJobs, localClockTick, tunnelTiming]);
 
+  const tunnelProgress = useMemo(() => {
+    const planned = durationSec > 0 ? durationSec : 60;
+    const sampling = tunnelRunning && !pipelineRunning;
+    const anchorElapsed = sampling && tunnelAnchorRef.current
+      ? Math.max(0, Math.floor((Date.now() - tunnelAnchorRef.current) / 1000))
+      : 0;
+    let jobElapsed = 0;
+    let running = tunnelRunning;
+    if (tunnelJobs?.length) {
+      try {
+        const timing = summarizeJobTiming(tunnelJobs as any, Date.now());
+        jobElapsed = timing.elapsedSec;
+        running = timing.running || tunnelRunning;
+      } catch {
+        jobElapsed = 0;
+      }
+    }
+    // 本地锚点每秒必走，避免任务时间戳未回写时进度卡在 0。
+    const rawElapsed = Math.max(jobElapsed, anchorElapsed);
+    const elapsed = Math.min(planned, Math.max(0, rawElapsed));
+    const percent = planned > 0 ? Math.min(100, Math.round((elapsed / planned) * 100)) : 0;
+    return {
+      percent,
+      elapsedSec: elapsed,
+      plannedSec: planned,
+      remainingSec: running ? Math.max(0, planned - elapsed) : 0,
+      running
+    };
+  }, [tunnelJobs, localClockTick, durationSec, tunnelRunning, pipelineRunning]);
+
+  const pipelineElapsedSec = pipelineRunning && pipelineStartedAtMs ? Math.max(0, Math.floor((Date.now() - pipelineStartedAtMs) / 1000)) : 0;
+
   const peakMeasuredMbps = useMemo(() => Math.max(0, ...((peakProbe?.records || [])
     .filter((record) => record.state === "pass")
     .map((record) => Number(record.actualMbps || 0)))), [peakProbe]);
@@ -293,6 +337,14 @@ export function AcceptanceTaskView() {
 		capacity: businessSummaryRaw?.capacity
 	}) : null, [businessPhase, businessSummaryRaw, capacityInputTarget, capacityTask, capacityTaskMetric, wireGuardClientHealthRows.length, wireGuardClientReadyCount, wireGuardClientsPhase]);
 	const capacityTaskBusy = Boolean(capacityTask && !["complete", "failed"].includes(capacityTask.stage));
+	const wireGuardClientCreatedCount = useMemo(() => {
+		const fromJobs = (wireGuardClientsJobs || []).reduce((sum, job) => {
+			const summary = job.summary || {};
+			const listed = Array.isArray(summary.clients) ? summary.clients.length : 0;
+			return sum + Math.max(Number(summary.created_clients || 0), listed);
+		}, 0);
+		return Math.max(wireGuardClientHealthRows.length, fromJobs);
+	}, [wireGuardClientHealthRows.length, wireGuardClientsJobs]);
 	const resetCapacityTask = () => setCapacityTask(null);
 	const selectedBusinessScenarioIds = model.wireguardClientSim.clientBusiness?.selectedScenarioIds || model.wireguardClientSim.businessScenarioIds || [];
 
@@ -356,23 +408,48 @@ export function AcceptanceTaskView() {
     }
     return basePoints;
   }, [acceptanceMetric, backendActiveConns, businessSummaryRaw?.capacity, capacityInputTarget, capacityTask?.target, wireGuardClientReadyCount]);
+	const selectedClientAgentIds = model.wireguardClientSim.selectedAgentIds || [];
+	const selectedClientAgents = pressureTestAgents.filter((agent) => selectedClientAgentIds.includes(agent.id));
+	const onlineClientAgents = selectedClientAgents.filter((agent) => agent.status === "online");
+	const namespaceReadyClientAgents = onlineClientAgents.filter((agent) => Boolean(agent.namespace_mode));
 	const capacityReadiness = selectedCapacityMetric ? [
 		{
 			label: "客户端执行端",
-			ok: remote ? Boolean(model.wireguardClientSim.selectedAgentIds?.length) : true,
-			detail: remote
-				? (model.wireguardClientSim.selectedAgentIds?.length
-					? `已选择 ${model.wireguardClientSim.selectedAgentIds.length} 个远程 Linux Agent`
-					: "请选择至少一个远程 WireGuard 客户端 Agent")
-				: "容量验收支持远程或本地 Agent"
+			ok: Boolean(model.run.remoteEnabled)
+				&& onlineClientAgents.length > 0
+				&& namespaceReadyClientAgents.length === onlineClientAgents.length,
+			detail: !model.run.remoteEnabled
+				? "WireGuard 客户端池需要远程 Linux Agent，请先开启远程模式"
+				: !selectedClientAgentIds.length
+					? "请选择至少一个远程 WireGuard 客户端 Agent"
+					: !onlineClientAgents.length
+						? "所选客户端 Agent 均不在线"
+						: namespaceReadyClientAgents.length === onlineClientAgents.length
+							? `已选择 ${onlineClientAgents.length} 个在线远程 Linux Agent`
+							: `${onlineClientAgents.filter((agent) => !agent.namespace_mode).map(agentName).join(", ")} 多WG验证未就绪，请先重新安装/更新 Agent`
 		},
-		{
-			label: "用户上下文",
-			ok: true,
-			detail: contextStats?.rows && contextStats.rows >= (selectedCapacityMetric === "online_users" ? (capacityTask?.target || onlineUsersTarget) : capacityClientCount)
-				? `已就绪（缓存 ${contextStats.rows} 条，满足 ${selectedCapacityMetric === "online_users" ? (capacityTask?.target || onlineUsersTarget) : capacityClientCount} 个用户）`
-				: `启动时若不足将自动生成（当前 ${contextStats?.rows || 0} 条）`
-		},
+	{
+		label: selectedCapacityMetric === "online_users" ? "控制层场景" : "用户上下文",
+		ok: selectedCapacityMetric === "online_users"
+			? Boolean(wireGuardContextScenario)
+			: true,
+		detail: selectedCapacityMetric === "online_users"
+			? (wireGuardContextScenario
+				? `流式流水上线：场景「${wireGuardContextScenario.name || wireGuardContextScenario.id}」`
+				: "请先创建控制层登录/策略场景，才能按流式流水上线模式验收")
+			: (contextStats?.rows && contextStats.rows >= capacityClientCount
+				? `已就绪（缓存 ${contextStats.rows} 条，满足 ${capacityClientCount} 个用户）`
+				: `启动时若不足将自动生成（当前 ${contextStats?.rows || 0} 条）`)
+	},
+	...(model.monitoring.enabled ? [{
+		label: "资源监控",
+		ok: selectedMonitoringNodeIds.length > 0 || Boolean(model.monitoring.continueOnFailure),
+		detail: selectedMonitoringNodeIds.length
+			? `已选择 ${selectedMonitoringNodeIds.length} 个监控节点`
+			: (model.monitoring.continueOnFailure
+				? "未选择监控节点，已允许监控失败仍继续"
+				: "资源监控已启用，请选择至少一个被测服务节点，或勾选“监控失败仍继续压测”")
+	}] : []),
 		...(selectedCapacityMetric === "online_users" ? [] : [{
 			label: capacityTargetMode === "mock" ? "Mock 服务端 Agent" : "隧道内业务目标",
 			ok: capacityTargetMode === "mock"
@@ -417,13 +494,28 @@ export function AcceptanceTaskView() {
 		})() : [])
 	] : [];
 
-	// 本地 1 秒时钟，保障运行中已耗时与倒计时实时跳动
+	// 本地秒级时钟：空依赖常驻单一定时器，用 ref 门控是否推进。
+	// 之前版本把 tunnelJobs/peakProbe 对象放进依赖，轮询换身份会导致定时器被反复清除重建，
+	// 极端情况下秒针永远走不到 1s，进度全部冻住；常驻方案不受任何状态抖动影响。
+	const samplingActiveRef = useRef(false);
+	samplingActiveRef.current = tunnelRunning || pipelineRunning || capacityTaskBusy
+		|| peakProbe?.status === "launching" || peakProbe?.status === "awaiting";
 	useEffect(() => {
-		const hasActiveTunnelJob = Array.isArray(tunnelJobs) && tunnelJobs.some((j) => !["done", "failed", "stopped"].includes(j.status));
-		if (!tunnelRunning && !pipelineRunning && !peakProbe && !capacityTaskBusy && !hasActiveTunnelJob) return;
-		const timer = window.setInterval(() => setLocalClockTick((t) => (t + 1) % 10000), 1000);
+		const timer = window.setInterval(() => {
+			if (samplingActiveRef.current) setLocalClockTick((t) => (t + 1) % 100000);
+		}, 1000);
 		return () => window.clearInterval(timer);
-	}, [tunnelRunning, pipelineRunning, peakProbe, capacityTaskBusy, tunnelJobs]);
+	}, []);
+
+	// 隧道采样本地锚点：打流开始时打点。ref 必须在进度 useMemo 之前声明，否则采样开始时会触发暂时性死区并白屏。
+	useEffect(() => {
+		const sampling = tunnelRunning && !pipelineRunning;
+		if (sampling && tunnelAnchorRef.current == null) {
+			tunnelAnchorRef.current = Date.now();
+		} else if (!tunnelRunning) {
+			tunnelAnchorRef.current = null;
+		}
+	}, [tunnelRunning, pipelineRunning]);
 
 	const wireGuardClientReadyCountRef = useRef(wireGuardClientReadyCount);
 	wireGuardClientReadyCountRef.current = wireGuardClientReadyCount;
@@ -497,10 +589,15 @@ export function AcceptanceTaskView() {
 			if (capacityTaskRef.current?.metric === "online_users") {
 				const ready = wireGuardClientReadyCountRef.current;
 				const tgt = capacityTaskRef.current.target || onlineUsersTargetRef.current;
-				setOnlineUsersPoints((prev) => [
-					...prev.slice(-199),
-					{ time: new Date().toLocaleTimeString(), online: ready, target: tgt }
-				]);
+				setOnlineUsersPoints((prev) => {
+					const lastOnline = prev.length ? prev[prev.length - 1].online : 0;
+					const isRunning = capacityTaskRef.current && !["complete", "failed"].includes(capacityTaskRef.current.stage);
+					const safeOnline = (ready === 0 && lastOnline > 0 && isRunning) ? lastOnline : ready;
+					return [
+						...prev.slice(-199),
+						{ time: new Date().toLocaleTimeString(), online: safeOnline, target: tgt }
+					];
+				});
 			}
 		}, 3000);
 		return () => window.clearInterval(timer);
@@ -559,38 +656,68 @@ export function AcceptanceTaskView() {
 		};
 	}, [capacityTask?.stage, capacityTask?.contextGenStartedAt, capacityTask?.target, capacityTask?.clientCount]);
 
+	// 启动客户端池：仅在 startWireGuardClients 成功返回后进入 waiting_pool，
+	// 避免旧的 phase=done/就绪数在新任务尚未拉起时被 waiting_pool 误判为创建失败。
+	const poolLaunchStartedRef = useRef(false);
 	useEffect(() => {
-		if (!capacityTask || capacityTask.stage !== "launching_pool") return;
-		setCapacityTask((previous) => previous ? { ...previous, stage: "waiting_pool" } : previous);
+		if (!capacityTask || capacityTask.stage !== "launching_pool") {
+			poolLaunchStartedRef.current = false;
+			return;
+		}
+		if (poolLaunchStartedRef.current) return;
+		poolLaunchStartedRef.current = true;
 		void (async () => {
 			if (!reuseExistingPool && wireGuardClientReadyCount > 0 && wireGuardClientsJobsRef?.current?.length) {
 				try {
 					await cleanupWireGuardClients({ skipConfirm: true });
 				} catch {}
 			}
+			// online_users uses streaming onboarding (scenario+CSV). Other capacity metrics
+			// pre-generate context and must start the pool from context_content, not streaming.
+			const useStreamingOnboarding = capacityTask.metric === "online_users";
 			const started = await startWireGuardClients({
 				forceEnable: true,
 				clientCount: capacityTask.clientCount,
 				selectedAgentIds: model.wireguardClientSim.selectedAgentIds?.length ? model.wireguardClientSim.selectedAgentIds : undefined,
-				tokenRefreshSec: 20
+				tokenRefreshSec: 20,
+				...(useStreamingOnboarding
+					? { scenarioId: wireGuardContextScenario?.id || model.wireguardClientSim.contextControlScenarioId || "" }
+					: {
+						contextContent: model.business.contextContent,
+						contextUpdatedAt: model.business.contextUpdatedAt
+					}),
+				historyId: capacityTask.historyId,
+				holdMonitoring: true
 			});
-			if (!started) setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
+			setCapacityTask((previous) => {
+				if (!previous || previous.stage !== "launching_pool") return previous;
+				return started
+					? { ...previous, stage: "waiting_pool", poolSeen: false }
+					: { ...previous, stage: "failed" };
+			});
 		})();
-	}, [capacityTask, model.wireguardClientSim.selectedAgentIds, startWireGuardClients, reuseExistingPool, wireGuardClientReadyCount, cleanupWireGuardClients]);
+			}, [capacityTask, model.wireguardClientSim.selectedAgentIds, startWireGuardClients, reuseExistingPool, wireGuardClientReadyCount, cleanupWireGuardClients, wireGuardContextScenario, model.wireguardClientSim.contextControlScenarioId, model.business.contextContent, model.business.contextUpdatedAt]);
 
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "waiting_pool") return;
-		if (wireGuardClientsRunning || ["starting", "running", "stopping"].includes(wireGuardClientsPhase)) {
+		const jobs = wireGuardClientsJobs || [];
+		const stillCreating = jobs.some((job) => !isTerminalJobStatus(job.status));
+		const transientSync = jobs.some((job) => String(job.error || "").includes("状态同步暂时中断"));
+		if (wireGuardClientsRunning || stillCreating || transientSync || ["starting", "running", "stopping"].includes(wireGuardClientsPhase)) {
 			if (!capacityTask.poolSeen) setCapacityTask((previous) => previous ? { ...previous, poolSeen: true } : previous);
 			return;
 		}
 		if (!capacityTask.poolSeen) {
-			if (wireGuardClientReadyCount >= capacityTask.clientCount || wireGuardClientsPhase === "done") {
+			// 尚未观测到本轮创建/运行，不把上一轮遗留的 phase=done 当作启动完成，
+			// 否则就绪数不足时会在 startWireGuardClients 仍执行时立刻弹错失败。
+			if (wireGuardClientReadyCount >= capacityTask.clientCount && wireGuardClientsPhase === "done") {
 				setCapacityTask((previous) => previous ? { ...previous, poolSeen: true } : previous);
 			}
 			return;
 		}
 		if (wireGuardClientsPhase !== "done" || wireGuardClientReadyCount < capacityTask.clientCount) {
+			const reason = jobs.find((job) => job.error)?.error || `就绪 ${wireGuardClientReadyCount}/${capacityTask.clientCount}`;
+			message.error(`客户端池创建未完成：${reason}`);
 			setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
 			return;
 		}
@@ -613,7 +740,7 @@ export function AcceptanceTaskView() {
 		} else {
 			setCapacityTask((previous) => previous ? { ...previous, stage: "launching_business" } : previous);
 		}
-	}, [capacityTask, startWireGuardObserve, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
+	}, [capacityTask, startWireGuardObserve, wireGuardClientReadyCount, wireGuardClientsJobs, wireGuardClientsPhase, wireGuardClientsRunning]);
 
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "observing_online" || !capacityTask.observeStartedAt) return;
@@ -652,6 +779,7 @@ export function AcceptanceTaskView() {
 		setCapacityTask((previous) => previous ? { ...previous, stage: "waiting_business" } : previous);
 		void startWireGuardClientsBusiness({
 			completionBehavior: "stay",
+			historyId: capacityTask.historyId,
 			capacity: {
 				metric: capacityTask.metric === "concurrent_connections" ? "concurrent_connections" : "new_connections",
 				clientCount: capacityTask.clientCount,
@@ -673,6 +801,13 @@ export function AcceptanceTaskView() {
 		if (!capacityTask.businessSeen) return;
 		setCapacityTask((previous) => previous ? { ...previous, stage: businessPhase === "done" ? "complete" : "failed" } : previous);
 	}, [businessPhase, businessRunning, capacityTask]);
+
+	useEffect(() => {
+		if (!capacityTask?.historyId) return;
+		if (!["complete", "failed"].includes(capacityTask.stage)) return;
+		if (activeHistoryIdRef.current !== capacityTask.historyId) return;
+		finalizeMonitoringForWorkload(capacityTask.historyId).catch(() => undefined);
+	}, [capacityTask?.historyId, capacityTask?.stage, activeHistoryIdRef, finalizeMonitoringForWorkload]);
 
   const [rbacModalState, setRbacModalState] = useState<{
     open: boolean;
@@ -998,6 +1133,7 @@ export function AcceptanceTaskView() {
 
   const prepareTunnelEnvironment = useCallback(async (): Promise<{ ok: boolean; namespace?: string; error?: string }> => {
     setPipelineRunning(true);
+    setPipelineStartedAtMs(Date.now());
     try {
       const isCustom = !model.tunnel.autoServerEnabled;
       const effectiveServer = (isCustom ? model.tunnel.server : (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
@@ -1012,17 +1148,22 @@ export function AcceptanceTaskView() {
         if (!serverTarget && effectiveServer) {
           serverTarget = matchServerAgent(effectiveServer);
         }
-        if (serverTarget && serverTarget.base_url) {
-          try {
-            const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string };
-            if (sRes?.job_id) {
-              setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: new Date().toLocaleTimeString() });
-            }
-          } catch (sErr: any) {
-            const sMsg = sErr?.message || String(sErr);
-            if (sMsg.includes("409") || sMsg.includes("already leased") || sMsg.includes("already running")) {
-              setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: "已处于运行监听状态" });
-            }
+        if (!serverTarget || !serverTarget.base_url) {
+          return { ok: false, error: `未找到与 ${effectiveServer || "iperf3 Server"} 匹配的在线 Agent，无法在 ${effectivePort} 端口启动 iperf3 服务` };
+        }
+        try {
+          const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string; error?: string };
+          if (sRes?.job_id) {
+            setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: new Date().toLocaleTimeString() });
+          } else {
+            return { ok: false, error: sRes?.error || `${agentName(serverTarget)} 未返回 iperf3 服务任务` };
+          }
+        } catch (sErr: any) {
+          const sMsg = sErr?.message || String(sErr);
+          if (sMsg.includes("409") || sMsg.includes("already leased") || sMsg.includes("already running") || sMsg.includes("address already in use")) {
+            setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: "已处于运行监听状态" });
+          } else {
+            return { ok: false, error: `启动 iperf3 服务失败（${effectiveServer}:${effectivePort}）：${sMsg}` };
           }
         }
       }
@@ -1127,7 +1268,8 @@ export function AcceptanceTaskView() {
           selectedAgentIds: selectedAgentId ? [selectedAgentId] : undefined,
           tokenRefreshSec: 20,
           contextContent: latestContextContent,
-          contextUpdatedAt: latestContextUpdatedAt
+          contextUpdatedAt: latestContextUpdatedAt,
+          holdMonitoring: false
         });
         if (!clientStarted && !wireGuardClientsRunning && !wireGuardClientReadyCount) {
           return { ok: false, error: "启动 WireGuard 虚拟隧道创建失败，请检查客户端 Agent 状态" };
@@ -1139,6 +1281,8 @@ export function AcceptanceTaskView() {
         let tunnelReady = false;
         while (Date.now() - startWait < maxWaitMs) {
           await new Promise((r) => setTimeout(r, 600));
+          const waitedSec = Math.floor((Date.now() - startWait) / 1000);
+          setPipelineStage(`阶段 4/4: 创建 WireGuard 客户端建立虚拟隧道并启动 20s Token 续存...（已等待 ${waitedSec}s / 最长 25s）`);
           const currentJobs = wireGuardClientsJobsRef?.current || [];
           if (currentJobs.some((j) => j.status === "failed")) {
             return { ok: false, error: "WireGuard 虚拟隧道创建失败，请查看客户端专项日志" };
@@ -1177,6 +1321,7 @@ export function AcceptanceTaskView() {
     } finally {
       setPipelineRunning(false);
       setPipelineStage("");
+      setPipelineStartedAtMs(null);
     }
   }, [availableServerAgents, clientIds, contextStats?.allowedIps, effectivePassword, effectiveUsername, generateWireGuardContexts, getEffectiveCsvInput, matchServerAgent, model, onlineClients, patchModel, pressureTestAgents, proxyAgent, remote, serverRunningInfo, setCsvContent, setWireGuardContextTarget, startWireGuardClients, startWireGuardObserve, wireGuardClientHealthRows, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
 
@@ -1200,6 +1345,7 @@ export function AcceptanceTaskView() {
         if (preflight.category === "server_not_listening" || preflight.category === "rbac_unauthorized" || preflight.category === "stream_socket_error") {
           setDiagnosticResult(preflight);
           setDiagnosticModalOpen(true);
+          message.error(`UDP预检未通过已阻止建任务: ${preflight.title}${preflight.summary ? `，${preflight.summary}` : ""}`);
           return;
         }
       } catch {
@@ -1214,17 +1360,20 @@ export function AcceptanceTaskView() {
     await startTunnelTest(nextTunnel, { completionBehavior: "stay" });
   };
 
-  const launchPeakStep = useCallback(async (nextTargetMbps: number, namespaceOverride?: string) => {
+  const launchPeakStep = useCallback(async (nextTargetMbps: number, namespaceOverride?: string, historyId?: string) => {
     const nextTunnel = buildTunnelConfig(nextTargetMbps, namespaceOverride);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: targetMbps }, tunnel: nextTunnel });
-    const started = await startTunnelTest(nextTunnel, { completionBehavior: "stay" });
+    const started = await startTunnelTest(nextTunnel, { completionBehavior: "stay", historyId, holdMonitoring: true });
     setPeakProbe((previous) => {
       if (!previous || previous.currentTargetMbps !== nextTargetMbps || previous.status !== "launching") return previous;
       return started
         ? { ...previous, status: "awaiting", explanation: `正在以 ${nextTargetMbps} Mbps 目标吞吐稳定采样。` }
         : { ...previous, status: "inconclusive", explanation: `无法启动 ${nextTargetMbps} Mbps 探测档。` };
     });
-  }, [buildTunnelConfig, model, patchModel, profileId, startTunnelTest, targetMbps]);
+    if (!started && historyId) {
+      finalizeMonitoringForWorkload(historyId).catch(() => undefined);
+    }
+  }, [buildTunnelConfig, finalizeMonitoringForWorkload, model, patchModel, profileId, startTunnelTest, targetMbps]);
 
   const startPeakProbe = async () => {
     if (!checkRbacPrerequisite()) return;
@@ -1245,6 +1394,7 @@ export function AcceptanceTaskView() {
         if (preflight.category === "server_not_listening" || preflight.category === "rbac_unauthorized" || preflight.category === "stream_socket_error") {
           setDiagnosticResult(preflight);
           setDiagnosticModalOpen(true);
+          message.error(`UDP预检未通过已阻止建任务: ${preflight.title}${preflight.summary ? `，${preflight.summary}` : ""}`);
           return;
         }
       } catch {
@@ -1254,16 +1404,18 @@ export function AcceptanceTaskView() {
       }
     }
 
+    const peakHistoryId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
     const initial: PeakProbeState = {
       status: "launching",
       currentTargetMbps: targetMbps,
       ceilingMbps: Math.max(targetMbps, peakCeilingMbps),
       resolutionMbps: peakResolutionMbps,
       records: [],
-      explanation: `从设定的起始目标 ${targetMbps} Mbps 开始探测。`
+      explanation: `从设定的起始目标 ${targetMbps} Mbps 开始探测。`,
+      historyId: peakHistoryId
     };
     setPeakProbe(initial);
-    await launchPeakStep(initial.currentTargetMbps, prep.namespace);
+    await launchPeakStep(initial.currentTargetMbps, prep.namespace, peakHistoryId);
   };
 
 	const startCapacityAcceptance = async () => {
@@ -1427,14 +1579,15 @@ export function AcceptanceTaskView() {
 			}
 		});
 
-		const needsContextGen = (contextStats?.rows || 0) < clientCount;
+		const isOnlineUsers = selectedCapacityMetric === "online_users";
+		const needsContextGen = !isOnlineUsers && (contextStats?.rows || 0) < clientCount;
 		const canReusePool = reuseExistingPool && wireGuardClientReadyCount >= clientCount;
 		const needsPoolCreate = !canReusePool;
 		const initialStage: CapacityTask["stage"] = needsContextGen
 			? "generating_context"
 			: needsPoolCreate
 				? "launching_pool"
-				: (selectedCapacityMetric === "online_users" ? "waiting_pool" : "launching_business");
+				: (isOnlineUsers ? "waiting_pool" : "launching_business");
 
 		if (selectedCapacityMetric === "online_users") {
 			setOnlineUsersPoints([
@@ -1445,6 +1598,8 @@ export function AcceptanceTaskView() {
 				}
 			]);
 		}
+		const capacityHistoryId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
+		activeHistoryIdRef.current = capacityHistoryId;
 		setCapacityTask({
 			metric: selectedCapacityMetric,
 			target,
@@ -1453,8 +1608,15 @@ export function AcceptanceTaskView() {
 			durationSec: Math.max(5, capacityDurationSec),
 			stage: initialStage,
 			contextGenStartedAt: needsContextGen ? Date.now() : undefined,
-			poolSeen: canReusePool
+			poolSeen: canReusePool,
+			historyId: capacityHistoryId
 		});
+		void (async () => {
+			if (model.monitoring.enabled && !(await ensureMonitoringForWorkload(capacityHistoryId))) {
+				activeHistoryIdRef.current = "";
+				setCapacityTask((previous) => previous && previous.historyId === capacityHistoryId ? { ...previous, stage: "failed" } : previous);
+			}
+		})();
 	};
 
   useEffect(() => {
@@ -1483,11 +1645,14 @@ export function AcceptanceTaskView() {
     });
     if (decision.state === "continue" && decision.nextTargetMbps) {
       setPeakProbe({ ...peakProbe, status: "launching", currentTargetMbps: decision.nextTargetMbps, records, explanation: decision.explanation });
-      void launchPeakStep(decision.nextTargetMbps);
+      void launchPeakStep(decision.nextTargetMbps, undefined, peakProbe.historyId);
       return;
     }
     setPeakProbe({ ...peakProbe, status: decision.state === "complete" ? "complete" : "inconclusive", records, explanation: decision.explanation });
-  }, [launchPeakStep, peakProbe, tunnelPhase, tunnelRows, tunnelRunning]);
+    if (peakProbe.historyId) {
+      finalizeMonitoringForWorkload(peakProbe.historyId).catch(() => undefined);
+    }
+  }, [finalizeMonitoringForWorkload, launchPeakStep, peakProbe, tunnelPhase, tunnelRows, tunnelRunning]);
 
   const openAgentSetup = () => {
     setView("agents");
@@ -2059,7 +2224,7 @@ export function AcceptanceTaskView() {
               <FieldGrid columns={2} minColumnWidth={220}>
                 {acceptanceMetric === "online_users" ? (
                   <>
-                    <Field label="控制器场景" span={2} required hint="点击验收时将自动根据此场景执行登录并获取策略，生成用户上下文">
+                    <Field label="客户端上线行为编排场景 (Scenario)" span={2} required hint="每个客户端按所选场景编排的接口动作流水执行（认证 ➔ 策略 ➔ 虚拟网卡 ➔ 稳态保持），全链路还原真实客户端行为。">
                       <Select
                         style={{ width: "100%" }}
                         disabled={capacityTaskBusy}
@@ -2070,7 +2235,7 @@ export function AcceptanceTaskView() {
                           const hasAP = steps.some((st) => st.templateId === "accessPolicy" || st.alias === "accessPolicy");
                           let tag = "";
                           if (hasLogin && hasAP) {
-                            tag = " [推荐: 完整认证]";
+                            tag = " [推荐: 完整认证与策略]";
                           } else if (!hasLogin && !hasAP) {
                             tag = " [缺登录与策略]";
                           } else if (!hasLogin) {
@@ -2099,6 +2264,27 @@ export function AcceptanceTaskView() {
                         }}
                       />
                     </Field>
+                    {wireGuardContextScenario ? (
+                      <div style={{ gridColumn: "span 2", padding: "10px 14px", background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 6, minWidth: 0, overflowX: "auto" }}>
+                        <Typography.Text strong style={{ fontSize: 12, color: "#475569", marginBottom: 12, display: "block" }}>
+                          客户端端到端流水线链路编排预览（每位用户依次流水执行）:
+                        </Typography.Text>
+                        <Steps
+                          size="small"
+                          direction="horizontal"
+                          labelPlacement="vertical"
+                          style={{ minWidth: Math.max(560, effectiveControlScenarioSteps(wireGuardContextScenario).length * 150 + 300), paddingBottom: 4 }}
+                          items={[
+                            ...effectiveControlScenarioSteps(wireGuardContextScenario).map((step) => ({
+                              title: <span title={step.alias || step.templateId}>{step.alias || step.templateId}</span>,
+                              description: <span title={step.templateId === "login" ? "用户认证换取 Token" : step.templateId === "accessPolicy" ? "获取 VIP 与 AllowedIPs" : `执行接口动作 (${step.templateId})`}>{step.templateId === "login" ? "用户认证换取 Token" : step.templateId === "accessPolicy" ? "获取 VIP 与 AllowedIPs" : `执行接口动作 (${step.templateId})`}</span>
+                            })),
+                            { title: <span title="建立隧道">建立隧道</span>, description: <span title="创建网络命名空间与 WireGuard 接口">创建网络命名空间与 WireGuard 接口</span> },
+                            { title: <span title="稳态保活">稳态保活</span>, description: <span title="建链后每 20s 发起 refreshToken 保持在线">建链后每 20s 发起 refreshToken 保持在线</span> }
+                          ]}
+                        />
+                      </div>
+                    ) : null}
                     {wireGuardContextScenario && !effectiveControlScenarioSteps(wireGuardContextScenario).some((st) => st.templateId === "login" || st.alias === "login") ? (
                       <div style={{ gridColumn: "span 2" }}>
                         <Alert
@@ -2474,15 +2660,15 @@ export function AcceptanceTaskView() {
                   type="info"
                   showIcon
                   icon={<SyncOutlined spin />}
-                  message="全链路执行准备中（重新登录 -> RBAC核验 -> 隧道建立 -> Token保活）"
-                  description={pipelineStage || "正在初始化环境..."}
+                  message={`全链路执行准备中（已耗时 ${pipelineElapsedSec}s）`}
+                  description={`${pipelineStage || "正在初始化环境..."}${probingServer ? "（正在执行 UDP/TCP 连通性预检…）" : ""}`}
                 />
               ) : null}
 
               {acceptanceMetric === "tunnel" && keepaliveTick.active ? (
-                <Tag color="cyan" style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "2px 8px" }}>
-                  <span className="pulse-dot-green" />
-                  <span>客户端虚拟隧道在线保活中（每 20s 自动请求 refreshToken 续存 Token，最近保活: {keepaliveTick.lastRefreshAt}）</span>
+                <Tag color="cyan" style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "2px 8px", maxWidth: "100%", whiteSpace: "normal", textAlign: "left" }}>
+                  <span className="pulse-dot-green" style={{ flexShrink: 0 }} />
+                  <span>虚拟隧道保活中（20s/次，最近：{keepaliveTick.lastRefreshAt}）</span>
                 </Tag>
               ) : null}
 
@@ -2547,20 +2733,22 @@ export function AcceptanceTaskView() {
                       <Typography.Text strong style={{ color: "#237804" }}>
                         <SyncOutlined spin style={{ marginRight: 6 }} />
                         {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool"
-                          ? "阶段 2/2: 正在拉起 WireGuard 隧道客户端池并接入网关..."
+                          ? (acceptanceMetric === "online_users" ? "客户端正按编排场景流水上线并建立隧道..." : "正在拉起 WireGuard 隧道客户端池并接入网关...")
                           : "正在通过虚拟隧道向目标服务发起连接与业务测量..."}
                       </Typography.Text>
                       {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" ? (
-                        <Tag color="green">就绪: {wireGuardClientReadyCount} / {capacityTask.clientCount}</Tag>
+                        <Tag color="green">已上线就绪: {wireGuardClientReadyCount} / {capacityTask.target || capacityTask.clientCount}</Tag>
                       ) : null}
                     </div>
                     {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" ? (
                       <>
                         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          正在为每个虚拟客户端创建网络命名空间、配置 WireGuard 接口与密钥对，并建立加密隧道。
+                          {acceptanceMetric === "online_users"
+                            ? `正在依次执行场景认证、获取访问策略并建立 WireGuard 加密隧道，已上线 ${wireGuardClientReadyCount} 个客户端并进入在线保活。`
+                            : "正在为每个虚拟客户端创建网络命名空间、配置 WireGuard 接口与密钥对，并建立加密隧道。"}
                         </Typography.Text>
                         <Progress
-                          percent={Math.min(100, Math.round((wireGuardClientReadyCount / Math.max(1, capacityTask.clientCount)) * 100))}
+                          percent={Math.min(100, Math.round((wireGuardClientCreatedCount / Math.max(1, capacityTask.clientCount)) * 100))}
                           status="active"
                           strokeColor="#52c41a"
                         />
@@ -2575,13 +2763,27 @@ export function AcceptanceTaskView() {
               ) : null}
 
               {tunnelRunning && !pipelineRunning ? (
-                <Alert
-                  type="info"
-                  showIcon
-                  icon={<SyncOutlined spin />}
-                  message="正在打流采样中"
-                  description={liveTunnelTiming?.value ? `执行耗时: ${liveTunnelTiming.value}` : "持续采样中..."}
-                />
+                <div style={{ padding: "10px 12px", background: "#e6f4ff", border: "1px solid #91caff", borderRadius: 6 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                    <Typography.Text strong style={{ color: "#0958d9" }}>
+                      <SyncOutlined spin style={{ marginRight: 6 }} />
+                      正在打流采样中（{protocol.toUpperCase()}）
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      已耗时 <strong>{tunnelProgress.elapsedSec}</strong> 秒 / 计划 {tunnelProgress.plannedSec} 秒（{formatDurationSec(tunnelProgress.elapsedSec)}）
+                    </Typography.Text>
+                  </div>
+                  <Progress
+                    percent={tunnelProgress.percent}
+                    status="active"
+                    strokeColor="#1677ff"
+                  />
+                  <div style={{ marginTop: 6, fontSize: 12 }}>
+                    <Typography.Text type="secondary">
+                      {tunnelPhase === "starting" ? "正在下发 iperf3 任务…" : `采样进度 ${tunnelProgress.percent}% · 计划 ${formatDurationSec(tunnelProgress.plannedSec)} · 剩余 ${formatDurationSec(tunnelProgress.remainingSec)}`}
+                    </Typography.Text>
+                  </div>
+                </div>
               ) : null}
 
               {/* 客户端池生命周期与复用控制面板 */}
@@ -2590,7 +2792,11 @@ export function AcceptanceTaskView() {
                   <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                     <Typography.Text strong style={{ fontSize: 13 }}>客户端池生命周期:</Typography.Text>
                     <Tag color={wireGuardClientReadyCount > 0 ? "blue" : "default"}>
-                      {wireGuardClientReadyCount > 0 ? `已就绪 ${wireGuardClientReadyCount} 个客户端` : "未建池（启动时自动建池）"}
+                      {wireGuardClientReadyCount > 0
+                        ? `已就绪 ${wireGuardClientReadyCount} 个客户端`
+                        : wireGuardClientCreatedCount > 0
+                          ? `创建中 ${wireGuardClientCreatedCount} 个客户端`
+                          : "未建池（启动时自动建池）"}
                     </Tag>
                     {wireGuardClientReadyCount > 0 ? (
                       <Checkbox
@@ -2645,7 +2851,7 @@ export function AcceptanceTaskView() {
                     >
                       {isRunning
                         ? (isTunnel
-                            ? (pipelineRunning ? (pipelineStage || "准备全链路环境...") : "打流采样中...")
+                            ? (pipelineRunning ? "准备全链路环境..." : "打流采样中...")
                             : (capacityTask?.stage === "generating_context" ? `生成上下文中 (${contextGenElapsedSec}s)...` : "任务执行中..."))
                         : (isTunnel
                             ? (acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收")
@@ -2772,24 +2978,26 @@ export function AcceptanceTaskView() {
                 titleText = `最大在线用户数：未达标 (${wireGuardClientReadyCount} / ${target} 用户)`;
                 rateText = `在线率 ${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
                 descText = `稳态期结束时仅有 ${wireGuardClientReadyCount}/${target} 个客户端在线（要求 >= 95%）。`;
-              } else if (capacityTask?.stage === "generating_context") {
-                bannerClass = "running";
-                verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>上下文生成中 ({contextGenElapsedSec}s)</Tag>;
-                titleText = `最大在线用户数：正在自动批量生成上下文 (${contextGenElapsedSec}s)`;
-                rateText = `已耗时 ${contextGenElapsedSec}s · 阶段 1/2`;
-                descText = `正在根据场景「${wireGuardContextScenario?.name || "控制器场景"}」自动并发执行登录认证并生成 ${target} 个用户上下文，完成后自动无缝拉起客户端隧道池。`;
-              } else if (capacityTaskBusy) {
+                } else if (capacityTask?.stage === "generating_context") {
+                  bannerClass = "running";
+                  verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>预生成阶段（旧模式）</Tag>;
+                  titleText = `最大在线用户数：正在自动批量生成上下文 (${contextGenElapsedSec}s)`;
+                  rateText = `已耗时 ${contextGenElapsedSec}s · 阶段 1/2`;
+                  descText = `旧模式预生成流程，仅用于兼容历史任务。新任务已改为流式流水上线，不再预先批量生成上下文。`;
+                } else if (capacityTaskBusy) {
                 bannerClass = "running";
                 verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>
                   {capacityTask?.stage === "observing_online" ? "稳态保持中 RUNNING" : "客户端池拉起中 RUNNING"}
                 </Tag>;
                 titleText = capacityTask?.stage === "observing_online"
                   ? `最大在线用户数：稳态保持观测中 (剩余 ${capacityTask.observeRemainingSec || 0} 秒)`
-                  : `最大在线用户数：正在批量拉起客户端池 (${wireGuardClientReadyCount} / ${target})`;
-                rateText = `当前就绪: ${wireGuardClientReadyCount} (${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%)`;
+                  : `最大在线用户数：正在批量拉起客户端池 (已创建 ${wireGuardClientCreatedCount} / ${target}，就绪 ${wireGuardClientReadyCount})`;
+                rateText = capacityTask?.stage === "observing_online"
+                  ? `当前就绪: ${wireGuardClientReadyCount} (${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%)`
+                  : `已创建 ${wireGuardClientCreatedCount} / ${target} (${((wireGuardClientCreatedCount / Math.max(1, target)) * 100).toFixed(1)}%)`;
                 descText = capacityTask?.stage === "observing_online"
                   ? `正在维持 ${wireGuardClientReadyCount}/${target} 个虚拟隧道客户端在线，20s 周期 refreshToken 持续保活调度中。`
-                  : `正在为每个虚拟客户端创建网络命名空间并建立加密隧道，当前已就绪 ${wireGuardClientReadyCount} 个客户端。`;
+                  : `正在为每个虚拟客户端创建网络命名空间并建立加密隧道。已创建 ${wireGuardClientCreatedCount} 个，握手就绪 ${wireGuardClientReadyCount} 个。`;
               } else {
                 titleText = `最大在线用户数：准备就绪 (目标: ${target} 用户)`;
                 rateText = "基准线";
@@ -2828,17 +3036,17 @@ export function AcceptanceTaskView() {
               if (isPass) {
                 bannerClass = "pass";
                 verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
-                titleText = `新建连接数/秒：达标 (${cpsPeak.toFixed(0)} / ${target} CPS)`;
-                rateText = `达成率 ${((cpsPeak / Math.max(1, target)) * 100).toFixed(1)}%`;
+                titleText = `新建连接数/秒：达标 (稳态 ${Number(capacityResult?.actual ?? cpsPeak).toFixed(0)} / ${target} CPS)`;
+                rateText = `达成率 ${((Number(capacityResult?.actual ?? cpsPeak) / Math.max(1, target)) * 100).toFixed(1)}%`;
               } else if (isFail) {
                 bannerClass = "fail";
                 verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
-                titleText = `新建连接数/秒：未达标 (${cpsPeak.toFixed(0)} / ${target} CPS)`;
-                rateText = `达成率 ${((cpsPeak / Math.max(1, target)) * 100).toFixed(1)}%`;
+                titleText = `新建连接数/秒：未达标 (稳态 ${Number(capacityResult?.actual ?? cpsPeak).toFixed(0)} / ${target} CPS，峰值 ${cpsPeak.toFixed(0)})`;
+                rateText = `达成率 ${((Number(capacityResult?.actual ?? cpsPeak) / Math.max(1, target)) * 100).toFixed(1)}%`;
               } else if (capacityTaskBusy) {
                 bannerClass = "running";
                 verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
-                titleText = "新建连接数/秒：正在持续测量瞬时新建速率...";
+                titleText = "新建连接数/秒：正在测量稳态新建速率...";
                 rateText = `当前峰值: ${cpsPeak.toFixed(0)} CPS`;
               } else {
                 titleText = `新建连接数/秒：准备就绪 (目标: ${target} CPS)`;
@@ -2909,13 +3117,13 @@ export function AcceptanceTaskView() {
                 />
                 <MetricTile
                   label="Token 续存率"
-                  value={wireGuardTokenKeepaliveTotals.attempts > 0 ? `${((wireGuardTokenKeepaliveTotals.succeeded / wireGuardTokenKeepaliveTotals.attempts) * 100).toFixed(1)}%` : (capacityTask?.stage === "observing_online" ? "100%" : "-")}
+                  value={wireGuardTokenKeepaliveTotals.attempts > 0 ? `${((wireGuardTokenKeepaliveTotals.succeeded / wireGuardTokenKeepaliveTotals.attempts) * 100).toFixed(1)}%` : (capacityTask?.stage === "observing_online" ? "100%" : (wireGuardClientReadyCount > 0 ? "稳态保持中启动" : "-"))}
                   tone={wireGuardTokenKeepaliveTotals.failed > 0 ? "error" : wireGuardTokenKeepaliveTotals.succeeded > 0 ? "success" : "default"}
-                  footnote={wireGuardTokenKeepaliveTotals.attempts > 0 ? `成功 ${wireGuardTokenKeepaliveTotals.succeeded} / 失败 ${wireGuardTokenKeepaliveTotals.failed}` : "每 20s 自动刷新"}
+                  footnote={wireGuardTokenKeepaliveTotals.attempts > 0 ? `成功 ${wireGuardTokenKeepaliveTotals.succeeded} / 失败 ${wireGuardTokenKeepaliveTotals.failed}` : (capacityTask?.stage === "observing_online" ? "稳态期持续保活" : "建池完成后每20s保活")}
                 />
-                <MetricTile
-                  label="稳态保持状态"
-                  value={capacityTask?.stage === "generating_context" ? "生成上下文中" : capacityTask?.stage === "observing_online" ? "稳态保持中" : stateLabel(capacityResult?.state || "not_measured")}
+                    <MetricTile
+                      label="稳态保持状态"
+                      value={capacityTask?.stage === "generating_context" ? "预生成（旧模式）" : capacityTask?.stage === "observing_online" ? "稳态保持中" : stateLabel(capacityResult?.state || "not_measured")}
                   tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"}
                   footnote={capacityTask?.stage === "observing_online" ? `剩余 ${capacityTask?.observeRemainingSec ?? 0} 秒` : undefined}
                 />
@@ -2952,10 +3160,11 @@ export function AcceptanceTaskView() {
               <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
                 <MetricTile label="目标新建速率" value={capacityTask?.target || capacityInputTarget} suffix="CPS" />
                 <MetricTile
-                  label="实测新建峰值"
-                  value={Number(businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak || 0).toFixed(0)}
+                  label="稳态新建速率"
+                  value={Number(capacityResult?.actual ?? businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak ?? 0).toFixed(0)}
                   suffix="CPS"
                   tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"}
+                  footnote={`启动峰值 ${Number(businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak || 0).toFixed(0)} CPS，不作为达标依据`}
                 />
                 {backendTotalAccepted !== undefined ? (
                   <MetricTile
@@ -2966,8 +3175,11 @@ export function AcceptanceTaskView() {
                 ) : null}
                 <MetricTile
                   label="建连成功率"
-                  value={businessSummaryRaw?.total_requests ? `${((businessSummaryRaw.successful_count / businessSummaryRaw.total_requests) * 100).toFixed(1)}%` : "-"}
+                  value={businessSummaryRaw?.total_requests && !(businessSummaryRaw.successful_count === 0 && businessSummaryRaw?.capacity?.new_business_connections_per_sec_buckets)
+                    ? `${((businessSummaryRaw.successful_count / businessSummaryRaw.total_requests) * 100).toFixed(1)}%`
+                    : "-"}
                   tone={businessSummaryRaw?.total_requests && businessSummaryRaw.successful_count === businessSummaryRaw.total_requests ? "success" : "default"}
+                  footnote={businessSummaryRaw?.successful_count === 0 && businessSummaryRaw?.capacity?.new_business_connections_per_sec_buckets ? "HTTP 成功计数未覆盖建连，验收以一秒成功桶为准" : undefined}
                 />
                 <MetricTile
                   label="平均响应时延"
@@ -3006,10 +3218,10 @@ export function AcceptanceTaskView() {
                   <div className="acceptance-chart-header">
                     <Typography.Text strong style={{ fontSize: 13, display: "inline-flex", alignItems: "center" }}>
                       <BarChartOutlined style={{ color: "#13c2c2", marginRight: 6 }} />
-                      新建连接速率 (CPS) 与连接质量
+                      建连阶段新建速率 (CPS)
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      瞬时建连速率与失败数分布
+                      只统计正在发起新建的秒。连接保持后不再新建，所以后段没有柱
                     </Typography.Text>
                   </div>
                   {connectionPoints.length ? (
@@ -3068,7 +3280,7 @@ export function AcceptanceTaskView() {
               </div>
             </Section>
           ) : acceptanceMetric === "tunnel" ? (
-            <Section title="隧道吞吐量与质量时序监控" description="基于 iperf3 实时采样的发送/接收带宽、丢包率与抖动 (Jitter) 时序曲线。">
+            <Section title="隧道吞吐量与质量时序监控" description="蓝线是发送侧每秒瞬时速率，TCP 会随拥塞窗口波动；验收结论用接收侧全程平均，不按单秒尖峰判定。">
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
@@ -3276,13 +3488,12 @@ export function AcceptanceTaskView() {
 
           {/* 4. 异常定界、峰值探测记录与运行日志 */}
           {acceptanceMetric === "tunnel" && (() => {
+            // 未达标是性能结论，不是连接故障。只有任务本身失败才进入逐层定界诊断。
             const failedJob = tunnelJobs.find((j) => j.status === "failed" || j.error);
-            if (!failedJob && taskResult.state !== "fail") return null;
+            if (!failedJob) return null;
 
-            const rawError = failedJob?.error
-              ? String(failedJob.error)
-              : (taskResult.state === "fail" ? taskResult.explanation : "");
-            if (!rawError && taskResult.state !== "fail") return null;
+            const rawError = failedJob.error ? String(failedJob.error) : "隧道任务未完整成功结束";
+            if (!rawError) return null;
 
             const effectiveServer = (model.tunnel.autoServerEnabled
               ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
@@ -3399,6 +3610,65 @@ export function AcceptanceTaskView() {
           ) : null}
         </div>
       </div>
+
+      <Collapse
+        style={{ marginTop: 16 }}
+        items={[{
+          key: "acceptance-resource",
+          label: (
+            <Space>
+              <span>被测服务资源监控（CPU、内存、网络、磁盘、软中断、连接跟踪）</span>
+              {model.monitoring.enabled ? <Tag color="green">已启用</Tag> : <Tag color="default">未启用</Tag>}
+              {monitoringSnapshot?.state ? <Tag color={monitoringSnapshot.state === "collecting" ? "processing" : "default"}>{monitoringSnapshot.state === "collecting" ? "采集中" : monitoringSnapshot.state}</Tag> : null}
+            </Space>
+          ),
+          children: (
+            <Space direction="vertical" style={{ width: "100%" }} size={12}>
+              {!model.monitoring.enabled ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  message="资源监控当前处于未启用状态"
+                  description={
+                    <Space direction="vertical" size={8} style={{ marginTop: 4 }}>
+                      <Typography.Text type="secondary">
+                        开启后可在压测执行中实时采集并关联 192.168.91.243 的 CPU、内存、网络吞吐、软中断与连接跟踪趋势。
+                      </Typography.Text>
+                      <Button
+                        type="primary"
+                        size="small"
+                        icon={<MonitorOutlined />}
+                        onClick={() => {
+                          patchModel({
+                            ...model,
+                            monitoring: {
+                              ...model.monitoring,
+                              enabled: true,
+                              source: "prometheus",
+                              prometheusUrl: "http://192.168.91.243:9100",
+                              nodes: [{
+                                node_id: "sdp-server-243",
+                                display_name: "SDP服务端 (192.168.91.243)",
+                                source: "prometheus",
+                                prometheus_url: "http://192.168.91.243:9100",
+                                selector: ""
+                              }]
+                            }
+                          });
+                          message.success("已一键启用 192.168.91.243 节点资源监控，下次启动压测任务时将自动关联并动态展示曲线");
+                        }}
+                      >
+                        一键启用 192.168.91.243 资源监控
+                      </Button>
+                    </Space>
+                  }
+                />
+              ) : null}
+              <ResourceCorrelationPanel title="验收目标" snapshot={monitoringSnapshot} />
+            </Space>
+          )
+        }]}
+      />
 
       <RbacBlockModal
         open={rbacModalState.open}

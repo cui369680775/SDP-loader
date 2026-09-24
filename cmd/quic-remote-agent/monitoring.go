@@ -273,6 +273,10 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := writeCategrafKernelInputs(filepath.Join(dir, "conf")); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	command := exec.Command(binaryPath, "-configs", filepath.Join(dir, "conf"))
 	applyHiddenProcess(command)
 	logFile, err := os.OpenFile(filepath.Join(dir, "categraf.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -316,6 +320,23 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 		_ = os.Remove(filepath.Join(item.RemoteDir, "pid"))
 	}()
 	writeJSON(w, http.StatusOK, item)
+}
+
+func writeCategrafKernelInputs(confDir string) error {
+	cpuDir := filepath.Join(confDir, "input.cpu")
+	connDir := filepath.Join(confDir, "input.conntrack")
+	if err := os.MkdirAll(cpuDir, 0o750); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(connDir, 0o750); err != nil {
+		return err
+	}
+	cpu := "[[inputs.cpu]]\ncollect_per_cpu = true\n"
+	conn := "[[inputs.conntrack]]\nfiles = [\"nf_conntrack_count\", \"nf_conntrack_max\"]\ndirs = [\"/proc/sys/net/netfilter\", \"/proc/sys/net/ipv4/netfilter\"]\nquiet = true\n"
+	if err := os.WriteFile(filepath.Join(cpuDir, "cpu.toml"), []byte(cpu), 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(connDir, "conntrack.toml"), []byte(conn), 0o600)
 }
 
 func copyManagedCategrafConfig(binaryPath, targetDir string) error {
@@ -912,6 +933,7 @@ func (m *monitoringManager) collectPrometheusOnce(ctx context.Context, run *moni
 				m.addPoint(run, node.NodeID, metric.name, metric.unit, point)
 			}
 		}
+		m.collectPerCPUSoftirq(ctx, client, cfg, node, run, now)
 	}
 }
 
@@ -996,6 +1018,12 @@ var monitoringMetricDefinitions = []monitoringMetricDefinition{
 	{"tcp_established", "count", func(s string) string {
 		return fmt.Sprintf(`sum(node_netstat_Tcp_CurrEstab{%s})`, strings.TrimPrefix(promMatcher(s), ","))
 	}},
+	{"cpu_softirq_pct", "percent", func(s string) string {
+		return fmt.Sprintf(`100 * max(irate(node_cpu_seconds_total{mode="softirq"%s}[3m]))`, promMatcher(s))
+	}},
+	{"nf_conntrack_count", "count", func(s string) string {
+		return fmt.Sprintf(`max(node_nf_conntrack_entries{%s})`, strings.TrimPrefix(promMatcher(s), ","))
+	}},
 }
 
 type prometheusQueryResponse struct {
@@ -1004,10 +1032,84 @@ type prometheusQueryResponse struct {
 	Data   struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
-			Values [][]any `json:"values"`
-			Value  []any   `json:"value"`
+			Metric map[string]string `json:"metric"`
+			Values [][]any           `json:"values"`
+			Value  []any             `json:"value"`
 		} `json:"result"`
 	} `json:"data"`
+}
+
+func (m *monitoringManager) collectPerCPUSoftirq(ctx context.Context, client *http.Client, cfg MonitoringPrometheusConfig, node MonitoringNode, run *monitoringRun, now time.Time) {
+	query := fmt.Sprintf(`100 * irate(node_cpu_seconds_total{mode="softirq"%s}[3m])`, promMatcher(node.Selector))
+	series, err := queryPrometheusByLabel(ctx, client, cfg, node, query, now, "cpu")
+	if err != nil || len(series) == 0 {
+		return
+	}
+	for cpu, point := range series {
+		if cpu == "" {
+			continue
+		}
+		m.addPoint(run, node.NodeID, "cpu_softirq_pct_"+sanitizeMetricLabel(cpu), "percent", point)
+	}
+}
+
+func queryPrometheusByLabel(ctx context.Context, client *http.Client, cfg MonitoringPrometheusConfig, node MonitoringNode, query string, at time.Time, label string) (map[string]MonitoringPoint, error) {
+	base := strings.TrimRight(firstNonEmptyString(node.PrometheusURL, cfg.URL), "/")
+	u, err := url.Parse(base + "/api/v1/query")
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	q.Set("query", query)
+	q.Set("time", strconv.FormatFloat(float64(at.UnixMilli())/1000, 'f', 3, 64))
+	u.RawQuery = q.Encode()
+	if client == nil {
+		client = newPrometheusHTTPClient(cfg)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if token := strings.TrimSpace(cfg.BearerToken); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, monitoringMaxRequestBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Prometheus query HTTP %d", resp.StatusCode)
+	}
+	var parsed prometheusQueryResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	if parsed.Status != "success" {
+		return nil, fmt.Errorf("Prometheus query error: %s", firstNonEmptyString(parsed.Error, parsed.Status))
+	}
+	out := map[string]MonitoringPoint{}
+	for _, result := range parsed.Data.Result {
+		value := result.Value
+		if len(value) != 2 {
+			continue
+		}
+		ts, ok := floatFromAny(value[0])
+		if !ok {
+			continue
+		}
+		metricValue, ok := floatFromAny(value[1])
+		if !ok || math.IsNaN(metricValue) || math.IsInf(metricValue, 0) {
+			continue
+		}
+		copied := metricValue
+		out[result.Metric[label]] = MonitoringPoint{At: time.UnixMilli(int64(ts * 1000)), Value: &copied}
+	}
+	return out, nil
 }
 
 func newPrometheusHTTPClient(cfg MonitoringPrometheusConfig) *http.Client {
@@ -1590,6 +1692,21 @@ func aggregateCPUSample(labels map[string]string) bool {
 	return labels["cpu"] == "" || labels["cpu"] == "cpu-total"
 }
 
+func sanitizeMetricLabel(value string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(value) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			continue
+		}
+		b.WriteByte('_')
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
+
 func physicalDiskSample(labels map[string]string) bool {
 	device := firstNonEmptyString(labels["name"], labels["device"])
 	return device == "" || !strings.HasPrefix(device, "loop") && !strings.HasPrefix(device, "ram") && !strings.HasPrefix(device, "fd") && !strings.HasPrefix(device, "sr") && !strings.HasPrefix(device, "dm-")
@@ -1673,6 +1790,14 @@ func normalizeRemoteMetric(name string, labels map[string]string) (string, strin
 		return "network_tx_bps", "bps", true
 	case "tcp_established", "quic_monitor_tcp_established", "netstat_tcp_established":
 		return "tcp_established", "count", true
+	case "cpu_softirq_pct", "cpu_usage_softirq":
+		cpu := strings.TrimSpace(labels["cpu"])
+		if cpu == "" || cpu == "cpu-total" {
+			return "cpu_softirq_pct", "percent", true
+		}
+		return "cpu_softirq_pct_" + sanitizeMetricLabel(cpu), "percent", true
+	case "nf_conntrack_count", "netfilter_conntrack_count", "conntrack_ip_conntrack_count", "conntrack_nf_conntrack_count":
+		return "nf_conntrack_count", "count", true
 	default:
 		return "", "", false
 	}

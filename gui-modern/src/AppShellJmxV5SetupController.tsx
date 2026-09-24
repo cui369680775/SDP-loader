@@ -19,7 +19,7 @@ import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resul
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
-import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
+import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
@@ -743,7 +743,14 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
   }, [controlLoadPlan, controlLoadTotalDuration, elapsedSec, executionJobs, model.run.concurrency, model.run.durationSec, summaryRaw]);
 
   const phaseFromAllJobs = (quicJobs: ExecutionJob[], tunnels: TunnelExecutionJob[]): RunPhase => {
-    const statuses = [...quicJobs.map((job) => job.status), ...tunnels.map((job) => job.status)];
+    const normalize = (s: unknown) => {
+      const v = String(s || "").trim().toLowerCase();
+      if (v === "completed" || v === "complete" || v === "success" || v === "succeeded") return "done";
+      if (v === "error" || v === "fail" || v === "failure") return "failed";
+      if (v === "cancelled" || v === "canceled" || v === "kill" || v === "killed") return "stopped";
+      return v;
+    };
+    const statuses = [...quicJobs.map((job) => normalize(job.status)), ...tunnels.map((job) => normalize(job.status))];
     if (!statuses.length) return "idle";
     if (statuses.some((status) => status === "failed")) return "failed";
     if (statuses.some((status) => status === "stopped")) return "stopped";
@@ -1207,7 +1214,8 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
         variableBindings: []
       };
     });
-    patchScenario({ ...scenario, steps: nextSteps });
+    // 卡片改顺序后以 steps 为准，清掉会覆盖顺序的流程树。
+    patchScenario({ ...scenario, steps: nextSteps, flow: undefined });
   };
 
   const addStepToScenario = () => {
@@ -1928,7 +1936,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
           ...model.business,
           contextContent,
           contextPath,
-          contextUpdatedAt: status.finished_at || new Date().toISOString()
+          contextUpdatedAt: normalizeFinishedAt(status.finished_at) || new Date().toISOString()
         }
       });
       setBusinessLog((prev) => [
@@ -2141,7 +2149,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     protocol: model.tunnel.protocol,
     duration_sec: model.tunnel.durationSec,
     parallel: model.tunnel.protocol === "udp" ? 1 : model.tunnel.parallel,
-    bandwidth: model.tunnel.protocol === "udp" ? (model.tunnel.bandwidth.trim() || "100M") : "",
+    bandwidth: model.tunnel.protocol === "udp" ? ((model.tunnel.bandwidth || "").trim() || "100M") : "",
     reverse: model.tunnel.protocol === "udp" ? false : Boolean(model.tunnel.reverse)
   });
 

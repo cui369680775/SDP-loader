@@ -431,7 +431,7 @@ export function useAppShellResultData(context: ResultDataContext) {
         add("block", "隧道", "Server 地址", "未启用自动 Server，且未填写 iperf3 server。", "填写 Server 地址或启用自动启动 Server。");
       }
       if (model.tunnel.enabled && model.tunnel.port <= 0) add("block", "隧道", "端口", "iperf3 端口必须大于 0。", "填写可用端口。");
-      if (model.tunnel.enabled && model.tunnel.protocol === "udp" && !model.tunnel.bandwidth.trim()) {
+      if (model.tunnel.enabled && model.tunnel.protocol === "udp" && !(model.tunnel.bandwidth || "").trim()) {
         add("warn", "隧道", "UDP 带宽", "UDP 模式未填写 bandwidth，将使用执行器默认值。", "建议填写如 100M、1G。");
       }
     }

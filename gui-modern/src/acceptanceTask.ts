@@ -67,12 +67,21 @@ function holdOpenPeak(rawWindows: unknown): number | undefined {
   return peak;
 }
 
-function successfulDialBucketValues(capacity: any): number[] {
+function successfulDialBuckets(capacity: any): Array<{ second: number; value: number }> {
   const rawBuckets = capacity?.new_business_connections_per_sec_buckets;
   if (!rawBuckets || typeof rawBuckets !== "object" || Array.isArray(rawBuckets)) return [];
   return Object.entries(rawBuckets)
-    .map(([, value]) => finiteNumber(value))
-    .filter((value): value is number => value !== undefined && value >= 0);
+    .map(([second, value]) => ({ second: Number(second), value: finiteNumber(value) }))
+    .filter((item): item is { second: number; value: number } => Number.isFinite(item.second) && item.value !== undefined && item.value >= 0)
+    .sort((left, right) => left.second - right.second);
+}
+
+// 验收看稳态一秒桶，而不是启动瞬间的最高一秒。只有一两秒样本时，这一秒本身就是全部证据。
+function sustainedSuccessfulDialRate(buckets: Array<{ second: number; value: number }>): number | undefined {
+  if (!buckets.length) return undefined;
+  const steady = buckets.length > 4 ? buckets.slice(1, -1) : buckets;
+  const values = [...steady.map((item) => item.value)].sort((left, right) => left - right);
+  return values[Math.floor((values.length - 1) / 2)];
 }
 
 function terminalCapacityState(input: { target: number; actual?: number; phase: string; unit: CapacityAcceptanceResult["unit"]; measured: boolean; valid: boolean; validExplanation: string; passExplanation: string; failExplanation: string }): CapacityAcceptanceResult {
@@ -111,10 +120,12 @@ export function evaluateCapacityAcceptance(input: {
 
   const isConnectionPeak = input.metric === "concurrent_connections";
   const heldPeak = isConnectionPeak ? holdOpenPeak(capacity.hold_open_connection_windows) : undefined;
-  const dialBucketValues = isConnectionPeak ? [] : successfulDialBucketValues(capacity);
+  const dialBuckets = isConnectionPeak ? [] : successfulDialBuckets(capacity);
+  const dialBucketValues = dialBuckets.map((item) => item.value);
+  const sustainedDialRate = sustainedSuccessfulDialRate(dialBuckets);
   const actual = finiteNumber(isConnectionPeak
     ? heldPeak ?? capacity.max_business_tcp_tls_connections
-    : dialBucketValues.length ? Math.max(...dialBucketValues) : capacity.new_business_connections_per_sec_peak);
+    : sustainedDialRate ?? capacity.new_business_connections_per_sec_peak);
 	const valid = isConnectionPeak
 		? capacity.connection_mode === "hold_open"
 			&& capacity.connection_peak_basis === "overlapping_hold_open_windows"
@@ -132,8 +143,8 @@ export function evaluateCapacityAcceptance(input: {
     validExplanation: isConnectionPeak
 			? "任务没有返回同一观察时段的保持 TCP/TLS 连接证据，无法判断。"
 		: "任务没有声明按真实一秒桶汇总成功建连，无法判断。",
-    passExplanation: isConnectionPeak ? "隧道内实际保持的 TCP/TLS 连接峰值达到任务目标。" : "隧道内同一秒成功新建连接数达到任务目标。",
-    failExplanation: isConnectionPeak ? "隧道内实际保持的 TCP/TLS 连接峰值低于任务目标。" : "隧道内同一秒成功新建连接数低于任务目标。"
+    passExplanation: isConnectionPeak ? "隧道内实际保持的 TCP/TLS 连接峰值达到任务目标。" : "稳态期间同一秒成功新建连接数达到任务目标，不以启动尖峰判定。",
+    failExplanation: isConnectionPeak ? "隧道内实际保持的 TCP/TLS 连接峰值低于任务目标。" : "稳态期间同一秒成功新建连接数低于任务目标。启动瞬间的更高峰值不计入达标。"
   });
 }
 

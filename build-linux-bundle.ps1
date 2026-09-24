@@ -119,7 +119,21 @@ try {
   $manifest.iperf3_bundled = $iperfBundled
   $manifest.linux_rpms = $rpmBundled
   Copy-Item -LiteralPath (Join-Path $root "scripts\install-agent.sh") -Destination (Join-Path $bundle "install-agent.sh") -Force
-  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
+  $primaryLANIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and $_.InterfaceAlias -notmatch 'tap|vpn|vmnet|virtual|wsl|loopback' } | Select-Object -First 1 -ExpandProperty IPAddress)
+  if (-not $primaryLANIP) {
+    $primaryLANIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1 -ExpandProperty IPAddress)
+  }
+  if (-not $primaryLANIP) { $primaryLANIP = "172.11.3.16" }
+  $defaultManagerUrl = "http://$primaryLANIP`:18081"
+  if (Test-Path (Join-Path $root "scripts\install.sh")) {
+    $installShContent = Get-Content -LiteralPath (Join-Path $root "scripts\install.sh") -Raw
+    $installShContent = $installShContent -replace 'DEFAULT_MANAGER_URL=".*?"', "DEFAULT_MANAGER_URL=`"$defaultManagerUrl`""
+    Set-Content -LiteralPath (Join-Path $bundle "install.sh") -Value $installShContent -Encoding UTF8
+  }
+  if (Test-Path (Join-Path $root "scripts\uninstall.sh")) {
+    Copy-Item -LiteralPath (Join-Path $root "scripts\uninstall.sh") -Destination (Join-Path $bundle "uninstall.sh") -Force
+  }
+  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh", "install.sh", "uninstall.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
   if ($iperfBundled) {
     $fileNames += "iperf3"
   }
@@ -251,6 +265,18 @@ mkdir -p "$ROOT/manager-data"
   exec "$ROOT/quic-agent-manager" -port 18081 -bundle-dir "$ROOT" -work-dir "$ROOT/manager-data" -store "$ROOT/manager-data/agents.json"
 '@
   Set-Content -LiteralPath (Join-Path $bundle "run-manager.sh") -Value $runMgr -Encoding UTF8
+
+  $archiveName = "quic-remote-agent-$GoOS-$GoArch.tar.gz"
+  $outArchive = Join-Path $OutDir $archiveName
+  Remove-Item -LiteralPath (Join-Path $bundle $archiveName) -Force -ErrorAction SilentlyContinue
+  Write-Host "Packaging offline tar.gz bundle: $outArchive"
+  if (Test-Path $outArchive) {
+    Remove-Item -LiteralPath $outArchive -Force -ErrorAction SilentlyContinue
+  }
+  & tar.exe -czf $outArchive -C $OutDir (Split-Path $bundle -Leaf)
+  if (Test-Path $outArchive) {
+    Write-Host "[OK] Packaged $archiveName ($([math]::Round((Get-Item $outArchive).Length/1MB, 2)) MB)"
+  }
 }
 finally {
   Pop-Location

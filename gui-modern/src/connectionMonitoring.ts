@@ -102,7 +102,8 @@ export function reconstructConnectionTimeline(
   const stepSec = spanSec > 300 ? Math.ceil(spanSec / 150) : 1;
   const points: ConnectionMonitoringPoint[] = [];
 
-  for (let t = minMs; t <= maxMs + 1000; t += stepSec * 1000) {
+  // 不补 max 之后的空秒。实时刷新时那一秒还没有桶，会被画成右侧的 0，下一拍才被真实值替换。
+  for (let t = minMs; t <= maxMs; t += stepSec * 1000) {
     // Count active connections at timestamp t
     let active = 0;
     for (const w of windows) {
@@ -182,6 +183,7 @@ export function concurrentConnectionsTrendOption(
         type: "value",
         name: "在线客户端",
         min: 0,
+        max: Math.max(1, ...points.map((p) => Number(p.readyClients || 0))) * 1.8,
         position: "right",
         splitLine: { show: false }
       }
@@ -190,7 +192,7 @@ export function concurrentConnectionsTrendOption(
       {
         name: "客户端维持连接",
         type: "line",
-        smooth: true,
+        smooth: false,
         showSymbol: false,
         data: points.map((p) => p.clientConnections),
         lineStyle: { width: 3, color: "#1677ff" },
@@ -263,7 +265,10 @@ export function concurrentConnectionsTrendOption(
  * ECharts option for "新建连接速率 (CPS) 与连接质量"
  */
 export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint[]) {
-  const hasFailures = points.some((p) => p.failedConnections && p.failedConnections > 0);
+  // 并发保持阶段不再发起新建，0 柱会把横轴拉得很长、看起来像后半段没采集。只画真正有新建或失败的秒。
+  const activePoints = points.filter((p) => p.newConnectionsPerSec > 0 || Number(p.failedConnections || 0) > 0);
+  const plotted = activePoints.length ? activePoints : points;
+  const hasFailures = plotted.some((p) => p.failedConnections && p.failedConnections > 0);
 
   const legendData = ["新建速率(CPS)"];
   if (hasFailures) legendData.push("建连失败数");
@@ -284,7 +289,7 @@ export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint
     },
     xAxis: {
       type: "category",
-      data: points.map((p) => p.time),
+      data: plotted.map((p) => p.time),
       boundaryGap: true
     },
     yAxis: [
@@ -310,7 +315,7 @@ export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint
         name: "新建速率(CPS)",
         type: "bar",
         barMaxWidth: 24,
-        data: points.map((p) => p.newConnectionsPerSec),
+        data: plotted.map((p) => p.newConnectionsPerSec),
         itemStyle: { color: "#13c2c2" }
       },
       ...(hasFailures
@@ -320,7 +325,7 @@ export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint
               type: "bar",
               yAxisIndex: 1,
               barMaxWidth: 16,
-              data: points.map((p) => p.failedConnections || 0),
+              data: plotted.map((p) => p.failedConnections || 0),
               itemStyle: { color: "#ff4d4f" }
             }
           ]
@@ -380,6 +385,7 @@ export function newConnectionsRateTrendOption(
         type: "value",
         name: "在线客户端",
         min: 0,
+        max: Math.max(1, ...points.map((p) => Number(p.readyClients || 0))) * 1.8,
         position: "right",
         splitLine: { show: false }
       }
@@ -388,7 +394,7 @@ export function newConnectionsRateTrendOption(
       {
         name: "实测新建速率(CPS)",
         type: "line",
-        smooth: true,
+        smooth: false,
         showSymbol: false,
         data: points.map((p) => p.newConnectionsPerSec),
         lineStyle: { width: 3, color: "#13c2c2" },

@@ -430,6 +430,10 @@ if (-not (Test-Path $sourceBundleDir)) {
 [void](New-Item -ItemType Directory -Path (Split-Path -Parent $portableBundleDir) -Force)
 [void](New-Item -ItemType Directory -Path $portableBundleDir -Force)
 Copy-Item -Path (Join-Path $sourceBundleDir "*") -Destination $portableBundleDir -Recurse -Force
+$sourceTarGz = Join-Path $rootDir "dist\quic-remote-agent-linux-amd64.tar.gz"
+if (Test-Path $sourceTarGz) {
+  Copy-Item -LiteralPath $sourceTarGz -Destination (Join-Path (Split-Path $portableBundleDir -Parent) "quic-remote-agent-linux-amd64.tar.gz") -Force
+}
 foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")) {
   if (-not (Test-Path (Join-Path $portableBundleDir $required))) {
     throw "Portable Linux remote bundle missing required file: $required"

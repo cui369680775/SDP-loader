@@ -15,6 +15,59 @@ import (
 	"quic-loader/internal/clientruntime"
 )
 
+func TestClassifyWireGuardClientsStartInput(t *testing.T) {
+	t.Run("streaming when both scenario and csv are present", func(t *testing.T) {
+		mode, err := classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{
+			ScenarioContent: `{"interfaces":[],"scenarios":[]}`,
+			CSVContent:      "username,password\nalice,pw\n",
+		})
+		if err != nil || mode != "streaming" {
+			t.Fatalf("mode=%q err=%v", mode, err)
+		}
+	})
+
+	t.Run("rejects incomplete streaming payload", func(t *testing.T) {
+		_, err := classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{
+			ScenarioContent: `{"interfaces":[],"scenarios":[]}`,
+		})
+		if err == nil || !strings.Contains(err.Error(), "csv_content") {
+			t.Fatalf("expected missing csv_content error, got %v", err)
+		}
+
+		_, err = classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{
+			CSVContent: "username,password\nalice,pw\n",
+		})
+		if err == nil || !strings.Contains(err.Error(), "scenario_content") {
+			t.Fatalf("expected missing scenario_content error, got %v", err)
+		}
+	})
+
+	t.Run("context mode when only context fields are set", func(t *testing.T) {
+		mode, err := classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{
+			ContextContent: "{\"username\":\"alice\"}\n",
+		})
+		if err != nil || mode != "context" {
+			t.Fatalf("mode=%q err=%v", mode, err)
+		}
+		mode, err = classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{
+			ContextPath: "/tmp/user_contexts.jsonl",
+		})
+		if err != nil || mode != "context" {
+			t.Fatalf("mode=%q err=%v", mode, err)
+		}
+	})
+
+	t.Run("rejects empty input with actionable message", func(t *testing.T) {
+		_, err := classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{})
+		if err == nil || !strings.Contains(err.Error(), "empty input") {
+			t.Fatalf("expected empty input error, got %v", err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "context_content") {
+			t.Fatalf("expected actionable field names, got %v", err)
+		}
+	})
+}
+
 func TestBuildWireGuardClientInstancesFromContexts(t *testing.T) {
 	dir := t.TempDir()
 	contextPath := filepath.Join(dir, "user_contexts.jsonl")
@@ -909,12 +962,34 @@ func TestQueueDelayMillisUsesMicrosecondPrecision(t *testing.T) {
 
 func TestWriteWireGuardClientProgressUsesLatestCapacityReadyCount(t *testing.T) {
 	dir := t.TempDir()
-	writeWireGuardClientProgress(dir, 2, []WireGuardClientInstance{{Index: 1}, {Index: 2}}, 0, "", "manual", []map[string]any{
+	writeWireGuardClientProgress(dir, 2, []WireGuardClientInstance{{Index: 1, Namespace: "sdp-client-001", PrivateKeyFile: "/tmp/secret.key"}, {Index: 2}}, 0, "", "manual", []map[string]any{
 		{"planned_clients": 2, "created_clients": 2, "ready_clients": 2},
 	})
 	summary := readSummaryMap(filepath.Join(dir, "live_summary.json"))
 	if got := intFromAny(summary["ready_clients"]); got != 2 {
 		t.Fatalf("ready_clients = %d, want 2", got)
+	}
+	clients, _ := summary["clients"].([]any)
+	if len(clients) != 2 {
+		t.Fatalf("clients = %d, want 2", len(clients))
+	}
+	first, _ := clients[0].(map[string]any)
+	if _, ok := first["private_key_file"]; ok {
+		t.Fatal("live progress must not include private key paths")
+	}
+	if first["namespace"] != "sdp-client-001" {
+		t.Fatalf("namespace = %v", first["namespace"])
+	}
+	plain := t.TempDir()
+	writeWireGuardClientProgress(plain, 2, []WireGuardClientInstance{{Index: 1, Namespace: "sdp-client-001"}}, 0, "", "manual", nil)
+	live := readSummaryMap(filepath.Join(plain, "live_summary.json"))
+	if got := intFromAny(live["ready_clients"]); got != 1 {
+		t.Fatalf("ready_clients without capacity steps = %d, want created count 1", got)
+	}
+	rows, _ := live["clients"].([]any)
+	row, _ := rows[0].(map[string]any)
+	if row["ready"] != true {
+		t.Fatalf("created client ready = %v, want true", row["ready"])
 	}
 }
 
@@ -1052,5 +1127,36 @@ func TestNamespaceBusinessAuditRecordIncludesComplianceFields(t *testing.T) {
 	}
 	if record["target_type"] != "blocked" || record["url"] != "https://forbidden.example.test/health" {
 		t.Fatalf("audit target fields = %#v", record)
+	}
+}
+
+func TestStopActiveWireGuardObserveJobs(t *testing.T) {
+	s := &Server{
+		jobs: map[string]*Job{
+			"obs-1": {ID: "obs-1", Status: "running", Kind: "wireguard_observe"},
+			"obs-2": {ID: "obs-2", Status: "running", Kind: "wireguard_observe"},
+			"cli-1": {ID: "cli-1", Status: "running", Kind: "wireguard_clients"},
+		},
+	}
+	stopped := s.stopActiveWireGuardObserveJobs("obs-2")
+	if stopped != 1 {
+		t.Fatalf("stopped = %d, want 1", stopped)
+	}
+	if s.jobs["obs-1"].Status != "stopping" {
+		t.Fatalf("obs-1 status = %s, want stopping", s.jobs["obs-1"].Status)
+	}
+	if s.jobs["obs-2"].Status != "running" {
+		t.Fatalf("obs-2 status = %s, want running", s.jobs["obs-2"].Status)
+	}
+	if s.jobs["cli-1"].Status != "running" {
+		t.Fatalf("cli-1 status = %s, want running", s.jobs["cli-1"].Status)
+	}
+
+	stoppedAll := s.stopActiveWireGuardObserveJobs("")
+	if stoppedAll != 1 {
+		t.Fatalf("stoppedAll = %d, want 1", stoppedAll)
+	}
+	if s.jobs["obs-2"].Status != "stopping" {
+		t.Fatalf("obs-2 status = %s, want stopping", s.jobs["obs-2"].Status)
 	}
 }

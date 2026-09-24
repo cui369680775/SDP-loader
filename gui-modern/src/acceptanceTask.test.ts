@@ -19,6 +19,17 @@ describe("tunnel acceptance task", () => {
 		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", connection_rate_basis: "successful_dials_one_second_bucket", new_business_connections_per_sec_peak: 780, new_business_connections_per_sec_buckets: { "100": 780 } } }).state).toBe("pass");
 		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", connection_rate_basis: "successful_dials_one_second_bucket", new_business_connections_per_sec_peak: 780 } }).state).toBe("inconclusive");
 		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", new_business_connections_per_sec_peak: 780 } }).state).toBe("inconclusive");
+		expect(evaluateCapacityAcceptance({
+			metric: "new_connections",
+			target: 1000,
+			phase: "done",
+			capacity: {
+				connection_mode: "request",
+				connection_rate_basis: "successful_dials_one_second_bucket",
+				new_business_connections_per_sec_peak: 1295,
+				new_business_connections_per_sec_buckets: { "1": 1295, "2": 900, "3": 880, "4": 860, "5": 400 }
+			}
+		}).state).toBe("fail");
 	});
 
   it("uses the task's supplied target as the pass threshold", () => {

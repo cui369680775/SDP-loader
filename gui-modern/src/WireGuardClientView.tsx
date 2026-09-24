@@ -37,6 +37,9 @@ export type WireGuardClientHealthRow = {
   transferRxBytes?: number;
   transferTxBytes?: number;
   ready?: boolean;
+  tokenKeepalive?: string;
+  tokenKeepaliveAttempts?: number;
+  tokenKeepaliveFailed?: number;
   warnings?: string[];
   error?: string;
 };
@@ -301,10 +304,13 @@ export function WireGuardClientView({
         >
           <Space direction="vertical" style={{ width: "100%" }} size={8}>
             <Space wrap>
-              <Button type="primary" onClick={startWireGuardObserve} loading={wireGuardObserveRunning} disabled={!wireGuardClientsJobs.some((job) => job.status === "done")}>启动在线观测</Button>
+              <Button type="primary" onClick={startWireGuardObserve} loading={wireGuardObserveRunning} disabled={!wireGuardClientsJobs.some((job) => job.status === "done")}>整池完成后继续观测</Button>
               <Button onClick={stopWireGuardObserve} disabled={!wireGuardObserveJobs.some((job) => !isTerminalJobStatus(job.status))}>停止观测</Button>
               <Button onClick={pollWireGuardObserveJobs} disabled={!wireGuardObserveJobs.length}>刷新结果</Button>
             </Space>
+            {!wireGuardObserveJobs.length && wireGuardClientsJobs.length ? (
+              <Alert type="info" showIcon message={`创建中 Ready ${wireGuardClientReadyCount}。已就绪客户端会立即开始 refreshToken，不必等全部创建完成。`} />
+            ) : null}
             {wireGuardObserveJobs.length ? <Table
               size="small"
               pagination={false}
@@ -491,6 +497,12 @@ export function WireGuardClientView({
                 { title: "状态", dataIndex: "status", width: 110, render: (value: string) => <Tag color={value === "done" ? "green" : value === "failed" ? "red" : value === "running" ? "blue" : "orange"}>{value}</Tag> },
                 { title: "客户端", dataIndex: "plannedClients", width: 90, render: (value: number) => value || "-" },
                 { title: "创建进度", width: 130, render: (_: unknown, job: WireGuardClientsExecutionJob) => `${Number(job.summary?.created_clients || 0)}/${Number(job.summary?.planned_clients || job.plannedClients || 0)}` },
+                { title: "Ready", width: 110, render: (_: unknown, job: WireGuardClientsExecutionJob) => {
+                  const planned = Number(job.summary?.planned_clients || job.plannedClients || 0);
+                  const fromRows = wireGuardClientHealthRows.filter((row) => row.agent === job.label && row.ready).length;
+                  return `${Math.max(Number(job.summary?.ready_clients || 0), fromRows)}/${planned}`;
+                } },
+                { title: "Refresh", width: 120, render: (_: unknown, job: WireGuardClientsExecutionJob) => `${Number(job.summary?.token_keepalive?.succeeded || 0)}/${Number(job.summary?.token_keepalive?.attempts || 0)}` },
                 { title: "上下文行", width: 120, render: (_: unknown, job: WireGuardClientsExecutionJob) => job.contextStart ? `${job.contextStart}-${job.contextEnd}` : "-" },
                 { title: "输出目录", dataIndex: "outputDir" },
                 { title: "错误", dataIndex: "error", render: (value: string) => value || "-" }
@@ -515,6 +527,7 @@ export function WireGuardClientView({
                   locale={{ emptyText: "创建客户端池后显示每个 WireGuard namespace 的客户端状态。" }}
                   columns={[
                     { title: "状态", dataIndex: "ready", width: 90, render: (value: boolean) => value ? <Tag color="green">Ready</Tag> : <Tag color="orange">检查中</Tag> },
+                    { title: "Token 续存", width: 180, render: (_: unknown, row: WireGuardClientHealthRow) => <Tag color={Number(row.tokenKeepaliveFailed || 0) > 0 ? "red" : Number(row.tokenKeepaliveAttempts || 0) > 0 ? "green" : "default"}>{row.tokenKeepalive || "未启动"}</Tag> },
                     { title: "序号", dataIndex: "index", width: 70 },
                     { title: "用户", dataIndex: "username", width: 120, render: (value?: string) => value || "-" },
                     { title: "Namespace", dataIndex: "namespace", width: 170 },

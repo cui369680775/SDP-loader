@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTransientAgentPollingError, normalizePrecheckConcurrency, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming } from "./runJob";
+import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming } from "./runJob";
 
 describe("normalizePrecheckConcurrency", () => {
   it("keeps executor input valid when the precheck is disabled or misconfigured", () => {
@@ -234,6 +234,8 @@ describe("isTransientAgentPollingError", () => {
   it("recognizes reverse Agent transport interruptions", () => {
     expect(isTransientAgentPollingError(new Error("HTTP 502, timed out waiting for reverse Agent agt-1"))).toBe(true);
     expect(isTransientAgentPollingError("reverse Agent agt-1 is not connected")).toBe(true);
+    expect(isTransientAgentPollingError(new Error("context deadline exceeded (Client.Timeout exceeded while awaiting headers)"))).toBe(true);
+    expect(isTransientAgentPollingError(new Error("网络请求超时（30 秒）：http://127.0.0.1:18081/api/agent/proxy"))).toBe(true);
   });
 
   it("does not hide task-level API failures", () => {
@@ -260,5 +262,37 @@ describe("phaseFromJobsDuringPoll", () => {
   it("uses the normal terminal phase when the poll should complete", () => {
     expect(phaseFromJobsDuringPoll([doneJob], false)).toBe("done");
     expect(phaseFromJobsDuringPoll([], true)).toBe("idle");
+  });
+});
+
+describe("normalizeFinishedAt", () => {
+  it("treats Go zero time as unfinished", () => {
+    expect(normalizeFinishedAt("0001-01-01T00:00:00Z")).toBeUndefined();
+    expect(normalizeFinishedAt("")).toBeUndefined();
+    expect(normalizeFinishedAt(undefined)).toBeUndefined();
+    expect(normalizeFinishedAt("not-a-date")).toBeUndefined();
+  });
+
+  it("keeps real finished timestamps", () => {
+    expect(normalizeFinishedAt("2026-09-22T18:00:02.870571314+08:00")).toBe("2026-09-22T18:00:02.870571314+08:00");
+  });
+});
+
+describe("summarizeJobTiming with agent zero time", () => {
+  it("keeps elapsed advancing while running even when finished_at is Go zero time", () => {
+    const now = Date.now();
+    const jobs = [{
+      status: "running",
+      startedAt: new Date(now - 20000).toISOString(),
+      finishedAt: "0001-01-01T00:00:00Z",
+      localStartedAtMs: now - 20000,
+      durationSec: 60
+    }];
+    const timing = summarizeJobTiming(jobs as any, now);
+    expect(timing.running).toBe(true);
+    expect(timing.plannedSec).toBe(60);
+    expect(timing.elapsedSec).toBeGreaterThanOrEqual(20);
+    expect(timing.remainingSec).toBeLessThanOrEqual(40);
+    expect(isTerminalJobStatus(jobs[0].status)).toBe(false);
   });
 });

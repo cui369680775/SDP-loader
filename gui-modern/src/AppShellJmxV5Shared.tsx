@@ -19,7 +19,7 @@ import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resul
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
-import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
+import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
@@ -260,12 +260,14 @@ export function flowNodeKeepsSelection(node: RealBusinessFlowNode | undefined): 
 }
 
 export function moveFlowNode(root: RealBusinessFlowNode, id: string, offset: number): RealBusinessFlowNode {
-  const reorder = (children: RealBusinessFlowNode[] | undefined) => {
+  const reorder = (children: RealBusinessFlowNode[] | undefined): RealBusinessFlowNode[] | undefined => {
     if (!children) return children;
     const index = children.findIndex((child) => child.id === id);
-    if (index < 0 || index + offset < 0 || index + offset >= children.length) return children.map((child) => moveFlowNode(child, id, offset));
+    if (index < 0) return children.map((child) => moveFlowNode(child, id, offset));
+    const target = index + offset;
+    if (target < 0 || target >= children.length) return children;
     const next = [...children];
-    [next[index], next[index + offset]] = [next[index + offset], next[index]];
+    [next[index], next[target]] = [next[target], next[index]];
     return next;
   };
   return { ...root, children: reorder(root.children), elseChildren: reorder(root.elseChildren), branches: root.branches?.map((branch) => ({ ...branch, children: reorder(branch.children) || [] })) };
@@ -387,7 +389,11 @@ export function FlowConfigEditor({
         {selected.kind === "condition" ? <Input addonBefore="条件" value={selected.condition || ""} onChange={(event) => patchSelected({ condition: event.target.value })} placeholder="变量名 == 值" /> : null}
         {selected.kind === "wait" ? <InputNumber min={0} value={selected.waitSec || 0} onChange={(waitSec) => patchSelected({ waitSec: Number(waitSec || 0) })} addonAfter="秒" /> : null}
         {selected.kind === "loop" ? <InputNumber min={1} value={selected.loop?.count || 1} onChange={(count) => patchSelected({ loop: { ...selected.loop, count: Number(count || 1) } })} addonAfter="轮" /> : null}
-        {selected.id !== flow.id ? <Button danger onClick={() => { onChange(removeFlowNode(flow, selected.id)); setSelectedID(flow.id); }}>删除当前节点</Button> : null}
+        {selected.id !== flow.id ? <Space wrap>
+          <Button onClick={() => onChange(moveFlowNode(flow, selected.id, -1))}>上移</Button>
+          <Button onClick={() => onChange(moveFlowNode(flow, selected.id, 1))}>下移</Button>
+          <Button danger onClick={() => { onChange(removeFlowNode(flow, selected.id)); setSelectedID(flow.id); }}>删除当前节点</Button>
+        </Space> : null}
       </Space> : <Text type="secondary">请选择流程节点。</Text>}</section>
     </div>
     <Collapse className="flow-json-collapse" size="small" items={[{ key: "json", label: "高级配置（JSON）", children: <Input.TextArea key={flow.id} autoSize={{ minRows: 12, maxRows: 28 }} defaultValue={JSON.stringify(flow, null, 2)} onBlur={(event) => { try { onChange(JSON.parse(event.target.value)); message.success("流程树已更新"); } catch { message.error("流程 JSON 格式错误"); } }} /> }]} />
@@ -912,7 +918,8 @@ export function mixedReadyDiagnostics(summary: any): ReadyDiagnosticsSummary | n
 export function secondsBetween(start?: string, end?: string, nowMs = Date.now()): number {
   if (!start) return 0;
   const startMs = new Date(start).getTime();
-  const endMs = end ? new Date(end).getTime() : nowMs;
+  // Go 零时间 finished_at（0001-01-01）视为未结束，回退到 nowMs，避免运行中耗时被钳到 0
+  const endMs = normalizeFinishedAt(end) ? new Date(String(end)).getTime() : nowMs;
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return 0;
   return Math.floor((endMs - startMs) / 1000);
 }
@@ -1999,9 +2006,9 @@ export function tunnelThroughputChartOption(samples: TunnelSampleRow[]) {
     xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
     yAxis: { type: "value", name: unit },
     series: [
-      { name: `发送 ${unit}`, type: "line", smooth: true, showSymbol: false, data: samples.map((item) => roundNumber(Number(item.sentMbps || 0) / factor, 3)), lineStyle: { width: 3 } },
-      // interval 采样没有接收侧数据，留空点而不是回落到 0 或复制发送值。
-      { name: `接收 ${unit}`, type: "line", smooth: true, showSymbol: true, connectNulls: true, data: samples.map((item) => item.receivedMbps === undefined ? null : roundNumber(Number(item.receivedMbps) / factor, 3)), lineStyle: { width: 3 } }
+      { name: `发送 ${unit}`, type: "line", smooth: false, showSymbol: false, data: samples.map((item) => roundNumber(Number(item.sentMbps || 0) / factor, 3)), lineStyle: { width: 2 } },
+      // interval 采样没有接收侧数据，留空且不连线，避免终点汇总被画成从 0 拉起。
+      { name: `接收 ${unit}`, type: "line", smooth: false, showSymbol: true, connectNulls: false, data: samples.map((item) => item.receivedMbps === undefined ? null : roundNumber(Number(item.receivedMbps) / factor, 3)), lineStyle: { width: 3 } }
     ]
   };
 }

@@ -19,7 +19,7 @@ import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resul
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
-import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
+import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
@@ -45,6 +45,7 @@ import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { semanticVersionAtLeast } from "./version";
 import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
+import { normalizeWireGuardContextContentInput, resolveWireGuardStartMode } from "./appShellDataHelpers";
 
 import {
   WIREGUARD_CONTEXT_MAX_AGE_MS,
@@ -378,6 +379,9 @@ type AppShellJmxV5ExecutionControllerDependencies = Pick<
   | "lastWireGuardClientsLogKeyRef"
   | "wireGuardObserveAutoStartedRef"
   | "autoBusinessStartedRef"
+  | "wireGuardHoldMonitoringRef"
+  | "tunnelHoldMonitoringRef"
+  | "wireGuardPoolHistoryIdRef"
   | "managerBase"
   | "activeEnvironment"
   | "csvInputSummary"
@@ -448,7 +452,11 @@ type WireGuardCapacityRun = {
 type WireGuardClientsBusinessStartOptions = {
   completionBehavior?: "result" | "stay";
   capacity?: WireGuardCapacityRun;
+  historyId?: string;
 };
+
+let wireGuardClientsStartInFlight = false;
+let wireGuardClientsPollInFlight = false;
 
 export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5ExecutionControllerDependencies, executionFutureDependencies: { current: AppShellJmxV5ExecutionFutureDependencies }) {
   const {
@@ -475,6 +483,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     businessStopRequestedRef, controlStopRequestedRef, businessAutoStoppedRef, businessTrendPointsRef, tunnelServerJobsRef,
     tunnelSamplesRef, trendPointsRef, activeHistoryIdRef, lastExecutionStatusKeyRef, lastTunnelStatusKeyRef,
     completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,
+    wireGuardHoldMonitoringRef, tunnelHoldMonitoringRef, wireGuardPoolHistoryIdRef,
     managerBase, activeEnvironment, csvInputSummary, getEffectiveCsvInput, csvPathForAgentTarget,
     proxyAgent, ensureMonitoringForWorkload, finalizeMonitoringForWorkload, businessJobApiPath, formatAgentRequestError,
     fetchAgentHealth, persistHistoryRecord, patchModel, controlLoadPlan, realBusinessUnifiedLoadPlan,
@@ -818,7 +827,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           ...job,
           status: data.status || job.status,
 			startedAt: job.startedAt || data.started_at,
-          finishedAt: data.finished_at || job.finishedAt,
+          finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt(job.finishedAt),
           error: data.error || "",
           command: data.command || job.command,
           outputDir: data.output_dir || job.outputDir,
@@ -932,7 +941,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           status: data.status || job.status,
 			startedAt: data.started_at || job.startedAt,
           localStartedAtMs: job.localStartedAtMs || (job.startedAt ? new Date(job.startedAt).getTime() : Date.now()),
-          finishedAt: data.finished_at || job.finishedAt,
+          finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt(job.finishedAt),
           error: errorDetail,
           command: data.command || job.command,
           summary: data.summary || job.summary,
@@ -1009,11 +1018,13 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     if (nextJobs.every((job) => isTerminalJobStatus(job.status))) {
       if (tunnelTerminalHandledTokenRef.current === runToken) return;
       tunnelTerminalHandledTokenRef.current = runToken;
-      monitoringAutoManagedRef.current = false;
       setTunnelRunning(false);
-      finalizeMonitoringForWorkload().catch((error) => {
-        setTunnelLog((prev) => [...prev, `[WARN] 资源监控归档失败: ${(error as Error).message}`].slice(-200));
-      });
+      if (!tunnelHoldMonitoringRef.current) {
+        monitoringAutoManagedRef.current = false;
+        finalizeMonitoringForWorkload().catch((error) => {
+          setTunnelLog((prev) => [...prev, `[WARN] 资源监控归档失败: ${(error as Error).message}`].slice(-200));
+        });
+      }
       if (tunnelPollTimerRef.current) {
         window.clearInterval(tunnelPollTimerRef.current);
         tunnelPollTimerRef.current = null;
@@ -1075,7 +1086,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           ...job,
                         status: allNamespaceRequestsFailed ? "failed" : guardedCompletion.status,
                         startedAt: job.startedAt || data.started_at,
-          finishedAt: data.finished_at || job.finishedAt,
+          finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt(job.finishedAt),
           error: data.error || allFailedError || guardedCompletion.error,
           statusSyncFailures: 0,
           command: data.command || job.command,
@@ -1455,11 +1466,14 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
   }, [activeHistoryId, businessJobs, executionJobs, history, resultSource, resultSubView, tunnelJobs, wireGuardClientsJobs]);
 
   const pollWireGuardClientsJobs = async (jobs: WireGuardClientsExecutionJob[], source = "status") => {
+    if (wireGuardClientsPollInFlight) return;
+    wireGuardClientsPollInFlight = true;
+    try {
     const currentJobs = wireGuardClientsJobsRef.current.length ? wireGuardClientsJobsRef.current : jobs;
     const nextJobs: WireGuardClientsExecutionJob[] = [];
     for (const job of currentJobs) {
       try {
-        const data = await proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/status?log_tail=160`) as RemoteStatusResponse;
+        const data = await proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/status?log_tail=20`, "GET", undefined, 45_000) as RemoteStatusResponse;
         nextJobs.push({
           ...job,
           status: data.status || job.status,
@@ -1481,20 +1495,36 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           });
         }
       } catch (error) {
-        nextJobs.push({ ...job, status: "failed", error: (error as Error).message });
+        const detail = (error as Error).message;
+        if (!isTerminalJobStatus(job.status) && isTransientAgentPollingError(error)) {
+          const statusSyncFailures = Number(job.statusSyncFailures || 0) + 1;
+          nextJobs.push({
+            ...job,
+            status: job.status === "starting" ? "running" : job.status,
+            statusSyncFailures,
+            error: `状态同步暂时中断（第 ${statusSyncFailures} 次），客户端池继续创建：${detail}`
+          });
+        } else if (isTerminalJobStatus(job.status)) {
+          nextJobs.push(job);
+        } else {
+          nextJobs.push({ ...job, status: "failed", error: detail });
+        }
       }
     }
     wireGuardClientsJobsRef.current = nextJobs;
     setWireGuardClientsJobs(nextJobs);
     const phase = phaseFromJobs(nextJobs as any);
     setWireGuardClientsPhase(phase);
-    if (activeHistoryIdRef.current) {
+    const allTerminal = nextJobs.every((job) => isTerminalJobStatus(job.status));
+    const prevPhase = phaseFromJobs(currentJobs as any);
+    const phaseChanged = phase !== prevPhase;
+    if (activeHistoryIdRef.current && (allTerminal || phaseChanged)) {
       const updated = updateRunHistory(activeHistoryIdRef.current, {
         status: phase,
         wireGuardClientsJobs: nextJobs,
-			monitoring: monitoringHistorySummary(monitoringSnapshotRef.current),
-			monitoringSnapshot: monitoringHistorySnapshot(monitoringSnapshotRef.current),
-        finishedAt: nextJobs.every((job) => isTerminalJobStatus(job.status)) ? new Date().toISOString() : undefined,
+        monitoring: monitoringHistorySummary(monitoringSnapshotRef.current),
+        monitoringSnapshot: monitoringHistorySnapshot(monitoringSnapshotRef.current),
+        finishedAt: allTerminal ? new Date().toISOString() : undefined,
         error: nextJobs.find((job) => job.error)?.error
       });
       if (updated) {
@@ -1503,12 +1533,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       }
     }
     if (nextJobs.length && nextJobs.every((job) => isTerminalJobStatus(job.status))) {
-      monitoringAutoManagedRef.current = false;
+      const allDone = nextJobs.every((job) => job.status === "done");
       setWireGuardClientsRunning(false);
-      try {
-        await finalizeMonitoringForWorkload();
-      } catch (error) {
-        setWireGuardClientsLog((prev) => [...prev, `[WARN] 资源监控归档失败: ${(error as Error).message}`].slice(-260));
+      if (!allDone || !wireGuardHoldMonitoringRef.current) {
+        monitoringAutoManagedRef.current = false;
+        try {
+          await finalizeMonitoringForWorkload();
+        } catch (error) {
+          setWireGuardClientsLog((prev) => [...prev, `[WARN] 资源监控归档失败: ${(error as Error).message}`].slice(-260));
+        }
       }
       if (wireGuardClientsPollTimerRef.current) {
         window.clearInterval(wireGuardClientsPollTimerRef.current);
@@ -1517,8 +1550,13 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       if (nextJobs.every((job) => job.status === "done") && Number(model.wireguardClientSim.tokenRefreshSec || 0) > 0 && !wireGuardObserveAutoStartedRef.current) {
         wireGuardObserveAutoStartedRef.current = true;
         setWireGuardClientsLog((prev) => [...prev, "客户端池创建完成，已自动启动在线观测与 Token 续存。"].slice(-260));
-        startWireGuardObserve().catch(() => undefined);
+        startWireGuardObserve().catch(() => {
+          wireGuardObserveAutoStartedRef.current = false;
+        });
       }
+    }
+    } finally {
+      wireGuardClientsPollInFlight = false;
     }
   };
 
@@ -1529,8 +1567,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     tokenRefreshSec?: number;
     contextContent?: string;
     contextUpdatedAt?: string;
+    scenarioId?: string;
+    scenarioContent?: string;
+    rampUpSec?: number;
+    historyId?: string;
+    holdMonitoring?: boolean;
   }): Promise<boolean> => {
-    if (wireGuardClientsRunning) return false;
+    if (wireGuardClientsStartInFlight || wireGuardClientsRunning) return true;
+    wireGuardClientsStartInFlight = true;
+    try {
     const isEnabled = override?.forceEnable ? true : model.wireguardClientSim.enabled;
     if (!isEnabled) {
       message.error("请先启用 WireGuard 客户端验证配置");
@@ -1558,41 +1603,6 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       message.error("多 Agent 创建客户端池时，请在客户端池中配置分配比例，要求选中 Agent 权重均大于 0 且合计 100%");
 		return false;
     }
-    const effectiveContextContent = override?.contextContent !== undefined
-      ? override.contextContent
-      : model.business.contextContent;
-    const effectiveContextUpdatedAt = override?.contextUpdatedAt !== undefined
-      ? override.contextUpdatedAt
-      : model.business.contextUpdatedAt;
-
-    const contextPath = wireGuardContextSourcePath();
-    if (!effectiveContextContent && !contextPath) {
-      message.error("请先生成控制层上下文 user_contexts.jsonl，或填写/上传上下文文件");
-		return false;
-    }
-    if (!effectiveContextContent && model.run.remoteEnabled) {
-      message.error("远程 Linux Agent 需要 GUI 已缓存的 user_contexts.jsonl 内容。请先执行控制层专项测试刷新上下文。");
-		return false;
-    }
-    const currentContextAgeMs = effectiveContextUpdatedAt ? Date.now() - Date.parse(effectiveContextUpdatedAt) : Number.POSITIVE_INFINITY;
-    if (effectiveContextContent && (!Number.isFinite(currentContextAgeMs) || currentContextAgeMs < 0 || currentContextAgeMs > WIREGUARD_CONTEXT_MAX_AGE_MS)) {
-      message.error("当前 user_contexts.jsonl 已超过 20 分钟或没有生成时间，登录 Token 可能已过期。请重新生成/刷新控制层上下文后再创建客户端池。");
-		return false;
-    }
-    if ((model.run.wireGuardKeyStrategy || "per_user") !== "per_user") {
-      message.error("创建客户端专项池需要控制层公钥策略使用“按用户/devId生成”，请切换后重新生成 user_contexts.jsonl。");
-		return false;
-    }
-    const contextContent = effectiveContextContent;
-    if (contextContent) {
-      const validationError = validateWireGuardContextContent(contextContent);
-      if (validationError) {
-        message.error(validationError);
-			return false;
-      }
-    }
-    const stats = contextContent ? summarizeWireGuardContextContent(contextContent) : null;
-    const contextLines = contextContent ? splitWireGuardContextLines(contextContent) : [];
 
     const effectiveClientCount = Math.max(1, Number(override?.clientCount || model.wireguardClientSim.clientCount || 1));
     const activeTargets = targets.slice(0, Math.max(1, effectiveClientCount));
@@ -1601,6 +1611,98 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     const hasValidCustomWeights = !override?.selectedAgentIds && totalWeight === 100 && targetWeights.every((w) => w > 0);
     const effectiveWeights = hasValidCustomWeights ? targetWeights : activeTargets.map(() => 1);
     const allocations = splitConcurrency(effectiveClientCount, effectiveWeights);
+
+    const { explicitScenarioId, explicitScenarioContent, wantsStreaming } = resolveWireGuardStartMode(override);
+    const selectedScenario = explicitScenarioId
+      ? model.scenarios.find((s) => s.id === explicitScenarioId)
+      : (wantsStreaming
+        ? (model.scenarios.find((s) => s.id === model.wireguardClientSim.contextControlScenarioId) || model.scenarios[0])
+        : undefined);
+    const isStreamingOnboarding = Boolean(selectedScenario && wantsStreaming);
+
+    let scenarioContent = "";
+    let streamingCsv = "";
+    let csvShards: CsvShardInfo[] = [];
+
+    if (isStreamingOnboarding && selectedScenario) {
+      scenarioContent = String(explicitScenarioContent || buildScenarioContent(model, [selectedScenario.id], { [selectedScenario.id]: true }, { includePhases: false })).trim();
+      streamingCsv = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath).content;
+      if (!streamingCsv.trim()) {
+        const fallbackUser = model.tunnel?.username?.trim() || model.environment?.defaultUsername?.trim() || "test_user_01";
+        const fallbackPass = model.tunnel?.password?.trim() || model.environment?.defaultPassword?.trim() || "123456";
+        streamingCsv = `username,password\n${fallbackUser},${fallbackPass}\n`;
+      }
+      if (!scenarioContent || !streamingCsv.trim()) {
+        message.error("流式流水上线缺少场景内容或 CSV 用户，无法启动 WireGuard 客户端池。请先配置控制层场景与 CSV。");
+        return false;
+      }
+      const csvLines = streamingCsv.split(/\r?\n/).filter((l) => l.trim());
+      const headerLine = csvLines[0] || "username,password";
+      const dataLines = csvLines.slice(1);
+      if (dataLines.length > 0 && dataLines.length < effectiveClientCount) {
+        const headers = headerLine.split(",").map((h) => h.trim());
+        let devIdIdx = headers.indexOf("devId");
+        if (devIdIdx === -1) devIdIdx = headers.indexOf("dev_id");
+        const newLines: string[] = [];
+        for (let i = 0; i < effectiveClientCount; i++) {
+          const rawLine = dataLines[i % dataLines.length];
+          const cols = rawLine.split(",");
+          if (devIdIdx !== -1) {
+            cols[devIdIdx] = `${cols[devIdIdx] || "dev"}_${i + 1}`;
+            newLines.push(cols.join(","));
+          } else {
+            newLines.push(cols.join(","));
+          }
+        }
+        if (devIdIdx === -1) {
+          streamingCsv = `${headerLine},devId\n` + newLines.map((line, idx) => `${line},dev_${idx + 1}`).join("\n") + "\n";
+        } else {
+          streamingCsv = `${headerLine}\n` + newLines.join("\n") + "\n";
+        }
+      }
+      csvShards = buildCsvContentShards(streamingCsv, activeTargets.map((t, idx) => effectiveWeights[idx]));
+    }
+
+    const rawContextContent = override?.contextContent !== undefined
+      ? override.contextContent
+      : model.business.contextContent;
+    // Whitespace-only context is treated as missing so the Agent never sees an empty materialize input.
+    const effectiveContextContent = normalizeWireGuardContextContentInput(rawContextContent);
+    const effectiveContextUpdatedAt = override?.contextUpdatedAt !== undefined
+      ? override.contextUpdatedAt
+      : model.business.contextUpdatedAt;
+
+    const contextPath = wireGuardContextSourcePath();
+    if (!isStreamingOnboarding) {
+      if (!effectiveContextContent && !contextPath) {
+        message.error("请先生成控制层上下文 user_contexts.jsonl，或填写/上传上下文文件");
+        return false;
+      }
+      if (!effectiveContextContent && model.run.remoteEnabled) {
+        message.error("远程 Linux Agent 需要 GUI 已缓存的 user_contexts.jsonl 内容。请先执行控制层专项测试刷新上下文。");
+        return false;
+      }
+      const currentContextAgeMs = effectiveContextUpdatedAt ? Date.now() - Date.parse(effectiveContextUpdatedAt) : Number.POSITIVE_INFINITY;
+      if (effectiveContextContent && (!Number.isFinite(currentContextAgeMs) || currentContextAgeMs < 0 || currentContextAgeMs > WIREGUARD_CONTEXT_MAX_AGE_MS)) {
+        message.error("当前 user_contexts.jsonl 已超过 20 分钟或没有生成时间，登录 Token 可能已过期。请重新生成/刷新控制层上下文后再创建客户端池。");
+        return false;
+      }
+      if ((model.run.wireGuardKeyStrategy || "per_user") !== "per_user") {
+        message.error("创建客户端专项池需要控制层公钥策略使用“按用户/devId生成”，请切换后重新生成 user_contexts.jsonl。");
+        return false;
+      }
+    }
+    const contextContent = effectiveContextContent;
+    if (!isStreamingOnboarding && contextContent) {
+      const validationError = validateWireGuardContextContent(contextContent);
+      if (validationError) {
+        message.error(validationError);
+        return false;
+      }
+    }
+    const stats = contextContent ? summarizeWireGuardContextContent(contextContent) : null;
+    const contextLines = contextContent ? splitWireGuardContextLines(contextContent) : [];
+
     let offset = 0;
     const plan = activeTargets.map((agent, index) => {
       const count = allocations[index] || 0;
@@ -1623,10 +1725,16 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       message.error("客户端专项需要至少一个在线 Agent");
 		return false;
     }
-    if (contextContent && contextLines.length < effectiveClientCount) {
+    if (!isStreamingOnboarding && contextContent && contextLines.length < effectiveClientCount) {
       message.error(`当前上下文只有 ${contextLines.length} 行，不足以创建 ${effectiveClientCount} 个客户端，请重新跑控制层生成更多用户上下文。`);
 		return false;
     }
+    const historyId = override?.historyId
+      || `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
+    activeHistoryIdRef.current = historyId;
+    wireGuardPoolHistoryIdRef.current = historyId;
+    wireGuardHoldMonitoringRef.current = override?.holdMonitoring !== false;
+    if (!(await ensureMonitoringForWorkload(historyId))) return false;
     setWireGuardClientsRunning(true);
     setWireGuardClientsPhase("starting");
     lastWireGuardClientsLogKeyRef.current = {};
@@ -1646,7 +1754,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         const item = plan[i];
         const target = item.agent;
         const slicedContext = contextContent ? sliceWireGuardContextContent(contextContent, item.contextStart, item.clientCount) : "";
-        const payload = {
+        const payload: any = {
           client_count: item.clientCount,
           namespace_prefix: plan.length > 1 ? `${model.wireguardClientSim.namespacePrefix}-${i + 1}` : model.wireguardClientSim.namespacePrefix,
           wireguard_interface_prefix: model.wireguardClientSim.wireguardInterfacePrefix,
@@ -1662,10 +1770,39 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           weak_network_jitter_ms: model.wireguardClientSim.weakNetworkEnabled ? Math.max(0, Number(model.wireguardClientSim.weakNetworkJitterMs || 0)) : 0,
           weak_network_loss_percent: model.wireguardClientSim.weakNetworkEnabled ? Math.min(100, Math.max(0, Number(model.wireguardClientSim.weakNetworkLossPercent || 0))) : 0,
           weak_network_rate_kbps: model.wireguardClientSim.weakNetworkEnabled ? Math.max(0, Number(model.wireguardClientSim.weakNetworkRateKbps || 0)) : 0,
-          context_content: slicedContext || contextContent,
-          context_name: `user_contexts-${i + 1}.jsonl`,
-          context_path: contextContent ? "" : contextPath
+          token_refresh_sec: Math.max(0, Number(override?.tokenRefreshSec || model.wireguardClientSim.tokenRefreshSec || 0))
         };
+        if (isStreamingOnboarding) {
+          const shardCsv = String(csvShards[i]?.content || streamingCsv || "").trim()
+            ? (csvShards[i]?.content || streamingCsv)
+            : streamingCsv;
+          if (!scenarioContent.trim() || !String(shardCsv || "").trim()) {
+            message.error("流式流水上线 payload 缺少 scenario_content 或 csv_content，已阻止发送。请检查场景与 CSV 配置。");
+            return false;
+          }
+          payload.scenario_content = scenarioContent;
+          payload.csv_content = shardCsv;
+          payload.ramp_up_sec = override?.rampUpSec ?? 30;
+          payload.control_host = model.run.host;
+          payload.control_port = Number(model.run.port || 60001);
+          payload.control_public_key = model.run.publicKey;
+          payload.control_peer_public_key = model.run.wireGuardPeerPublicKey;
+          payload.control_endpoint = model.run.wireGuardEndpoint;
+          payload.control_key_strategy = model.run.wireGuardKeyStrategy || "per_user";
+          payload.control_insecure_tls = Boolean(model.run.insecure);
+          payload.control_timeout_sec = 15;
+        } else {
+          const sendContext = String(slicedContext || contextContent || "").trim()
+            ? (slicedContext || contextContent)
+            : "";
+          if (!sendContext && !String(contextPath || "").trim()) {
+            message.error("客户端池启动请求缺少 context_content/context_path，已阻止发送空上下文。");
+            return false;
+          }
+          payload.context_content = sendContext;
+          payload.context_name = `user_contexts-${i + 1}.jsonl`;
+          payload.context_path = sendContext ? "" : contextPath;
+        }
         const data = await proxyAgent(target.base_url, "/api/wireguard/clients/start", "POST", payload) as RemoteStartResponse;
         if (!data.job_id) throw new Error(`${item.label} 未返回 WireGuard 客户端任务ID`);
         jobs.push({
@@ -1686,7 +1823,6 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       wireGuardClientsJobsRef.current = jobs;
       setWireGuardClientsJobs(jobs);
       setWireGuardClientsPhase("running");
-      const historyId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
       const historyRecord: RunHistoryRecord = {
         id: historyId,
         name: `客户端池 ${model.wireguardClientSim.clientCount}客户端/${plan.length}Agent ${new Date().toLocaleString()}`,
@@ -1731,6 +1867,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       setWireGuardClientsLog((prev) => [...prev, `[ERR] ${(error as Error).message}`].slice(-240));
       message.error((error as Error).message);
 		return false;
+    }
+    } finally {
+      wireGuardClientsStartInFlight = false;
     }
   };
 
@@ -1824,6 +1963,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     const cleanupResults = await Promise.allSettled(wireGuardClientsJobsRef.current.map((job) => proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/cleanup`, "POST")));
     await pollWireGuardClientsJobs(wireGuardClientsJobsRef.current, "cleanup");
     wireGuardObserveAutoStartedRef.current = false;
+    if (wireGuardHoldMonitoringRef.current) {
+      wireGuardHoldMonitoringRef.current = false;
+      monitoringAutoManagedRef.current = false;
+      finalizeMonitoringForWorkload().catch(() => undefined);
+    }
     const failures = cleanupResults
       .map((result, index) => ({ result, job: wireGuardClientsJobsRef.current[index] }))
       .filter((item): item is { result: PromiseRejectedResult; job: WireGuardClientsExecutionJob } => item.result.status === "rejected");
@@ -1836,38 +1980,35 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     message.success(`WireGuard namespace 清理完成（${cleanupResults.length} 个 Agent）`);
   };
 
-  const pollWireGuardObserveJobs = async (jobs = wireGuardObserveJobs) => {
+  const refreshWireGuardObserveTokens = async (jobs = wireGuardObserveJobs) => {
+    if (!jobs.length) return jobs;
     const next = await Promise.all(jobs.map(async (job) => {
       try {
-        const data = await proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/status?log_tail=40`) as RemoteStatusResponse;
-        return {
-          ...job,
-          status: data.status || job.status,
-          startedAt: job.startedAt || data.started_at,
-          finishedAt: data.finished_at || job.finishedAt,
-          summary: data.summary || job.summary
-        };
+        const file = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/file?name=token_keepalive_runtime.json`, "GET", undefined, 20_000) as { content?: string };
+        const parsed = JSON.parse(String(file?.content || ""));
+        if (!parsed || typeof parsed !== "object") return job;
+        return { ...job, summary: { ...(job.summary || {}), token_keepalive: parsed } };
       } catch {
         return job;
       }
     }));
     setWireGuardObserveJobs(next);
-    if (next.length && next.every((job) => isTerminalJobStatus(job.status)) && wireGuardObservePollTimerRef.current) {
-      window.clearInterval(wireGuardObservePollTimerRef.current);
-      wireGuardObservePollTimerRef.current = null;
-    }
     return next;
   };
 
-  const startWireGuardObserve = async () => {
-    const clients = wireGuardClientsJobsRef.current.filter((job) => job.status === "done");
+  const pollWireGuardObserveJobs = async (jobs = wireGuardObserveJobs) => {
+    return refreshWireGuardObserveTokens(jobs);
+  };
+
+  const startWireGuardObserve = async (options?: { quiet?: boolean }) => {
+    const clients = wireGuardClientsJobsRef.current.filter((job) => job.status === "done" || job.status === "running");
     if (!clients.length || wireGuardObserveRunning) return;
 	const { refreshIntervalSec, pollIntervalSec, healthIntervalSec } = wireGuardObserveIntervals(model.wireguardClientSim.tokenRefreshSec, model.run.remotePullSec);
     setWireGuardObserveRunning(true);
     try {
       const jobs = await Promise.all(clients.map(async (clientJob) => {
         const data = await proxyAgent(clientJob.baseUrl, `/api/wireguard/clients/${clientJob.jobId}/observe/start`, "POST", {
-          client_count: clientJob.plannedClients || 0,
+          client_count: clientJob.plannedClients || Number(clientJob.summary?.planned_clients || 0),
           duration_sec: 0,
           refresh_interval_sec: refreshIntervalSec,
           health_interval_sec: healthIntervalSec,
@@ -1877,12 +2018,13 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         return { agentId: clientJob.agentId, parentJobId: clientJob.jobId, label: clientJob.label, baseUrl: clientJob.baseUrl, jobId: data.job_id, status: data.status || "running" };
       }));
       setWireGuardObserveJobs(jobs);
-      await pollWireGuardObserveJobs(jobs);
+      await refreshWireGuardObserveTokens(jobs);
       if (wireGuardObservePollTimerRef.current) window.clearInterval(wireGuardObservePollTimerRef.current);
       wireGuardObservePollTimerRef.current = window.setInterval(() => {
-        pollWireGuardObserveJobs(jobs).catch(() => undefined);
+        refreshWireGuardObserveTokens(wireGuardObserveJobs.length ? wireGuardObserveJobs : jobs).catch(() => undefined);
       }, pollIntervalSec * 1000);
     } catch (error) {
+      if (options?.quiet) throw error;
       message.error(`启动在线观测失败: ${String(error)}`);
     } finally {
       setWireGuardObserveRunning(false);
@@ -2031,7 +2173,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
     const activeClientJobs = clientJobs;
     const runGeneration = ++businessRunGenerationRef.current;
-    const historyId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
+    const historyId = options.historyId
+      || wireGuardPoolHistoryIdRef.current
+      || `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
     const historyRecord: RunHistoryRecord = {
       id: historyId,
 		name: `${capacity ? (capacity.metric === "concurrent_connections" ? "最大并发连接验收" : "新建连接速率验收") : (mode === "validation" ? "客户端连通与策略验收" : "多客户端业务压测")} ${new Date().toLocaleString()}`,
@@ -3378,7 +3522,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setResultSource("mixed");
   }, [executionJobs, summaryRaw]);
 
-  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay" } = {}) => {
+  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay"; historyId?: string; holdMonitoring?: boolean } = {}) => {
     const tunnelConfig: TunnelTestConfig = { ...model.tunnel, ...overrides };
     if (tunnelRunning) return false;
     if (!tunnelConfig.enabled) {
@@ -3413,14 +3557,17 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     tunnelSamplesRef.current = [];
     lastTunnelStatusKeyRef.current = "";
     lastTunnelSummaryKeyRef.current = "";
-    const monitoringHistoryId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
+    const monitoringHistoryId = options.historyId
+      || `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
     activeHistoryIdRef.current = monitoringHistoryId;
+    tunnelHoldMonitoringRef.current = Boolean(options.holdMonitoring);
     const workloadMonitoringNodeIds = [...selectedMonitoringNodeIds];
     if (!(await ensureMonitoringForWorkload(monitoringHistoryId, workloadMonitoringNodeIds))) {
       if (runToken === tunnelRunTokenRef.current) {
         setTunnelRunning(false);
         setTunnelPhase("failed");
       }
+      tunnelHoldMonitoringRef.current = false;
       return false;
     }
     try {
@@ -3471,7 +3618,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         protocol: tunnelConfig.protocol,
         duration_sec: tunnelConfig.durationSec,
         parallel: tunnelConfig.protocol === "udp" ? 1 : tunnelConfig.parallel,
-        bandwidth: tunnelConfig.protocol === "udp" ? (tunnelConfig.bandwidth.trim() || "100M") : "",
+        bandwidth: tunnelConfig.protocol === "udp" ? ((tunnelConfig.bandwidth || "").trim() || "100M") : "",
         reverse: tunnelConfig.protocol === "udp" ? false : Boolean(tunnelConfig.reverse),
         namespace: resolveTargetNamespace(target),
         custom_args: tunnelConfig.customArgs?.trim() || undefined
@@ -3608,6 +3755,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       } catch (monitoringError) {
         setTunnelLog((prev) => [...prev, `[WARN] 启动失败后资源监控归档失败: ${(monitoringError as Error).message}`].slice(-200));
       }
+      tunnelHoldMonitoringRef.current = false;
       setTunnelRunning(false);
       setTunnelPhase("failed");
       if (tunnelPollTimerRef.current) {
@@ -4054,7 +4202,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
               stoppedJobs.push({
                 ...job,
                 status: data.status || "stopped",
-                finishedAt: data.finished_at || new Date().toISOString(),
+                finishedAt: normalizeFinishedAt(data.finished_at) || new Date().toISOString(),
                 command: data.command || job.command,
                 error: mixedJobErrorDetail({ ...job, status: data.status || "stopped", error: data.error || "超过计划时长自动停止", summary: data.summary || job.summary }),
                 outputDir: data.output_dir || job.outputDir,
@@ -4078,10 +4226,16 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           }
           const mixedLogTail = mixedLogDetailMode ? 240 : 40;
           const data = await proxyAgent(job.baseUrl, `/api/mixed/${job.jobId}/status?log_tail=${mixedLogTail}`) as RemoteStatusResponse;
-          nextJobs.push({
-            ...job,
-            status: data.status || job.status,
-            finishedAt: data.finished_at || (isTerminalJobStatus(data.status || job.status) ? new Date().toISOString() : job.finishedAt),
+        nextJobs.push({
+          ...job,
+          status: (() => {
+            const raw = String(data.status || job.status || "").trim().toLowerCase();
+            if (raw === "completed" || raw === "complete" || raw === "success" || raw === "succeeded") return "done";
+            if (raw === "error" || raw === "fail" || raw === "failure") return "failed";
+            if (raw === "cancelled" || raw === "canceled") return "stopped";
+            return String(data.status || job.status);
+          })(),
+            finishedAt: normalizeFinishedAt(data.finished_at) || (isTerminalJobStatus(data.status || job.status) ? new Date().toISOString() : normalizeFinishedAt(job.finishedAt)),
             command: data.command || job.command,
             error: mixedJobErrorDetail({ ...job, status: data.status || job.status, error: data.error || "", summary: data.summary || job.summary }),
             outputDir: data.output_dir || job.outputDir,

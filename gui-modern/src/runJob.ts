@@ -78,6 +78,7 @@ export type WireGuardClientsExecutionJob = {
   command?: string;
   outputDir?: string;
   error?: string;
+  statusSyncFailures?: number;
   summary?: any;
 };
 
@@ -166,7 +167,21 @@ export function buildAgentPlanRequests(plan: UnifiedLoadPlan, agents: AgentAlloc
 }
 
 export function isTerminalJobStatus(status: string): boolean {
-  return ["done", "failed", "stopped"].includes(status);
+  const v = String(status || "").trim().toLowerCase();
+  return ["done", "failed", "stopped", "completed", "complete", "success", "succeeded", "error"].includes(v);
+}
+
+/**
+ * Agent（Go）未结束的任务会返回零时间 finished_at（"0001-01-01T00:00:00Z"），
+ * 它是 truthy 字符串，若直接透传会导致 elapsed 计算为负并被钳到 0，
+ * 进度/耗时全冻住。统一归一化：缺失、非法或早于 1970 的都视为“未结束”。
+ */
+export function normalizeFinishedAt(value: unknown): string | undefined {
+  const text = String(value ?? "").trim();
+  if (!text) return undefined;
+  const ms = Date.parse(text);
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
+  return text;
 }
 
 export function agentCanRunLoad(agent: { allowed_roles?: string[] }): boolean {
@@ -202,7 +217,7 @@ export function guardWireGuardLoadCompletion(
   }
 
   const startedMs = Date.parse(String(job.startedAt || ""));
-  const reportedFinishedAt = finishedAt || summary?.finished_at;
+  const reportedFinishedAt = normalizeFinishedAt(finishedAt) || normalizeFinishedAt(summary?.finished_at);
   const endedMs = reportedFinishedAt ? Date.parse(String(reportedFinishedAt)) : nowMs;
   const timestampElapsedMs = Number.isFinite(startedMs) && Number.isFinite(endedMs)
     ? Math.max(0, endedMs - startedMs)
@@ -274,17 +289,19 @@ export function summarizeJobTiming(
   const source = runningJobs.length ? runningJobs : jobs;
   const plannedSec = Math.max(0, ...source.map((job) => Number(job.durationSec || 0)));
   const elapsedSec = Math.max(0, ...source.map((job) => {
-    if (isTerminalJobStatus(job.status) && !job.finishedAt) return plannedSec;
+    // Go 零时间 finished_at 已在入库时清洗，这里再归一化一次兜底（历史记录/旧状态可能残留）
+    const finishedAt = normalizeFinishedAt(job.finishedAt);
+    if (isTerminalJobStatus(job.status) && !finishedAt) return plannedSec;
     // 优先使用本地启动时间戳计算运行中耗时，避免远程 Agent 时钟超前导致 endMs < startMs 锁死在 0 秒
-    if (job.localStartedAtMs && !job.finishedAt && Number.isFinite(job.localStartedAtMs)) {
+    if (job.localStartedAtMs && !finishedAt && Number.isFinite(job.localStartedAtMs)) {
       return Math.max(0, Math.floor((nowMs - job.localStartedAtMs) / 1000));
     }
     const startMs = new Date(job.startedAt || "").getTime();
-    const endMs = job.finishedAt ? new Date(job.finishedAt).getTime() : nowMs;
+    const endMs = finishedAt ? new Date(finishedAt).getTime() : nowMs;
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return 0;
     if (endMs < startMs) {
       // 跨机时钟漂移容错：如果还在运行中，使用本地启动时间或当前时间进行保底计算
-      if (!job.finishedAt) {
+      if (!finishedAt) {
         const baseStart = job.localStartedAtMs && Number.isFinite(job.localStartedAtMs) ? job.localStartedAtMs : (Number.isFinite(startMs) ? startMs : nowMs);
         return Math.max(0, Math.floor((nowMs - baseStart) / 1000));
       }
@@ -316,16 +333,29 @@ export function isTransientAgentPollingError(error: unknown): boolean {
     "reverse agent session heartbeat timed out",
     "is not connected",
     "failed to fetch",
-    "network request failed"
+    "network request failed",
+    "context deadline exceeded",
+    "client.timeout exceeded",
+    "i/o timeout",
+    "网络请求超时",
+    "请求超时"
   ].some((marker) => detail.includes(marker));
 }
 
 export function phaseFromJobs(jobs: ExecutionJob[]): RunPhase {
   if (!jobs.length) return "idle";
-  if (jobs.some((job) => job.status === "failed")) return "failed";
-  if (jobs.some((job) => job.status === "stopped")) return "stopped";
-  if (jobs.every((job) => job.status === "done")) return "done";
-  if (jobs.some((job) => job.status === "stopping")) return "stopping";
+  const normalizePhaseStatus = (s: unknown) => {
+    const v = String(s || "").trim().toLowerCase();
+    if (v === "completed" || v === "complete" || v === "success" || v === "succeeded") return "done";
+    if (v === "error" || v === "fail" || v === "failure") return "failed";
+    if (v === "cancelled" || v === "canceled") return "stopped";
+    return v;
+  };
+  const statuses = jobs.map((job) => normalizePhaseStatus(job.status));
+  if (statuses.some((status) => status === "failed")) return "failed";
+  if (statuses.some((status) => status === "stopped")) return "stopped";
+  if (statuses.every((status) => status === "done")) return "done";
+  if (statuses.some((status) => status === "stopping")) return "stopping";
   return "running";
 }
 

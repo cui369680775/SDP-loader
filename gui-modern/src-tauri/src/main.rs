@@ -800,6 +800,40 @@ mod tests {
     }
 }
 
+#[tauri::command]
+fn open_offline_bundle_folder() -> Result<String, String> {
+    let root = resolve_workspace_root()?;
+    let mut candidate = root.join("dist").join("quic-remote-bundle-linux-amd64");
+    if !candidate.exists() {
+        candidate = root.join("dist");
+    }
+    if !candidate.exists() {
+        candidate = root.clone();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&candidate)
+            .spawn()
+            .map_err(|e| format!("打开目录失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&candidate)
+            .spawn()
+            .map_err(|e| format!("打开目录失败: {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&candidate)
+            .spawn()
+            .map_err(|e| format!("打开目录失败: {e}"))?;
+    }
+    Ok(candidate.to_string_lossy().to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .on_window_event(|window, event| {
@@ -816,7 +850,8 @@ fn main() {
             diagnose_local_services,
             check_delivery_readiness,
             save_download_file,
-            read_csv_preview
+            read_csv_preview,
+            open_offline_bundle_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -640,20 +640,31 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
         const observedHealth = Array.isArray(observe?.summary?.health_clients)
           ? observe.summary.health_clients.find((health: any) => String(health.namespace || "") === String(item.namespace || fallback.namespace || ""))
           : undefined;
-		const health = observedHealth ? { ...item, ...observedHealth } : capacityReady
+        const isObservedActive = observedHealth && (observedHealth.ready || observedHealth.error);
+		const health = isObservedActive ? { ...item, ...observedHealth } : capacityReady
 		  ? { ...item, ready: true, namespace_exists: true, interface_exists: true, address_configured: true, routes_configured: 1, peer_configured: true }
-		  : item;
-        const keepalive = observe?.summary?.token_keepalive;
+		  : (observedHealth ? { ...item, ...observedHealth, ready: item.ready ?? observedHealth.ready } : item);
+		const keepalive = observe?.summary?.token_keepalive || job.summary?.token_keepalive;
 		const namespace = String(health.namespace || fallback.namespace || "");
 		const clientKeepalive = keepalive?.by_namespace?.[namespace];
         const tokenKeepaliveAttempts = Number(clientKeepalive?.attempts || 0);
         const tokenKeepaliveSucceeded = Number(clientKeepalive?.succeeded || 0);
         const tokenKeepaliveFailed = Number(clientKeepalive?.failed || 0);
-        const tokenKeepalive = !observe
-          ? "未启动"
-		  : clientKeepalive
-			? clientKeepalive.terminal ? "登录已过期，请重新生成上下文" : `${tokenKeepaliveSucceeded}/${tokenKeepaliveAttempts} 成功，失败 ${tokenKeepaliveFailed}`
-            : observe.status === "running" ? "初始化中" : "无数据";
+        const hasExplicitError = Boolean(health.error || (observedHealth && observedHealth.error));
+        const provisioned = !hasExplicitError && (
+          Boolean(health.ready) ||
+          Boolean(item.ready) ||
+          capacityReady ||
+          (!isTerminalJobStatus(job.status)) ||
+          Boolean(health.namespace_exists && health.interface_exists)
+        );
+        const tokenKeepalive = !keepalive
+          ? (provisioned ? "等待首次 refreshToken" : "未启动")
+          : clientKeepalive?.terminal
+            ? "登录已过期，请重新生成上下文"
+            : tokenKeepaliveAttempts > 0
+              ? `${tokenKeepaliveSucceeded}/${tokenKeepaliveAttempts} 成功，失败 ${tokenKeepaliveFailed}`
+              : "等待首次 refreshToken";
         const observedRoutes = Array.isArray(health.observed_routes) ? health.observed_routes : (Array.isArray(health.observedRoutes) ? health.observedRoutes : []);
         const allowedIps = health.allowed_ips ?? health.allowedIps ?? fallback.allowed_ips ?? fallback.allowedIps;
         return {
@@ -677,8 +688,8 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
           latestHandshakeAgeSec: health.latest_handshake_age_sec ?? health.latestHandshakeAgeSec,
           transferRxBytes: health.transfer_rx_bytes ?? health.transferRxBytes,
           transferTxBytes: health.transfer_tx_bytes ?? health.transferTxBytes,
-          ready: Boolean(health.ready),
-		  creationStatus: health.ready ? "ready" : health.error ? "failed" : observedHealth ? "checking" : "creating",
+          ready: provisioned,
+		  creationStatus: provisioned ? "ready" : health.error ? "failed" : observedHealth ? "checking" : "creating",
           tokenKeepalive,
           tokenKeepaliveAttempts,
           tokenKeepaliveSucceeded,
@@ -694,16 +705,9 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 		? wireGuardClientHealthRows
 		: wireGuardClientEvidenceRows;
 	useEffect(() => {
-		if (!wireGuardClientHealthRows.length || !activeHistoryIdRef.current) return;
+		if (!wireGuardClientHealthRows.length) return;
 		setWireGuardClientEvidenceRows(wireGuardClientHealthRows);
-		const updated = updateRunHistory(activeHistoryIdRef.current, {
-			wireGuardClientHealthRows
-		});
-		if (updated) {
-			upsertManagerHistory(managerBase, updated).catch(() => undefined);
-			setHistory(listRunHistory());
-		}
-	}, [wireGuardClientHealthRows, managerBase]);
+	}, [wireGuardClientHealthRows]);
 	useEffect(() => {
 		setWireGuardClientPagination((previous) => {
 			const lastPage = Math.max(1, Math.ceil(wireGuardClientHealthRows.length / previous.pageSize));
@@ -1036,7 +1040,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
         add("block", "隧道", "Server 地址", "未启用自动 Server，且未填写 iperf3 server。", "填写 Server 地址或启用自动启动 Server。");
       }
       if (model.tunnel.enabled && model.tunnel.port <= 0) add("block", "隧道", "端口", "iperf3 端口必须大于 0。", "填写可用端口。");
-      if (model.tunnel.enabled && model.tunnel.protocol === "udp" && !model.tunnel.bandwidth.trim()) {
+      if (model.tunnel.enabled && model.tunnel.protocol === "udp" && !(model.tunnel.bandwidth || "").trim()) {
         add("warn", "隧道", "UDP 带宽", "UDP 模式未填写 bandwidth，将使用执行器默认值。", "建议填写如 100M、1G。");
       }
     }

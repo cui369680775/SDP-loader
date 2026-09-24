@@ -416,9 +416,15 @@ export async function ensureLocalAgent(managerBase: string): Promise<{ base_url?
   return resp.json();
 }
 
-export async function fetchBundleInfo(managerBase: string): Promise<{ curl_command?: string; secure_curl_command?: string; enrollment_token?: string }> {
+export async function fetchBundleInfo(managerBase: string): Promise<{ curl_command?: string; secure_curl_command?: string; enrollment_token?: string; archive_url?: string; bundle_dir?: string }> {
   const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/bundle/info`);
   if (!resp.ok) throw new Error(`安装命令获取失败: HTTP ${resp.status} | ${await resp.text()}`);
+  return resp.json();
+}
+
+export async function openBundleFolder(managerBase: string): Promise<{ ok: boolean; path: string }> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/bundle/open-folder`, { method: "POST" });
+  if (!resp.ok) throw new Error(`打开安装包目录失败: HTTP ${resp.status}`);
   return resp.json();
 }
 
