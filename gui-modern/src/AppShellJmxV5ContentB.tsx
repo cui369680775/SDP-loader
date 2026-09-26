@@ -1909,7 +1909,7 @@ export function AppShellJmxV5ContentB() {
                               />
                               <ActionBar
                                 primary={
-                                  <Button type="primary" onClick={() => confirmStartWithReadiness("真实业务场景压测", startCompositeScenario, realBusinessReadinessRows)} loading={compositePhase === "starting"} disabled={compositeRunning || running || tunnelRunning}>开始业务场景压测</Button>
+                                  <Button type="primary" onClick={() => confirmStartWithReadiness("真实业务场景压测", startCompositeScenario, realBusinessReadinessRows)} loading={compositePhase === "starting"} disabled={compositeRunning || running || tunnelRunning || businessRunning || wireGuardClientsRunning}>开始业务场景压测</Button>
                                 }
                                 secondary={
                                   <Space size={8}>
@@ -3409,17 +3409,17 @@ export function AppShellJmxV5ContentB() {
                                 style={{ width: "100%" }}
                                 value={model.tunnel.protocol}
                                 options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }]}
-                                onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, protocol: v, reverse: v === "udp" ? false : model.tunnel.reverse } })}
+                                onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, protocol: v } })}
                               />
                             </Field>
                             <Field label="时长(s)">
                               <InputNumber value={model.tunnel.durationSec} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, durationSec: Number(v) || 60 } })} />
                             </Field>
-                            <Field label="并行流">
-                              <InputNumber value={model.tunnel.parallel} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, parallel: Number(v) || 1 } })} />
+                            <Field label="并行流" hint={model.tunnel.protocol === "udp" ? "UDP 单流，固定 1（不下发 -P）" : undefined}>
+                              <InputNumber value={model.tunnel.parallel} style={{ width: "100%" }} disabled={model.tunnel.protocol === "udp"} onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, parallel: Number(v) || 1 } })} />
                             </Field>
                             {model.tunnel.protocol === "udp" ? (
-                              <Field label="带宽" hint="如 100M，留空由 iperf3 默认限速">
+                              <Field label="带宽" hint="留空默认 100M（执行器强制兜底，非 iperf3 默认限速）">
                                 <Input
                                   value={model.tunnel.bandwidth}
                                   placeholder="100M"
@@ -3455,11 +3455,18 @@ export function AppShellJmxV5ContentB() {
                                 value={tunnelRunning || tunnelPhase === "starting" || tunnelPhase === "stopping" ? "执行中" : tunnelPhase === "done" ? "完成" : tunnelPhase === "failed" ? "失败" : tunnelPhase === "stopped" ? "已停止" : "未执行"}
                                 tone={tunnelPhase === "failed" ? "error" : tunnelRunning ? "brand" : tunnelPhase === "done" ? "success" : "default"}
                               />
-                              <MetricTile label="计划总时长" value={formatDurationSec(model.tunnel.durationSec)} />
+                              <MetricTile label="计划总时长" value={formatDurationSec(tunnelSummaries[0]?.durationSec || model.tunnel.durationSec)} />
                               <MetricTile label="实际执行时长" value={tunnelJobs.length ? tunnelTiming.value : "0秒"} footnote={tunnelJobs.length ? tunnelTiming.footnote : undefined} />
                               <MetricTile label="任务数" value={tunnelJobs.length} />
                               <MetricTile label="样本数" value={tunnelObservationRows.length} suffix="条" />
-                              <MetricTile label="协议" value={model.tunnel.protocol.toUpperCase()} footnote={`并行流 ${model.tunnel.parallel}`} />
+                              <MetricTile
+                                label="协议"
+                                value={(tunnelObservationRows.find((row) => row.protocol)?.protocol || model.tunnel.protocol).toUpperCase()}
+                                footnote={(() => {
+                                  const taskProtocol = tunnelObservationRows.find((row) => row.protocol)?.protocol || model.tunnel.protocol;
+                                  return `并行流 ${taskProtocol === "udp" ? 1 : model.tunnel.parallel}`;
+                                })()}
+                              />
                             </MetricGrid>
                             <Table
                               {...dataTable({ scrollX: 900 })}

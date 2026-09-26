@@ -1341,8 +1341,8 @@ export function AppShellJmxV5ContentC() {
                             ]}
                           />
                           <CapacityPlannerCard
-                            testedOnlineUsers={mixedBusinessConclusion?.onlineUsers || mixedBusinessConclusion?.configuredConcurrency || 1000}
-                            testedActiveUsers={mixedBusinessConclusion?.readyClients || Math.round((mixedBusinessConclusion?.configuredConcurrency || 1000) * 0.2)}
+                            testedOnlineUsers={mixedBusinessConclusion?.onlineUsers || 0}
+                            testedActiveUsers={mixedBusinessConclusion?.readyClients || 0}
                             monitoringSnapshot={monitoringForDomain("composite")}
                             businessRps={mixedBusinessConclusion?.businessRps || 0}
                           />
@@ -1352,7 +1352,7 @@ export function AppShellJmxV5ContentC() {
                             p95LatencyMs={mixedBusinessConclusion?.businessP95 || 0}
                           />
                           <AutoHuntingCard
-                            currentConcurrency={mixedBusinessConclusion?.configuredConcurrency || 1000}
+                            currentConcurrency={mixedBusinessConclusion?.configuredConcurrency || mixedBusinessConclusion?.onlineUsers || 0}
                           />
                         </Section>
                       ) : null}
@@ -1665,7 +1665,7 @@ export function AppShellJmxV5ContentC() {
                   </AutoGrid>
 
                   {controlStageRows.length ? (
-                    <Section title="阶段统计">
+                    <Section title="阶段统计" description="阶段并发为配置值、阶段 TPS 按计划阶段时长折算（计划口径），仅供参考；整体结论以总览与趋势为准。">
                       <Table
                         {...dataTable({ scrollX: 1050 })}
                         rowKey="key"
@@ -1861,13 +1861,16 @@ export function AppShellJmxV5ContentC() {
                     </Section>
                   ) : null}
 
-                  {resultSubView === "business" ? <Section title="业务链路容量指标">
+                  {resultSubView === "business" ? <Section title="业务链路容量指标" description="连接模式与峰值/速率口径是验收采信的证据字段：并发峰值需 hold_open + overlapping_hold_open_windows，新建速率需 request + successful_dials_one_second_bucket。">
                     <MetricGrid minTileWidth={170}>
                       <MetricTile label="最大虚拟用户数" value={businessOverviewData.capacity.max_virtual_users ?? "-"} />
                       <MetricTile label="最大业务并发用户数" value={businessOverviewData.capacity.max_business_users ?? "-"} />
                       <MetricTile label="最大业务 TCP/TLS 连接数" value={businessOverviewData.capacity.max_business_tcp_tls_connections ?? "-"} suffix="个" />
                       <MetricTile label="新建业务连接数" value={businessOverviewData.capacity.new_business_connections ?? "-"} suffix="个" />
                       <MetricTile label="每秒新建业务连接数" value={fixedNumber(businessOverviewData.capacity.new_business_connections_per_sec)} suffix="个/s" />
+                      <MetricTile label="连接模式" value={businessOverviewData.capacity.connection_mode ?? "-"} />
+                      <MetricTile label="连接峰值口径" value={businessOverviewData.capacity.connection_peak_basis ?? "-"} />
+                      <MetricTile label="新建速率口径" value={businessOverviewData.capacity.connection_rate_basis ?? "-"} />
                     </MetricGrid>
                   </Section> : null}
 

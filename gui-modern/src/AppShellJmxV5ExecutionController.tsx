@@ -457,6 +457,9 @@ type WireGuardClientsBusinessStartOptions = {
 
 let wireGuardClientsStartInFlight = false;
 let wireGuardClientsPollInFlight = false;
+// 控制层轮询在途锁：串行多任务时单轮可能远超轮询间隔，无锁会并发叠加、后写覆盖先写。
+let controlPollInFlight = false;
+let controlPollInFlightPromise: Promise<void> | null = null;
 
 export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5ExecutionControllerDependencies, executionFutureDependencies: { current: AppShellJmxV5ExecutionFutureDependencies }) {
   const {
@@ -817,7 +820,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     });
   };
 
-  const pollExecutionJobs = async (jobs: ExecutionJob[], source = "status") => {
+  const pollExecutionJobsInner = async (jobs: ExecutionJob[], source = "status") => {
     const currentJobs = executionJobsRef.current.length ? executionJobsRef.current : jobs;
     const nextJobs: ExecutionJob[] = [];
     for (const job of currentJobs) {
@@ -834,7 +837,22 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           summary: data.summary || job.summary
         });
       } catch (e) {
-        nextJobs.push({ ...job, status: "failed", error: (e as Error).message });
+        const detail = (e as Error).message;
+        // 与业务/建池轮询同口径：反向通道抖动等瞬时错误不判失败，任务在 Agent
+        // 侧照常执行，下一轮拿到真实终态即可自愈；连续失败计数只作提示。
+        if (!isTerminalJobStatus(job.status) && isTransientAgentPollingError(e)) {
+          const statusSyncFailures = Number(job.statusSyncFailures || 0) + 1;
+          nextJobs.push({
+            ...job,
+            status: job.status === "starting" ? "running" : job.status,
+            statusSyncFailures,
+            error: `状态同步暂时中断（第 ${statusSyncFailures} 次），控制层压测继续执行：${detail}`
+          });
+        } else if (isTerminalJobStatus(job.status)) {
+          nextJobs.push(job);
+        } else {
+          nextJobs.push({ ...job, status: "failed", error: detail });
+        }
       }
     }
     executionJobsRef.current = nextJobs;
@@ -904,6 +922,24 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           appendExecLog([`[ERR] 自动启动业务层失败: ${(error as Error).message}`]);
         });
       }
+    }
+  };
+
+  const pollExecutionJobs = async (jobs: ExecutionJob[], source = "status") => {
+    // 终态补拉（final-*）必须排队等到在途轮询结束，否则会被直接丢弃而错过终态
+    // summary；周期 tick 撞上在途轮询则跳过本轮，下个周期自然补上。
+    while (controlPollInFlight) {
+      if (!source.startsWith("final")) return;
+      await controlPollInFlightPromise;
+    }
+    controlPollInFlight = true;
+    const run = pollExecutionJobsInner(jobs, source).then(() => undefined) as Promise<void>;
+    controlPollInFlightPromise = run;
+    try {
+      await run;
+    } finally {
+      controlPollInFlight = false;
+      controlPollInFlightPromise = null;
     }
   };
 
@@ -1199,8 +1235,29 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     return true;
   };
 
+  // 五个专项共用 activeHistoryIdRef 单槽历史：任意时刻只允许一个专项在跑，
+  // 否则各轮轮询会把结果写进对方的历史记录，原记录永远停在 running。
+  const otherSpecialtyRunning = (exclude: "control" | "business" | "tunnel" | "composite" | "wireguard") => {
+    const busy: string[] = [];
+    if (exclude !== "control" && running) busy.push("控制层压测");
+    if (exclude !== "business" && businessRunning) busy.push("业务层压测");
+    if (exclude !== "tunnel" && tunnelRunning) busy.push("网络链路专项");
+    if (exclude !== "composite" && compositeRunning) busy.push("真实业务场景");
+    if (exclude !== "wireguard" && wireGuardClientsRunning) busy.push("客户端池创建");
+    return busy;
+  };
+  const warnOtherSpecialtyBusy = (busy: string[]) => {
+    if (!busy.length) return false;
+    message.warning(`已有任务正在执行：${busy.join("、")}。请先停止或等待其结束，避免历史记录互相覆盖。`);
+    return true;
+  };
+
   const startBusinessTest = async () => {
-    if (businessRunning) return;
+    if (warnOtherSpecialtyBusy(otherSpecialtyRunning("business"))) return;
+    if (businessRunning) {
+      message.warning("业务层压测正在执行中，请先停止或等待其结束");
+      return;
+    }
 		businessCompletionBehaviorRef.current = "result";
     if (!model.business.enabled) {
       message.warning("请先开启业务层访问测试开关");
@@ -1227,10 +1284,16 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     const runGeneration = ++businessRunGenerationRef.current;
     const monitoringHistoryId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
     activeHistoryIdRef.current = monitoringHistoryId;
-    if (!(await ensureMonitoringForWorkload(monitoringHistoryId))) return;
-    if (runGeneration !== businessRunGenerationRef.current) return;
+    // 先落运行态再 await：启动守卫基于 state，await 窗口内双击会重复建任务/历史。
     setBusinessPhase("starting");
     setBusinessRunning(true);
+    if (!(await ensureMonitoringForWorkload(monitoringHistoryId))) {
+      setBusinessRunning(false);
+      setBusinessPhase("idle");
+      activeHistoryIdRef.current = "";
+      return;
+    }
+    if (runGeneration !== businessRunGenerationRef.current) return;
     setBusinessJobs([]);
     setBusinessSummaryRaw(null);
 	businessJobsRef.current = [];
@@ -1574,6 +1637,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     holdMonitoring?: boolean;
   }): Promise<boolean> => {
     if (wireGuardClientsStartInFlight || wireGuardClientsRunning) return true;
+    if (warnOtherSpecialtyBusy(otherSpecialtyRunning("wireguard"))) return false;
     wireGuardClientsStartInFlight = true;
     try {
     const isEnabled = override?.forceEnable ? true : model.wireguardClientSim.enabled;
@@ -3555,6 +3619,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
   const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay"; historyId?: string; holdMonitoring?: boolean } = {}) => {
     const tunnelConfig: TunnelTestConfig = { ...model.tunnel, ...overrides };
     if (tunnelRunning) return false;
+    if (warnOtherSpecialtyBusy(otherSpecialtyRunning("tunnel"))) return false;
     if (!tunnelConfig.enabled) {
       message.warning("请先开启网络链路专项开关");
       return false;
@@ -3638,8 +3703,10 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         if (firstReady) {
           return firstReady;
         }
+        // 不再静默兜底猜名：猜出的 ns 若不存在，Agent 侧 ip netns exec 会以难懂的
+        // 错误失败；未找到就绪命名空间时给出可诊断的阻断信息。
         const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
-        return `${prefix}-001`;
+        throw new Error(`远程模式未找到就绪的 WireGuard 客户端命名空间（客户端健康明细为空或无 Ready 项）。请先在「客户端专项」创建客户端池并等待 Ready 后再启动网络链路专项（默认前缀 ${prefix}）。`);
       };
 
       const buildPayload = (serverOverride?: string, target?: { id: string; label: string }) => ({
@@ -3818,6 +3885,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 
   const startRunMature = async () => {
     if (running) return;
+    if (warnOtherSpecialtyBusy(otherSpecialtyRunning("control"))) return;
     setRunDomain("control");
     if (!getEffectiveCsvInput().content.trim() && !(activeEnvironment.csvPath.trim() || model.run.csvPath.trim())) {
       message.error("请先在测试环境中上传 CSV 文件，或填写执行端可读取的 CSV 路径");
@@ -3835,9 +3903,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       : [];
     const monitoringHistoryId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
     activeHistoryIdRef.current = monitoringHistoryId;
-    if (!(await ensureMonitoringForWorkload(monitoringHistoryId))) return;
+    // 先落运行态再 await：启动守卫基于 state，await 窗口内双击会重复建任务/历史。
     setRunPhase("starting");
     setRunning(true);
+    if (!(await ensureMonitoringForWorkload(monitoringHistoryId))) {
+      setRunning(false);
+      setRunPhase("idle");
+      activeHistoryIdRef.current = "";
+      return;
+    }
     controlStopRequestedRef.current = false;
     setRows([]);
     setSummaryRaw(null);
@@ -4006,6 +4080,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       message.warning("已有控制层、链路或真实业务场景任务正在执行，请先停止或等待结束");
       return;
     }
+    if (warnOtherSpecialtyBusy(otherSpecialtyRunning("composite"))) return;
     const effectiveCsvPath = activeEnvironment.csvPath.trim() || model.run.csvPath.trim();
     const effectiveCsv = getEffectiveCsvInput(effectiveCsvPath);
     if (!effectiveCsv.content.trim() && !effectiveCsvPath) {
@@ -4294,6 +4369,12 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         status: failedMixedJobs.length ? "failed" : "done",
         finishedAt: new Date().toISOString(),
 			summary: finalMixedSummary,
+			// 历史对比/历史报告读的是 rows 与 businessSummary；真实业务记录缺这两项
+			// 会让对比表全 0。rows 与结果页同源（parseSummaryObject(assessment)）。
+			rows: parseSummaryObject(finalMixedSummary),
+			businessSummary: (finalMixedSummary as any)?.business && typeof (finalMixedSummary as any).business === "object"
+				? (finalMixedSummary as any).business
+				: undefined,
 			monitoring: monitoringHistorySummary(monitoringSnapshotRef.current),
 			monitoringSnapshot: monitoringHistorySnapshot(monitoringSnapshotRef.current)
       });
@@ -4699,6 +4780,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setTunnelSummaries(record.tunnelSummaries || []);
     setTunnelSamples((record.tunnelSamples || []) as TunnelSampleRow[]);
     tunnelSamplesRef.current = (record.tunnelSamples || []) as TunnelSampleRow[];
+    // 三个阶段状态量必须随历史一起回写：否则结果页“状态”tile 会显示上一次
+    // 运行的残留值或“未执行”，与表格里的 done 任务自相矛盾。
+    setTunnelPhase(phaseFromJobs((record.tunnelJobs || []) as any));
+    setBusinessPhase(phaseFromJobs((record.businessJobs || []) as any));
+    setCompositePhase(phaseFromJobs(((record.jobs || []).filter((job) => String(job.jobId || "").startsWith("mixed-"))) as any));
     setTrendPoints(record.trend || []);
     trendPointsRef.current = record.trend || [];
     setRemoteJobId((record.jobs || []).map((job) => `${job.label}:${job.jobId}`).join(" | "));

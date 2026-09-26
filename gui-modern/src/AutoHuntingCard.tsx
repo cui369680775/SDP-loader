@@ -63,14 +63,14 @@ export const AutoHuntingCard: React.FC<AutoHuntingCardProps> = ({
       title={
         <Space>
           <AimOutlined style={{ color: '#1677ff' }} />
-          <span>无人值守极限自适应探底 (Auto-Hunting & Cliff Protection)</span>
-          <Tag color='blue'>智能化加压</Tag>
+          <span>极限自适应探底 (Auto-Hunting & Cliff Protection) · 模拟推演</span>
+          <Tag color='volcano'>演示</Tag>
         </Space>
       }
       extra={
         <Switch
-          checkedChildren='已开启探底'
-          unCheckedChildren='手动加压'
+          checkedChildren='开启推演'
+          unCheckedChildren='关闭'
           checked={enabled}
           onChange={setEnabled}
         />
@@ -78,8 +78,8 @@ export const AutoHuntingCard: React.FC<AutoHuntingCardProps> = ({
       style={{ marginBottom: 16, borderColor: enabled ? '#91caff' : undefined }}
     >
       <Paragraph type='secondary' style={{ marginBottom: 12, fontSize: 13 }}>
-        设定安全水位红线（错误率、P95延迟、网关CPU），由调度引擎自适应梯度加压。
-        在逼近拐点时自动微步收敛，触碰红线时瞬间触发安全熔断刹车，探明系统崩溃临界点。
+        本卡片为<strong>离线模拟推演</strong>：「探底下一阶」使用演示数据试算安全水位（错误率、P95、CPU 红线），
+        <strong>不会驱动真实加压，也不写入压测结论</strong>。真实极限探底需在压测模型中按阶梯计划人工迭代。
       </Paragraph>
 
       {enabled && (

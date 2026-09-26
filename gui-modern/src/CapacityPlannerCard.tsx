@@ -55,22 +55,32 @@ export function CapacityPlannerCard({
       style={{ marginTop: 16, border: "1px solid #e6f4ff", background: "#fafcff" }}
       size="small"
     >
-      <Alert
-        type="info"
-        showIcon
-        icon={<ThunderboltOutlined />}
-        message="基于本次实测基准换算"
-        description={
-          <div>
-            本次测试规模：在线 <strong>{baseline.testedOnlineUsers}</strong> 客户端，
-            活跃 <strong>{baseline.testedActiveUsers}</strong> 并发。
-            推导基线：单在线客户端内存开销约 <strong>{plan.perOnlineMemMb} MB</strong>，
-            单活跃并发算力约 <strong>{plan.perActiveCpuCore} Core</strong>，
-            人均峰值带宽约 <strong>{Math.round(plan.perActiveBps / 1000)} Kbps</strong>。
-          </div>
-        }
-        style={{ marginBottom: 16 }}
-      />
+      {baseline.valid ? (
+        <Alert
+          type="info"
+          showIcon
+          icon={<ThunderboltOutlined />}
+          message="基于本次实测基准换算"
+          description={
+            <div>
+              本次测试规模：在线 <strong>{baseline.testedOnlineUsers}</strong> 客户端，
+              活跃 <strong>{baseline.testedActiveUsers}</strong> 并发。
+              推导基线：单在线客户端内存开销约 <strong>{plan.perOnlineMemMb} MB</strong>，
+              单活跃并发算力约 <strong>{plan.perActiveCpuCore} Core</strong>，
+              人均峰值带宽约 <strong>{Math.round(plan.perActiveBps / 1000)} Kbps</strong>。
+            </div>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      ) : (
+        <Alert
+          type="warning"
+          showIcon
+          message="监控基准不可用：缺少本次压测的 CPU/内存实测采样"
+          description="本任务没有可采信的资源监控数据，下方规划结果按通用经验参数粗估，仅供参考，不能作为容量验收依据。请启用被测服务资源监控后重跑。"
+          style={{ marginBottom: 16 }}
+        />
+      )}
 
       <Row gutter={[24, 16]}>
         {/* Left: Input sliders */}

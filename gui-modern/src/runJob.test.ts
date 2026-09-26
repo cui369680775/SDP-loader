@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming } from "./runJob";
+import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming } from "./runJob";
 
 describe("normalizePrecheckConcurrency", () => {
   it("keeps executor input valid when the precheck is disabled or misconfigured", () => {
@@ -294,5 +294,18 @@ describe("summarizeJobTiming with agent zero time", () => {
     expect(timing.elapsedSec).toBeGreaterThanOrEqual(20);
     expect(timing.remainingSec).toBeLessThanOrEqual(40);
     expect(isTerminalJobStatus(jobs[0].status)).toBe(false);
+  });
+});
+
+describe("interrupted status handling", () => {
+  it("treats interrupted as a terminal job status", () => {
+    expect(isTerminalJobStatus("interrupted")).toBe(true);
+    expect(isTerminalJobStatus("INTERRUPTED")).toBe(true);
+  });
+
+  it("maps interrupted jobs to the stopped phase instead of running", () => {
+    expect(phaseFromJobs([{ status: "interrupted" }] as any)).toBe("stopped");
+    expect(phaseFromJobs([{ status: "done" }, { status: "interrupted" }] as any)).toBe("stopped");
+    expect(phaseFromJobsDuringPoll([{ status: "interrupted" }] as any, false)).toBe("stopped");
   });
 });

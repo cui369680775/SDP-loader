@@ -61,12 +61,7 @@ export function extractCapacityBaseline(
   };
 
   if (!snapshot || !snapshot.series || snapshot.series.length === 0) {
-    if (onlineUsers > 0) {
-      defaultBaseline.valid = true;
-      defaultBaseline.avgCpuUsagePct = 35;
-      defaultBaseline.peakCpuUsagePct = 50;
-      defaultBaseline.avgMemUsedPct = 40;
-    }
+    // 没有监控采样就没有基准：不伪造 CPU/内存水位，valid=false 让 UI 显式声明。
     return defaultBaseline;
   }
 
@@ -91,15 +86,17 @@ export function extractCapacityBaseline(
     }
   }
 
-  const avgCpu = cpuPoints.length > 0 ? cpuPoints.reduce((a, b) => a + b, 0) / cpuPoints.length : 30;
-  const peakCpu = cpuPoints.length > 0 ? Math.max(...cpuPoints) : 45;
-  const avgMem = memPoints.length > 0 ? memPoints.reduce((a, b) => a + b, 0) / memPoints.length : 35;
-  const peakTx = txPoints.length > 0 ? Math.max(...txPoints) : 10 * 1000 * 1000;
-  const peakRx = rxPoints.length > 0 ? Math.max(...rxPoints) : 10 * 1000 * 1000;
+  // 有快照但缺 CPU/内存采样点时同样不算有效基准（缺项记 0，不再用 30/45 兜底）。
+  const avgCpu = cpuPoints.length > 0 ? cpuPoints.reduce((a, b) => a + b, 0) / cpuPoints.length : 0;
+  const peakCpu = cpuPoints.length > 0 ? Math.max(...cpuPoints) : 0;
+  const avgMem = memPoints.length > 0 ? memPoints.reduce((a, b) => a + b, 0) / memPoints.length : 0;
+  const peakTx = txPoints.length > 0 ? Math.max(...txPoints) : 0;
+  const peakRx = rxPoints.length > 0 ? Math.max(...rxPoints) : 0;
+  const valid = cpuPoints.length > 0 && memPoints.length > 0 && onlineUsers > 0 && activeUsers > 0;
 
   return {
-    testedOnlineUsers: Math.max(1, onlineUsers),
-    testedActiveUsers: Math.max(1, activeUsers || onlineUsers * 0.2),
+    testedOnlineUsers: Math.max(0, onlineUsers),
+    testedActiveUsers: Math.max(0, activeUsers),
     avgCpuUsagePct: avgCpu,
     peakCpuUsagePct: peakCpu,
     cpuCores: cores,
@@ -109,7 +106,7 @@ export function extractCapacityBaseline(
     peakTxBps: peakTx,
     peakRxBps: peakRx,
     businessRps: Math.max(0, businessRps),
-    valid: true
+    valid
   };
 }
 

@@ -1182,6 +1182,8 @@ export function AppShellJmxV5Layout() {
   const stopAllActiveTasks = () => {
     if (tunnelRunning) void stopTunnelTest();
     if (wireGuardClientsRunning) void stopWireGuardClients();
+    // 观测任务此前不在全局停止清单里：停止全部后 observe 定时器仍会继续轮询。
+    if (wireGuardObserveRunning) void stopWireGuardObserve();
     if (businessRunning) void stopBusinessTest();
     if (running) void stopRunMature();
     if (compositeRunning) void stopCompositeScenario();

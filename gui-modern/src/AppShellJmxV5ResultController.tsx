@@ -1042,7 +1042,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
       }
       if (model.tunnel.enabled && model.tunnel.port <= 0) add("block", "隧道", "端口", "iperf3 端口必须大于 0。", "填写可用端口。");
       if (model.tunnel.enabled && model.tunnel.protocol === "udp" && !(model.tunnel.bandwidth || "").trim()) {
-        add("warn", "隧道", "UDP 带宽", "UDP 模式未填写 bandwidth，将使用执行器默认值。", "建议填写如 100M、1G。");
+        add("warn", "隧道", "UDP 带宽", "UDP 模式未填写 bandwidth，将使用执行器默认 100M。", "建议填写如 100M、1G。");
       }
     }
     return rows;

@@ -15,6 +15,7 @@ export type ExecutionJob = {
   outputDir?: string;
   command?: string;
   error?: string;
+  statusSyncFailures?: number;
   summary?: any;
   journeyDebug?: any;
 };
@@ -168,7 +169,9 @@ export function buildAgentPlanRequests(plan: UnifiedLoadPlan, agents: AgentAlloc
 
 export function isTerminalJobStatus(status: string): boolean {
   const v = String(status || "").trim().toLowerCase();
-  return ["done", "failed", "stopped", "completed", "complete", "success", "succeeded", "error"].includes(v);
+  // interrupted 是 Manager 对账（≥15min 无轮询）写入的终态：不识别它会把已中断
+  // 的任务恢复成 running，轮询与阶段判断永远收不了尾。
+  return ["done", "failed", "stopped", "completed", "complete", "success", "succeeded", "error", "interrupted"].includes(v);
 }
 
 /**
@@ -349,6 +352,7 @@ export function phaseFromJobs(jobs: ExecutionJob[]): RunPhase {
     if (v === "completed" || v === "complete" || v === "success" || v === "succeeded") return "done";
     if (v === "error" || v === "fail" || v === "failure") return "failed";
     if (v === "cancelled" || v === "canceled") return "stopped";
+    if (v === "interrupted") return "stopped";
     return v;
   };
   const statuses = jobs.map((job) => normalizePhaseStatus(job.status));
