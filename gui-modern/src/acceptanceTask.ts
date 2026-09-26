@@ -232,6 +232,19 @@ export function evaluateTunnelAcceptance(input: {
       explanation: errText ? `执行异常: ${errText}` : "任务未完整成功结束，当前吞吐数据不足以形成可靠验收结论。"
     };
   }
+  // 部分任务没回传接收侧汇总时，不能只对有数据的任务求和就下结论——按
+  // AGENTS 缺证据即 inconclusive，避免部分求和造成误判。
+  if (rxValues.length < samples.length) {
+    return {
+      state: "inconclusive",
+      targetMbps,
+      actualMbps: rxMbps,
+      txMbps,
+      rxMbps,
+      measurement: "delivered",
+      explanation: `有 ${samples.length - rxValues.length} 个任务缺少接收侧汇总，证据不完整，无法形成验收结论。`
+    };
+  }
   if (rxMbps >= targetMbps) {
     return { state: "pass", targetMbps, actualMbps: rxMbps, txMbps, rxMbps, measurement: "delivered", explanation: "接收侧最终汇总达到规格保证线。" };
   }

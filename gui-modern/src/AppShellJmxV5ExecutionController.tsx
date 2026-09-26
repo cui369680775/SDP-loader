@@ -463,6 +463,9 @@ let interruptedRunResumed = false;
 // Agent 失联/卡死让任务永久停在“执行中”。
 let controlDeadlineAtMs = 0;
 let controlStopAttemptedAtMs = 0;
+// 控制层执行日志镜像：功能性 setState 在外部拿不到合并结果，用镜像算出同一
+// 份 next，append 时同步写入历史（恢复历史后执行日志不再空白）。
+let execLogMirror: string[] = [];
 // 控制层轮询在途锁：串行多任务时单轮可能远超轮询间隔，无锁会并发叠加、后写覆盖先写。
 let controlPollInFlight = false;
 let controlPollInFlightPromise: Promise<void> | null = null;
@@ -514,14 +517,28 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     );
   };
 
+  const syncExecLog = (updater: (prev: string[]) => string[]) => {
+    execLogMirror = updater(execLogMirror);
+    setExecLog(execLogMirror);
+  };
+
+  const persistExecLog = () => {
+    if (!activeHistoryIdRef.current) return;
+    const updated = updateRunHistory(activeHistoryIdRef.current, { execLog: execLogMirror });
+    if (updated) upsertManagerHistory(managerBase, updated).catch(() => undefined);
+  };
+
   const appendExecLog = (lines: string[]) => {
-    setExecLog((prev) => {
+    const clean = lines.filter(Boolean);
+    if (!clean.length) return;
+    syncExecLog((prev) => {
       const next = [...prev];
-      for (const line of lines.filter(Boolean)) {
+      for (const line of clean) {
         if (next[next.length - 1] !== line) next.push(line);
       }
       return next.slice(-300);
     });
+    persistExecLog();
   };
 
   const appendCompositeLog = (lines: string[]) => {
@@ -4039,7 +4056,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       setElapsedSec(0);
       setTargetDuration(controlLoadTotalDuration || model.run.durationSec);
       setRemoteStatus(jobs.map((job) => `${job.label}:${job.status}`).join(" | "));
-      setExecLog([
+      syncExecLog(() => [
         `开始执行 ${new Date().toLocaleString()}`,
         `执行端: ${jobs.map((job) => `${job.label}(${job.concurrency})`).join(", ")}`,
         `任务ID: ${jobs.map((job) => `${job.label}:${job.jobId}`).join(" | ")}`,
@@ -4047,6 +4064,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         `日志拉取频率: ${Math.max(1, model.run.remotePullSec)}s`,
         ...jobs.map((job) => `[${job.label}] ${job.command || ""}`)
       ]);
+      persistExecLog();
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = window.setInterval(() => {
         pollExecutionJobs(executionJobsRef.current).catch((err) => {
@@ -4068,7 +4086,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         pollTimerRef.current = null;
       }
       clearFinalPullTimers();
-      setExecLog((prev) => [...prev, `[ERR] 启动失败: ${(e as Error).message}`].slice(-300));
+      appendExecLog([`[ERR] 启动失败: ${(e as Error).message}`]);
       message.error((e as Error).message);
     }
   };
@@ -4787,6 +4805,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 
   const restoreHistoryRecord = (record: RunHistoryRecord) => {
     setRows(record.rows || []);
+    // 执行日志随历史一并恢复（镜像同步，避免后续 append 用旧日志打底）。
+    syncExecLog(() => (record.execLog || []).slice(-300));
     const restoredSummary = Array.isArray(record.summary) ? mergeSummaries(record.summary as any[]) : record.summary;
     setSummaryRaw(restoredSummary || null);
     setExecutionJobs(record.jobs || []);

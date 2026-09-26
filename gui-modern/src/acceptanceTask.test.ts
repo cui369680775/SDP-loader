@@ -78,6 +78,19 @@ describe("tunnel acceptance task", () => {
     expect(result.actualMbps).toBe(625);
   });
 
+  it("is inconclusive when some finished job never reported a receiver-side summary", () => {
+    const result = evaluateTunnelAcceptance({
+      targetMbps: 600,
+      phase: "done",
+      rows: [
+        { jobId: "a", sentMbps: 620, receivedMbps: 610, final: true },
+        { jobId: "b", sentMbps: 620, final: true }
+      ]
+    });
+    expect(result.state).toBe("inconclusive");
+    expect(result.explanation).toContain("缺少接收侧汇总");
+  });
+
   it("does not pass when only the sending side reaches the target", () => {
     const result = evaluateTunnelAcceptance({
       targetMbps: 600,

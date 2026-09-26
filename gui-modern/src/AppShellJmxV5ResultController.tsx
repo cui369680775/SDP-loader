@@ -1065,6 +1065,9 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
       if (model.tunnel.enabled && model.tunnel.protocol === "udp" && !(model.tunnel.bandwidth || "").trim()) {
         add("warn", "隧道", "UDP 带宽", "UDP 模式未填写 bandwidth，将使用执行器默认 100M。", "建议填写如 100M、1G。");
       }
+      if (model.tunnel.enabled && model.run.remoteEnabled && !(model.tunnel.namespace || "").trim() && !wireGuardClientHealthRows.some((row) => row.ready)) {
+        add("block", "隧道", "命名空间", "远程模式下未发现就绪的 WireGuard 客户端命名空间，任务会因 ip netns exec 失败而终止。", "先在客户端专项创建客户端池并等待 Ready，或在链路参数中手动填写 namespace。");
+      }
     }
     return rows;
   }, [
@@ -1092,7 +1095,8 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     selectedWeightTotal,
     agentWeights,
     wireGuardAgentWeights,
-    wireGuardSelectedAgents
+    wireGuardSelectedAgents,
+    wireGuardClientHealthRows
   ]);
   const realBusinessReadinessRows = useMemo(() => {
     const rows: ReadinessRow[] = [];

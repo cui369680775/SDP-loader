@@ -57,6 +57,7 @@ export type RunHistoryRecord = {
   };
   monitoringSnapshot?: MonitoringSnapshot;
   error?: string;
+  execLog?: string[];
 };
 
 export function historySampleCount(record: RunHistoryRecord): number {
@@ -134,6 +135,7 @@ function compactRecord(record: RunHistoryRecord): RunHistoryRecord {
     summary: compactValue(record.summary, 12000),
     // 保留首行（overall）与尾部场景行，避免多接口场景把后面的行整段砍掉。
     rows: rows.length <= 200 ? rows : [rows[0], ...rows.slice(-199)],
+    execLog: (record.execLog || []).slice(-300),
     trend: (record.trend || []).slice(-300),
     businessTrend: (record.businessTrend || []).slice(-300)
     , monitoringSnapshot: record.monitoringSnapshot ? {
