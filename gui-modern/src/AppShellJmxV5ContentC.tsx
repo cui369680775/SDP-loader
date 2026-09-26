@@ -2144,7 +2144,7 @@ export function AppShellJmxV5ContentC() {
                   {showTunnelResourceTrends ? <ResourceCorrelationPanel title="隧道链路" snapshot={monitoringForDomain("tunnel")} /> : null}
                   <Section title={<SectionTitle title="隧道链路总览" help="发送/接收速率、丢包率与 Jitter 取自 iperf3 的最终汇总（end 块）；测试结束前只有客户端发送侧的 interval 采样，接收侧尚未由服务端回报，会显示「-」。" />}>
                     <MetricGrid minTileWidth={150}>
-                      <MetricTile label="平均发送" value={tunnelOverview?.sent === undefined ? "-" : formatTunnelRate(tunnelOverview.sent)} tone="brand" footnote={tunnelOverview?.finalized ? "iperf3 最终汇总" : "运行中 interval 均值"} />
+                      <MetricTile label="平均发送" value={tunnelOverview?.sent === undefined ? "-" : formatTunnelRate(tunnelOverview.sent)} tone="brand" footnote={tunnelOverview?.finalized ? "iperf3 最终汇总" : tunnelOverview && ["done", "failed", "stopped"].includes(tunnelOverview.status) ? "任务已结束（部分数据）：interval 发送侧均值" : "运行中 interval 均值"} />
                       <MetricTile label="平均接收" value={tunnelOverview?.received === undefined ? "-" : formatTunnelRate(tunnelOverview.received)} tone="brand" footnote={tunnelOverview?.received === undefined ? "等待服务端回报接收速率" : "iperf3 最终汇总"} />
                       <MetricTile label="丢包率" value={tunnelOverview?.loss === undefined ? "-" : fixedNumber(tunnelOverview.loss, 3)} suffix="%" tone={(tunnelOverview?.loss || 0) > 0 ? "warning" : "default"} />
                       <MetricTile label="Jitter" value={tunnelOverview?.jitter === undefined ? "-" : fixedNumber(tunnelOverview.jitter, 3)} suffix="ms" />

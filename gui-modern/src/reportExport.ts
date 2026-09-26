@@ -497,7 +497,13 @@ function capacityConclusion(rows: LayeredResultRow[], tunnels: TunnelReportRow[]
       case "business":
         return [
           hasBusinessEvidence ? `业务访问专项：请求 ${summary.total_requests ?? 0}，成功率 ${fixed(Number(summary.success_rate || 0) * 100)}%，业务RPS ${fixed(summary.business_rps)}，下载 ${fixed(summary.business_download_mbps)} Mbps，上传 ${fixed(summary.business_upload_mbps)} Mbps。` : "业务访问专项：未执行，暂无业务层请求结果。",
-          hasBusinessEvidence ? `业务连接能力：最大业务并发用户 ${cap.max_business_users ?? "-"}，最大 TCP/TLS 连接 ${cap.max_business_tcp_tls_connections ?? "-"}，每秒新建业务连接 ${fixed(cap.new_business_connections_per_sec)}。` : "业务连接能力：未执行，暂无连接指标。",
+    hasBusinessEvidence ? `业务连接能力：最大业务并发用户 ${cap.max_business_users ?? "-"}，最大 TCP/TLS 连接 ${cap.max_business_tcp_tls_connections ?? "-"}，每秒新建业务连接 ${fixed(cap.new_business_connections_per_sec)}。` : "业务连接能力：未执行，暂无连接指标。",
+    ...(hasBusinessEvidence && (cap.connection_rate_basis || cap.connection_peak_basis)
+      ? [`连接口径：模式 ${cap.connection_mode || "-"}${cap.connection_peak_basis ? `，峰值口径 ${cap.connection_peak_basis}` : ""}${cap.connection_rate_basis ? `，速率口径 ${cap.connection_rate_basis}` : ""}；并发峰值按交叠保持窗口扫掠，CPS 按稳态一秒桶判定，启动峰值不计入达标。`]
+      : []),
+          ...(hasBusinessEvidence && (cap.connection_rate_basis || cap.connection_peak_basis)
+            ? [`连接口径：模式 ${cap.connection_mode || "-"}${cap.connection_peak_basis ? `，峰值口径 ${cap.connection_peak_basis}` : ""}${cap.connection_rate_basis ? `，速率口径 ${cap.connection_rate_basis}` : ""}；并发峰值按交叠保持窗口扫掠，CPS 按稳态一秒桶判定，启动峰值不计入达标。`]
+            : []),
           "解释边界：业务层指标代表授权应用访问链路的端到端容量，不单独等同于 SDP 产品总容量。"
         ];
       case "wireguard":
