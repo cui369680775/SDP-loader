@@ -366,6 +366,40 @@ func TestReadIperf3ClientLog(t *testing.T) {
 	}
 }
 
+func TestReadSummaryPreferLiveTerminalPrefersSummary(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "live_summary.json"), []byte(`{"kind":"control","total_steps":100,"source":"live"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "summary.json"), []byte(`{"kind":"control","total_steps":120,"source":"final"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, source := readSummaryPreferLive(dir, true)
+	if source != "summary.json" {
+		t.Fatalf("terminal source = %q, want summary.json", source)
+	}
+	if summary["total_steps"] != float64(120) {
+		t.Fatalf("terminal total_steps = %v, want 120", summary["total_steps"])
+	}
+
+	summary, source = readSummaryPreferLive(dir, false)
+	if source != "live_summary.json" {
+		t.Fatalf("running source = %q, want live_summary.json", source)
+	}
+	if summary["total_steps"] != float64(100) {
+		t.Fatalf("running total_steps = %v, want 100", summary["total_steps"])
+	}
+
+	if err := os.Remove(filepath.Join(dir, "summary.json")); err != nil {
+		t.Fatal(err)
+	}
+	summary, source = readSummaryPreferLive(dir, true)
+	if source != "live_summary.json" || summary == nil {
+		t.Fatalf("terminal fallback = (%q, %v), want live_summary.json", source, summary)
+	}
+}
+
 func TestBuildIperf3ClientArgs_UDPNeverPassesParallel(t *testing.T) {
 	req := TunnelStartRequest{
 		Server:      "192.168.1.100",

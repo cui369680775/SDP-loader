@@ -656,7 +656,6 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
           Boolean(health.ready) ||
           Boolean(item.ready) ||
           capacityReady ||
-          (!isTerminalJobStatus(job.status)) ||
           Boolean(health.namespace_exists && health.interface_exists)
         );
         const phaseLabel = keepalivePhase === "steady" ? "稳态" : "创建期";
@@ -719,7 +718,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
   const wireGuardClientReadyCount = useMemo(() => {
     const fromRows = wireGuardClientHealthRows.filter((row) => row.ready).length;
     const fromJobs = wireGuardClientsJobs.reduce(
-      (sum, job) => sum + Number(job.summary?.ready_clients ?? job.summary?.created_clients ?? 0),
+      (sum, job) => sum + Number(job.summary?.ready_clients ?? 0),
       0
     );
     return Math.max(fromRows, fromJobs);

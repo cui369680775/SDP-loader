@@ -148,6 +148,22 @@ export function evaluateCapacityAcceptance(input: {
   });
 }
 
+export type CapacityBannerVerdict = "pass" | "fail" | "none";
+
+// 在线用户验收横幅裁决：fail 优先于 pass，避免 stage 与 capacityResult
+// 不一致时横幅用"达标 PASS"压过失败结论；任务执行中（busy）不采信
+// capacityResult，防止上一轮业务结果或建池期快照提前给出终态结论。
+export function capacityBannerVerdict(input: {
+  stage?: string;
+  busy?: boolean;
+  resultState?: AcceptanceState | null;
+}): CapacityBannerVerdict {
+  const state = input.busy ? undefined : (input.resultState ?? undefined);
+  if (input.stage === "failed" || state === "fail") return "fail";
+  if (input.stage === "complete" || state === "pass") return "pass";
+  return "none";
+}
+
 function latestRows(rows: TunnelAcceptanceRow[]): TunnelAcceptanceRow[] {
   const byJob = new Map<string, TunnelAcceptanceRow>();
   rows.forEach((row, index) => {

@@ -1,5 +1,31 @@
 import { describe, expect, it } from "vitest";
-import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps } from "./acceptanceTask";
+import { capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps } from "./acceptanceTask";
+
+describe("capacityBannerVerdict", () => {
+	it("prefers fail over pass when the stage and the evaluator disagree", () => {
+		expect(capacityBannerVerdict({ stage: "failed", resultState: "pass" })).toBe("fail");
+		expect(capacityBannerVerdict({ stage: "complete", resultState: "fail" })).toBe("fail");
+	});
+
+	it("ignores evaluator verdicts while the task is still running", () => {
+		expect(capacityBannerVerdict({ stage: "waiting_pool", busy: true, resultState: "pass" })).toBe("none");
+		expect(capacityBannerVerdict({ stage: "observing_online", busy: true, resultState: "fail" })).toBe("none");
+	});
+
+	it("returns none without a terminal stage or verdict", () => {
+		expect(capacityBannerVerdict({})).toBe("none");
+		expect(capacityBannerVerdict({ stage: "waiting_business", resultState: "inconclusive" })).toBe("none");
+		expect(capacityBannerVerdict({ stage: "complete", busy: true })).toBe("pass");
+	});
+});
+
+describe("online capacity acceptance phase contract", () => {
+	it("stays running while busy and applies no 95% tolerance at terminal", () => {
+		expect(evaluateCapacityAcceptance({ metric: "online_users", target: 1000, phase: "running", readyClients: 960, healthRows: 1000 }).state).toBe("running");
+		expect(evaluateCapacityAcceptance({ metric: "online_users", target: 1000, phase: "done", readyClients: 960, healthRows: 1000 }).state).toBe("fail");
+		expect(evaluateCapacityAcceptance({ metric: "online_users", target: 1000, phase: "done", readyClients: 1000, healthRows: 1000 }).state).toBe("pass");
+	});
+});
 
 describe("tunnel acceptance task", () => {
 	it("uses ready tunnel clients for the online-user target", () => {

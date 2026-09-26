@@ -245,7 +245,7 @@ func (s *Server) runUnifiedWireGuardClientsBusinessJob(job *Job, scenarioPath st
 	childSummaries := make([]map[string]any, 0, len(workers))
 	failed := 0
 	for _, worker := range workers {
-		childSummary, _ := readSummaryPreferLive(worker.clientDir)
+		childSummary, _ := readSummaryPreferLive(worker.clientDir, true)
 		requestFailures, reason := businessSummaryFailure(childSummary)
 		workerError := ""
 		if requestFailures > 0 {

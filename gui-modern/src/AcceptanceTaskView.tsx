@@ -28,7 +28,7 @@ import type { Agent } from "./managerClient";
 import type { ScenarioModel, TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
-import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
+import { capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { isWireGuardContextUsable, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
@@ -330,15 +330,21 @@ export function AcceptanceTaskView() {
 			? concurrentConnectionsTarget
 			: newConnectionsPerSecTarget;
 	const capacityTaskMetric = capacityTask?.metric || selectedCapacityMetric;
+	const capacityTaskBusy = Boolean(capacityTask && !["complete", "failed"].includes(capacityTask.stage));
+	// 任务执行中固定按 running 处理：不让上一轮 businessSummaryRaw 或建池期
+	// 快照在新任务启动后提前给出 pass/fail 终态结论（历史串台）。
 	const capacityResult = useMemo(() => capacityTask && capacityTaskMetric ? evaluateCapacityAcceptance({
 		metric: capacityTaskMetric,
 		target: capacityTask.target,
-		phase: capacityTaskMetric === "online_users" ? wireGuardClientsPhase : businessPhase,
-		readyClients: wireGuardClientReadyCount,
+		phase: capacityTaskBusy
+			? "running"
+			: capacityTaskMetric === "online_users" ? wireGuardClientsPhase : businessPhase,
+		readyClients: capacityTaskMetric === "online_users" && ["complete", "failed"].includes(capacityTask.stage)
+			? capacityTask.finalReadyCount ?? wireGuardClientReadyCount
+			: wireGuardClientReadyCount,
 		healthRows: wireGuardClientHealthRows.length,
 		capacity: businessSummaryRaw?.capacity
-	}) : null, [businessPhase, businessSummaryRaw, capacityInputTarget, capacityTask, capacityTaskMetric, wireGuardClientHealthRows.length, wireGuardClientReadyCount, wireGuardClientsPhase]);
-	const capacityTaskBusy = Boolean(capacityTask && !["complete", "failed"].includes(capacityTask.stage));
+	}) : null, [businessPhase, businessSummaryRaw, capacityInputTarget, capacityTask, capacityTaskBusy, capacityTaskMetric, wireGuardClientHealthRows.length, wireGuardClientReadyCount, wireGuardClientsPhase]);
 	const wireGuardClientCreatedCount = useMemo(() => {
 		const fromJobs = (wireGuardClientsJobs || []).reduce((sum, job) => {
 			const summary = job.summary || {};
@@ -549,6 +555,9 @@ export function AcceptanceTaskView() {
 	const wireGuardClientReadyCountRef = useRef(wireGuardClientReadyCount);
 	wireGuardClientReadyCountRef.current = wireGuardClientReadyCount;
 	const capacityTaskRef = useRef(capacityTask);
+	// 在线保持期（observing_online）内记录最低就绪数：期末按区间最小值判定，
+	// 而不是只看最后一秒的快照，中途掉线再恢复不会被掩盖。
+	const onlineMinReadyRef = useRef(Number.POSITIVE_INFINITY);
 	capacityTaskRef.current = capacityTask;
 	const onlineUsersTargetRef = useRef(onlineUsersTarget);
 	onlineUsersTargetRef.current = onlineUsersTarget;
@@ -794,6 +803,7 @@ export function AcceptanceTaskView() {
 		if (capacityTask.metric === "online_users") {
 			// 自动拉起 Observe（保活与 20s refreshToken 调度）并进入稳态保持期
 			const holdSec = capacityTask.durationSec || 60;
+			onlineMinReadyRef.current = wireGuardClientReadyCount;
 			if (startWireGuardObserve) {
 				void startWireGuardObserve().catch(() => {});
 			}
@@ -818,24 +828,27 @@ export function AcceptanceTaskView() {
 		const timer = window.setInterval(() => {
 			const elapsed = Math.floor((Date.now() - capacityTask.observeStartedAt!) / 1000);
 			const remaining = Math.max(0, totalHoldSec - elapsed);
+			onlineMinReadyRef.current = Math.min(onlineMinReadyRef.current, wireGuardClientReadyCount);
 			if (remaining <= 0) {
 				window.clearInterval(timer);
-				const minRequired = Math.floor(capacityTask.target * 0.95);
-				const isPassed = wireGuardClientReadyCount >= minRequired;
+				// 与 evaluateCapacityAcceptance 同口径：无 95% 容忍，按期内最低就绪数
+				// 对目标值判定（AGENTS.md：有效证据低于目标即 fail）。
+				const minReady = Math.min(onlineMinReadyRef.current, wireGuardClientReadyCount);
+				const isPassed = minReady >= capacityTask.target;
 				setCapacityTask((prev) => prev ? {
 					...prev,
 					stage: isPassed ? "complete" : "failed",
 					observeRemainingSec: 0,
-					finalReadyCount: wireGuardClientReadyCount
+					finalReadyCount: minReady
 				} : prev);
 				setOnlineUsersPoints((prev) => [
 					...prev.slice(-199),
 					{ time: new Date().toLocaleTimeString(), online: wireGuardClientReadyCount, target: capacityTask.target }
 				]);
 				if (isPassed) {
-					message.success(`最大在线用户数验收达标！在 ${totalHoldSec} 秒稳态保持期内，保持 ${wireGuardClientReadyCount}/${capacityTask.target} 个客户端在线且 Token 续存正常。`);
+					message.success(`最大在线用户数验收达标！在 ${totalHoldSec} 秒稳态保持期内，最低就绪保持 ${minReady}/${capacityTask.target} 个客户端在线且 Token 续存正常。`);
 				} else {
-					message.error(`最大在线用户数未达标：稳态期结束时仅有 ${wireGuardClientReadyCount}/${capacityTask.target} 个客户端在线（要求 >= 95%）。`);
+					message.error(`最大在线用户数未达标：稳态保持期内最低就绪 ${minReady}/${capacityTask.target} 个客户端在线（要求 >= 目标值 ${capacityTask.target}）。`);
 				}
 			} else {
 				setCapacityTask((prev) => prev ? { ...prev, observeRemainingSec: remaining } : prev);
@@ -3062,20 +3075,22 @@ export function AcceptanceTaskView() {
               descText = acceptanceMode === "peak" && peakProbe ? peakProbe.explanation : taskResult.explanation;
             } else if (acceptanceMetric === "online_users") {
               const target = capacityTask?.target || onlineUsersTarget;
-              const isPass = capacityResult?.state === "pass" || capacityTask?.stage === "complete";
-              const isFail = capacityResult?.state === "fail" || capacityTask?.stage === "failed";
-              if (isPass) {
+              const verdict = capacityBannerVerdict({ stage: capacityTask?.stage, busy: capacityTaskBusy, resultState: capacityResult?.state });
+              const judgedReadyCount = capacityTask?.finalReadyCount ?? wireGuardClientReadyCount;
+              if (verdict === "pass") {
                 bannerClass = "pass";
                 verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
-                titleText = `最大在线用户数：达标 (${wireGuardClientReadyCount} / ${target} 用户)`;
-                rateText = `在线率 ${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
-                descText = `在 ${capacityTask?.durationSec || 60} 秒稳态保持期内，保持 ${wireGuardClientReadyCount}/${target} 个客户端在线且 Token 续存正常。`;
-              } else if (isFail) {
+                titleText = `最大在线用户数：达标 (${judgedReadyCount} / ${target} 用户)`;
+                rateText = `在线率 ${((judgedReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
+                descText = `在 ${capacityTask?.durationSec || 60} 秒稳态保持期内，最低就绪保持 ${judgedReadyCount}/${target} 个客户端在线且 Token 续存正常。`;
+              } else if (verdict === "fail") {
                 bannerClass = "fail";
                 verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
-                titleText = `最大在线用户数：未达标 (${wireGuardClientReadyCount} / ${target} 用户)`;
-                rateText = `在线率 ${((wireGuardClientReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
-                descText = `稳态期结束时仅有 ${wireGuardClientReadyCount}/${target} 个客户端在线（要求 >= 95%）。`;
+                titleText = `最大在线用户数：未达标 (${judgedReadyCount} / ${target} 用户)`;
+                rateText = `在线率 ${((judgedReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
+                descText = capacityResult?.state === "inconclusive"
+                  ? capacityResult.explanation
+                  : `稳态保持期内最低就绪 ${judgedReadyCount}/${target} 个客户端在线（要求 >= 目标值 ${target}）。`;
                 } else if (capacityTask?.stage === "generating_context") {
                   bannerClass = "running";
                   verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>预生成阶段（旧模式）</Tag>;

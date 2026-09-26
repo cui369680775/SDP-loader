@@ -4837,7 +4837,7 @@ func (s *Server) runMixedBusinessStageWithStartHook(job *Job, req MixedStartRequ
 	for _, line := range businessJob.LogLines {
 		appendJobLog(job, "[business] "+line)
 	}
-	summary, _ := readSummaryPreferLive(businessJob.OutputDir)
+	summary, _ := readSummaryPreferLive(businessJob.OutputDir, false)
 	if len(summary) == 0 {
 		if b, err := os.ReadFile(filepath.Join(businessJob.OutputDir, "business_summary.json")); err == nil {
 			_ = json.Unmarshal(b, &summary)
@@ -7751,39 +7751,13 @@ pipelineFinished:
 		appendJobLog(job, fmt.Sprintf("[WARN] authentication pipeline loader exited: %v", loaderErr))
 	}
 	writeWireGuardClientProgress(outputDir, req.ClientCount, created, failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
-	// Terminal health sampling is capped so a 1000+ pool never blocks the
-	// status channel: un-sampled clients inherit the creation-time ready
-	// baseline and are covered by the rotating observe sampler afterwards.
-	finalSample := created
-	finalMode := "full"
-	if len(created) > 256 {
-		finalSample = append([]WireGuardClientInstance(nil), created[:256]...)
-		finalMode = "rotating_sample_256"
-	}
-	health := collectWireGuardClientHealth(job, finalSample)
-	if finalMode != "full" {
-		byIndex := make(map[int]WireGuardClientHealth, len(health))
-		for _, h := range health {
-			byIndex[h.Index] = h
-		}
-		full := make([]WireGuardClientHealth, 0, len(created))
-		for _, inst := range created {
-			if h, ok := byIndex[inst.Index]; ok {
-				full = append(full, h)
-				continue
-			}
-			full = append(full, WireGuardClientHealth{
-				Index: inst.Index, Namespace: inst.Namespace, Interface: inst.Interface,
-				Username: inst.Username, Address: inst.Address, Endpoint: inst.Endpoint,
-				AllowedIPs: inst.AllowedIPs, ExpectedPeerPublicKey: inst.PeerPublicKey,
-				NamespaceExists: true, InterfaceExists: true, AddressConfigured: true,
-				RoutesConfigured: 1, PeerConfigured: true, Ready: true,
-				Warnings: []string{"终态采样轮转覆盖，后续由在线观测补采"},
-			})
-		}
-		health = full
-		appendJobLog(job, fmt.Sprintf("terminal health sampling mode=%s sample=%d total=%d", finalMode, len(finalSample), len(created)))
-	}
+	// Terminal health verification covers every client: status polls are
+	// served by other goroutines and the worker pool keeps a 1000+ client pass
+	// to a few seconds. Fabricated ready flags for an unsampled tail would
+	// undermine the ready-count acceptance evidence, so never inherit the
+	// creation-time baseline as "checked" health here.
+	health := collectWireGuardClientHealth(job, created)
+	appendJobLog(job, fmt.Sprintf("terminal health sampling mode=full sample=%d total=%d", len(health), len(created)))
 	finalError := strings.Join(failureMessages, "; ")
 	if finalError == "" && streamError != nil && len(created) < req.ClientCount {
 		finalError = fmt.Sprintf("authentication pipeline loader exited before producing %d contexts: %v", req.ClientCount, streamError)
@@ -10707,7 +10681,7 @@ func writeJobStatus(w http.ResponseWriter, r *http.Request, job *Job) {
 	resp.LogTrimmed = logTrimmed
 	job.mu.Unlock()
 
-	resp.Summary, resp.SummarySource = readSummaryPreferLive(job.OutputDir)
+	resp.Summary, resp.SummarySource = readSummaryPreferLive(job.OutputDir, isTerminalStatus(resp.Status))
 	if resp.Summary == nil {
 		resp.Summary = readSummaryFromLogs(resp.OutputDir, resp.Logs)
 		if resp.Summary != nil {
@@ -10929,24 +10903,41 @@ func jobLogTail(lines []string, r *http.Request) (string, int, int, bool) {
 	return strings.Join(lines[start:], "\n"), total, tail, start > 0
 }
 
-func readSummaryPreferLive(outputDir string) (map[string]any, string) {
+// readSummaryPreferLive returns the best available summary for polling.
+// Terminal jobs must prefer summary.json: the final summary is written when
+// the process exits, while live_summary.json stops one pull interval before
+// the end, so preferring live would report stale totals (samples/success/fail)
+// for a finished job and disagree with the timeline chart.
+func readSummaryPreferLive(outputDir string, preferSummary bool) (map[string]any, string) {
 	livePath := filepath.Join(outputDir, "live_summary.json")
 	sumPath := filepath.Join(outputDir, "summary.json")
 	runtimePath := filepath.Join(outputDir, "scheduler_runtime.json")
 
-	if m, ok := readJSONMap(livePath); ok {
+	read := func(path, source string) (map[string]any, string, bool) {
+		m, ok := readJSONMap(path)
+		if !ok {
+			return nil, "", false
+		}
 		attachSchedulerRuntime(m, runtimePath)
 		attachCapacitySteps(m, outputDir)
 		attachTokenKeepalive(m, outputDir)
-		return m, "live_summary.json"
+		return m, source, true
 	}
-	if m, ok := readJSONMap(sumPath); ok {
-		attachSchedulerRuntime(m, runtimePath)
-		attachCapacitySteps(m, outputDir)
-		attachTokenKeepalive(m, outputDir)
-		return m, "summary.json"
+	if preferSummary {
+		if m, source, ok := read(sumPath, "summary.json"); ok {
+			return m, source
+		}
+		if m, source, ok := read(livePath, "live_summary.json"); ok {
+			return m, source
+		}
+		return nil, ""
 	}
-
+	if m, source, ok := read(livePath, "live_summary.json"); ok {
+		return m, source
+	}
+	if m, source, ok := read(sumPath, "summary.json"); ok {
+		return m, source
+	}
 	return nil, ""
 }
 

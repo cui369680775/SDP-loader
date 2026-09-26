@@ -75,12 +75,36 @@ export function historySampleCount(record: RunHistoryRecord): number {
 }
 
 
+// 超限时先剥离失败样本的请求/响应大字段（保留错误信息与字节数），而不是把
+// 整个 summary 替换成 stub——否则恢复历史/导出历史报告会把业务层算成"未执行"。
+function stripFailureSamplePayloads(value: any): any {
+  if (!value || typeof value !== "object" || !Array.isArray(value.failure_samples)) return value;
+  let changed = false;
+  const failure_samples = value.failure_samples.map((sample: any) => {
+    if (!sample || typeof sample !== "object") return sample;
+    if (sample.request === undefined && sample.response === undefined) return sample;
+    changed = true;
+    const { request, response, ...rest } = sample;
+    return {
+      ...rest,
+      request_bytes: request === undefined ? undefined : String(request).length,
+      response_bytes: response === undefined ? undefined : String(response).length
+    };
+  });
+  if (!changed) return value;
+  return { ...value, failure_samples, failure_samples_payloads_stripped: true };
+}
+
 function compactValue(value: any, maxChars = 12000): any {
   if (value === undefined || value === null) return value;
   try {
-    const text = JSON.stringify(value);
-    if (text.length <= maxChars) return value;
-    return { truncated: true, bytes: text.length, note: "large payload kept in task output directory" };
+    const originalText = JSON.stringify(value);
+    if (originalText.length <= maxChars) return value;
+    const stripped = stripFailureSamplePayloads(value);
+    if (stripped !== value) {
+      if (JSON.stringify(stripped).length <= maxChars) return stripped;
+    }
+    return { truncated: true, bytes: originalText.length, note: "large payload kept in task output directory" };
   } catch {
     return value;
   }
@@ -96,6 +120,7 @@ function compactJob<T extends { summary?: any; command?: string; error?: string 
 }
 
 function compactRecord(record: RunHistoryRecord): RunHistoryRecord {
+  const rows = record.rows || [];
   return {
     ...record,
     jobs: (record.jobs || []).map(compactJob),
@@ -107,7 +132,8 @@ function compactRecord(record: RunHistoryRecord): RunHistoryRecord {
     tunnelSummaries: (record.tunnelSummaries || []).slice(-20),
     tunnelSamples: (record.tunnelSamples || []).slice(-50),
     summary: compactValue(record.summary, 12000),
-    rows: (record.rows || []).slice(0, 200),
+    // 保留首行（overall）与尾部场景行，避免多接口场景把后面的行整段砍掉。
+    rows: rows.length <= 200 ? rows : [rows[0], ...rows.slice(-199)],
     trend: (record.trend || []).slice(-300),
     businessTrend: (record.businessTrend || []).slice(-300)
     , monitoringSnapshot: record.monitoringSnapshot ? {
