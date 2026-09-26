@@ -645,6 +645,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 		  ? { ...item, ready: true, namespace_exists: true, interface_exists: true, address_configured: true, routes_configured: 1, peer_configured: true }
 		  : (observedHealth ? { ...item, ...observedHealth, ready: item.ready ?? observedHealth.ready } : item);
 		const keepalive = observe?.summary?.token_keepalive || job.summary?.token_keepalive;
+		const keepalivePhase = String((observe?.summary?.token_keepalive as any)?.phase || (job.summary?.token_keepalive as any)?.phase || (observe ? "steady" : "creating"));
 		const namespace = String(health.namespace || fallback.namespace || "");
 		const clientKeepalive = keepalive?.by_namespace?.[namespace];
         const tokenKeepaliveAttempts = Number(clientKeepalive?.attempts || 0);
@@ -658,13 +659,14 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
           (!isTerminalJobStatus(job.status)) ||
           Boolean(health.namespace_exists && health.interface_exists)
         );
+        const phaseLabel = keepalivePhase === "steady" ? "稳态" : "创建期";
         const tokenKeepalive = !keepalive
           ? (provisioned ? "等待首次 refreshToken" : "未启动")
           : clientKeepalive?.terminal
             ? "登录已过期，请重新生成上下文"
             : tokenKeepaliveAttempts > 0
-              ? `${tokenKeepaliveSucceeded}/${tokenKeepaliveAttempts} 成功，失败 ${tokenKeepaliveFailed}`
-              : "等待首次 refreshToken";
+              ? `【${phaseLabel}】${tokenKeepaliveSucceeded}/${tokenKeepaliveAttempts} 成功，失败 ${tokenKeepaliveFailed}`
+              : `【${phaseLabel}】等待首次 refreshToken`;
         const observedRoutes = Array.isArray(health.observed_routes) ? health.observed_routes : (Array.isArray(health.observedRoutes) ? health.observedRoutes : []);
         const allowedIps = health.allowed_ips ?? health.allowedIps ?? fallback.allowed_ips ?? fallback.allowedIps;
         return {

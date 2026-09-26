@@ -611,6 +611,8 @@ export interface WireGuardClientSimConfig {
   businessValidationRounds?: number;
   /** 客户端专项用于生成 WireGuard 上下文的控制器场景 ID。 */
   contextControlScenarioId?: string;
+  /** 客户端池资产 TTL（小时）。到期后 Agent 后台自动回收，复用时续期。默认 2 小时。 */
+  poolTTLHours?: number;
   /** Legacy persisted field. Client lifecycle execution no longer reads a load plan. */
   unifiedLoadPlan?: UnifiedLoadPlan;
 }

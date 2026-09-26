@@ -1083,7 +1083,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     if (view === "agents" || view === "monitoring" || view === "acceptance" || (view === "run" && (runDomain === "env" || model.run.remoteEnabled)) || (view === "seed" && model.seedData.executionMode === "agent")) {
       fetchAgents();
       if (!agentTimerRef.current) {
-        agentTimerRef.current = window.setInterval(fetchAgents, 5000);
+        agentTimerRef.current = window.setInterval(() => { fetchAgents({ silent: true }); }, 5000);
       }
     } else {
       if (agentTimerRef.current) {
@@ -1093,10 +1093,13 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     }
   }, [view, runDomain, model.run.remoteEnabled, model.run.remoteUrl, model.seedData.executionMode]);
 
-  const fetchAgents = async () => {
+  const fetchAgents = async (options?: { silent?: boolean }) => {
     if (agentFetchInFlightRef.current) return;
     agentFetchInFlightRef.current = true;
-    setAgentsRefreshing(true);
+    const silent = options?.silent === true;
+    if (!silent) {
+      setAgentsRefreshing(true);
+    }
     try {
       if (!agentListLoadedRef.current) {
         const listed = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
@@ -1109,7 +1112,9 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     } catch {
       // ignore
     } finally {
-      setAgentsRefreshing(false);
+      if (!silent) {
+        setAgentsRefreshing(false);
+      }
       agentFetchInFlightRef.current = false;
     }
   };
@@ -1873,21 +1878,23 @@ sudo rm -rf /etc/sdp-perf-agent`}
         content: (
           <Space direction="vertical" style={{ width: "100%" }} size={10}>
             <Typography.Paragraph>
-              离线安装包位于桌面包目录：<code>{info.bundle_dir || "dist/quic-remote-bundle-linux-amd64"}</code>
+              离线安装包位于桌面包目录：<code>{info.bundle_dir || "dist/sdp-agent-v*（版本号+架构）"}</code>
             </Typography.Paragraph>
             <Typography.Paragraph>
-              压缩包文件名：<code>quic-remote-agent-linux-amd64.tar.gz</code>
+              压缩包文件名：<code>{(info as any).archive_name || "sdp-agent-v<版本>-<架构>.tar.gz"}</code>（版本号取 Agent 版本，架构取 amd64/arm64，解压后同名目录）
             </Typography.Paragraph>
             <Typography.Paragraph>
               <strong>Linux 部署方法：</strong>
               <pre style={{ background: "#f5f5f5", padding: 10, borderRadius: 4 }}>
-{`# 1. 将 quic-remote-agent-linux-amd64.tar.gz 复制到目标服务器
-# 2. 解压安装包
-tar -xzf quic-remote-agent-linux-amd64.tar.gz
-cd quic-remote-bundle-linux-amd64
+{`# 1. 将 sdp-agent-v<版本>-<架构>.tar.gz 复制到目标服务器
+# 2. 解压安装包（解压后目录与包名一致）
+tar -xzf sdp-agent-v<版本>-<架构>.tar.gz
+cd sdp-agent-v<版本>-<架构>
 
 # 3. 执行一键安装（内置标准凭证，免手动输入 Token）
-sudo ./install.sh http://<本机IP>:18081`}
+sudo ./install.sh http://<本机IP>:18081
+# 无 sudo 的监控/mock 节点：
+./install.sh --manager-url http://<本机IP>:18081 --user-mode --name srv-monitor-01`}
               </pre>
             </Typography.Paragraph>
           </Space>

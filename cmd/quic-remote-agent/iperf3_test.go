@@ -387,6 +387,7 @@ func TestBuildIperf3ClientArgs_UDPNeverPassesParallel(t *testing.T) {
 	}
 	foundU := false
 	foundL := false
+	foundServerOutput := false
 	for i, arg := range args {
 		if arg == "-u" {
 			foundU = true
@@ -394,12 +395,19 @@ func TestBuildIperf3ClientArgs_UDPNeverPassesParallel(t *testing.T) {
 		if arg == "-l" && i+1 < len(args) && args[i+1] == "1280" {
 			foundL = true
 		}
+		if arg == "--get-server-output" {
+			foundServerOutput = true
+		}
 	}
 	if !foundU {
 		t.Fatalf("-u must be present in UDP mode: %v", args)
 	}
 	if !foundL {
 		t.Fatalf("-l 1280 must be present in UDP mode: %v", args)
+	}
+	// UDP 每秒丢包/Jitter 时序依赖服务端回传的 server_output_text 事件。
+	if !foundServerOutput {
+		t.Fatalf("--get-server-output must be present in UDP mode: %v", args)
 	}
 
 	// In TCP mode, -P 4 and -R must be preserved
@@ -420,6 +428,9 @@ func TestBuildIperf3ClientArgs_UDPNeverPassesParallel(t *testing.T) {
 		}
 		if arg == "-R" {
 			foundR = true
+		}
+		if arg == "--get-server-output" {
+			t.Fatalf("--get-server-output must stay UDP-only: %v", tcpArgs)
 		}
 	}
 	if !foundP {

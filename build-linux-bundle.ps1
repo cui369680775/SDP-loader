@@ -29,7 +29,11 @@ foreach ($binding in @(
     throw "Version binding is stale or missing: $binding. Run scripts\build_desktop.ps1 to regenerate release bindings."
   }
 }
-$bundle = Join-Path $OutDir ("quic-remote-bundle-" + $GoOS + "-" + $GoArch)
+# Bundle naming: sdp-agent-v<agent_version>-<goarch>, e.g. sdp-agent-v0.6.6-amd64.
+# The version tracks release-version.json; the arch suffix tracks GoArch so
+# arm64 builds produce sdp-agent-vX.Y.Z-arm64 automatically after unpacking.
+$bundleLeaf = "sdp-agent-v$agentVersion-$GoArch"
+$bundle = Join-Path $OutDir $bundleLeaf
 $bundle = Join-Path $root $bundle
 
 [void](New-Item -ItemType Directory -Path $bundle -Force)
@@ -128,7 +132,9 @@ try {
   if (Test-Path (Join-Path $root "scripts\install.sh")) {
     $installShContent = Get-Content -LiteralPath (Join-Path $root "scripts\install.sh") -Raw
     $installShContent = $installShContent -replace 'DEFAULT_MANAGER_URL=".*?"', "DEFAULT_MANAGER_URL=`"$defaultManagerUrl`""
-    Set-Content -LiteralPath (Join-Path $bundle "install.sh") -Value $installShContent -Encoding UTF8
+    # Shell scripts must be LF without BOM; Set-Content -Encoding UTF8 writes CRLF and breaks bash ($'\r': command not found).
+    $installShContent = $installShContent -replace "`r`n", "`n"
+    [System.IO.File]::WriteAllText((Join-Path $bundle "install.sh"), $installShContent, [System.Text.UTF8Encoding]::new($false))
   }
   if (Test-Path (Join-Path $root "scripts\uninstall.sh")) {
     Copy-Item -LiteralPath (Join-Path $root "scripts\uninstall.sh") -Destination (Join-Path $bundle "uninstall.sh") -Force
@@ -266,7 +272,7 @@ mkdir -p "$ROOT/manager-data"
 '@
   Set-Content -LiteralPath (Join-Path $bundle "run-manager.sh") -Value $runMgr -Encoding UTF8
 
-  $archiveName = "quic-remote-agent-$GoOS-$GoArch.tar.gz"
+  $archiveName = "$bundleLeaf.tar.gz"
   $outArchive = Join-Path $OutDir $archiveName
   Remove-Item -LiteralPath (Join-Path $bundle $archiveName) -Force -ErrorAction SilentlyContinue
   Write-Host "Packaging offline tar.gz bundle: $outArchive"

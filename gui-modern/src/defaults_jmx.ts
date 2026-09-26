@@ -623,6 +623,7 @@ export const DEFAULT_MODEL: AppModel = {
     weakNetworkRateKbps: 1000,
     namespacePrefix: "sdp-client",
     sourceIpPool: "",
+    poolTTLHours: 2,
     wireguardInterfacePrefix: "wg-sdp",
     selectedAgentIds: [],
     agentWeights: {},

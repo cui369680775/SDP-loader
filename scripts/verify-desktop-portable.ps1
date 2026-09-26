@@ -21,9 +21,35 @@ function Step($name) {
 
 function Assert-Path($relative) {
   $path = Join-Path $PackageDir $relative
+  # Versioned bundle dirs (dist\sdp-agent-v*) support wildcards.
+  if ($relative.Contains("*")) {
+    if (-not (Get-Item -LiteralPath (Split-Path -Parent $path) -ErrorAction SilentlyContinue | Get-ChildItem -Filter (Split-Path -Leaf (Split-Path -Parent $path)) -ErrorAction SilentlyContinue)) {
+      $resolved = Get-ChildItem -LiteralPath (Join-Path $PackageDir "dist") -Directory -Filter "sdp-agent-v*" -ErrorAction SilentlyContinue | Select-Object -First 1
+      if (-not $resolved) {
+        throw "missing package item: $relative ($path)"
+      }
+      $path = Join-Path $resolved.FullName (Split-Path -Leaf $path | ForEach-Object { $_ })
+      $leaf = $relative -replace '^dist\\sdp-agent-v\*\\?', ''
+      if ($leaf) {
+        $path = Join-Path $resolved.FullName $leaf
+      } else {
+        $path = $resolved.FullName
+      }
+    }
+  }
   if (-not (Test-Path $path)) {
     throw "missing package item: $relative ($path)"
   }
+}
+
+function Find-VersionedBundleDir($baseDir) {
+  $dist = Join-Path $baseDir "dist"
+  $found = Get-ChildItem -LiteralPath $dist -Directory -Filter "sdp-agent-v*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+  if ($found) { return $found.FullName }
+  $legacy = Join-Path $dist "quic-remote-bundle-linux-amd64"
+  if (Test-Path $legacy) { return $legacy }
+  return $null
+}
   Write-Host "[OK] $relative"
 }
 
@@ -55,14 +81,14 @@ foreach ($item in @(
   "logs",
   "samples",
   "docs",
-  "dist\quic-remote-bundle-linux-amd64",
-  "dist\quic-remote-bundle-linux-amd64\quic-remote-agent",
-  "dist\quic-remote-bundle-linux-amd64\quic-loader",
-  "dist\quic-remote-bundle-linux-amd64\business-loader",
-  "dist\quic-remote-bundle-linux-amd64\seed-loader",
-  "dist\quic-remote-bundle-linux-amd64\assets\categraf-v0.5.17-linux-amd64.tar.gz",
-  "dist\quic-remote-bundle-linux-amd64\assets\categraf-v0.5.17-linux-arm64.tar.gz",
-  "dist\quic-remote-bundle-linux-amd64\manifest.json",
+  "dist\sdp-agent-v*",
+  "dist\sdp-agent-v*\quic-remote-agent",
+  "dist\sdp-agent-v*\quic-loader",
+  "dist\sdp-agent-v*\business-loader",
+  "dist\sdp-agent-v*\seed-loader",
+  "dist\sdp-agent-v*\assets\categraf-v0.5.17-linux-amd64.tar.gz",
+  "dist\sdp-agent-v*\assets\categraf-v0.5.17-linux-arm64.tar.gz",
+  "dist\sdp-agent-v*\manifest.json",
   "README.txt",
   "release-manifest.json"
 )) {
@@ -140,7 +166,7 @@ if ($StartRuntime) {
       "-local-business-loader-bin", $businessLoader,
       "-local-seed-loader-bin", $seedLoader,
       "-local-work-dir", $workDir,
-      "-bundle-dir", (Join-Path $PackageDir "dist\quic-remote-bundle-linux-amd64")
+      "-bundle-dir", (Find-VersionedBundleDir $PackageDir)
     )
     $startedManager = Start-Process -FilePath $manager -ArgumentList $args -WorkingDirectory $PackageDir -WindowStyle Hidden -PassThru
     Start-Sleep -Seconds 2

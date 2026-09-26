@@ -20,6 +20,8 @@ const reverseMaxResponseBytes = 32 * 1024 * 1024
 
 const reverseSnapshotRefreshInterval = 5 * time.Second
 
+const reverseSnapshotPrewarmTimeout = 2 * time.Second
+
 const (
 	reverseResultUploadAttempts = 5
 	reverseResultRetryDelay     = 100 * time.Millisecond
@@ -38,6 +40,11 @@ func (s *Server) startReverseSession(insecureSkipVerify bool) {
 		log.Printf("reverse Agent session disabled: manager.urls is empty")
 		return
 	}
+	// Wait briefly for the first async health snapshot so the initial poll is a
+	// full registration payload. registrationSnapshot itself never blocks on
+	// the health handler (see TestRegistrationSnapshotDoesNotBlockOnHealthHandler);
+	// this only runs once before the reverse loop starts.
+	s.prewarmReverseSnapshot(reverseSnapshotPrewarmTimeout)
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: insecureSkipVerify}} //nolint:gosec // Explicit per-Agent configuration for test environments.
 	client := &http.Client{Timeout: 40 * time.Second, Transport: transport}
 	managerIndex := 0
@@ -162,7 +169,27 @@ func (s *Server) registrationSnapshot() map[string]any {
 		snapshot["host"] = host
 	}
 	snapshot["version"] = agentVersion
+	// Always carry config-declared policy fields. A cold-start first poll can
+	// race the async health snapshot; without these keys the Manager records an
+	// identity-only agent and the GUI shows empty capabilities/roles until a
+	// later full snapshot or a manual policy save.
+	snapshot["allowed_roles"] = append([]string(nil), s.allowedRoles...)
+	snapshot["labels"] = cloneStringMap(s.labels)
 	return snapshot
+}
+
+func (s *Server) prewarmReverseSnapshot(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		s.reverseSnapshotMu.RLock()
+		ready := !s.reverseSnapshotAt.IsZero() && !s.reverseSnapshotRefreshing
+		s.reverseSnapshotMu.RUnlock()
+		if ready {
+			return
+		}
+		s.requestRegistrationSnapshotRefresh()
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func (s *Server) requestRegistrationSnapshotRefresh() {

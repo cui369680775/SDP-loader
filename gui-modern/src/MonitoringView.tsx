@@ -17,7 +17,7 @@ type MonitoringViewProps = {
   patchMonitoringNode: (nodeId: string, patch: Partial<MonitoringNodeConfig>) => void;
   addMonitoringNode: () => void;
   removeMonitoringNode: (nodeId: string) => void;
-  fetchAgents: () => void | Promise<void>;
+  fetchAgents: (options?: { silent?: boolean }) => void | Promise<void>;
   monitoringValidationIssues: string[];
   monitoringLoading: boolean;
   monitoringRunId: string;
@@ -76,7 +76,7 @@ export function MonitoringView({
                 options={agents.map((agent) => ({ label: `${agentDisplayName(agent)} | ${agent.status || "未知"} | ${agent.base_url}`, value: agent.id, disabled: agent.status !== "online" }))}
                 onChange={(coordinatorAgentId) => patchMonitoring({ coordinatorAgentId })}
               />
-              <Button onClick={fetchAgents}>刷新 Agent</Button>
+              <Button onClick={() => fetchAgents()}>刷新 Agent</Button>
             </Space>
             <Space wrap>
               <Input addonBefore="Prometheus地址" placeholder="http://prometheus:9090" style={{ width: 390 }} value={model.monitoring.prometheusUrl} onChange={(event) => patchMonitoring({ prometheusUrl: event.target.value })} />

@@ -90,6 +90,87 @@ func TestReversePollRedeliversCommandUntilAcknowledged(t *testing.T) {
 	}
 }
 
+func TestUpsertReverseSnapshotPreservesHealthFieldsOnIdentityOnlyPoll(t *testing.T) {
+	server := &Server{
+		agents: map[string]Agent{
+			"agt-1": {
+				ID:               "agt-1",
+				BaseURL:          "reverse://agt-1",
+				Transport:        "reverse",
+				DisplayName:      "业务节点-201",
+				AllowedRoles:     []string{"load_generator"},
+				Labels:           map[string]string{"zone": "a"},
+				AuthToken:        "token-1",
+				Version:          "0.6.6",
+				Capabilities:     []string{"resource_prometheus", "reverse_channel"},
+				CapabilityStatus: map[string]any{"resource_prometheus": map[string]any{"ok": true}},
+				NamespaceMode:    true,
+				WGLoader:         true,
+				Iperf3Available:  true,
+				OS:               "linux",
+				Arch:             "amd64",
+			},
+		},
+		reverseSessions: map[string]*reverseSession{},
+		reversePending:  map[string]chan agentgateway.CommandResult{},
+		bundleDir:       t.TempDir(),
+		storePath:       t.TempDir() + "/agents.json",
+	}
+	session := server.touchReverseSession("agt-1", "")
+	server.upsertReverseSnapshot("agt-1", "token-1", session, map[string]any{
+		"version": "0.6.6",
+		"name":    "sdp-agent-worker-01",
+	})
+	server.mu.Lock()
+	got := server.agents["agt-1"]
+	server.mu.Unlock()
+	if len(got.Capabilities) != 2 || got.Capabilities[0] != "resource_prometheus" {
+		t.Fatalf("capabilities cleared by identity-only poll: %#v", got.Capabilities)
+	}
+	if got.CapabilityStatus == nil {
+		t.Fatal("capability_status cleared by identity-only poll")
+	}
+	if !got.NamespaceMode || !got.WGLoader || !got.Iperf3Available || got.OS != "linux" || got.Arch != "amd64" {
+		t.Fatalf("health fields cleared by identity-only poll: %+v", got)
+	}
+	if len(got.AllowedRoles) != 1 || got.AllowedRoles[0] != "load_generator" || got.Labels["zone"] != "a" || got.DisplayName != "业务节点-201" {
+		t.Fatalf("policy metadata not preserved: %+v", got)
+	}
+}
+
+func TestUpsertReverseSnapshotAcceptsFullCapabilitySnapshot(t *testing.T) {
+	server := &Server{
+		agents: map[string]Agent{
+			"agt-2": {
+				ID:           "agt-2",
+				BaseURL:      "reverse://agt-2",
+				Transport:    "reverse",
+				AuthToken:    "token-2",
+				Capabilities: []string{"old_capability"},
+			},
+		},
+		reverseSessions: map[string]*reverseSession{},
+		reversePending:  map[string]chan agentgateway.CommandResult{},
+		bundleDir:       t.TempDir(),
+		storePath:       t.TempDir() + "/agents.json",
+	}
+	session := server.touchReverseSession("agt-2", "")
+	server.upsertReverseSnapshot("agt-2", "token-2", session, map[string]any{
+		"version":      "0.6.6",
+		"capabilities": []string{"resource_prometheus", "reverse_channel"},
+		"namespace_mode": true,
+	})
+	server.mu.Lock()
+	got := server.agents["agt-2"]
+	server.mu.Unlock()
+	if len(got.Capabilities) != 2 || got.Capabilities[0] != "resource_prometheus" {
+		t.Fatalf("full snapshot did not replace capabilities: %#v", got.Capabilities)
+	}
+	if !got.NamespaceMode {
+		t.Fatal("full snapshot did not apply namespace_mode")
+	}
+}
+
 func TestReversePollRegistersStableAgent(t *testing.T) {
 	// authorizeReverseAgent no longer default-allows an unknown agent_id when no
 	// enrollment token is configured, so a first-time poll must present one.

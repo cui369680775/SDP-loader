@@ -1231,8 +1231,25 @@ export function AppShellJmxV5ContentB() {
                           </Field>
                         </FieldGrid>
                       </Section>
+                      <Section
+                        title="客户端池资产"
+                        description="客户端池归属各 Agent，跨验收项复用（在线用户数建池 → 并发/新建连接复用）。到期后 Agent 后台自动回收；每次复用自动续期。"
+                      >
+                        <FieldGrid columns={3}>
+                          <Field label="池 TTL（小时）" hint="默认 2 小时，可配 0.25–24 小时。建池时下发，复用时续期。">
+                            <InputNumber
+                              min={0.25}
+                              max={24}
+                              step={0.5}
+                              style={{ width: "100%" }}
+                              value={Number(model.wireguardClientSim.poolTTLHours || 2)}
+                              onChange={(v) => patchModel({ ...model, wireguardClientSim: { ...model.wireguardClientSim, poolTTLHours: Math.min(24, Math.max(0.25, Number(v) || 2)) } })}
+                            />
+                          </Field>
+                        </FieldGrid>
+                      </Section>
                       <Toolbar extra={<Text type="secondary">共 {agents.length} 个节点</Text>}>
-                        <Button loading={agentsRefreshing} onClick={fetchAgents}>刷新 Agent</Button>
+                        <Button loading={agentsRefreshing} onClick={() => fetchAgents()}>刷新 Agent</Button>
                         <Button loading={runtimeCheckLoading} onClick={runRuntimeCheck}>环境自检</Button>
                         <Button onClick={showInstallCommand}>Agent 手册</Button>
                         <Button onClick={copyInstallCommand}>复制安装 / 更新命令</Button>
@@ -3667,7 +3684,7 @@ export function AppShellJmxV5ContentB() {
                   </FieldGrid>
                 </Section>
                 <Toolbar extra={<Text type="secondary">共 {agents.length} 个节点</Text>}>
-                  <Button loading={agentsRefreshing} onClick={fetchAgents}>刷新 Agent</Button>
+                  <Button loading={agentsRefreshing} onClick={() => fetchAgents()}>刷新 Agent</Button>
                   <Button loading={runtimeCheckLoading} onClick={runRuntimeCheck}>环境自检</Button>
                   <Button onClick={showInstallCommand}>Agent 手册</Button>
                   <Button onClick={copyInstallCommand}>复制安装 / 更新命令</Button>

@@ -222,6 +222,12 @@ export function evaluateTunnelAcceptance(input: {
   return { state: "fail", targetMbps, actualMbps: rxMbps, txMbps, rxMbps, measurement: "delivered", explanation: "接收侧最终汇总低于规格保证线。" };
 }
 
+export const UDP_OFFER_FACTOR = 1.25;
+
+export function udpOfferMbps(targetMbps: number): number {
+  return Math.ceil(Math.max(1, Number(targetMbps) || 1) * UDP_OFFER_FACTOR);
+}
+
 function roundToResolution(value: number, resolutionMbps: number): number {
   const resolution = Math.max(1, Math.floor(resolutionMbps));
   return Math.max(resolution, Math.round(value / resolution) * resolution);

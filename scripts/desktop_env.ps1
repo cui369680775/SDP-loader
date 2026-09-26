@@ -95,6 +95,16 @@ function Clear-DesktopFrontendCache {
   }
 }
 
+function Find-VersionedBundleDirHelper {
+  param([string]$BaseDir)
+  $dist = Join-Path $BaseDir "dist"
+  $found = Get-ChildItem -LiteralPath $dist -Directory -Filter "sdp-agent-v*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+  if ($found) { return $found.FullName }
+  $legacy = Join-Path $dist "quic-remote-bundle-linux-amd64"
+  if (Test-Path $legacy) { return $legacy }
+  return (Join-Path $dist "sdp-agent-v0.6.6-amd64")
+}
+
 function Assert-PortFree {
   param([int]$Port)
 
@@ -146,7 +156,7 @@ function Start-QuicManager {
     "-local-business-loader-bin", $businessLoaderExe,
     "-local-seed-loader-bin", $seedLoaderExe,
     "-local-work-dir", (Join-Path $RootDir "remote-jobs"),
-    "-bundle-dir", (Join-Path $RootDir "dist\quic-remote-bundle-linux-amd64")
+    "-bundle-dir", (Find-VersionedBundleDirHelper $RootDir)
   )
   Write-Host "[INFO] Starting quic-agent-manager on port $managerPort..."
   $proc = Start-Process -FilePath $managerExe -ArgumentList $args -WorkingDirectory $RootDir -WindowStyle Hidden -PassThru

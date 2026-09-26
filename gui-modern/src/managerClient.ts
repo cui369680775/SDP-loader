@@ -197,6 +197,9 @@ export function explainAgentProxyError(error: unknown): string {
   if (/HTTP 401|agent token required or invalid/i.test(detail)) {
     return "Agent Token 校验失败：Manager 保存的 Token 与节点当前 Token 不一致。请在该节点“更多 -> 修改 Token”中录入当前 Token 后重试。";
   }
+  if (/\/api\/wireguard\/clients\/start/i.test(detail) && /context input failed:\s*empty input/i.test(detail)) {
+    return `${detail}（执行端过旧：该 Agent 不识别新版流式流水上线字段 scenario_content/csv_content，且未收到 context_content/context_path。请在终端管理将该 Agent 更新到最新版本后重试。）`;
+  }
   return detail;
 }
 

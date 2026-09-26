@@ -193,3 +193,42 @@ func TestRegistrationSnapshotDoesNotBlockOnHealthHandler(t *testing.T) {
 	}
 	close(block)
 }
+
+func TestRegistrationSnapshotAlwaysIncludesConfiguredPolicy(t *testing.T) {
+	server := &Server{
+		agentID:      "agt-test",
+		displayName:  "sdp-agent-test",
+		allowedRoles: []string{"load_generator", "network_client"},
+		labels:       map[string]string{"zone": "a"},
+		handler:      http.NewServeMux(),
+	}
+	snapshot := server.registrationSnapshot()
+	roles, _ := snapshot["allowed_roles"].([]string)
+	if len(roles) != 2 || roles[0] != "load_generator" || roles[1] != "network_client" {
+		t.Fatalf("allowed_roles missing from cold-start snapshot: %#v", snapshot["allowed_roles"])
+	}
+	labels, _ := snapshot["labels"].(map[string]string)
+	if labels["zone"] != "a" {
+		t.Fatalf("labels missing from cold-start snapshot: %#v", snapshot["labels"])
+	}
+}
+
+func TestPrewarmReverseSnapshotTimesOutWhenHealthBlocks(t *testing.T) {
+	block := make(chan struct{})
+	server := &Server{
+		agentID: "agt-test",
+		handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			<-block
+		}),
+	}
+	started := time.Now()
+	server.prewarmReverseSnapshot(100 * time.Millisecond)
+	elapsed := time.Since(started)
+	close(block)
+	if elapsed < 80*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("prewarm reverse snapshot elapsed = %s, want ~100ms timeout", elapsed)
+	}
+	if !server.reverseSnapshotAt.IsZero() {
+		t.Fatal("blocked health handler must not mark the snapshot ready")
+	}
+}

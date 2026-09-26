@@ -49,4 +49,10 @@ describe("manager client request lifecycle", () => {
     expect(explainAgentProxyError(new Error("网络请求超时（30 秒）：http://agent.test:18080/health")))
       .toBe("网络请求超时（30 秒）：http://agent.test:18080/health");
   });
+
+  it("explains stale Agent for wireguard streaming empty input", () => {
+    const detail = explainAgentProxyError(new Error('节点请求失败：reverse://agt-1/api/wireguard/clients/start，HTTP 400，{"error":"context input failed: empty input"}'));
+    expect(detail).toContain("执行端过旧");
+    expect(detail).toContain("更新到最新版本后重试");
+  });
 });

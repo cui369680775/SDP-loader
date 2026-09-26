@@ -361,7 +361,8 @@ function Build-LinuxRemoteBundle {
   if ($LASTEXITCODE -ne 0) {
     throw "Linux remote bundle build failed with exit code $LASTEXITCODE"
   }
-  $bundle = Join-Path $RootDir "dist\quic-remote-bundle-linux-amd64"
+  $bundleLeaf = "sdp-agent-v$releaseAgentVersion-amd64"
+  $bundle = Join-Path $RootDir "dist\$bundleLeaf"
   foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")) {
     if (-not (Test-Path (Join-Path $bundle $required))) {
       throw "Linux remote bundle missing required file after build: $required"
@@ -397,7 +398,8 @@ $configDir = Join-Path $portableDir "config"
 $logsDir = Join-Path $portableDir "logs"
 $samplesDir = Join-Path $portableDir "samples"
 $docsDir = Join-Path $portableDir "docs"
-$portableBundleDir = Join-Path $portableDir "dist\quic-remote-bundle-linux-amd64"
+$portableBundleLeaf = "sdp-agent-v$releaseAgentVersion-amd64"
+$portableBundleDir = Join-Path $portableDir "dist\$portableBundleLeaf"
 if (-not (Test-Path $releaseExe)) {
   throw "Desktop EXE not found: $releaseExe"
 }
@@ -423,16 +425,16 @@ foreach ($required in @("quic-agent-manager.exe", "quic-remote-agent.exe", "agen
   }
 }
 
-$sourceBundleDir = Join-Path $rootDir "dist\quic-remote-bundle-linux-amd64"
+$sourceBundleDir = Join-Path $rootDir "dist\$portableBundleLeaf"
 if (-not (Test-Path $sourceBundleDir)) {
   throw "Linux remote bundle not found: $sourceBundleDir"
 }
 [void](New-Item -ItemType Directory -Path (Split-Path -Parent $portableBundleDir) -Force)
 [void](New-Item -ItemType Directory -Path $portableBundleDir -Force)
 Copy-Item -Path (Join-Path $sourceBundleDir "*") -Destination $portableBundleDir -Recurse -Force
-$sourceTarGz = Join-Path $rootDir "dist\quic-remote-agent-linux-amd64.tar.gz"
+$sourceTarGz = Join-Path $rootDir "$portableBundleLeaf.tar.gz"
 if (Test-Path $sourceTarGz) {
-  Copy-Item -LiteralPath $sourceTarGz -Destination (Join-Path (Split-Path $portableBundleDir -Parent) "quic-remote-agent-linux-amd64.tar.gz") -Force
+  Copy-Item -LiteralPath $sourceTarGz -Destination (Join-Path (Split-Path $portableBundleDir -Parent) "$portableBundleLeaf.tar.gz") -Force
 }
 foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")) {
   if (-not (Test-Path (Join-Path $portableBundleDir $required))) {
@@ -546,15 +548,15 @@ $manifestFiles = @(
   "tools\seed-loader.exe",
   "tools\wg-loader.exe",
   "tools\iperf3.exe",
-  "dist\quic-remote-bundle-linux-amd64\quic-remote-agent",
-  "dist\quic-remote-bundle-linux-amd64\quic-loader",
-  "dist\quic-remote-bundle-linux-amd64\business-loader",
-  "dist\quic-remote-bundle-linux-amd64\seed-loader",
-  "dist\quic-remote-bundle-linux-amd64\wg-loader",
-  "dist\quic-remote-bundle-linux-amd64\iperf3",
-  "dist\quic-remote-bundle-linux-amd64\assets\categraf-v0.5.17-linux-amd64.tar.gz",
-  "dist\quic-remote-bundle-linux-amd64\assets\categraf-v0.5.17-linux-arm64.tar.gz",
-  "dist\quic-remote-bundle-linux-amd64\manifest.json",
+  "dist\$portableBundleLeaf\quic-remote-agent",
+  "dist\$portableBundleLeaf\quic-loader",
+  "dist\$portableBundleLeaf\business-loader",
+  "dist\$portableBundleLeaf\seed-loader",
+  "dist\$portableBundleLeaf\wg-loader",
+  "dist\$portableBundleLeaf\iperf3",
+  "dist\$portableBundleLeaf\assets\categraf-v0.5.17-linux-amd64.tar.gz",
+  "dist\$portableBundleLeaf\assets\categraf-v0.5.17-linux-arm64.tar.gz",
+  "dist\$portableBundleLeaf\manifest.json",
   "scripts\verify-desktop-portable.ps1",
   "scripts\acceptance-smoke.ps1",
   "scripts\verify-login-debug.ps1",

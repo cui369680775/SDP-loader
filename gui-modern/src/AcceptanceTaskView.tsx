@@ -25,11 +25,11 @@ import {
   UserOutlined
 } from "@ant-design/icons";
 import type { Agent } from "./managerClient";
-import type { TunnelTestConfig } from "./types";
+import type { ScenarioModel, TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
-import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, type CapacityAcceptanceMetric } from "./acceptanceTask";
-import { summarizeWireGuardContextContent } from "./appShellDataHelpers";
+import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
+import { isWireGuardContextUsable, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
@@ -40,7 +40,7 @@ import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 import { effectiveControlScenarioSteps } from "./scenarioBuilder";
-import { jobsTimingTile, formatDurationSec } from "./AppShellJmxV5Shared";
+import { jobsTimingTile, formatDurationSec, WIREGUARD_CONTEXT_MAX_AGE_MS } from "./AppShellJmxV5Shared";
 import { isTerminalJobStatus, summarizeJobTiming } from "./runJob";
 
 type AcceptanceMode = "guarantee" | "peak";
@@ -151,6 +151,8 @@ export function AcceptanceTaskView() {
 	cleanupWireGuardClients,
 	startWireGuardClients,
 	stopWireGuardClients,
+	fetchWireGuardPoolAssets,
+	touchWireGuardPoolAsset,
 	generateWireGuardContexts,
 	startWireGuardObserve,
 	stopWireGuardObserve,
@@ -370,6 +372,31 @@ export function AcceptanceTaskView() {
       : null;
   }, [model.business.contextContent]);
 
+  // 流式流水上线兜底场景：Agent 侧执行控制层登录/策略场景自行生成 user_contexts 并建链。
+  // 缓存上下文缺失/过期/行数不足时用它，验收在“没有任何上下文”的冷启动下也能拉起客户端池。
+  const streamingFallbackScenario = useMemo<ScenarioModel | undefined>(() => {
+    // 流式上线与上下文生成一样要求“按用户/devId生成”公钥策略，否则多客户端会共用密钥。
+    if ((model.run.wireGuardKeyStrategy || "per_user") !== "per_user") return undefined;
+    const candidates: ScenarioModel[] = [];
+    if (wireGuardContextScenario) candidates.push(wireGuardContextScenario);
+    for (const scenario of model.scenarios) {
+      if (!candidates.some((item) => item.id === scenario.id)) candidates.push(scenario);
+    }
+    return candidates.find((scenario) => effectiveControlScenarioSteps(scenario)
+      .some((step) => step.templateId === "accessPolicy" || step.alias === "accessPolicy"));
+  }, [model.run.wireGuardKeyStrategy, wireGuardContextScenario, model.scenarios]);
+  const streamingFallbackScenarioId = streamingFallbackScenario?.id || "";
+
+  const capacityPoolMode = useMemo<WireGuardPoolStartMode>(() => resolveWireGuardPoolStartMode({
+    contextUsable: isWireGuardContextUsable({
+      content: model.business.contextContent,
+      updatedAt: model.business.contextUpdatedAt,
+      requiredRows: capacityClientCount,
+      maxAgeMs: WIREGUARD_CONTEXT_MAX_AGE_MS
+    }),
+    streamingScenarioId: streamingFallbackScenarioId
+  }), [capacityClientCount, model.business.contextContent, model.business.contextUpdatedAt, streamingFallbackScenarioId]);
+
   const [backendActiveConns, setBackendActiveConns] = useState<number | undefined>(undefined);
   const [backendTotalAccepted, setBackendTotalAccepted] = useState<number | undefined>(undefined);
 
@@ -432,14 +459,16 @@ export function AcceptanceTaskView() {
 		label: selectedCapacityMetric === "online_users" ? "控制层场景" : "用户上下文",
 		ok: selectedCapacityMetric === "online_users"
 			? Boolean(wireGuardContextScenario)
-			: true,
+			: capacityPoolMode !== "blocked",
 		detail: selectedCapacityMetric === "online_users"
 			? (wireGuardContextScenario
 				? `流式流水上线：场景「${wireGuardContextScenario.name || wireGuardContextScenario.id}」`
 				: "请先创建控制层登录/策略场景，才能按流式流水上线模式验收")
-			: (contextStats?.rows && contextStats.rows >= capacityClientCount
-				? `已就绪（缓存 ${contextStats.rows} 条，满足 ${capacityClientCount} 个用户）`
-				: `启动时若不足将自动生成（当前 ${contextStats?.rows || 0} 条）`)
+			: (capacityPoolMode === "context"
+				? `已就绪（缓存 ${contextStats?.rows || 0} 条，满足 ${capacityClientCount} 个用户）`
+				: capacityPoolMode === "streaming"
+					? `缓存上下文缺失或不足，启动时改用流式流水上线（场景「${streamingFallbackScenario?.name || streamingFallbackScenario?.id || ""}」）`
+					: `缓存上下文不可用（当前 ${contextStats?.rows || 0} 条），且无法回退流式上线：需要含登录/策略步骤的控制层场景，公钥策略需为“按用户/devId生成”`)
 	},
 	...(model.monitoring.enabled ? [{
 		label: "资源监控",
@@ -622,20 +651,23 @@ export function AcceptanceTaskView() {
 		contextGenStartedAtRef.current = startedAt;
 
 		let cancelled = false;
-		const target = capacityTask.target;
 		const clientCount = capacityTask.clientCount;
 
+		// 上下文只需要覆盖本轮客户端数：并发/新建指标的 target 是连接数，不能拿它当上下文行数。
 		const runGen = async () => {
 			if (setWireGuardContextTargetRef.current) {
-				setWireGuardContextTargetRef.current(target);
+				setWireGuardContextTargetRef.current(clientCount);
 			}
 			const genFn = generateWireGuardContextsRef.current;
 			if (genFn) {
 				try {
-					const res = await genFn(target);
+					const res = await genFn(clientCount);
 					if (cancelled) return;
 					if (res?.ok) {
 						message.success(`上下文生成完成，正在自动进入创建 ${clientCount} 个 WireGuard 客户端隧道...`);
+						setCapacityTask((prev) => prev ? { ...prev, stage: "launching_pool" } : prev);
+					} else if (streamingFallbackScenarioId) {
+						message.warning(`客户端上下文自动生成失败: ${res?.error || "请检查控制层配置"}，改用流式流水上线继续创建客户端池`);
 						setCapacityTask((prev) => prev ? { ...prev, stage: "launching_pool" } : prev);
 					} else {
 						message.error(`客户端上下文自动生成失败: ${res?.error || "请检查控制层配置"}`);
@@ -643,8 +675,13 @@ export function AcceptanceTaskView() {
 					}
 				} catch (err: any) {
 					if (cancelled) return;
-					message.error(`生成异常: ${err?.message || String(err)}`);
-					setCapacityTask((prev) => prev ? { ...prev, stage: "failed" } : prev);
+					if (streamingFallbackScenarioId) {
+						message.warning(`上下文生成异常: ${err?.message || String(err)}，改用流式流水上线继续创建客户端池`);
+						setCapacityTask((prev) => prev ? { ...prev, stage: "launching_pool" } : prev);
+					} else {
+						message.error(`生成异常: ${err?.message || String(err)}`);
+						setCapacityTask((prev) => prev ? { ...prev, stage: "failed" } : prev);
+					}
 				}
 			} else {
 				setCapacityTask((prev) => prev ? { ...prev, stage: "launching_pool" } : prev);
@@ -654,7 +691,7 @@ export function AcceptanceTaskView() {
 		return () => {
 			cancelled = true;
 		};
-	}, [capacityTask?.stage, capacityTask?.contextGenStartedAt, capacityTask?.target, capacityTask?.clientCount]);
+	}, [capacityTask?.stage, capacityTask?.contextGenStartedAt, capacityTask?.clientCount, streamingFallbackScenarioId]);
 
 	// 启动客户端池：仅在 startWireGuardClients 成功返回后进入 waiting_pool，
 	// 避免旧的 phase=done/就绪数在新任务尚未拉起时被 waiting_pool 误判为创建失败。
@@ -672,16 +709,49 @@ export function AcceptanceTaskView() {
 					await cleanupWireGuardClients({ skipConfirm: true });
 				} catch {}
 			}
-			// online_users uses streaming onboarding (scenario+CSV). Other capacity metrics
-			// pre-generate context and must start the pool from context_content, not streaming.
-			const useStreamingOnboarding = capacityTask.metric === "online_users";
-			const started = await startWireGuardClients({
+			// Pool assets live on the Agent: refresh LastUsedAt on reuse so the
+			// TTL sweeper keeps the pool across acceptance items.
+			if (reuseExistingPool && wireGuardClientsJobsRef?.current?.length) {
+				try {
+					await Promise.allSettled(wireGuardClientsJobsRef.current.map((job) => touchWireGuardPoolAsset(job.baseUrl, job.jobId)));
+				} catch {}
+			}
+		// online_users always streams (scenario+CSV). Other metrics prefer the batch
+		// pre-generated context and fall back to streaming onboarding when it is
+		// missing/expired/too short, so a cold start with no context can still run.
+		const poolMode = resolveWireGuardPoolStartMode({
+			contextUsable: isWireGuardContextUsable({
+				content: model.business.contextContent,
+				updatedAt: model.business.contextUpdatedAt,
+				requiredRows: capacityTask.clientCount,
+				maxAgeMs: WIREGUARD_CONTEXT_MAX_AGE_MS
+			}),
+			streamingScenarioId: streamingFallbackScenarioId
+		});
+		if (capacityTask.metric !== "online_users" && poolMode === "blocked") {
+			message.error(`无法创建客户端池：缓存上下文不可用（需要 ${capacityTask.clientCount} 条未过期的 user_contexts.jsonl），且无法回退流式上线（需要含登录/策略步骤的控制层场景，公钥策略需为“按用户/devId生成”）。请先生成上下文或修正配置后重试。`);
+			setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
+			return;
+		}
+		const useStreamingOnboarding = capacityTask.metric === "online_users" || poolMode === "streaming";
+		const onboardingScenarioId = capacityTask.metric === "online_users"
+			? String(wireGuardContextScenario?.id || model.wireguardClientSim.contextControlScenarioId || "").trim()
+			: streamingFallbackScenarioId;
+		if (useStreamingOnboarding && !onboardingScenarioId) {
+			message.error("最大在线用户数验收缺少客户端上线编排场景，已阻止发送空 scenario_id。请先在上方选择控制层登录/策略场景后再启动。");
+			setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
+			return;
+		}
+		if (capacityTask.metric !== "online_users" && poolMode === "streaming") {
+			message.info(`缓存上下文不可用，改用流式流水上线（场景「${streamingFallbackScenario?.name || onboardingScenarioId}」）创建 ${capacityTask.clientCount} 个客户端`);
+		}
+		const started = await startWireGuardClients({
 				forceEnable: true,
 				clientCount: capacityTask.clientCount,
 				selectedAgentIds: model.wireguardClientSim.selectedAgentIds?.length ? model.wireguardClientSim.selectedAgentIds : undefined,
 				tokenRefreshSec: 20,
 				...(useStreamingOnboarding
-					? { scenarioId: wireGuardContextScenario?.id || model.wireguardClientSim.contextControlScenarioId || "" }
+					? { scenarioId: onboardingScenarioId }
 					: {
 						contextContent: model.business.contextContent,
 						contextUpdatedAt: model.business.contextUpdatedAt
@@ -696,7 +766,7 @@ export function AcceptanceTaskView() {
 					: { ...previous, stage: "failed" };
 			});
 		})();
-			}, [capacityTask, model.wireguardClientSim.selectedAgentIds, startWireGuardClients, reuseExistingPool, wireGuardClientReadyCount, cleanupWireGuardClients, wireGuardContextScenario, model.wireguardClientSim.contextControlScenarioId, model.business.contextContent, model.business.contextUpdatedAt]);
+			}, [capacityTask, model.wireguardClientSim.selectedAgentIds, startWireGuardClients, reuseExistingPool, wireGuardClientReadyCount, cleanupWireGuardClients, wireGuardContextScenario, streamingFallbackScenario, model.wireguardClientSim.contextControlScenarioId, model.business.contextContent, model.business.contextUpdatedAt]);
 
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "waiting_pool") return;
@@ -842,7 +912,7 @@ export function AcceptanceTaskView() {
     const d = durationSec;
     const par = parallel;
     const proto = protocol;
-    const bw = proto === "udp" ? `${perAgentTargetMbps}M` : "";
+    const bw = proto === "udp" ? `${udpOfferMbps(perAgentTargetMbps)}M` : "";
     const extra = (model.tunnel.customArgs || "").trim();
     const activeNs = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
     const base = `iperf3 -c ${s} -p ${p} -t ${d}${proto === "udp" ? ` -u -b ${bw}` : ""}${par > 1 && proto !== "udp" ? ` -P ${par}` : ""}${model.tunnel.reverse && proto !== "udp" ? " -R" : ""}${extra ? ` ${extra}` : ""}`;
@@ -1068,6 +1138,7 @@ export function AcceptanceTaskView() {
     }
   }, [availableServerAgents, matchServerAgent, model.tunnel.autoServerEnabled, model.tunnel.port, model.tunnel.server, model.tunnel.serverAgentId, proxyAgent]);
 
+  const sendRateMbpsText = protocol === "udp" ? `${udpOfferMbps(perAgentTargetMbps)} Mbps` : `${perAgentTargetMbps} Mbps`;
   const readiness = [
     {
       label: "执行端环境",
@@ -1087,8 +1158,8 @@ export function AcceptanceTaskView() {
       label: "测量口径",
       ok: true,
       detail: acceptanceMode === "peak"
-        ? `${protocol.toUpperCase()} 接收侧峰值探测，当前档 ${activeTargetMbps} Mbps，稳定采样 ${durationSec}s${executionAgentCount > 1 ? `，${executionAgentCount} 个执行端各发约 ${perAgentTargetMbps} Mbps` : ""}`
-        : `${protocol.toUpperCase()} 接收侧保证线 ${targetMbps} Mbps，稳定采样 ${durationSec}s${executionAgentCount > 1 ? `，${executionAgentCount} 个执行端各发约 ${perAgentTargetMbps} Mbps` : ""}`
+        ? `${protocol.toUpperCase()} 接收侧峰值探测，当前档 ${activeTargetMbps} Mbps，稳定采样 ${durationSec}s${executionAgentCount > 1 ? `，${executionAgentCount} 个执行端各发约 ${sendRateMbpsText}` : ""}`
+        : `${protocol.toUpperCase()} 接收侧保证线 ${targetMbps} Mbps，稳定采样 ${durationSec}s${executionAgentCount > 1 ? `，${executionAgentCount} 个执行端各发约 ${sendRateMbpsText}` : ""}`
     }
   ];
   const peakProbeActive = acceptanceMode === "peak" && (peakProbe?.status === "launching" || peakProbe?.status === "awaiting");
@@ -1123,7 +1194,7 @@ export function AcceptanceTaskView() {
       protocol,
       durationSec,
       parallel: protocol === "udp" ? 1 : parallel,
-      bandwidth: protocol === "udp" ? `${Math.ceil(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
+      bandwidth: protocol === "udp" ? `${udpOfferMbps(totalTargetMbps / Math.max(1, executionAgentCount))}M` : model.tunnel.bandwidth,
       reverse: protocol === "udp" ? false : Boolean(model.tunnel.reverse),
       clientAgentIds: clientIds,
       customArgs: customArgs || undefined,
@@ -1189,7 +1260,8 @@ export function AcceptanceTaskView() {
         : (latestContextContent ? summarizeWireGuardContextContent(latestContextContent).allowedIps : []);
       if (generateWireGuardContexts) {
         try {
-          const genRes = await generateWireGuardContexts();
+          // 显式传目标数：setWireGuardContextTarget 是 React state，紧接着调用会读到旧值。
+          const genRes = await generateWireGuardContexts(1);
           if (genRes?.ok && genRes?.contextContent) {
             latestContextContent = genRes.contextContent;
             latestContextUpdatedAt = new Date().toISOString();
@@ -1262,27 +1334,45 @@ export function AcceptanceTaskView() {
           }
         });
 
+        // 阶段四启动来源：优先用未过期的缓存上下文，缺失时回退流式流水上线（冷启动也能建链）。
+        const tunnelPoolMode = resolveWireGuardPoolStartMode({
+          contextUsable: isWireGuardContextUsable({
+            content: latestContextContent,
+            updatedAt: latestContextUpdatedAt,
+            requiredRows: 1,
+            maxAgeMs: WIREGUARD_CONTEXT_MAX_AGE_MS
+          }),
+          streamingScenarioId: streamingFallbackScenarioId
+        });
+        if (tunnelPoolMode === "blocked") {
+          return { ok: false, error: "缓存上下文不可用，且无法回退流式上线（需要含登录/策略步骤的控制层场景，公钥策略需为“按用户/devId生成”），无法创建 WireGuard 隧道。请先生成上下文或修正配置后重试。" };
+        }
+        if (tunnelPoolMode === "streaming") {
+          message.info(`未发现可用的用户上下文，改用流式流水上线（场景「${streamingFallbackScenario?.name || streamingFallbackScenarioId}」）建立 WireGuard 隧道`);
+        }
+
         const clientStarted = await startWireGuardClients({
           forceEnable: true,
           clientCount: 1,
           selectedAgentIds: selectedAgentId ? [selectedAgentId] : undefined,
           tokenRefreshSec: 20,
-          contextContent: latestContextContent,
-          contextUpdatedAt: latestContextUpdatedAt,
+          ...(tunnelPoolMode === "context"
+            ? { contextContent: latestContextContent, contextUpdatedAt: latestContextUpdatedAt }
+            : { scenarioId: streamingFallbackScenarioId }),
           holdMonitoring: false
         });
         if (!clientStarted && !wireGuardClientsRunning && !wireGuardClientReadyCount) {
           return { ok: false, error: "启动 WireGuard 虚拟隧道创建失败，请检查客户端 Agent 状态" };
         }
 
-        // 轮询等待客户端隧道建立就绪 (最高等待 25s)
-        const maxWaitMs = 25000;
+        // 轮询等待客户端隧道建立就绪 (流式上线要等控制层登录换策略，放宽到 60s)
+        const maxWaitMs = tunnelPoolMode === "streaming" ? 60000 : 25000;
         const startWait = Date.now();
         let tunnelReady = false;
         while (Date.now() - startWait < maxWaitMs) {
           await new Promise((r) => setTimeout(r, 600));
           const waitedSec = Math.floor((Date.now() - startWait) / 1000);
-          setPipelineStage(`阶段 4/4: 创建 WireGuard 客户端建立虚拟隧道并启动 20s Token 续存...（已等待 ${waitedSec}s / 最长 25s）`);
+          setPipelineStage(`阶段 4/4: 创建 WireGuard 客户端建立虚拟隧道并启动 20s Token 续存...（已等待 ${waitedSec}s / 最长 ${Math.round(maxWaitMs / 1000)}s）`);
           const currentJobs = wireGuardClientsJobsRef?.current || [];
           if (currentJobs.some((j) => j.status === "failed")) {
             return { ok: false, error: "WireGuard 虚拟隧道创建失败，请查看客户端专项日志" };
@@ -1295,6 +1385,9 @@ export function AcceptanceTaskView() {
             tunnelReady = true;
             break;
           }
+        }
+        if (!tunnelReady) {
+          return { ok: false, error: `WireGuard 客户端隧道未在 ${Math.round(maxWaitMs / 1000)} 秒内就绪，请查看客户端专项日志确认登录与策略是否下发成功` };
         }
 
         activeNamespace = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
@@ -1323,7 +1416,7 @@ export function AcceptanceTaskView() {
       setPipelineStage("");
       setPipelineStartedAtMs(null);
     }
-  }, [availableServerAgents, clientIds, contextStats?.allowedIps, effectivePassword, effectiveUsername, generateWireGuardContexts, getEffectiveCsvInput, matchServerAgent, model, onlineClients, patchModel, pressureTestAgents, proxyAgent, remote, serverRunningInfo, setCsvContent, setWireGuardContextTarget, startWireGuardClients, startWireGuardObserve, wireGuardClientHealthRows, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
+  }, [availableServerAgents, clientIds, contextStats?.allowedIps, effectivePassword, effectiveUsername, generateWireGuardContexts, getEffectiveCsvInput, matchServerAgent, model, onlineClients, patchModel, pressureTestAgents, proxyAgent, remote, serverRunningInfo, setCsvContent, setWireGuardContextTarget, startWireGuardClients, startWireGuardObserve, streamingFallbackScenario, streamingFallbackScenarioId, wireGuardClientHealthRows, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
 
   const startAcceptance = async () => {
     if (!checkRbacPrerequisite()) return;
@@ -1444,12 +1537,17 @@ export function AcceptanceTaskView() {
 				const mockHost = targetMockAgent.host || "127.0.0.1";
 				const mockPort = mockServerPort || 19090;
 				try {
-					await proxyAgent(targetMockAgent.base_url, "/api/mock/start", "POST", {
+					const mockRes = await proxyAgent(targetMockAgent.base_url, "/api/mock/start", "POST", {
 						port: mockPort,
 						protocol: "http"
-					});
+					}) as { running?: boolean; error?: string };
+					if (mockRes && mockRes.running === false) {
+						throw new Error(mockRes.error || "Mock 服务未进入运行状态");
+					}
 				} catch (err: any) {
-					console.warn("启动 Agent Mock 服务提示:", err);
+					const detail = err?.message || String(err);
+					message.error(`Mock 服务启动失败（${mockHost}:${mockPort}）：${detail}。该端口可能被其他进程占用，请释放端口或更换 Mock 监听端口后重试。`);
+					return;
 				}
 
 				const allowedIps = contextStats?.allowedIps || [];

@@ -45,7 +45,7 @@ export function AgentEnvironmentPanel(props: ResultViewProps) {
           <Input addonBefore="名称" placeholder="可选" value={agentName} style={{ width: 220 }} onChange={(e) => setAgentName(e.target.value)} />
           <Input.Password addonBefore="Token" placeholder="可选；与安全安装命令保持一致" value={agentToken} style={{ width: 320 }} onChange={(e) => setAgentToken(e.target.value)} />
           <Button type="primary" onClick={saveManualAgent}>保存并探测</Button>
-          <Button onClick={fetchAgents}>刷新 Agent</Button>
+          <Button onClick={() => fetchAgents()}>刷新 Agent</Button>
           <Button loading={runtimeCheckLoading} onClick={runRuntimeCheck}>环境自检</Button>
           <Button onClick={showInstallCommand}>Agent手册</Button>
           <Button onClick={copyInstallCommand}>复制安装/更新命令</Button>

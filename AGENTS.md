@@ -12,3 +12,4 @@
 - Concurrent connections require `connection_mode=hold_open` and `connection_peak_basis=overlapping_hold_open_windows`.
 - New connection rate requires `connection_mode=request` and `connection_rate_basis=successful_dials_one_second_bucket`.
 - Missing required evidence is `inconclusive`; a completed task with valid evidence below target is `fail`, including an observed connection peak of zero.
+- UDP tunnel throughput must offer 1.25× the target line (`udpOfferMbps` in `gui-modern/src/acceptanceTask.ts`); judgment still compares receiver-side delivered Mbps against the target with no tolerance.

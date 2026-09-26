@@ -20,7 +20,7 @@ type SeedDataViewProps = {
   seedOutputDir: string;
   defaultAdminBaseUrl: string;
   patchSeedData: (patch: Partial<AppModel["seedData"]>) => void;
-  fetchAgents: () => Promise<unknown>;
+  fetchAgents: (options?: { silent?: boolean }) => Promise<unknown>;
   applyEnvironmentToSeedData: () => void;
   extractCsvDeviceFingerprints: (csvText: string) => string[];
   agentDisplayName: (agent: Agent) => string;
@@ -93,7 +93,7 @@ export function SeedDataView({
                     }))}
                     onChange={(v) => patchSeedData({ agentId: v })}
                   />
-                  <Button onClick={fetchAgents}>刷新 Agent</Button>
+                  <Button onClick={() => fetchAgents()}>刷新 Agent</Button>
                 </>
               )}
             </Space>

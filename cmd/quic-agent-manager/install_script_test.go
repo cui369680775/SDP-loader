@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -55,9 +56,9 @@ func TestAgentInstallerVerifiesOnlyInstalledBundleFiles(t *testing.T) {
 		"verify_bundle_file \"$file\"",
 		"verify_bundle_file iperf3",
 		"SHA256SUMS is missing required Agent file",
-		"Agent service restarted; waiting for local health...",
+		"Agent starting; waiting for local health...",
 		"grep -q '^Local health:   ok'",
-		"Agent service did not become healthy within 20 seconds.",
+		"Agent did not become healthy within 20 seconds.",
 		"journalctl -u sdp-perf-agent -n 50 --no-pager",
 		"Agent installed and healthy.",
 		"cleanup_managed_categraf()",
@@ -67,6 +68,33 @@ func TestAgentInstallerVerifiesOnlyInstalledBundleFiles(t *testing.T) {
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("Agent installer checksum scope missing %q", want)
+		}
+	}
+}
+
+func TestAgentInstallerUserModeSkipsSudoSteps(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	for _, want := range []string{
+		"--user-mode",
+		"USER_MODE=1",
+		`INSTALL_DIR="$HOME/quic-remote"`,
+		`CONFIG_PATH="$INSTALL_DIR/agent.yaml"`,
+		"User mode: skipping system package install (no sudo)",
+		"User mode: skipping kernel tuning (requires sudo)",
+		`nohup "$INSTALL_DIR/quic-remote-agent" -config "$CONFIG_PATH"`,
+		`echo "$!" > "$INSTALL_DIR/agent.pid"`,
+		"restart-agent.sh",
+		"@reboot $INSTALL_DIR/restart-agent.sh",
+		"WireGuard namespace clients and kernel tuning require a sudo install",
+		"--listen <addr>",
+		`printf 'listen: "%s"\n' "$LISTEN"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("Agent installer user mode missing %q", want)
 		}
 	}
 }
@@ -338,6 +366,13 @@ func TestAgentUpdatePreflightMustConfirmReachableCurrentBundle(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("response missing %s: %s", want, rec.Body.String())
 		}
+	}
+}
+
+func TestBundleArchiveNameTracksVersionAndArch(t *testing.T) {
+	want := "sdp-agent-v" + expectedLocalAgentVersion + "-" + runtime.GOARCH + ".tar.gz"
+	if got := bundleArchiveName(); got != want {
+		t.Fatalf("bundleArchiveName() = %q, want %q", got, want)
 	}
 }
 

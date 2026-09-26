@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe } from "./acceptanceTask";
+import { evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps } from "./acceptanceTask";
 
 describe("tunnel acceptance task", () => {
 	it("uses ready tunnel clients for the online-user target", () => {
@@ -136,15 +136,21 @@ describe("tunnel acceptance task", () => {
     const buildTunnelConfigMock = (protocol: string, parallel: number) => ({
       protocol,
       parallel: protocol === "udp" ? 1 : parallel,
-      bandwidth: protocol === "udp" ? "100M" : ""
+      bandwidth: protocol === "udp" ? `${udpOfferMbps(100)}M` : ""
     });
 
     const udpConfig = buildTunnelConfigMock("udp", 4);
     expect(udpConfig.parallel).toBe(1);
-    expect(udpConfig.bandwidth).toBe("100M");
+    expect(udpConfig.bandwidth).toBe("125M");
 
     const tcpConfig = buildTunnelConfigMock("tcp", 4);
     expect(tcpConfig.parallel).toBe(4);
+  });
+
+  it("offers 1.25x the UDP target so the delivered rate can reach the guarantee line", () => {
+    expect(udpOfferMbps(600)).toBe(750);
+    expect(udpOfferMbps(100)).toBe(125);
+    expect(udpOfferMbps(0)).toBe(2);
   });
 });
 

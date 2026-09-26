@@ -1181,7 +1181,7 @@ export function AppShellJmxV5ContentA() {
                 <Section
                   title="执行端"
                   description="铺底任务只访问管理平台接口，默认本地执行即可；只有本机无法访问管理平台时，再选择能访问该地址的 Agent。"
-                  extra={model.seedData.executionMode === "agent" ? <Button size="small" onClick={fetchAgents}>刷新 Agent</Button> : null}
+                  extra={model.seedData.executionMode === "agent" ? <Button size="small" onClick={() => fetchAgents()}>刷新 Agent</Button> : null}
                 >
                   <FieldGrid columns={3}>
                     <Field label="执行方式">

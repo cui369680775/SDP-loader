@@ -367,6 +367,7 @@ func (s *Server) upsertReverseSnapshot(agentID, authToken string, session *rever
 	if incoming.Name == "" {
 		incoming.Name = agentID
 	}
+	_, hasCapabilities := snapshot["capabilities"]
 	s.mu.Lock()
 	if existing, exists := s.agents[agentID]; exists {
 		if existing.DisplayName != "" && !isLegacyAgentDisplayName(existing.DisplayName) {
@@ -380,6 +381,12 @@ func (s *Server) upsertReverseSnapshot(agentID, authToken string, session *rever
 		}
 		if existing.AuthToken != "" {
 			incoming.AuthToken = existing.AuthToken
+		}
+		// Identity-only cold-start polls omit health-derived fields (including
+		// capabilities). Keep the last observed values instead of zeroing them
+		// so the GUI does not lose roles/capabilities between full snapshots.
+		if !hasCapabilities {
+			preserveReverseHealthFields(&existing, &incoming)
 		}
 	}
 	if incoming.AuthToken == "" {
@@ -395,6 +402,53 @@ func (s *Server) upsertReverseSnapshot(agentID, authToken string, session *rever
 	if shouldPersist {
 		s.saveStore()
 	}
+}
+
+func preserveReverseHealthFields(existing, incoming *Agent) {
+	incoming.Capabilities = append([]string(nil), existing.Capabilities...)
+	if existing.CapabilityStatus != nil {
+		incoming.CapabilityStatus = make(map[string]any, len(existing.CapabilityStatus))
+		for key, value := range existing.CapabilityStatus {
+			incoming.CapabilityStatus[key] = value
+		}
+	}
+	incoming.BundleRevision = existing.BundleRevision
+	incoming.BundleBuiltAt = existing.BundleBuiltAt
+	incoming.Iperf3Available = existing.Iperf3Available
+	incoming.Iperf3Version = existing.Iperf3Version
+	incoming.Iperf3Path = existing.Iperf3Path
+	incoming.Iperf3Source = existing.Iperf3Source
+	incoming.Iperf3Error = existing.Iperf3Error
+	incoming.CategrafAvailable = existing.CategrafAvailable
+	incoming.CategrafPath = existing.CategrafPath
+	incoming.CategrafFingerprint = existing.CategrafFingerprint
+	incoming.CategrafError = existing.CategrafError
+	incoming.PID = existing.PID
+	incoming.OS = existing.OS
+	incoming.Arch = existing.Arch
+	incoming.CPUNum = existing.CPUNum
+	incoming.Goroutines = existing.Goroutines
+	incoming.UptimeSec = existing.UptimeSec
+	incoming.MemAllocMB = existing.MemAllocMB
+	incoming.MemSysMB = existing.MemSysMB
+	incoming.HostMetrics = existing.HostMetrics
+	incoming.Capacity = existing.Capacity
+	incoming.AgentValidity = existing.AgentValidity
+	incoming.JobsTotal = existing.JobsTotal
+	incoming.JobsRunning = existing.JobsRunning
+	incoming.BusinessLoader = existing.BusinessLoader
+	incoming.BusinessLoaderPath = existing.BusinessLoaderPath
+	incoming.NamespaceBusinessPool = existing.NamespaceBusinessPool
+	incoming.ClientRuntime = existing.ClientRuntime
+	incoming.WGLoader = existing.WGLoader
+	incoming.WGCmdPath = existing.WGCmdPath
+	incoming.WGCmdError = existing.WGCmdError
+	incoming.WGLoaderPath = existing.WGLoaderPath
+	incoming.MixedJourney = existing.MixedJourney
+	incoming.RealBusiness = existing.RealBusiness
+	incoming.NamespaceMode = existing.NamespaceMode
+	incoming.IPCmdPath = existing.IPCmdPath
+	incoming.IPCmdError = existing.IPCmdError
 }
 
 func persistentReverseAgent(agent Agent) Agent {

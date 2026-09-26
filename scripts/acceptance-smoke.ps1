@@ -24,6 +24,16 @@ function Assert-HttpOk($url, $method = "GET") {
   return $resp
 }
 
+function Find-VersionedBundleDirHelper {
+  param([string]$BaseDir)
+  $dist = Join-Path $BaseDir "dist"
+  $found = Get-ChildItem -LiteralPath $dist -Directory -Filter "sdp-agent-v*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+  if ($found) { return $found.FullName }
+  $legacy = Join-Path $dist "quic-remote-bundle-linux-amd64"
+  if (Test-Path $legacy) { return $legacy }
+  return $null
+}
+
 function Resolve-PackageDir {
   if (-not [string]::IsNullOrWhiteSpace($PackageDir)) {
     return (Resolve-Path -LiteralPath $PackageDir).Path
@@ -62,7 +72,7 @@ function Ensure-ManagerRunning($packageRoot, $base) {
     "-local-business-loader-bin", $businessLoader,
     "-local-seed-loader-bin", $seedLoader,
     "-local-work-dir", $workDir,
-    "-bundle-dir", (Join-Path $packageRoot "dist\quic-remote-bundle-linux-amd64")
+    "-bundle-dir", (Find-VersionedBundleDirHelper $packageRoot)
   )
   $proc = Start-Process -FilePath $manager -ArgumentList $args -WorkingDirectory $packageRoot -WindowStyle Hidden -PassThru
   for ($i = 0; $i -lt 10; $i += 1) {

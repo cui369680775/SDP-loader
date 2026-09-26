@@ -1619,6 +1619,13 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         ? (model.scenarios.find((s) => s.id === model.wireguardClientSim.contextControlScenarioId) || model.scenarios[0])
         : undefined);
     const isStreamingOnboarding = Boolean(selectedScenario && wantsStreaming);
+    if (isStreamingOnboarding) {
+      const outdated = targets.filter((target) => !semanticVersionAtLeast(String(target.version || ""), EXPECTED_AGENT_VERSION));
+      if (outdated.length) {
+        message.error(`流式流水上线需要 Agent ${EXPECTED_AGENT_VERSION} 及以上版本，当前 ${outdated.map((agent) => `${agentDisplayName(agent)}=版本${agent.version || "未知"}`).join("、")} 过旧会报 context input failed: empty input。请先在终端管理更新 Agent 后重试。`);
+        return false;
+      }
+    }
 
     let scenarioContent = "";
     let streamingCsv = "";
@@ -1770,7 +1777,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           weak_network_jitter_ms: model.wireguardClientSim.weakNetworkEnabled ? Math.max(0, Number(model.wireguardClientSim.weakNetworkJitterMs || 0)) : 0,
           weak_network_loss_percent: model.wireguardClientSim.weakNetworkEnabled ? Math.min(100, Math.max(0, Number(model.wireguardClientSim.weakNetworkLossPercent || 0))) : 0,
           weak_network_rate_kbps: model.wireguardClientSim.weakNetworkEnabled ? Math.max(0, Number(model.wireguardClientSim.weakNetworkRateKbps || 0)) : 0,
-          token_refresh_sec: Math.max(0, Number(override?.tokenRefreshSec || model.wireguardClientSim.tokenRefreshSec || 0))
+          token_refresh_sec: Math.max(0, Number(override?.tokenRefreshSec || model.wireguardClientSim.tokenRefreshSec || 0)),
+          insecure_tls: Boolean(wireGuardClientBusiness.insecureTLS),
+          pool_ttl_hours: Math.min(24, Math.max(0.25, Number(model.wireguardClientSim.poolTTLHours || 2)))
         };
         if (isStreamingOnboarding) {
           const shardCsv = String(csvShards[i]?.content || streamingCsv || "").trim()
@@ -1878,6 +1887,27 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setWireGuardClientsPhase("stopping");
     await Promise.allSettled(wireGuardClientsJobsRef.current.map((job) => proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/stop`, "POST")));
     await pollWireGuardClientsJobs(wireGuardClientsJobsRef.current, "stop-status");
+  };
+
+  // Pool assets live on the Agent (pool_meta.json), keyed by clients job id.
+  // Reuse touches the pool to refresh LastUsedAt so the TTL sweeper keeps it.
+  const fetchWireGuardPoolAssets = async (baseUrl: string): Promise<Array<{ pool_id?: string; clients_job_id?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number }>> => {
+    try {
+      const data = await proxyAgent(baseUrl, "/api/wireguard/pools", "GET") as { pools?: Array<{ pool_id?: string; clients_job_id?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number }> };
+      return Array.isArray(data?.pools) ? data.pools : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const touchWireGuardPoolAsset = async (baseUrl: string, clientsJobId: string): Promise<boolean> => {
+    try {
+      const ttlHours = Math.min(24, Math.max(0.25, Number(model.wireguardClientSim.poolTTLHours || 2)));
+      await proxyAgent(baseUrl, `/api/wireguard/pools/${clientsJobId}/touch`, "POST", { ttl_hours: ttlHours });
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const [wireGuardStormRunning, setWireGuardStormRunning] = useState(false);
@@ -2262,7 +2292,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
             timeout: `${Number(mode === "validation" ? model.wireguardClientSim.probeTimeoutSec || 3 : wireGuardClientBusiness.timeoutSec || 10)}s`,
             insecure_tls: Boolean(wireGuardClientBusiness.insecureTLS),
 			keep_alive: capacity ? false : Boolean(wireGuardClientBusiness.keepAlive),
-			connection_mode: capacity?.metric === "concurrent_connections" ? "hold_open" : (mode === "load" ? (wireGuardClientBusiness.connectionMode || "request") : "request"),
+			connection_mode: capacity?.metric === "concurrent_connections" ? "hold_open" : capacity?.metric === "new_connections" ? "request" : (mode === "load" ? (wireGuardClientBusiness.connectionMode || "request") : "request"),
             failure_sample_limit: Math.max(1, Number(wireGuardClientBusiness.failureSampleLimit || 50)),
             scenario_content: scenarioContent,
             concurrency: 1,
@@ -4722,7 +4752,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     autoLoadControlContextContent, evaluateBusinessAutoStop, showCompletionNotice, pollExecutionJobs, pollTunnelJobs,
     pollBusinessJobs, startBusinessTest, stopBusinessTest, wireGuardContextSourcePath, wireGuardContextAgeMs,
     wireGuardContextAgeMinutes, wireGuardContextStats, wireGuardClientAgentPlan, wireGuardBusinessConfiguredPlanSec, currentResultTaskLabel,
-    pollWireGuardClientsJobs, startWireGuardClients, stopWireGuardClients, wireGuardStormRunning, setWireGuardStormRunning,
+    pollWireGuardClientsJobs, startWireGuardClients, stopWireGuardClients, fetchWireGuardPoolAssets, touchWireGuardPoolAsset,
+    wireGuardStormRunning, setWireGuardStormRunning,
     wireGuardStormResult, setWireGuardStormResult, triggerWireGuardReconnectStorm, cleanupWireGuardClients, pollWireGuardObserveJobs,
     startWireGuardObserve, stopWireGuardObserve, startWireGuardClientsBusiness, patchMixedScenario, patchMixedThresholds,
     patchRealBusiness, patchRealBusinessLoadPlan, applyWorkloadPlan, patchRealBusinessUnifiedLoadPlan, activeRealBusinessScenario,

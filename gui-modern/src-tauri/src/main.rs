@@ -121,7 +121,7 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
     let business_loader_exe = runtime_bin(&root, "business-loader.exe");
     let seed_loader_exe = runtime_bin(&root, "seed-loader.exe");
     let work_dir = root.join("result").join("remote-jobs");
-    let bundle_dir = root.join("dist").join("quic-remote-bundle-linux-amd64");
+    let bundle_dir = resolve_bundle_dir(&root);
     let manager_data_dir = persistent_manager_data_dir(&root);
     migrate_legacy_manager_data(&root, &manager_data_dir)?;
 
@@ -800,10 +800,39 @@ mod tests {
     }
 }
 
+/// Bundle dirs are versioned as sdp-agent-v<version>-<arch>, e.g.
+/// sdp-agent-v0.6.6-amd64. Prefer the newest versioned dir and keep the
+/// legacy quic-remote-bundle-linux-amd64 name as a fallback.
+fn resolve_bundle_dir(root: &std::path::Path) -> std::path::PathBuf {
+    let dist = root.join("dist");
+    if let Ok(entries) = std::fs::read_dir(&dist) {
+        let mut versioned: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("sdp-agent-v"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        versioned.sort();
+        if let Some(latest) = versioned.pop() {
+            return latest;
+        }
+    }
+    let legacy = dist.join("quic-remote-bundle-linux-amd64");
+    if legacy.exists() {
+        return legacy;
+    }
+    dist.join("sdp-agent-v0.6.6-amd64")
+}
+
 #[tauri::command]
 fn open_offline_bundle_folder() -> Result<String, String> {
     let root = resolve_workspace_root()?;
-    let mut candidate = root.join("dist").join("quic-remote-bundle-linux-amd64");
+    let mut candidate = resolve_bundle_dir(&root);
     if !candidate.exists() {
         candidate = root.join("dist");
     }

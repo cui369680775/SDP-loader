@@ -16,6 +16,15 @@ Options:
   --label <key=value>    Agent label; may be repeated
   --install-dir <path>   Binary directory (default /opt/quic-remote)
   --config <path>        Config path (default /etc/sdp-perf-agent/agent.yaml)
+  --listen <addr>        Agent listen address (default :18080).
+                         User mode on a shared host should use a free port,
+                         e.g. --listen 127.0.0.1:18081.
+  --user-mode            Install without sudo: binaries + config under the
+                         install dir, Agent started with nohup instead of
+                         systemd. For monitor/mock nodes without sudo.
+                         Implies --install-dir $HOME/quic-remote
+                         --config $HOME/quic-remote/agent.yaml unless
+                         overridden explicitly.
   -h, --help             Show this help
 
 Environment:
@@ -33,6 +42,10 @@ MODE="reverse"
 AGENT_NAME="$(hostname 2>/dev/null || echo sdp-agent)"
 INSTALL_DIR="/opt/quic-remote"
 CONFIG_PATH="/etc/sdp-perf-agent/agent.yaml"
+LISTEN=":18080"
+USER_MODE=0
+INSTALL_DIR_EXPLICIT=0
+CONFIG_PATH_EXPLICIT=0
 ROLES=()
 LABELS=()
 
@@ -43,12 +56,28 @@ while [ "$#" -gt 0 ]; do
     --name) AGENT_NAME="${2:-}"; shift 2 ;;
     --role) ROLES+=("${2:-}"); shift 2 ;;
     --label) LABELS+=("${2:-}"); shift 2 ;;
-    --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
-    --config) CONFIG_PATH="${2:-}"; shift 2 ;;
+    --install-dir) INSTALL_DIR="${2:-}"; INSTALL_DIR_EXPLICIT=1; shift 2 ;;
+    --config) CONFIG_PATH="${2:-}"; CONFIG_PATH_EXPLICIT=1; shift 2 ;;
+    --listen) LISTEN="${2:-}"; shift 2 ;;
+    --user-mode) USER_MODE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 4 ;;
   esac
 done
+
+# User mode: everything lives under the user's home directory, no sudo,
+# no systemd, no system-wide sysctl/limits changes. Suitable for
+# monitor/mock nodes where only a personal account is available.
+# NOTE: user-mode Agents cannot create WireGuard namespaces or tune the
+# kernel; they support monitor collection, mock server and business load.
+if [ "$USER_MODE" = 1 ]; then
+  if [ "$INSTALL_DIR_EXPLICIT" = 0 ]; then
+    INSTALL_DIR="$HOME/quic-remote"
+  fi
+  if [ "$CONFIG_PATH_EXPLICIT" = 0 ]; then
+    CONFIG_PATH="$INSTALL_DIR/agent.yaml"
+  fi
+fi
 
 if [ -z "$MANAGER_URL" ]; then
   echo "--manager-url is required" >&2
@@ -94,6 +123,10 @@ fi
 
 install_network_tools() {
   command -v ip >/dev/null 2>&1 && command -v wg >/dev/null 2>&1 && return 0
+  if [ "$USER_MODE" = 1 ]; then
+    echo "User mode: skipping system package install (no sudo). Monitoring and mock server work without ip/wg; WireGuard namespace clients require a sudo install."
+    return 0
+  fi
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update && apt-get install -y iproute2 wireguard-tools || true
   elif command -v dnf >/dev/null 2>&1; then
@@ -107,6 +140,10 @@ install_network_tools() {
 install_network_tools
 
 tune_kernel_parameters() {
+  if [ "$USER_MODE" = 1 ]; then
+    echo "User mode: skipping kernel tuning (requires sudo). Monitor/mock workloads do not need it."
+    return 0
+  fi
   echo "Applying Linux kernel network and high-concurrency tuning..."
   local sysctl_conf="/etc/sysctl.d/99-sdp-perf-agent.conf"
   mkdir -p /etc/sysctl.d /etc/security/limits.d
@@ -191,8 +228,21 @@ EOF
 tune_kernel_parameters
 
 mkdir -p "$INSTALL_DIR" "$(dirname "$CONFIG_PATH")" "$INSTALL_DIR/remote-jobs"
-systemctl stop sdp-perf-agent 2>/dev/null || true
-systemctl stop quic-remote-agent 2>/dev/null || true
+if [ "$USER_MODE" = 1 ]; then
+  # Stop a previous user-mode instance owned by this install dir, if any.
+  if [ -f "$INSTALL_DIR/agent.pid" ]; then
+    kill "$(cat "$INSTALL_DIR/agent.pid" 2>/dev/null)" 2>/dev/null || true
+    sleep 1
+    if kill -0 "$(cat "$INSTALL_DIR/agent.pid" 2>/dev/null)" 2>/dev/null; then
+      kill -9 "$(cat "$INSTALL_DIR/agent.pid" 2>/dev/null)" 2>/dev/null || true
+    fi
+    rm -f "$INSTALL_DIR/agent.pid"
+  fi
+  pkill -f "$INSTALL_DIR/quic-remote-agent" 2>/dev/null || true
+else
+  systemctl stop sdp-perf-agent 2>/dev/null || true
+  systemctl stop quic-remote-agent 2>/dev/null || true
+fi
 
 # Categraf is a temporary managed collector, but older Agent versions did not
 # persist its PID and an interrupted deployment could leave it alive after the
@@ -267,7 +317,7 @@ else
     printf 'schema_version: sdp-agent/v1\n'
     printf 'agent_id: ""\n'
     printf 'display_name: "%s"\n' "${AGENT_NAME//\"/\\\"}"
-    printf 'listen: ":18080"\n'
+    printf 'listen: "%s"\n' "$LISTEN"
     printf 'public_url: ""\n'
     printf 'work_dir: "%s/remote-jobs"\n' "$INSTALL_DIR"
     printf 'manager:\n  urls:\n    - "%s"\n  transport: "%s"\n  auth_token: '\''%s'\''\n  enrollment_token: '\''%s'\''\n' "$MANAGER_URL" "$MODE" "$TOKEN" "$ENROLLMENT_TOKEN"
@@ -283,7 +333,26 @@ else
   chmod 0600 "$CONFIG_PATH"
 fi
 
-cat > /etc/systemd/system/sdp-perf-agent.service <<EOF
+if [ "$USER_MODE" = 1 ]; then
+  # User mode: no systemd. Run the Agent in the background with nohup and
+  # keep a pid file for upgrades. A user cron @reboot entry is printed below.
+  nohup "$INSTALL_DIR/quic-remote-agent" -config "$CONFIG_PATH" > "$INSTALL_DIR/agent.log" 2>&1 &
+  echo "$!" > "$INSTALL_DIR/agent.pid"
+  cat > "$INSTALL_DIR/restart-agent.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+DIR="\$(cd "\$(dirname "\$0")" && pwd)"
+if [ -f "\$DIR/agent.pid" ]; then
+  kill "\$(cat "\$DIR/agent.pid")" 2>/dev/null || true
+  sleep 1
+fi
+nohup "\$DIR/quic-remote-agent" -config "$CONFIG_PATH" > "\$DIR/agent.log" 2>&1 &
+echo \$! > "\$DIR/agent.pid"
+echo "Agent restarted, pid \$(cat "\$DIR/agent.pid")"
+EOF
+  chmod +x "$INSTALL_DIR/restart-agent.sh"
+else
+  cat > /etc/systemd/system/sdp-perf-agent.service <<EOF
 [Unit]
 Description=SDP Performance Test Agent
 After=network-online.target
@@ -306,11 +375,12 @@ LimitMEMLOCK=infinity
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable sdp-perf-agent
-systemctl restart sdp-perf-agent
+  systemctl daemon-reload
+  systemctl enable sdp-perf-agent
+  systemctl restart sdp-perf-agent
+fi
 
-echo "Agent service restarted; waiting for local health..."
+echo "Agent starting; waiting for local health..."
 agent_healthy=false
 for attempt in $(seq 1 20); do
   if "$INSTALL_DIR/agentctl" -config "$CONFIG_PATH" status 2>/dev/null | grep -q '^Local health:   ok'; then
@@ -321,11 +391,25 @@ for attempt in $(seq 1 20); do
 done
 
 if [ "$agent_healthy" != true ]; then
-  echo "Agent service did not become healthy within 20 seconds." >&2
-  systemctl --no-pager --full status sdp-perf-agent >&2 || true
-  journalctl -u sdp-perf-agent -n 50 --no-pager >&2 || true
+  echo "Agent did not become healthy within 20 seconds." >&2
+  if [ "$USER_MODE" = 1 ]; then
+    tail -n 50 "$INSTALL_DIR/agent.log" >&2 || true
+  else
+    systemctl --no-pager --full status sdp-perf-agent >&2 || true
+    journalctl -u sdp-perf-agent -n 50 --no-pager >&2 || true
+  fi
   exit 6
 fi
 
 echo "Agent installed and healthy."
 "$INSTALL_DIR/agentctl" -config "$CONFIG_PATH" status
+if [ "$USER_MODE" = 1 ]; then
+  echo ""
+  echo "User mode notes:"
+  echo "  - Install dir : $INSTALL_DIR"
+  echo "  - Config      : $CONFIG_PATH"
+  echo "  - Restart     : $INSTALL_DIR/restart-agent.sh"
+  echo "  - Logs        : $INSTALL_DIR/agent.log"
+  echo "  - Auto-start on reboot (optional): (crontab -l 2>/dev/null; echo \"@reboot $INSTALL_DIR/restart-agent.sh\") | crontab -"
+  echo "  - Capabilities: monitor + mock server + business load. WireGuard namespace clients and kernel tuning require a sudo install."
+fi

@@ -2007,7 +2007,7 @@ export function tunnelThroughputChartOption(samples: TunnelSampleRow[]) {
     yAxis: { type: "value", name: unit },
     series: [
       { name: `发送 ${unit}`, type: "line", smooth: false, showSymbol: false, data: samples.map((item) => roundNumber(Number(item.sentMbps || 0) / factor, 3)), lineStyle: { width: 2 } },
-      // interval 采样没有接收侧数据，留空且不连线，避免终点汇总被画成从 0 拉起。
+      // 没有接收侧采样（老日志/服务端回报缺失）时留空且不连线，避免终点汇总被画成从 0 拉起。
       { name: `接收 ${unit}`, type: "line", smooth: false, showSymbol: true, connectNulls: false, data: samples.map((item) => item.receivedMbps === undefined ? null : roundNumber(Number(item.receivedMbps) / factor, 3)), lineStyle: { width: 3 } }
     ]
   };

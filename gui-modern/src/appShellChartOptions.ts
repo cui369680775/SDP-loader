@@ -59,7 +59,7 @@ export function tunnelThroughputChartOption(samples: TunnelSampleRecord[]) {
     yAxis: { type: "value", name: "Mbps" },
     series: [
       { name: "发送 Mbps", type: "line", smooth: false, showSymbol: false, data: samples.map((item) => roundNumber(item.sentMbps, 3)), lineStyle: { width: 2 } },
-      // interval 采样没有接收侧数据，留空且不连线，避免终点汇总被画成从 0 垂直拉起的尖峰。
+      // 没有接收侧采样（老日志/服务端回报缺失）时留空且不连线，避免终点汇总被画成从 0 垂直拉起的尖峰。
       { name: "接收 Mbps", type: "line", smooth: false, showSymbol: true, connectNulls: false, data: samples.map((item) => item.receivedMbps === undefined ? null : roundNumber(item.receivedMbps, 3)), lineStyle: { width: 3 } }
     ]
   };

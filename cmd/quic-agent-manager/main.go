@@ -175,7 +175,7 @@ func main() {
 	localAgentListen := flag.String("local-agent-listen", ":18080", "listen address for local quic-remote-agent")
 	localAgentURL := flag.String("local-agent-url", "http://127.0.0.1:18080", "base url for local quic-remote-agent")
 	localRunWorkDir := flag.String("local-work-dir", "./remote-jobs", "work dir for local quic-remote-agent")
-	bundleDir := flag.String("bundle-dir", "./dist/quic-remote-bundle-linux-amd64", "directory containing linux remote agent bundle binaries")
+	bundleDir := flag.String("bundle-dir", "./dist/sdp-agent-v"+expectedLocalAgentVersion+"-"+runtime.GOARCH, "directory containing linux remote agent bundle binaries")
 	historyPath := flag.String("history-store", "./manager-data/run-history.json", "persistence store for run history records")
 	publicURL := flag.String("public-url", "", "stable public Manager URL advertised to Agents and install bundles")
 	enrollmentToken := flag.String("agent-enrollment-token", "", "shared enrollment token for first Agent registration; if empty, one is auto-generated and persisted next to -store")
@@ -1392,19 +1392,44 @@ func (s *Server) handleBundleOneClickInstaller(w http.ResponseWriter, r *http.Re
 	s.handleInstallScript(w, r)
 }
 
-func (s *Server) handleBundleArchive(w http.ResponseWriter, r *http.Request) {
-	applyCORS(w)
-	const archiveName = "quic-remote-agent-linux-amd64.tar.gz"
-	archivePath, ok := s.findBundleFile(archiveName)
-	if !ok {
-		alt := filepath.Join(filepath.Dir(s.bundleDir), archiveName)
-		if _, err := os.Stat(alt); err == nil {
-			archivePath = alt
-			ok = true
+// bundleArchiveName resolves the versioned sdp-agent tarball, e.g.
+// sdp-agent-v0.6.6-amd64.tar.gz. The name tracks release-version.json and
+// GOARCH so one glance shows the version and target architecture.
+func bundleArchiveName() string {
+	return fmt.Sprintf("sdp-agent-v%s-%s.tar.gz", expectedLocalAgentVersion, runtime.GOARCH)
+}
+
+func (s *Server) findBundleArchive() (string, string, bool) {
+	for _, name := range []string{bundleArchiveName(), "quic-remote-agent-linux-amd64.tar.gz"} {
+		if path, ok := s.findBundleFile(name); ok {
+			return path, name, true
+		}
+		if alt := filepath.Join(filepath.Dir(s.bundleDir), name); alt != "" {
+			if _, err := os.Stat(alt); err == nil {
+				return alt, name, true
+			}
 		}
 	}
+	// Fall back to any sdp-agent-v*.tar.gz next to the bundle dir so older
+	// or arm64 builds remain downloadable without code changes.
+	if dir := filepath.Dir(s.bundleDir); dir != "" {
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, entry := range entries {
+				name := entry.Name()
+				if !entry.IsDir() && strings.HasPrefix(name, "sdp-agent-v") && strings.HasSuffix(name, ".tar.gz") {
+					return filepath.Join(dir, name), name, true
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
+func (s *Server) handleBundleArchive(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	archivePath, archiveName, ok := s.findBundleArchive()
 	if !ok {
-		http.Error(w, "archive not found: "+archiveName, http.StatusNotFound)
+		http.Error(w, "archive not found: "+bundleArchiveName(), http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/gzip")
@@ -1438,7 +1463,7 @@ func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 		"base_url":            base,
 		"install_script":      base + "/api/bundle/install.sh",
 		"archive_url":         base + "/api/bundle/archive",
-		"archive_name":        "quic-remote-agent-linux-amd64.tar.gz",
+		"archive_name":        bundleArchiveName(),
 		"loader_url":          base + "/api/bundle/quic-loader",
 		"business_loader_url": base + "/api/bundle/business-loader",
 		"seed_loader_url":     base + "/api/bundle/seed-loader",
@@ -1702,7 +1727,7 @@ func (s *Server) validateRequiredRemoteBundle() error {
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("Linux Agent bundle is incomplete under %s; missing: %s. Rebuild desktop package to generate dist/quic-remote-bundle-linux-amd64 before updating remote agents", s.bundleDir, strings.Join(missing, ", "))
+		return fmt.Errorf("Linux Agent bundle is incomplete under %s; missing: %s. Rebuild desktop package to generate dist/sdp-agent-v%s-%s before updating remote agents", s.bundleDir, strings.Join(missing, ", "), expectedLocalAgentVersion, runtime.GOARCH)
 	}
 	return nil
 }
@@ -2328,10 +2353,14 @@ func (s *Server) findBundleFile(name string) (string, bool) {
 }
 
 func (s *Server) findBundleFileFromBase(base string, name string) (string, bool) {
+	versionedBundle := "sdp-agent-v" + expectedLocalAgentVersion + "-" + runtime.GOARCH
 	candidates := []string{
 		filepath.Join(s.bundleDir, name),
+		filepath.Join(base, "dist", versionedBundle, name),
 		filepath.Join(base, "dist", "quic-remote-bundle-linux-amd64", name),
+		filepath.Join(base, "..", "dist", versionedBundle, name),
 		filepath.Join(base, "..", "dist", "quic-remote-bundle-linux-amd64", name),
+		filepath.Join(base, "..", "..", "dist", versionedBundle, name),
 		filepath.Join(base, "..", "..", "dist", "quic-remote-bundle-linux-amd64", name),
 		filepath.Join(base, "tools", name),
 		filepath.Join(base, "tools", "linux-rpms", filepath.Base(name)),

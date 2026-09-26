@@ -9,9 +9,10 @@ export interface TunnelSummary {
   durationSec: number;
   sentMbps: number;
   /**
-   * 仅在 iperf3 真正上报接收侧速率时有值。客户端的 interval 采样只有发送侧
-   * `sum`，把它复制成接收速率会让「平均接收 == 平均发送」这种伪数据进结论，
-   * 所以未测得时保持 undefined，由界面显示「-」。
+   * 仅在 iperf3 真正上报接收侧速率时有值（`end` 汇总的 sum_received，或
+   * `--get-server-output` 回传的服务端逐秒行）。把发送速率复制过来会让
+   * 「平均接收 == 平均发送」这种伪数据进结论，所以未测得时保持 undefined，
+   * 由界面显示「-」。
    */
   receivedMbps?: number;
   retransmits?: number;
@@ -89,7 +90,69 @@ function mbpsFromBits(bitsPerSecond: unknown): number {
   return numberValue(bitsPerSecond) / 1_000_000;
 }
 
-function normalizeInterval(input: any, protocol: TunnelProtocol, base: TunnelSummary, index: number): TunnelLogSample | null {
+/**
+ * 服务端控制台的接收侧每秒行（由 `--get-server-output` 回传到
+ * `server_output_text` 事件）。客户端自己的 interval 只有发送侧 sum，
+ * 丢包率/Jitter/接收速率必须从这里取才是真实接收侧数据。
+ */
+export interface ServerIntervalStats {
+  startSec: number;
+  endSec: number;
+  jitterMs?: number;
+  lostPackets?: number;
+  packets?: number;
+  lossPercent?: number;
+  receivedMbps?: number;
+}
+
+// [  5]   0.00-1.00   sec  1.19 MBytes  9.99 Mbits/sec  0.004 ms  0/977 (0%)
+const SERVER_RECEIVER_LINE = /^\[\s*([^\]]*?)\s*\]\s+([\d.]+)-([\d.]+)\s+sec\s+\S+\s+\S+\s+([\d.]+)\s*([KMG]?)bits\/sec\s+([\d.]+)\s+ms\s+(\d+)\/(\d+)\s+\(([\d.]+)%\)/;
+
+function serverIntervalKey(startSec: number, endSec: number): string {
+  return `${startSec.toFixed(2)}-${endSec.toFixed(2)}`;
+}
+
+function finiteNumber(value: string): number | undefined {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * 解析 `server_output_text` 中的接收侧区间行，按 `start-end`（两位小数，与
+ * 客户端 interval 的取整一致）建映射。多流时优先保留 [SUM] 行；零长度尾行
+ * 与 `receiver` 汇总行的区间在客户端 interval 里没有对应项，会被自然忽略。
+ */
+export function parseServerOutputIntervals(text: string): Map<string, ServerIntervalStats> {
+  const out = new Map<string, ServerIntervalStats>();
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    // 带 receiver/sender 标记的是全程总结行，不是逐秒区间。
+    if (/\s(?:receiver|sender)$/.test(trimmed)) continue;
+    const match = SERVER_RECEIVER_LINE.exec(trimmed);
+    if (!match) continue;
+    const startSec = finiteNumber(match[2]);
+    const endSec = finiteNumber(match[3]);
+    if (startSec === undefined || endSec === undefined) continue;
+    const bitrate = finiteNumber(match[4]);
+    const unit = match[5];
+    const scale = unit === "K" ? 0.001 : unit === "G" ? 1000 : unit === "T" ? 1_000_000 : 1;
+    const stats: ServerIntervalStats = {
+      startSec,
+      endSec,
+      receivedMbps: bitrate !== undefined ? bitrate * scale : undefined,
+      jitterMs: finiteNumber(match[6]),
+      lostPackets: finiteNumber(match[7]),
+      packets: finiteNumber(match[8]),
+      lossPercent: finiteNumber(match[9])
+    };
+    const key = serverIntervalKey(startSec, endSec);
+    const existing = out.get(key);
+    if (!existing || match[1].trim() === "SUM") out.set(key, stats);
+  }
+  return out;
+}
+
+function normalizeInterval(input: any, protocol: TunnelProtocol, base: TunnelSummary, index: number, serverStats?: Map<string, ServerIntervalStats>): TunnelLogSample | null {
   const sum = input?.sum || input?.sum_sent || input?.sum_received;
   if (!sum || typeof sum !== "object") return null;
   const startSec = numberValue(sum.start ?? input?.start);
@@ -97,20 +160,24 @@ function normalizeInterval(input: any, protocol: TunnelProtocol, base: TunnelSum
   const sentSource = input?.sum_sent || sum;
   const receivedSource = input?.sum_received;
   const sentMbps = mbpsFromBits(sentSource?.bits_per_second);
-  // 客户端 interval 只有一个方向的 `sum`，没有服务端回报的接收速率。
-  const receivedMbps = receivedSource ? mbpsFromBits(receivedSource.bits_per_second) : undefined;
-  const lostPackets = optionalNumber(sum.lost_packets);
-  const packets = optionalNumber(sum.packets);
-  const lossPercent = optionalNumber(sum.lost_percent);
+  // 客户端 interval 只有一个方向的 `sum`；服务端回报的接收侧数据在
+  // server_output_text 里，逐秒匹配到本区间时优先采用。
+  const stats = serverStats?.get(serverIntervalKey(startSec, endSec));
+  const receivedMbps = stats?.receivedMbps ?? (receivedSource ? mbpsFromBits(receivedSource.bits_per_second) : undefined);
+  const lostPackets = stats?.lostPackets ?? optionalNumber(sum.lost_packets);
+  const packets = stats?.packets ?? optionalNumber(sum.packets);
+  const lossPercent = stats?.lossPercent
+    ?? optionalNumber(sum.lost_percent)
+    ?? (lostPackets !== undefined && packets ? lostPackets / packets * 100 : undefined);
   return {
     ...base,
     sentMbps,
     receivedMbps,
     retransmits: optionalNumber(sum.retransmits),
-    jitterMs: optionalNumber(sum.jitter_ms),
+    jitterMs: stats?.jitterMs ?? optionalNumber(sum.jitter_ms),
     lostPackets,
     packets,
-    lossPercent: lossPercent ?? (lostPackets !== undefined && packets ? lostPackets / packets * 100 : undefined),
+    lossPercent,
     protocol,
     durationSec: endSec > startSec ? endSec - startSec : base.durationSec,
     intervalIndex: index,
@@ -145,6 +212,7 @@ export function parseIperf3ClientLogSamples(log: string, base: TunnelSummary, ag
   const objects = jsonObjectsFromLog(log);
   const protocol = base.protocol;
   const intervals: any[] = [];
+  const serverTexts: string[] = [];
   for (const obj of objects) {
     if (Array.isArray(obj?.intervals)) {
       intervals.push(...obj.intervals);
@@ -154,12 +222,23 @@ export function parseIperf3ClientLogSamples(log: string, base: TunnelSummary, ag
       intervals.push(obj.data);
       continue;
     }
+    if (obj?.event === "server_output_text" && typeof obj?.data === "string") {
+      serverTexts.push(obj.data);
+      continue;
+    }
     if (obj?.interval) {
       intervals.push(obj.interval);
     }
   }
+  let serverStats: Map<string, ServerIntervalStats> | undefined;
+  if (serverTexts.length) {
+    serverStats = new Map();
+    for (const text of serverTexts) {
+      for (const [key, stats] of parseServerOutputIntervals(text)) serverStats.set(key, stats);
+    }
+  }
   return intervals
-    .map((item, index) => normalizeInterval(item, protocol, { ...base, agent }, index))
+    .map((item, index) => normalizeInterval(item, protocol, { ...base, agent }, index, serverStats))
     .filter((item): item is TunnelLogSample => Boolean(item));
 }
 
@@ -167,8 +246,9 @@ export function parseIperf3ClientLogSamples(log: string, base: TunnelSummary, ag
  * 把一个 iperf3 任务的一次轮询结果展开成采样行。
  *
  * 终态任务如果留有 `--json-stream` 客户端日志，就用日志里的 interval 还原出秒级
- * 趋势；但 interval 只有发送侧数据，接收速率、TCP 重传、UDP 丢包/Jitter 只存在于
- * iperf3 的 `end` 汇总里。所以最终汇总行必须与 interval 一起保留，否则总览卡片
+ * 趋势；客户端 interval 只有发送侧数据，接收速率、TCP 重传、UDP 全程丢包/Jitter
+ * 存在于 iperf3 的 `end` 汇总里，UDP 每秒接收侧丢包/Jitter 在 `server_output_text`
+ * 事件（服务端控制台回传）。所以最终汇总行必须与 interval 一起保留，否则总览卡片
  * 只能拿发送侧的 interval 平均值顶替，得出「平均接收 == 平均发送」「重传累计 0」
  * 这类错误结论。
  */

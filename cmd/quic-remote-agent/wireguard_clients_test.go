@@ -3,12 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,6 +116,49 @@ func TestBuildWireGuardClientInstancesFromContexts(t *testing.T) {
 	}
 	if strings.TrimSpace(string(keyBytes)) != "priv1" {
 		t.Fatalf("unexpected private key file content: %q", string(keyBytes))
+	}
+}
+
+func TestBuildWireGuardClientInstancesAssignsUniqueInterfaceNames(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	var sb strings.Builder
+	for i := 1; i <= 12; i++ {
+		fmt.Fprintf(&sb, `{"username":"u%d","wireguard":{"private_key":"priv%d","endpoint":"192.168.91.249:60002","address":"10.11.112.%d","allowed_ips":"10.255.255.1/32"}}`+"\n", i, i, i)
+	}
+	if err := os.WriteFile(contextPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := WireGuardClientsStartRequest{
+		ClientCount:              12,
+		NamespacePrefix:          "sdp-client",
+		WireGuardInterfacePrefix: "wg-sdp",
+		CleanupPolicy:            "manual",
+	}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		t.Fatal(err)
+	}
+	instances, err := buildWireGuardClientInstances(contexts, req, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for i, inst := range instances {
+		want := fmt.Sprintf("wg-sdp%d", i+1)
+		if inst.Interface != want {
+			t.Fatalf("instance %d interface = %q, want %q", i+1, inst.Interface, want)
+		}
+		if seen[inst.Interface] {
+			t.Fatalf("duplicate interface %q at instance %d", inst.Interface, i+1)
+		}
+		seen[inst.Interface] = true
+		if len(inst.Interface) > 15 {
+			t.Fatalf("instance %d interface %q exceeds IFNAMSIZ-1", i+1, inst.Interface)
+		}
 	}
 }
 
@@ -1158,5 +1203,184 @@ func TestStopActiveWireGuardObserveJobs(t *testing.T) {
 	}
 	if s.jobs["obs-2"].Status != "stopping" {
 		t.Fatalf("obs-2 status = %s, want stopping", s.jobs["obs-2"].Status)
+	}
+}
+
+func TestWireGuardPoolMetaTTLRules(t *testing.T) {
+	if got := normalizeWireGuardPoolTTLHours(0); got != defaultWireGuardPoolTTLHours {
+		t.Fatalf("default ttl = %v, want %v", got, defaultWireGuardPoolTTLHours)
+	}
+	if got := normalizeWireGuardPoolTTLHours(100); got != 24 {
+		t.Fatalf("clamped ttl = %v, want 24", got)
+	}
+	fresh := &WireGuardClientPoolMeta{PoolID: "p1", CreatedAt: time.Now(), TTLHours: 2}
+	if fresh.expired(time.Now()) {
+		t.Fatal("fresh pool must not be expired")
+	}
+	stale := &WireGuardClientPoolMeta{PoolID: "p2", CreatedAt: time.Now().Add(-3 * time.Hour), TTLHours: 2}
+	if !stale.expired(time.Now()) {
+		t.Fatal("3h-old pool with 2h ttl must be expired")
+	}
+}
+
+func TestWireGuardPoolMetaRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	meta := &WireGuardClientPoolMeta{PoolID: "pool-1", ClientsJobID: "wg-clients-1", ClientCount: 10, ReadyClients: 9, CreatedAt: time.Now(), LastUsedAt: time.Now(), TTLHours: 2}
+	writeWireGuardPoolMeta(dir, meta)
+	loaded, err := readWireGuardPoolMeta(dir)
+	if err != nil || loaded.PoolID != "pool-1" || loaded.ReadyClients != 9 {
+		t.Fatalf("round trip failed: %+v err=%v", loaded, err)
+	}
+	before := loaded.LastUsedAt
+	touched, err := touchWireGuardPoolMeta(dir, 4)
+	if err != nil || touched.TTLHours != 4 || touched.LastUsedAt.Before(before.Add(-time.Minute)) {
+		t.Fatalf("touch failed: %+v err=%v", touched, err)
+	}
+}
+
+func TestKeepaliveTaskIndexUsesInstanceIndex(t *testing.T) {
+	job := &Job{ID: "keepalive-index", LogMode: "quiet"}
+	instances := []WireGuardClientInstance{
+		{Index: 5, Namespace: "sdp-client-005"},
+		{Index: 9, Namespace: "sdp-client-009"},
+	}
+	contexts := []json.RawMessage{
+		json.RawMessage(`{"username":"u5","token":"t5","controller":"10.0.0.1:443"}`),
+		json.RawMessage(`{"username":"u9","token":"t9","controller":"10.0.0.1:443"}`),
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	stats := startWireGuardTokenKeepaliveDeferred(job, instances, contexts, 20, false, true, stop, &wg, nil)
+	if stats == nil {
+		t.Fatal("keepalive stats must not be nil")
+	}
+	defer func() { close(stop); wg.Wait() }()
+	if !stats.hasTask(5, "sdp-client-005") || !stats.hasTask(9, "sdp-client-009") {
+		t.Fatal("tasks must be keyed by instance index, not slice position")
+	}
+	stats.activate(5)
+	if !stats.byIndex[5].active.Load() {
+		t.Fatal("activate(5) must activate the instance-indexed task")
+	}
+	if !stats.activateByNamespace("sdp-client-009") || !stats.byIndex[9].active.Load() {
+		t.Fatal("activateByNamespace must activate the matching task")
+	}
+}
+
+func TestCreationKeepaliveForwardsInsecureTLS(t *testing.T) {
+	originalRefresh := refreshWireGuardTokenInNamespaceFn
+	defer func() { refreshWireGuardTokenInNamespaceFn = originalRefresh }()
+	var mu sync.Mutex
+	var gotInsecure []bool
+	refreshWireGuardTokenInNamespaceFn = func(_ string, _ wireGuardTokenContext, insecureTLS bool) (string, error) {
+		mu.Lock()
+		gotInsecure = append(gotInsecure, insecureTLS)
+		mu.Unlock()
+		return "", nil
+	}
+
+	job := &Job{ID: "keepalive-insecure", LogMode: "quiet", OutputDir: t.TempDir()}
+	instances := []WireGuardClientInstance{{Index: 1, Namespace: "sdp-client-001"}}
+	contexts := []json.RawMessage{
+		json.RawMessage(`{"username":"alice","token":"t1","controller":"10.0.0.1:443"}`),
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	stats := startWireGuardTokenKeepaliveDeferred(job, instances, contexts, 1, true, true, stop, &wg, nil)
+	if stats == nil {
+		t.Fatal("keepalive stats must not be nil")
+	}
+	stats.activate(1)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		seen := append([]bool(nil), gotInsecure...)
+		mu.Unlock()
+		if len(seen) > 0 {
+			close(stop)
+			wg.Wait()
+			if !seen[0] {
+				t.Fatal("creation keepalive must forward insecure_tls=true to refreshToken")
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	t.Fatal("creation keepalive never invoked refreshToken")
+}
+
+func TestDeferredKeepaliveActivatesIndependentOfProgressThrottle(t *testing.T) {
+	job := &Job{ID: "keepalive-throttle", LogMode: "quiet", OutputDir: t.TempDir()}
+	instances := []WireGuardClientInstance{
+		{Index: 1, Namespace: "sdp-client-001"},
+		{Index: 2, Namespace: "sdp-client-002"},
+	}
+	contexts := []json.RawMessage{
+		json.RawMessage(`{"username":"u1","token":"t1","controller":"10.0.0.1:443"}`),
+		json.RawMessage(`{"username":"u2","token":"t2","controller":"10.0.0.1:443"}`),
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	stats := startWireGuardTokenKeepaliveDeferred(job, instances, contexts, 20, false, true, stop, &wg, nil)
+	if stats == nil {
+		t.Fatal("keepalive stats must not be nil")
+	}
+	defer func() { close(stop); wg.Wait() }()
+
+	lastLiveWrite := time.Now()
+	activateCreated := func(batch []WireGuardClientInstance) {
+		for _, inst := range batch {
+			stats.activate(inst.Index)
+		}
+	}
+	// Mirrors the creation progress callback: activation runs before the
+	// 1s live-summary throttle so a final sub-second batch still starts.
+	for _, batch := range [][]WireGuardClientInstance{
+		{instances[0]},
+		{instances[0], instances[1]},
+	} {
+		activateCreated(batch)
+		if time.Since(lastLiveWrite) < time.Second {
+			continue
+		}
+		lastLiveWrite = time.Now()
+	}
+	if !stats.byIndex[1].active.Load() || !stats.byIndex[2].active.Load() {
+		t.Fatal("every created client must activate keepalive even when progress writes are throttled")
+	}
+	snapshot := stats.snapshot()
+	byNS := mapFromAny(snapshot["by_namespace"])
+	if len(byNS) != 2 {
+		t.Fatalf("by_namespace size = %d, want 2", len(byNS))
+	}
+	if stringFromAny(snapshot["phase"]) != "creating" {
+		t.Fatalf("phase = %v, want creating", snapshot["phase"])
+	}
+}
+
+func TestSweepExpiredWireGuardPools(t *testing.T) {
+	workDir := t.TempDir()
+	mkPool := func(jobID string, age time.Duration) {
+		outDir := filepath.Join(workDir, jobID, "output")
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeWireGuardPoolMeta(outDir, &WireGuardClientPoolMeta{PoolID: "pool-" + jobID, ClientsJobID: jobID, CreatedAt: time.Now().Add(-age), LastUsedAt: time.Now().Add(-age), TTLHours: 2})
+		writeWireGuardClientInstances(outDir, []WireGuardClientInstance{{Index: 1, Namespace: "sdp-test-1", Interface: "wg-test1"}})
+	}
+	mkPool("wg-clients-fresh", 30*time.Minute)
+	mkPool("wg-clients-stale", 3*time.Hour)
+	s := &Server{workDir: workDir, jobs: map[string]*Job{}}
+	if got := s.sweepExpiredWireGuardPools(); got != 1 {
+		t.Fatalf("swept = %d, want 1", got)
+	}
+	if _, err := readWireGuardPoolMeta(filepath.Join(workDir, "wg-clients-stale", "output")); err == nil {
+		t.Fatal("stale pool meta should be removed")
+	}
+	if _, err := readWireGuardPoolMeta(filepath.Join(workDir, "wg-clients-fresh", "output")); err != nil {
+		t.Fatalf("fresh pool meta should survive: %v", err)
 	}
 }

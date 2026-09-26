@@ -381,7 +381,11 @@ Write-Host "[OK] Windows binaries compiled to $winOut"
 if (-not $SkipLinuxBundle) {
   Step "Linux remote bundle"
   & (Join-Path $root "build-linux-bundle.ps1") -GoExe $GoExe
-  $manifest = Join-Path $root "dist\quic-remote-bundle-linux-amd64\manifest.json"
+  $bundleLeaf = "sdp-agent-v$expectedAgentVersion-amd64"
+  $manifest = Join-Path $root "dist\$bundleLeaf\manifest.json"
+  if (-not (Test-Path $manifest)) {
+    $manifest = Join-Path $root "dist\quic-remote-bundle-linux-amd64\manifest.json"
+  }
   Assert-BundleManifest -ManifestPath $manifest
   Get-Content -LiteralPath $manifest
 }

@@ -20,11 +20,11 @@ export function AppShellChrome({ workflowLabel, workflowStep, selectedNavKey, on
       <header className="app-command-header">
         <div className="brand-lockup">
           <div className="brand-mark-wrap">
-            <img className="app-brand-logo" src={sdpPerfLogo} alt="SDP 压测工具" />
+            <img className="app-brand-logo" src={sdpPerfLogo} alt="SDP性能测试平台" />
           </div>
           <div className="brand-copy">
             <div className="brand-title-row">
-              <span className="brand-title">SDP 压测工具</span>
+              <span className="brand-title">SDP性能测试平台</span>
               <span className="brand-version">{APP_VERSION_LABEL}</span>
             </div>
             <span className="brand-caption">全链路性能验证工作台</span>

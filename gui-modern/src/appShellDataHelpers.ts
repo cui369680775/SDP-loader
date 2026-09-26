@@ -396,6 +396,38 @@ export function normalizeWireGuardContextContentInput(content: unknown): string 
   return text.trim() ? text : "";
 }
 
+// Cached user_contexts.jsonl only works for the pool start when it is present,
+// fresh enough for the login token and long enough for the requested clients.
+export function isWireGuardContextUsable(options: {
+  content: unknown;
+  updatedAt?: string;
+  requiredRows: number;
+  maxAgeMs: number;
+  nowMs?: number;
+}): boolean {
+  const content = normalizeWireGuardContextContentInput(options.content);
+  if (!content) return false;
+  const requiredRows = Math.max(1, Math.floor(Number(options.requiredRows) || 0));
+  if (summarizeWireGuardContextContent(content).rows < requiredRows) return false;
+  const updatedAtMs = Date.parse(String(options.updatedAt || "").trim());
+  if (!Number.isFinite(updatedAtMs)) return false;
+  const ageMs = (options.nowMs ?? Date.now()) - updatedAtMs;
+  return ageMs >= 0 && ageMs <= options.maxAgeMs;
+}
+
+export type WireGuardPoolStartMode = "context" | "streaming" | "blocked";
+
+// Acceptance pool start source: keep the batch-generated context path while it
+// still works, otherwise fall back to streaming onboarding through a control
+// scenario, and only report blocked when neither source can create the pool.
+export function resolveWireGuardPoolStartMode(options: {
+  contextUsable: boolean;
+  streamingScenarioId?: string;
+}): WireGuardPoolStartMode {
+  if (options.contextUsable) return "context";
+  return String(options.streamingScenarioId || "").trim() ? "streaming" : "blocked";
+}
+
 export type BusinessLoadPhase = {
   name: string;
   durationSec: number;
