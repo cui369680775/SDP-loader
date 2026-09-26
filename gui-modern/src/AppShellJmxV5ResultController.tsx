@@ -1305,7 +1305,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
   const tunnelResultMatchesSubView = !activeResultDomain || activeResultDomain === "tunnel";
   const normalizedBusinessNodes = useMemo(() => buildResultNodes(businessSummaryRaw, "business_app"), [businessSummaryRaw]);
   const directBusinessJobs = useMemo(
-    () => businessJobs.filter((job) => job.strategy !== "wireguard_namespace" && !job.label.includes("WG客户端池")),
+    () => businessJobs.filter((job) => job.strategy !== "wireguard_namespace"),
     [businessJobs]
   );
   const directBusinessRunning = directBusinessJobs.some((job) => !isTerminalJobStatus(job.status));
@@ -1344,7 +1344,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
       downloadMbps: Number(currentOverview.downloadMbps || 0)
     };
   }, [directBusinessJobs, liveClockTick]);
-	const wireGuardBusinessJobs = useMemo(() => businessJobs.filter((job) => job.strategy === "wireguard_namespace" || job.label.includes("WG客户端池")), [businessJobs]);
+	const wireGuardBusinessJobs = useMemo(() => businessJobs.filter((job) => job.strategy === "wireguard_namespace"), [businessJobs]);
 	const wireGuardBusinessActive = wireGuardBusinessJobs.some((job) => !isTerminalJobStatus(job.status));
 	const [wireGuardElapsedTick, setWireGuardElapsedTick] = useState(Date.now());
 	useEffect(() => {
