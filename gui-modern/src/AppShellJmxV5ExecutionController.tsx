@@ -1117,6 +1117,16 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           showCompletionNotice("网络链路专项", nextJobs, "tunnel");
         }
       }
+      // 终态回包可能截断/迟到：1.5s、4s 各补拉一次只刷新数据，不重放终态副作用
+      // （tunnelTerminalHandledTokenRef 已消费本 token，补拉自然跳过副作用）。
+      [1500, 4000].forEach((delay, index) => {
+        window.setTimeout(() => {
+          if (tunnelRunTokenRef.current !== runToken) return;
+          const current = tunnelJobsRef.current;
+          if (!current.length || !current.every((job) => isTerminalJobStatus(job.status))) return;
+          pollTunnelJobs(current, `tunnel-final-${index + 1}`, runToken).catch(() => undefined);
+        }, delay);
+      });
     }
   };
 
@@ -4855,6 +4865,10 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setResultSource(`历史任务 ${record.id}`);
     setActiveHistoryId(record.id);
     activeHistoryIdRef.current = record.id;
+    // 日志在门禁切到本记录之后回写（setter 会落历史，此时写回自身=无害幂等）。
+    setTunnelLog((record.tunnelLog || []).slice(-200));
+    setBusinessLog((record.businessLog || []).slice(-240));
+    setWireGuardClientsLog((record.wireGuardClientsLog || []).slice(-260));
     if ((record.jobs || []).some((job) => job.jobId && job.baseUrl)) {
       hydrateControlTrendFromTimeline(record.jobs || [], record.id).catch(() => undefined);
     }

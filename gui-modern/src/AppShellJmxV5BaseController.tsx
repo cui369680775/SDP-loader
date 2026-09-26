@@ -428,19 +428,53 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const tunnelCompletionBehaviorRef = useRef<"result" | "stay">("result");
   const [tunnelRunning, setTunnelRunning] = useState(false);
   const [tunnelPhase, setTunnelPhase] = useState<RunPhase>("idle");
-  const [tunnelLog, setTunnelLog] = useState<string[]>([]);
+  // 各专项日志写入历史：以 ref 为唯一真源同步计算 next（功能性 setState 在调用
+  // 点拿不到合并结果），变更即落盘；恢复历史后隧道/业务/客户端池日志不再空白。
+  const persistHistoryLog = (patch: Partial<RunHistoryRecord>) => {
+    const id = activeHistoryIdRef.current;
+    if (!id) return;
+    const record = listRunHistory().find((item) => item.id === id);
+    if (!record) return;
+    const updated = { ...record, ...patch, updatedAt: new Date().toISOString() };
+    saveRunHistory(updated);
+    upsertManagerHistory(managerBase, updated).catch(() => undefined);
+    setHistory((prev) => prev.map((item) => (item.id === id ? updated : item)));
+  };
+  type LogAction = string[] | ((prev: string[]) => string[]);
+  const tunnelLogRef = useRef<string[]>([]);
+  const [tunnelLog, setTunnelLogState] = useState<string[]>([]);
+  const setTunnelLog = (value: LogAction) => {
+    const next = typeof value === "function" ? value(tunnelLogRef.current) : value;
+    tunnelLogRef.current = next;
+    setTunnelLogState(next);
+    persistHistoryLog({ tunnelLog: next });
+  };
   const [businessJobs, setBusinessJobs] = useState<BusinessExecutionJob[]>([]);
   const [businessSummaryRaw, setBusinessSummaryRaw] = useState<any>(null);
   const [businessTrendPoints, setBusinessTrendPoints] = useState<BusinessTrendPoint[]>([]);
   const [businessRunning, setBusinessRunning] = useState(false);
   const [businessPhase, setBusinessPhase] = useState<RunPhase>("idle");
-  const [businessLog, setBusinessLog] = useState<string[]>([]);
+  const businessLogRef = useRef<string[]>([]);
+  const [businessLog, setBusinessLogState] = useState<string[]>([]);
+  const setBusinessLog = (value: LogAction) => {
+    const next = typeof value === "function" ? value(businessLogRef.current) : value;
+    businessLogRef.current = next;
+    setBusinessLogState(next);
+    persistHistoryLog({ businessLog: next });
+  };
   const [businessJobId, setBusinessJobId] = useState("");
   const [wireGuardClientsJobs, setWireGuardClientsJobs] = useState<WireGuardClientsExecutionJob[]>([]);
   const [wireGuardClientEvidenceRows, setWireGuardClientEvidenceRows] = useState<WireGuardClientHealthRow[]>([]);
   const [wireGuardClientsRunning, setWireGuardClientsRunning] = useState(false);
   const [wireGuardClientsPhase, setWireGuardClientsPhase] = useState<RunPhase>("idle");
-  const [wireGuardClientsLog, setWireGuardClientsLog] = useState<string[]>([]);
+  const wireGuardClientsLogRef = useRef<string[]>([]);
+  const [wireGuardClientsLog, setWireGuardClientsLogState] = useState<string[]>([]);
+  const setWireGuardClientsLog = (value: LogAction) => {
+    const next = typeof value === "function" ? value(wireGuardClientsLogRef.current) : value;
+    wireGuardClientsLogRef.current = next;
+    setWireGuardClientsLogState(next);
+    persistHistoryLog({ wireGuardClientsLog: next });
+  };
 	const [wireGuardObserveJobs, setWireGuardObserveJobs] = useState<WireGuardObserveExecutionJob[]>([]);
 	const [wireGuardObserveRunning, setWireGuardObserveRunning] = useState(false);
   const [compositeRunning, setCompositeRunning] = useState(false);

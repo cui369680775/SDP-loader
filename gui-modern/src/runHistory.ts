@@ -58,6 +58,9 @@ export type RunHistoryRecord = {
   monitoringSnapshot?: MonitoringSnapshot;
   error?: string;
   execLog?: string[];
+  tunnelLog?: string[];
+  businessLog?: string[];
+  wireGuardClientsLog?: string[];
 };
 
 export function historySampleCount(record: RunHistoryRecord): number {
@@ -136,6 +139,9 @@ function compactRecord(record: RunHistoryRecord): RunHistoryRecord {
     // 保留首行（overall）与尾部场景行，避免多接口场景把后面的行整段砍掉。
     rows: rows.length <= 200 ? rows : [rows[0], ...rows.slice(-199)],
     execLog: (record.execLog || []).slice(-300),
+    tunnelLog: (record.tunnelLog || []).slice(-200),
+    businessLog: (record.businessLog || []).slice(-240),
+    wireGuardClientsLog: (record.wireGuardClientsLog || []).slice(-260),
     trend: (record.trend || []).slice(-300),
     businessTrend: (record.businessTrend || []).slice(-300)
     , monitoringSnapshot: record.monitoringSnapshot ? {

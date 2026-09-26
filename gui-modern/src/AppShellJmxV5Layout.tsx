@@ -1374,14 +1374,15 @@ export function AppShellJmxV5Layout() {
                 setAssetMode("none");
                 setView("run");
                 setRunDomain("control");
-                setControlWorkStep("execution");
+                // 跑测中不重置步骤：否则点菜单会把人从执行状态踢回配置页。
+                if (!running) setControlWorkStep("execution");
                 return;
               }
               if (key === "runBusiness") {
                 setAssetMode("none");
                 setView("run");
                 setRunDomain("business");
-                setBusinessWorkStep("execution");
+                if (!businessRunning) setBusinessWorkStep("execution");
                 return;
               }
               if (key === "runWireguard") {
@@ -1400,7 +1401,7 @@ export function AppShellJmxV5Layout() {
                 setAssetMode("none");
                 setView("run");
                 setRunDomain("composite");
-                setCompositeWorkStep("scenario");
+                if (!compositeRunning) setCompositeWorkStep("scenario");
                 return;
               }
               if (key === "acceptance" || key === "acceptanceTunnel") {
