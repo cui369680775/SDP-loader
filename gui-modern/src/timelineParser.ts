@@ -61,7 +61,11 @@ export function parseControlTimelineCsv(
     : [];
   const runtimeTimeline = Array.isArray(summary?.runtime_timeline)
     ? summary.runtime_timeline
-        .map((item: any) => ({ at: new Date(item?.at || item?.At || 0).getTime(), target: Number(item?.target ?? item?.Target ?? 0) }))
+        .map((item: any) => ({
+          at: new Date(item?.at || item?.At || 0).getTime(),
+          target: Number(item?.target ?? item?.Target ?? 0),
+          online: Number(item?.online ?? item?.Online ?? 0)
+        }))
         .filter((item: any) => Number.isFinite(item.at) && item.target >= 0)
         .sort((a: any, b: any) => a.at - b.at)
     : [];
@@ -155,7 +159,9 @@ export function parseControlTimelineCsv(
     return {
       at: new Date(bucket).toISOString(),
       phase: stage?.name || undefined,
-      concurrency: runtimePoint ? runtimePoint.target : stage?.concurrency || undefined,
+      // 优先展示运行时快照的实测在线（Online），旧快照缺字段时回退逐拍计划目标，
+      // 最后才用阶段配置值兜底——不把计划并发冒充实测。
+      concurrency: runtimePoint ? (runtimePoint.online > 0 ? runtimePoint.online : runtimePoint.target) : stage?.concurrency || undefined,
       samples: item.samples,
       success: item.success,
       fail: item.fail,

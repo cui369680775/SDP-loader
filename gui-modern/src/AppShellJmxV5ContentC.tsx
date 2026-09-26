@@ -1665,14 +1665,15 @@ export function AppShellJmxV5ContentC() {
                   </AutoGrid>
 
                   {controlStageRows.length ? (
-                    <Section title="阶段统计" description="阶段并发为配置值、阶段 TPS 按计划阶段时长折算（计划口径），仅供参考；整体结论以总览与趋势为准。">
+                    <Section title="阶段统计" description="「计划并发/阶段时长」为配置值，阶段 TPS 按阶段窗口折算；「实测并发(峰值)」取运行时快照的在线峰值。整体结论以总览与趋势为准。">
                       <Table
-                        {...dataTable({ scrollX: 1050 })}
+                        {...dataTable({ scrollX: 1150 })}
                         rowKey="key"
                         dataSource={controlStageRows}
                         columns={[
                           { title: "阶段", dataIndex: "name", width: 180 },
-                          { title: "并发", align: "right" as const, dataIndex: "concurrency", width: 90 },
+                          { title: "计划并发", align: "right" as const, dataIndex: "concurrency", width: 90 },
+                          { title: "实测并发(峰值)", align: "right" as const, dataIndex: "actualConcurrency", width: 130, render: (value: number) => value > 0 ? value : "-" },
                           { title: "时长(s)", align: "right" as const, dataIndex: "durationSec", width: 100 },
                           { title: "样本数", align: "right" as const, dataIndex: "samples", width: 100 },
                           { title: "成功", align: "right" as const, dataIndex: "success", width: 100 },

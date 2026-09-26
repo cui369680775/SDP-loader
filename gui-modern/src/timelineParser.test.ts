@@ -90,6 +90,38 @@ describe("parseControlTimelineCsv", () => {
   });
 });
 
+describe("trend concurrency source", () => {
+  it("prefers measured online over per-tick target when runtime snapshots carry it", () => {
+    const csv = [
+      "at,scenario,step,action,success,latency_ms",
+      "2026-09-02T09:20:00.100Z,sc1,step1,login,true,10",
+      "2026-09-02T09:20:01.200Z,sc1,step1,login,true,12"
+    ].join("\n");
+    const points = parseControlTimelineCsv(csv, 5, {
+      load_stages: [{ name: "压测", duration_sec: 60, concurrency: 100 }],
+      runtime_timeline: [
+        { At: "2026-09-02T09:20:00.000Z", Target: 100, Online: 40 },
+        { At: "2026-09-02T09:20:01.000Z", Target: 100, Online: 42 }
+      ]
+    });
+    expect(points.length).toBeGreaterThan(0);
+    expect(points[0].concurrency).toBe(40);
+  });
+
+  it("falls back to the per-tick target when snapshots predate the online field", () => {
+    const csv = [
+      "at,scenario,step,action,success,latency_ms",
+      "2026-09-02T09:20:00.100Z,sc1,step1,login,true,10"
+    ].join("\n");
+    const points = parseControlTimelineCsv(csv, 5, {
+      load_stages: [{ name: "压测", duration_sec: 60, concurrency: 100 }],
+      runtime_timeline: [{ At: "2026-09-02T09:20:00.000Z", Target: 100 }]
+    });
+    expect(points.length).toBeGreaterThan(0);
+    expect(points[0].concurrency).toBe(100);
+  });
+});
+
 describe("mergeControlTrendSeries", () => {
   it("merges multiple agent trend series into combined timeline", () => {
     const s1 = [{ at: "2026-09-02T09:20:00.000Z", samples: 10, success: 10, fail: 0, tps: 2, avgMs: 20, p95: 25, p99: 30, concurrency: 5 }];

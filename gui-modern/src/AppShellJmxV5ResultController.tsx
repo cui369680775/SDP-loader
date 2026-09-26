@@ -561,21 +561,42 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
   const resultScenarioIds = executedControlScenarioIds.length ? executedControlScenarioIds : controlSelectedScenarioIds;
   const resultScenarioEnabled = useMemo(() => Object.fromEntries(runOrder.map((id) => [id, resultScenarioIds.includes(id)])), [resultScenarioIds, runOrder]);
   const layeredRows = useMemo(() => buildScenarioInterfaceResultTree(rows, model.scenarios, runOrder, resultScenarioEnabled), [rows, model.scenarios, resultScenarioEnabled, runOrder]);
-  const controlStageRows = useMemo(() => (
-    (Array.isArray(summaryRaw?.load_stages) ? summaryRaw.load_stages : []).map((stage: any, index: number) => ({
-      key: String(stage.id || stage.name || index),
-      name: String(stage.name || `阶段 ${index + 1}`),
-      concurrency: Number(stage.concurrency || 0),
-      durationSec: Number(stage.duration_sec || 0),
-      samples: Number(stage.total_steps || 0),
-      success: Number(stage.success || 0),
-      fail: Number(stage.fail || 0),
-      rps: Number(stage.rps || 0),
-      avgMs: Number(stage.avg_ms || 0),
-      p95: Number(stage.p95_ms || 0),
-      p99: Number(stage.p99_ms || 0)
-    }))
-  ), [summaryRaw]);
+  const controlStageRows = useMemo(() => {
+    const stageDefs = Array.isArray(summaryRaw?.load_stages) ? summaryRaw.load_stages : [];
+    if (!stageDefs.length) return [];
+    // 运行时快照带实测在线（Online/online）：按阶段窗口求峰值，作为“实测并发”
+    // 与计划并发并列展示；样本窗口与执行器按同一套阶段时长分桶，口径一致。
+    const snapshots = Array.isArray(summaryRaw?.runtime_timeline) ? summaryRaw.runtime_timeline : [];
+    const points = snapshots
+      .map((item: any) => ({ at: new Date(item?.at || item?.At || 0).getTime(), online: Number(item?.online ?? item?.Online ?? 0) }))
+      .filter((item: any) => Number.isFinite(item.at) && item.at > 0)
+      .sort((a: any, b: any) => a.at - b.at);
+    const origin = points.length ? points[0].at : 0;
+    let cursorSec = 0;
+    return stageDefs.map((stage: any, index: number) => {
+      const durationSec = Number(stage.duration_sec || 0);
+      const startMs = origin + cursorSec * 1000;
+      const endMs = durationSec > 0 ? startMs + durationSec * 1000 : startMs;
+      cursorSec += durationSec;
+      const actualConcurrency = origin && durationSec > 0
+        ? points.reduce((peak: number, point: { at: number; online: number }) => (point.at >= startMs && point.at < endMs ? Math.max(peak, point.online) : peak), 0)
+        : 0;
+      return {
+        key: String(stage.id || stage.name || index),
+        name: String(stage.name || `阶段 ${index + 1}`),
+        concurrency: Number(stage.concurrency || 0),
+        actualConcurrency,
+        durationSec,
+        samples: Number(stage.total_steps || 0),
+        success: Number(stage.success || 0),
+        fail: Number(stage.fail || 0),
+        rps: Number(stage.rps || 0),
+        avgMs: Number(stage.avg_ms || 0),
+        p95: Number(stage.p95_ms || 0),
+        p99: Number(stage.p99_ms || 0)
+      };
+    });
+  }, [summaryRaw]);
   const controlTrendPoints = useMemo(() => {
     if (trendPoints.length) return trendPoints;
     const point = buildTrendPoint(rows);
