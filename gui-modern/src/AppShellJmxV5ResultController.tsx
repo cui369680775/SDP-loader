@@ -1353,6 +1353,8 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 		const plannedSec = Math.max(Number(currentSummary.planned_duration_sec || 0), ...currentJobs.map((job) => Number(job.durationSec || 0)), 0);
     return {
       jobRows: currentJobs,
+      // 终态回退到末阶段任务时，样本/TPS 等只是末阶段口径，界面必须标注。
+      basis: activeJobs.length ? "running" : (currentJobs.length < directBusinessJobs.length ? "last_phase" : "all"),
       elapsedSec,
       plannedSec,
       remainingSec: activeJobs.length && plannedSec > 0 ? Math.max(0, plannedSec - elapsedSec) : 0,

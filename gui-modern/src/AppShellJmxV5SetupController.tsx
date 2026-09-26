@@ -2082,7 +2082,11 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       if (!started.job_id) throw new Error("执行端未返回上下文生成任务ID");
 
       let status: RemoteStatusResponse | null = null;
+      const contextGenDeadlineMs = Date.now() + 10 * 60 * 1000;
       while (!status || !isTerminalJobStatus(status.status)) {
+        if (Date.now() > contextGenDeadlineMs) {
+          throw new Error("上下文生成任务超过 10 分钟仍未终止，已放弃等待；请到控制层结果查看该任务状态后重试。");
+        }
         await setupFutureDependencies.current.sleep(status ? 1000 : 500);
         status = await proxyAgent(executionBaseUrl, `/api/run/${started.job_id}/status?log_tail=120`) as RemoteStatusResponse;
       }

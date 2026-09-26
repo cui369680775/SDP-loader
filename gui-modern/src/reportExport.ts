@@ -946,7 +946,7 @@ function resourceCharts(monitoring: unknown): string {
     const heading = nodeIds.length > 1 ? `<h3>节点：${htmlCell(nodeLabel(nodeId))}</h3>` : "";
     return `${heading}<div class="chart-grid">${charts}</div>`;
   }).filter(Boolean).join("");
-  return sections ? `<h2>资源监控趋势</h2><p>正文仅展示关键资源趋势；资源指标表达与性能结果的时间相关性，不自动判定根因。完整采样点请导出 JSON/CSV。</p>${sections}` : "";
+  return sections ? `<h2>资源监控趋势</h2><p>正文仅展示关键资源趋势；资源指标表达与性能结果的时间相关性，不自动判定根因。监控快照单序列上限 720 点，JSON/CSV 与本报告同源；全量原始采样在 Agent 输出目录 resource_summary.json。</p>${sections}` : "";
 }
 
 function monitoringEvidence(monitoring: unknown): string {
@@ -968,7 +968,7 @@ function monitoringEvidence(monitoring: unknown): string {
       <div><strong>覆盖率</strong><span>${snapshot?.coverage?.reporting ?? 0}/${snapshot?.coverage?.expected ?? 0}</span></div>
       <div><strong>告警 / 缺口</strong><span>${(snapshot as { alerts?: unknown[] } | undefined)?.alerts?.length ?? 0} / ${(snapshot as { gaps?: unknown[] } | undefined)?.gaps?.length ?? 0}</span></div>
     </div>
-    <p class="report-note">采集源：${htmlCell(snapshot?.source || "-")}；采样时段：${htmlCell(snapshot?.started_at || "-")} 至 ${htmlCell(snapshot?.finished_at || "-")}。报告正文不展开原始采样点，完整数据请导出 JSON/CSV。</p>
+    <p class="report-note">采集源：${htmlCell(snapshot?.source || "-")}；采样时段：${htmlCell(snapshot?.started_at || "-")} 至 ${htmlCell(snapshot?.finished_at || "-")}。报告正文不展开原始采样点；JSON/CSV 与本报告同源（监控快照单序列上限 720 点），全量原始采样在 Agent 输出目录 resource_summary.json。</p>
     <div class="table-scroll">${table(["节点", "指标", "采样点", "最新", "平均", "最小", "最大", "单位"], metricRows, "monitoring-summary")}</div>`;
 }
 

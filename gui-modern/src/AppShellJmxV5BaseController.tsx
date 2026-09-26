@@ -1709,18 +1709,35 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       const reconciled = await Promise.all(records.map(async (record) => {
         const hydrated = await hydrateWireGuardBusinessHistory(record);
         if (hydrated !== record) record = hydrated;
-        if (record.domain !== "tunnel" || !record.tunnelJobs?.length || !["running", "starting", "stopping"].includes(record.status)) return record;
-        const tunnelJobs = await Promise.all(record.tunnelJobs.map(async (job) => {
+        if (!["running", "starting", "stopping"].includes(record.status)) return record;
+        // 各域取对应任务数组并向执行端对账：此前只有隧道域补拉，控制/客户端/
+        // 业务/真实业务的中断记录会永远停在 running（Manager 对账要 15 分钟）。
+        const jobsKey = record.domain === "tunnel" ? "tunnelJobs"
+          : record.domain === "business" ? "businessJobs"
+          : record.domain === "wireguard" ? "wireGuardClientsJobs"
+          : "jobs";
+        const jobs = (record as any)[jobsKey] as any[] | undefined;
+        if (!jobs?.length || jobs.every((job) => isTerminalJobStatus(job.status))) return record;
+        const statusPathFor = (job: any): string => {
+          if (record.domain === "tunnel") return `/api/tunnel/iperf3/${job.jobId}/status?log_tail=0`;
+          if (record.domain === "business") return `${businessJobApiPath(job, "status")}?log_tail=0`;
+          if (record.domain === "wireguard") return `/api/wireguard/clients/${job.jobId}/status?log_tail=0`;
+          if (record.domain === "composite") return `/api/mixed/${job.jobId}/status?log_tail=0`;
+          return `/api/run/${job.jobId}/status?log_tail=0`;
+        };
+        const polled = await Promise.all(jobs.map(async (job) => {
           try {
-            const data = await proxyAgent(job.baseUrl, `/api/tunnel/iperf3/${job.jobId}/status?log_tail=0`) as RemoteStatusResponse;
+            const data = await proxyAgent(job.baseUrl, statusPathFor(job)) as RemoteStatusResponse;
             return { ...job, status: data.status || job.status, startedAt: job.startedAt || data.started_at, finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt(job.finishedAt), error: data.error || job.error || "", summary: data.summary || job.summary };
           } catch {
             return job;
           }
         }));
-        const status = baseFutureDependencies.current.phaseFromAllJobs([], tunnelJobs);
-        if (!tunnelJobs.every((job) => isTerminalJobStatus(job.status))) return { ...record, tunnelJobs };
-        const updated = { ...record, status, tunnelJobs, finishedAt: record.finishedAt || new Date().toISOString(), updatedAt: new Date().toISOString() };
+        const updated = { ...record, [jobsKey]: polled } as RunHistoryRecord;
+        if (!polled.every((job) => isTerminalJobStatus(job.status))) return updated;
+        updated.status = baseFutureDependencies.current.phaseFromAllJobs([], polled as any);
+        updated.finishedAt = record.finishedAt || new Date().toISOString();
+        updated.updatedAt = new Date().toISOString();
         saveRunHistory(updated);
         await upsertManagerHistory(managerBase, updated).catch(() => undefined);
         return updated;

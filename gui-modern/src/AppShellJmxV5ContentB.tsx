@@ -2835,6 +2835,8 @@ export function AppShellJmxV5ContentB() {
                           onChange={(key) => setBusinessWorkStep(key as BusinessWorkStep)}
                           items={[
                             { key: "execution", label: <RunDomainLabel title="执行配置" desc="负载/上下文/选择" /> },
+                            { key: "interfaces", label: <RunDomainLabel title="接口与变量" desc="接口/变量流" /> },
+                            { key: "scenarios", label: <RunDomainLabel title="场景编排" desc="场景/权重" /> },
                             { key: "status", label: <RunDomainLabel title="执行状态" desc="任务/日志/结果" /> }
                           ]}
                         />
@@ -3084,7 +3086,7 @@ export function AppShellJmxV5ContentB() {
                               <MetricTile label="当前阶段" value={businessCurrentPhase} footnote={`任务数 ${businessLiveObservation.jobRows.length}`} />
                               <MetricTile label="计划总时长" value={formatDurationSec(businessLiveObservation.plannedSec)} />
                               <MetricTile label="实际执行时长" value={formatDurationSec(businessLiveObservation.elapsedSec)} footnote={`阶段剩余 ${formatDurationSec(businessLiveObservation.remainingSec)}`} />
-                              <MetricTile label="样本数" value={businessLiveObservation.total} footnote={`成功 ${businessLiveObservation.success}`} />
+                              <MetricTile label="样本数" value={businessLiveObservation.total} footnote={`成功 ${businessLiveObservation.success}${businessLiveObservation.basis === "last_phase" ? " · 末阶段口径" : ""}`} />
                               <MetricTile label="失败样本" value={businessLiveObservation.fail} tone={businessLiveObservation.fail > 0 ? "error" : "default"} />
                               <MetricTile
                                 label="成功率"
@@ -3092,7 +3094,7 @@ export function AppShellJmxV5ContentB() {
                                 suffix="%"
                                 tone={businessLiveObservation.successRate >= 0.99 ? "success" : businessLiveObservation.successRate >= 0.9 ? "warning" : "error"}
                               />
-                              <MetricTile label="TPS" value={fixedNumber(businessLiveObservation.rps)} tone="brand" />
+                              <MetricTile label="TPS" value={fixedNumber(businessLiveObservation.rps)} tone="brand" footnote={businessLiveObservation.basis === "last_phase" ? "末阶段口径" : undefined} />
                               <MetricTile label="响应体下载" value={fixedNumber(businessLiveObservation.downloadMbps, 3)} suffix="Mbps" />
                               <MetricTile label="请求体上传" value={fixedNumber(businessLiveObservation.uploadMbps, 3)} suffix="Mbps" />
                             </MetricGrid>
