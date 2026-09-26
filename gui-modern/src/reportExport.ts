@@ -241,6 +241,16 @@ function controlLatencyText(row: { fail?: number; latencyPercentilesHidden?: boo
   return Number.isFinite(n) && n > 0 ? fixed(n) : "-";
 }
 
+// 分位数在成功样本 <20（或超时哨兵）时被置 0 表示“已隐藏”，页面渲染为 “-”；
+// 报告里必须同口径，否则 0.00 会被读成“延迟极好”。
+function pctText(value: unknown): string | number {
+  return Number(value) > 0 ? Number(value) : "-";
+}
+
+function pctCsv(value: unknown): string | number {
+  return Number(value) > 0 ? Number(value) : "";
+}
+
 function controlResultCells(row: LayeredResultRow): Array<string | number> {
   return [
     row.level,
@@ -1407,7 +1417,7 @@ export function buildMarkdownReport(
       "## 业务层 Agent 统计",
       mdTable(
         ["Agent", "状态", "并发", "请求数", "成功", "失败", "成功率", "RPS", "平均(ms)", "P95(ms)", "下载Mbps", "连接峰值", "错误"],
-        business.agents.map((row) => [row.agent, row.status, row.concurrency, row.total, row.success, row.fail, `${fixed(row.successRate * 100)}%`, fixed(row.rps), row.avgMs, row.p95Ms, fixed(row.downloadMbps), row.maxConnections, row.error || "-"])
+        business.agents.map((row) => [row.agent, row.status, row.concurrency, row.total, row.success, row.fail, `${fixed(row.successRate * 100)}%`, fixed(row.rps), row.avgMs, pctText(row.p95Ms), fixed(row.downloadMbps), row.maxConnections, row.error || "-"])
       )
     );
   }
@@ -1418,7 +1428,7 @@ export function buildMarkdownReport(
       "## 业务层场景与接口结果",
       mdTable(
         ["类型", "名称", "请求数", "成功", "失败", "RPS", "P50(ms)", "平均(ms)", "P95(ms)", "P99(ms)", "上传Mbps", "下载Mbps"],
-        businessRows.map(({ type, row }) => [type, row.name, row.count, row.success, row.fail, fixed(row.rps), row.p50Ms, row.avgMs, row.p95Ms, row.p99Ms, fixed(row.uploadMbps), fixed(row.downloadMbps)])
+        businessRows.map(({ type, row }) => [type, row.name, row.count, row.success, row.fail, fixed(row.rps), row.p50Ms, row.avgMs, pctText(row.p95Ms), pctText(row.p99Ms), fixed(row.uploadMbps), fixed(row.downloadMbps)])
       )
     );
   }
@@ -1429,7 +1439,7 @@ export function buildMarkdownReport(
       "## 业务层趋势（最近30点）",
       mdTable(
         ["时间", "请求数", "成功", "失败", "RPS", "平均(ms)", "P95(ms)", "P99(ms)", "上传Mbps", "下载Mbps", "连接峰值", "新建连接/s"],
-        businessTrendPreview.map((row) => [row.at, row.total, row.success, row.fail, fixed(row.rps), row.avgMs, row.p95Ms, row.p99Ms, fixed(row.uploadMbps), fixed(row.downloadMbps), row.maxConnections, row.newConnectionsPerSec])
+        businessTrendPreview.map((row) => [row.at, row.total, row.success, row.fail, fixed(row.rps), row.avgMs, pctText(row.p95Ms), pctText(row.p99Ms), fixed(row.uploadMbps), fixed(row.downloadMbps), row.maxConnections, row.newConnectionsPerSec])
       )
     );
   }
@@ -1643,7 +1653,7 @@ export function buildCsvReport(
   if (business.agents?.length) {
     sections.push([
       "business_agent,status,concurrency,total,success,fail,success_rate,rps,avg_ms,p95_ms,p99_ms,upload_mbps,download_mbps,max_connections,error",
-      ...business.agents.map((row) => [csvCell(row.agent), csvCell(row.status), row.concurrency, row.total, row.success, row.fail, fixed(row.successRate * 100), row.rps, row.avgMs, row.p95Ms, row.p99Ms, row.uploadMbps, row.downloadMbps, row.maxConnections, csvCell(row.error)].join(","))
+      ...business.agents.map((row) => [csvCell(row.agent), csvCell(row.status), row.concurrency, row.total, row.success, row.fail, fixed(row.successRate * 100), row.rps, row.avgMs, pctCsv(row.p95Ms), row.p99Ms, row.uploadMbps, row.downloadMbps, row.maxConnections, csvCell(row.error)].join(","))
     ].join("\n"));
   }
   const businessRows = [
@@ -1653,13 +1663,13 @@ export function buildCsvReport(
   if (businessRows.length) {
     sections.push([
       "business_type,name,count,success,fail,rps,p50_ms,avg_ms,p95_ms,p99_ms,upload_mbps,download_mbps",
-      ...businessRows.map(([type, row]) => [csvCell(type), csvCell(row.name), row.count, row.success, row.fail, row.rps, row.p50Ms, row.avgMs, row.p95Ms, row.p99Ms, row.uploadMbps, row.downloadMbps].join(","))
+      ...businessRows.map(([type, row]) => [csvCell(type), csvCell(row.name), row.count, row.success, row.fail, row.rps, row.p50Ms, row.avgMs, pctCsv(row.p95Ms), pctCsv(row.p99Ms), row.uploadMbps, row.downloadMbps].join(","))
     ].join("\n"));
   }
   if (business.trend?.length) {
     sections.push([
       "business_trend_time,total,success,fail,rps,avg_ms,p95_ms,p99_ms,upload_mbps,download_mbps,max_connections,new_connections_per_sec",
-      ...business.trend.map((row) => [csvCell(row.at), row.total, row.success, row.fail, row.rps, row.avgMs, row.p95Ms, row.p99Ms, row.uploadMbps, row.downloadMbps, row.maxConnections, row.newConnectionsPerSec].join(","))
+      ...business.trend.map((row) => [csvCell(row.at), row.total, row.success, row.fail, row.rps, row.avgMs, pctCsv(row.p95Ms), pctCsv(row.p99Ms), row.uploadMbps, row.downloadMbps, row.maxConnections, row.newConnectionsPerSec].join(","))
     ].join("\n"));
   }
   if (business.failures?.length) {
@@ -1792,11 +1802,11 @@ export function buildHtmlReport(
   const realBusinessAttributionRows = arrayRows(objectValue(meta.realBusinessAttribution).evidence || objectValue(meta.realBusinessAttribution).rows).map((row) => `<tr><td>${htmlCell(row.domain || "-")}</td><td>${htmlCell(row.stage || "-")}</td><td>${htmlCell(row.reason || "-")}</td><td>${row.count ?? "-"}</td><td>${htmlCell(row.sampleUser || row.sample_user || "-")}</td><td>${htmlCell(row.sampleNamespace || row.sample_namespace || "-")}</td><td>${htmlCell(row.sampleUrl || row.sample_url || "-")}</td><td>${htmlCell(row.sampleError || row.sample_error || "-")}</td></tr>`).join("");
   const controlRows = rows.map((row) => `<tr class="${htmlCell(row.level)}">${controlResultCells(row).map((cell) => `<td>${htmlCell(cell)}</td>`).join("")}</tr>`).join("");
   const controlFailureRows = failures.map((row) => `<tr><td>${htmlCell(row.label)}</td><td>${htmlCell(row.errorType)}</td><td>${htmlCell(row.errorMsg)}</td><td>${row.count}</td></tr>`).join("");
-  const businessAgentRows = (business.agents || []).map((row) => `<tr><td>${htmlCell(row.agent)}</td><td>${htmlCell(row.status)}</td><td>${row.concurrency}</td><td>${row.total}</td><td>${row.success}</td><td>${row.fail}</td><td>${fixed(row.successRate * 100)}%</td><td>${fixed(row.rps)}</td><td>${row.avgMs}</td><td>${row.p95Ms}</td><td>${fixed(row.downloadMbps)}</td><td>${row.maxConnections}</td><td>${htmlCell(row.error || "-")}</td></tr>`).join("");
+  const businessAgentRows = (business.agents || []).map((row) => `<tr><td>${htmlCell(row.agent)}</td><td>${htmlCell(row.status)}</td><td>${row.concurrency}</td><td>${row.total}</td><td>${row.success}</td><td>${row.fail}</td><td>${fixed(row.successRate * 100)}%</td><td>${fixed(row.rps)}</td><td>${row.avgMs}</td><td>${pctText(row.p95Ms)}</td><td>${fixed(row.downloadMbps)}</td><td>${row.maxConnections}</td><td>${htmlCell(row.error || "-")}</td></tr>`).join("");
   const businessRows = [
     ...(business.scenarios || []).map((row) => ({ type: "场景", row })),
     ...(business.interfaces || []).map((row) => ({ type: "接口", row }))
-  ].map(({ type, row }) => `<tr><td>${type}</td><td>${htmlCell(row.name)}</td><td>${row.count}</td><td>${row.success}</td><td>${row.fail}</td><td>${fixed(row.rps)}</td><td>${row.p50Ms}</td><td>${row.avgMs}</td><td>${row.p95Ms}</td><td>${row.p99Ms}</td><td>${fixed(row.uploadMbps)}</td><td>${fixed(row.downloadMbps)}</td></tr>`).join("");
+  ].map(({ type, row }) => `<tr><td>${type}</td><td>${htmlCell(row.name)}</td><td>${row.count}</td><td>${row.success}</td><td>${row.fail}</td><td>${fixed(row.rps)}</td><td>${row.p50Ms}</td><td>${row.avgMs}</td><td>${pctText(row.p95Ms)}</td><td>${pctText(row.p99Ms)}</td><td>${fixed(row.uploadMbps)}</td><td>${fixed(row.downloadMbps)}</td></tr>`).join("");
   const businessFailureTable = previewTable(
     ["用户", "场景", "接口", "HTTP", "错误类型", "错误信息"],
     business.failures || [],

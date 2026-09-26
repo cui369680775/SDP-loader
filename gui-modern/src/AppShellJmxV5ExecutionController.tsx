@@ -459,6 +459,10 @@ let wireGuardClientsStartInFlight = false;
 let wireGuardClientsPollInFlight = false;
 // 启动补拉守卫：StrictMode 下 effect 双执行、或多次 controller 重建时只接一次。
 let interruptedRunResumed = false;
+// 控制层结束保护预算（计划时长+缓冲）：到点后借轮询 tick 自动停止，防止
+// Agent 失联/卡死让任务永久停在“执行中”。
+let controlDeadlineAtMs = 0;
+let controlStopAttemptedAtMs = 0;
 // 控制层轮询在途锁：串行多任务时单轮可能远超轮询间隔，无锁会并发叠加、后写覆盖先写。
 let controlPollInFlight = false;
 let controlPollInFlightPromise: Promise<void> | null = null;
@@ -823,6 +827,14 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
   };
 
   const pollExecutionJobsInner = async (jobs: ExecutionJob[], source = "status") => {
+    // 结束保护：任务在预算内没等到终态就借本轮 tick 自动停止（60s 节流重试）。
+    if (controlDeadlineAtMs > 0 && Date.now() > controlDeadlineAtMs && executionJobsRef.current.some((job) => !isTerminalJobStatus(job.status))) {
+      if (Date.now() - controlStopAttemptedAtMs > 60_000) {
+        controlStopAttemptedAtMs = Date.now();
+        appendExecLog(["[WARN] 已超过结束保护预算（计划时长 + 180s 尾部 + 轮询缓冲），自动停止控制层任务"]);
+        void stopRunMature();
+      }
+    }
     const currentJobs = executionJobsRef.current.length ? executionJobsRef.current : jobs;
     const nextJobs: ExecutionJob[] = [];
     for (const job of currentJobs) {
@@ -888,6 +900,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
     if (allTerminal && !phasePoll) {
       monitoringAutoManagedRef.current = false;
+      controlDeadlineAtMs = 0;
       setRunning(false);
       if (pollTimerRef.current) {
         window.clearInterval(pollTimerRef.current);
@@ -3908,9 +3921,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     // 先落运行态再 await：启动守卫基于 state，await 窗口内双击会重复建任务/历史。
     setRunPhase("starting");
     setRunning(true);
+    const controlPlannedSec = controlLoadPlan.model === "staircase"
+      ? controlLoadPlan.stages.reduce((total, stage) => total + Number(stage.transitionSec || 0) + Number(stage.holdSec || 0), 0)
+      : Number(controlLoadPlan.rampUpSec || 0) + Number(controlLoadPlan.holdSec || 0);
+    controlDeadlineAtMs = Date.now() + (Math.max(60, controlPlannedSec) + 180 + Math.max(30, Number(model.run.remotePullSec || 5) * 3)) * 1000;
+    controlStopAttemptedAtMs = 0;
     if (!(await ensureMonitoringForWorkload(monitoringHistoryId))) {
       setRunning(false);
       setRunPhase("idle");
+      controlDeadlineAtMs = 0;
       activeHistoryIdRef.current = "";
       return;
     }
@@ -4468,6 +4487,12 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       setTrendPoints(importedTrend);
       trendPointsRef.current = importedTrend;
       setResultSource("import");
+      // 导入的 summary 属于当前页面而非任何历史任务：清掉 activeHistoryId
+      // 门禁与旧任务列表，否则结果页会按旧 domain 把刚导入的数据挡成“不是本专项”。
+      activeHistoryIdRef.current = "";
+      setActiveHistoryId("");
+      setExecutionJobs([]);
+      executionJobsRef.current = [];
       message.success("summary.json 导入成功");
     } catch {
       message.error("summary.json 格式错误");

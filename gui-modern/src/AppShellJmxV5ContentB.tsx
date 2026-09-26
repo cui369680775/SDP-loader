@@ -2433,14 +2433,23 @@ export function AppShellJmxV5ContentB() {
                                 numCol({ title: "失败样本", render: (_, row: any) => Number(row.summary?.failure_samples?.length || 0) })
                               ]}
                             /> : wireGuardClientsJobs.length ? (
-                              <Alert
-                                type="info"
-                                showIcon
-                                message={`创建中：Ready ${wireGuardClientReadyCount}/${Math.max(wireGuardClientHealthRows.length, wireGuardClientsJobs.reduce((sum, job) => sum + Number(job.plannedClients || job.summary?.planned_clients || 0), 0))}。已就绪客户端已开始 refreshToken。`}
-                                description={wireGuardTokenKeepaliveTotals.attempts > 0
-                                  ? `Token 续存 ${wireGuardTokenKeepaliveTotals.succeeded}/${wireGuardTokenKeepaliveTotals.attempts} 成功，失败 ${wireGuardTokenKeepaliveTotals.failed}。整池创建完成后继续全量在线观测。`
-                                  : "等待首个客户端就绪后发出 refreshToken。整池创建完成后继续全量在线观测。"}
-                              />
+                              wireGuardClientsJobs.every((job) => isTerminalJobStatus(job.status)) ? (
+                                <Alert
+                                  type="info"
+                                  showIcon
+                                  message={`在线观测未运行：客户端池任务已结束（当前 Ready ${wireGuardClientReadyCount}/${Math.max(wireGuardClientHealthRows.length, wireGuardClientsJobs.reduce((sum, job) => sum + Number(job.plannedClients || job.summary?.planned_clients || 0), 0))}）。`}
+                                  description="历史恢复不包含观测任务，不会自动续跑；需要继续在线观测请重新创建客户端池，或在目标验收中启动。"
+                                />
+                              ) : (
+                                <Alert
+                                  type="info"
+                                  showIcon
+                                  message={`创建中：Ready ${wireGuardClientReadyCount}/${Math.max(wireGuardClientHealthRows.length, wireGuardClientsJobs.reduce((sum, job) => sum + Number(job.plannedClients || job.summary?.planned_clients || 0), 0))}。已就绪客户端已开始 refreshToken。`}
+                                  description={wireGuardTokenKeepaliveTotals.attempts > 0
+                                    ? `Token 续存 ${wireGuardTokenKeepaliveTotals.succeeded}/${wireGuardTokenKeepaliveTotals.attempts} 成功，失败 ${wireGuardTokenKeepaliveTotals.failed}。整池创建完成后继续全量在线观测。`
+                                    : "等待首个客户端就绪后发出 refreshToken。整池创建完成后继续全量在线观测。"}
+                                />
+                              )
                             ) : <Text type="secondary">创建客户端池后，已就绪客户端会立即开始 refreshToken，并在这里显示在线观测。</Text>}
                           </Section>
                           <Section

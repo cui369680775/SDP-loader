@@ -632,6 +632,9 @@ export interface ResultRow {
   p95: number;
   p99: number;
   latencyPercentilesHidden?: boolean;
+  // 步骤级成功样本直方图：聚合成场景/总体行时用直方图合并重算分位数，
+  // 而不是对分位数做（数学上不成立的）加权平均。
+  histogramSuccess?: import("./loadModel").LatencyHistogram;
 }
 
 export interface TrendPoint {

@@ -84,8 +84,18 @@ export function aggregateResultRows(key: string, label: string, rows: ResultRow[
     out.latencyPercentilesHidden = Boolean(out.latencyPercentilesHidden || row.latencyPercentilesHidden);
   }
   out.avgMs = out.samples > 0 ? avgWeightedSum / out.samples : 0;
-  out.p95 = out.samples > 0 ? p95WeightedSum / out.samples : 0;
-  out.p99 = out.samples > 0 ? p99WeightedSum / out.samples : 0;
+  // 有步骤直方图时合并直方图重算真实分位数；加权平均只作无直方图时的回退。
+  const mergedHistogram = mergeHistograms(rows.map((row) => row.histogramSuccess));
+  if (mergedHistogram) {
+    const stats = latencyStatsFromHistogram("successful_samples", mergedHistogram, out.avgMs);
+    out.p95 = stats.p95Ms;
+    out.p99 = stats.p99Ms;
+    // 向上层继续传递：总体行 = 各场景行直方图的再合并。
+    out.histogramSuccess = mergedHistogram;
+  } else {
+    out.p95 = out.samples > 0 ? p95WeightedSum / out.samples : 0;
+    out.p99 = out.samples > 0 ? p99WeightedSum / out.samples : 0;
+  }
   return normalizeResultRowMetrics(out);
 }
 
@@ -109,6 +119,7 @@ export function parseSummaryObject(summary: any): ResultRow[] {
       tps: Number(Number(v.rps || 0).toFixed(2)),
       p95: Number(v.latency_success?.p95_ms ?? v.p95_ms ?? 0),
       p99: Number(v.latency_success?.p99_ms ?? v.p99_ms ?? 0),
+      histogramSuccess: readHistogram(v, "latency_histogram_success"),
       latencyPercentilesHidden: false
     }));
   }
@@ -165,6 +176,8 @@ export function mergeSummaries(summaries: any[]): any {
     successful_steps: 0,
     failed_steps: 0,
     overall_rps: 0,
+    // 多 Agent 并行执行：合并口径取最大墙钟，供 elapsed 回退链使用。
+    elapsed_sec: 0,
     overall_p50_ms: 0,
     overall_avg_ms: 0,
     overall_p95_ms: 0,
@@ -198,6 +211,7 @@ export function mergeSummaries(summaries: any[]): any {
     merged.successful_steps += Number(summary.successful_steps || 0);
     merged.failed_steps += Number(summary.failed_steps || 0);
     merged.overall_rps += Number(summary.overall_rps || 0);
+    merged.elapsed_sec = Math.max(numberValue(merged.elapsed_sec), numberValue(summary.elapsed_sec));
     merged.overall_p95_ms = Math.max(merged.overall_p95_ms, Number(summary.overall_p95_ms || 0));
     merged.overall_p99_ms = Math.max(merged.overall_p99_ms, Number(summary.overall_p99_ms || 0));
     for (const [name, value] of Object.entries(summary.steps || {})) {
