@@ -457,6 +457,8 @@ type WireGuardClientsBusinessStartOptions = {
 
 let wireGuardClientsStartInFlight = false;
 let wireGuardClientsPollInFlight = false;
+// 启动补拉守卫：StrictMode 下 effect 双执行、或多次 controller 重建时只接一次。
+let interruptedRunResumed = false;
 // 控制层轮询在途锁：串行多任务时单轮可能远超轮询间隔，无锁会并发叠加、后写覆盖先写。
 let controlPollInFlight = false;
 let controlPollInFlightPromise: Promise<void> | null = null;
@@ -4831,6 +4833,69 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     message.success("历史任务结果已恢复");
   };
 
+  // 页面刷新/进程重启后，上一会话的任务可能仍在 Agent 侧继续执行，而 GUI 永久
+  // 失联。启动时扫描历史：取最新的、含非终态任务的记录，把对应域的轮询接回去
+  // （activeHistoryIdRef 是单槽，一次只接一个；真实业务的编排循环无法外部续跑，
+  // 只提示到历史页恢复；监控归档不在此路重建）。
+  useEffect(() => {
+    if (interruptedRunResumed) return;
+    interruptedRunResumed = true;
+    const records = listRunHistory();
+    const hasPending = (jobs?: unknown[]) => Boolean(jobs && jobs.some((job) => !isTerminalJobStatus(String((job as any)?.status || ""))));
+    const pending = records.filter((record) => hasPending(record.jobs) || hasPending(record.businessJobs) || hasPending(record.tunnelJobs) || hasPending(record.wireGuardClientsJobs));
+    if (!pending.length) return;
+    const record = pending[0];
+    if (record.domain === "composite") {
+      message.info(`检测到上一会话未结束的真实业务场景任务「${record.name || record.id}」，编排循环不支持自动续跑，请在历史页恢复查看部分结果。`);
+      return;
+    }
+    const pullMs = Math.max(1, model.run.remotePullSec) * 1000;
+    activeHistoryIdRef.current = record.id;
+    setActiveHistoryId(record.id);
+    if (hasPending(record.tunnelJobs)) {
+      setTunnelJobs((record.tunnelJobs || []) as any);
+      tunnelJobsRef.current = (record.tunnelJobs || []) as any;
+      setTunnelSummaries((record.tunnelSummaries || []) as any);
+      setTunnelSamples((record.tunnelSamples || []) as any);
+      tunnelSamplesRef.current = (record.tunnelSamples || []) as any;
+      setTunnelRunning(true);
+      setTunnelPhase("running");
+      const token = (tunnelRunTokenRef.current += 1);
+      const tick = () => { pollTunnelJobs([], "status", token).catch(() => undefined); };
+      tick();
+      tunnelPollTimerRef.current = window.setInterval(tick, pullMs);
+    } else if (hasPending(record.jobs)) {
+      setExecutionJobs((record.jobs || []) as any);
+      executionJobsRef.current = (record.jobs || []) as any;
+      setRunning(true);
+      setRunPhase("running");
+      // 旧任务补拉完成时不触发“控制层结束自动启动业务层”的意外动作。
+      autoBusinessStartedRef.current = true;
+      const tick = () => { pollExecutionJobs([], "status").catch(() => undefined); };
+      tick();
+      pollTimerRef.current = window.setInterval(tick, pullMs);
+    } else if (hasPending(record.businessJobs)) {
+      setBusinessJobs((record.businessJobs || []) as any);
+      businessJobsRef.current = (record.businessJobs || []) as any;
+      setBusinessRunning(true);
+      setBusinessPhase("running");
+      const tick = () => { pollBusinessJobs([], "status").catch(() => undefined); };
+      tick();
+      businessPollTimerRef.current = window.setInterval(tick, pullMs);
+    } else if (hasPending(record.wireGuardClientsJobs)) {
+      setWireGuardClientsJobs((record.wireGuardClientsJobs || []) as any);
+      wireGuardClientsJobsRef.current = (record.wireGuardClientsJobs || []) as any;
+      setWireGuardClientsRunning(true);
+      setWireGuardClientsPhase("running");
+      const tick = () => { pollWireGuardClientsJobs([], "status").catch(() => undefined); };
+      tick();
+      wireGuardClientsPollTimerRef.current = window.setInterval(tick, pullMs);
+    } else {
+      return;
+    }
+    message.info(`检测到上一会话未结束的任务「${record.name || record.id}」，已自动接回轮询继续跟踪。`);
+    setHistory(listRunHistory());
+  }, []);
 
   return {
     stopTunnelServerJobs, appendExecLog, appendCompositeLog, sleep, clearFinalPullTimers,
