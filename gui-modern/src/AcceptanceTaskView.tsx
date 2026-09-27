@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Alert, Button, Checkbox, Collapse, Input, InputNumber, message, Popconfirm, Progress, Radio, Select, Segmented, Space, Steps, Table, Tag, Tooltip, Typography } from "antd";
 import {
   BarChartOutlined,
@@ -114,6 +114,9 @@ function PresetTags<T extends number | string>({
         <span
           key={String(val)}
           className={`acceptance-preset-tag ${current === val ? "selected" : ""}`}
+          role="button"
+          tabIndex={disabled ? -1 : 0}
+          onKeyDown={keyActivate}
           onClick={() => !disabled && onSelect(val)}
           style={disabled ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
         >
@@ -123,6 +126,14 @@ function PresetTags<T extends number | string>({
     </div>
   );
 }
+
+/** 自定义 div/span 按钮的键盘等效点击；antd 控件自带键盘支持，自定义控件补上。 */
+const keyActivate = (e: ReactKeyboardEvent<HTMLElement>) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    e.currentTarget.click();
+  }
+};
 
 export function AcceptanceTaskView() {
   const {
@@ -2546,6 +2557,9 @@ export function AcceptanceTaskView() {
                   <Field label="连接模型" span={2} hint="长连接挂起用于验证会话承载上限；持续业务交互用于评估高并发业务吞吐">
                     <div className="acceptance-radio-card">
                       <div
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={keyActivate}
                         className={`acceptance-radio-item ${(model.wireguardClientSim.clientBusiness?.connectionMode || "hold_open") === "hold_open" ? "selected" : ""}`}
                         onClick={() => {
                           if (capacityTaskBusy) return;
@@ -2575,6 +2589,9 @@ export function AcceptanceTaskView() {
                       </div>
 
                       <div
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={keyActivate}
                         className={`acceptance-radio-item ${model.wireguardClientSim.clientBusiness?.connectionMode === "request" ? "selected" : ""}`}
                         onClick={() => {
                           if (capacityTaskBusy) return;
