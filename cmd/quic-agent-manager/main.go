@@ -2914,30 +2914,72 @@ func loadOrGenerateEnrollmentToken(storePath string) (string, error) {
 		return "", err
 	}
 	token := hex.EncodeToString(buf)
-	if err := os.MkdirAll(filepath.Dir(sidecar), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(sidecar, []byte(token+"\n"), 0o600); err != nil {
+	// Atomic replace: a torn sidecar would silently mint a new enrollment
+	// token on the next restart, invalidating what operators recorded.
+	if err := writeFileAtomic(sidecar, []byte(token+"\n"), 0o600); err != nil {
 		return "", err
 	}
 	return token, nil
 }
 
+// loadStore loads the persisted agent registry. A missing store is a normal
+// cold start, but a malformed store must never fail silently: the previous
+// version swallowed the unmarshal error and started with an empty registry,
+// which made authorizeReverseAgent reject every reverse poll with HTTP 401
+// and took all Agents offline after a restart (agents.json was torn by an
+// interrupted save on 2026-09-26 and did exactly that from 2026-09-27 09:51
+// until it was repaired). Quarantine the original bytes as
+// *.corrupt-<timestamp> so the failure is visible and recoverable, mirroring
+// the manual agents.json.corrupt-20260924 precedent.
 func (s *Server) loadStore() {
 	data, err := os.ReadFile(s.storePath)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[error] agent store unreadable (%s): %v", s.storePath, err)
+		}
 		return
 	}
 	s.mu.Lock()
-	if err := json.Unmarshal(data, &s.agents); err == nil {
-		for id, a := range s.agents {
-			if id == "" || a.ID == "" {
-				delete(s.agents, id)
-			}
+	defer s.mu.Unlock()
+	if err := json.Unmarshal(data, &s.agents); err != nil {
+		// Unmarshal can leave partially decoded entries behind; start clean so
+		// authorizeReverseAgent never validates against half-loaded garbage.
+		s.agents = nil
+		quarantined, qerr := quarantineCorruptStore(s.storePath)
+		if qerr != nil {
+			log.Printf("[error] agent store corrupt (%s): %v; quarantine also failed: %v", s.storePath, err, qerr)
+			return
 		}
-		s.dedupeAgentsLocked()
+		log.Printf("[error] agent store corrupt (%s): %v; quarantined to %s and starting with an empty registry (all reverse Agents will get HTTP 401 until the store is restored)", s.storePath, err, quarantined)
+		return
 	}
-	s.mu.Unlock()
+	for id, a := range s.agents {
+		if id == "" || a.ID == "" {
+			delete(s.agents, id)
+		}
+	}
+	s.dedupeAgentsLocked()
+}
+
+// quarantineCorruptStore renames a malformed store out of the way: the next
+// save starts from a clean path while the original bytes stay available for
+// manual recovery. Collisions within the same second get a numeric suffix.
+func quarantineCorruptStore(storePath string) (string, error) {
+	base := fmt.Sprintf("%s.corrupt-%s", storePath, time.Now().Format("20060102-150405"))
+	candidate := base
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(candidate); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return "", err
+		}
+		candidate = fmt.Sprintf("%s-%d", base, i)
+	}
+	if err := os.Rename(storePath, candidate); err != nil {
+		return "", err
+	}
+	return candidate, nil
 }
 
 func (s *Server) readHistoryRecords() []map[string]any {
@@ -2959,14 +3001,24 @@ func (s *Server) readHistoryRecords() []map[string]any {
 	}
 	b, err := os.ReadFile(s.historyPath)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[error] run history unreadable (%s): %v", s.historyPath, err)
+		}
 		s.historyCache = []map[string]any{}
 		s.historyLoaded = true
 		return []map[string]any{}
 	}
 	var records []map[string]any
 	if err := json.Unmarshal(b, &records); err != nil {
+		// Same policy as agents.json: never fail silently, keep the broken
+		// bytes recoverable, and let the next write start from a clean path.
 		s.historyCache = []map[string]any{}
 		s.historyLoaded = true
+		if quarantined, qerr := quarantineCorruptStore(s.historyPath); qerr == nil {
+			log.Printf("[error] run history corrupt (%s): %v; quarantined to %s", s.historyPath, err, quarantined)
+		} else {
+			log.Printf("[error] run history corrupt (%s): %v; quarantine failed: %v", s.historyPath, err, qerr)
+		}
 		return []map[string]any{}
 	}
 	s.historyCache = records
@@ -2981,16 +3033,18 @@ func (s *Server) writeHistoryRecords(records []map[string]any) error {
 	defer s.historyMu.Unlock()
 	s.historyCache = records
 	s.historyLoaded = true
-	if err := os.MkdirAll(filepath.Dir(s.historyPath), 0o755); err != nil {
-		return err
-	}
 	b, err := json.Marshal(records)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.historyPath, b, 0o644)
+	return writeFileAtomic(s.historyPath, b, 0o644)
 }
 
+// saveStore persists the registry through an atomic replace (write a temp
+// file in the same directory, fsync, then rename over the target). The
+// previous direct os.WriteFile, whose errors were also discarded, left a
+// torn store with trailing stale bytes when the process died mid-save; that
+// file then failed to load on the next restart and 401'd every Agent.
 func (s *Server) saveStore() {
 	s.mu.Lock()
 	for id, a := range s.agents {
@@ -2999,10 +3053,50 @@ func (s *Server) saveStore() {
 		}
 	}
 	s.dedupeAgentsLocked()
-	data, _ := json.MarshalIndent(s.agents, "", "  ")
+	data, err := json.MarshalIndent(s.agents, "", "  ")
 	s.mu.Unlock()
-	_ = os.MkdirAll(path.Dir(s.storePath), 0o755)
-	_ = os.WriteFile(s.storePath, data, 0o644)
+	if err != nil {
+		log.Printf("[error] encode agent store failed: %v", err)
+		return
+	}
+	if err := writeFileAtomic(s.storePath, data, 0o644); err != nil {
+		log.Printf("[error] persist agent store (%s) failed: %v", s.storePath, err)
+	}
+}
+
+// writeFileAtomic writes data to path via a same-directory temp file and
+// rename, so a crash mid-save can never leave a torn file at path.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	// Keep the requested mode as a best effort; Windows ignores POSIX bits.
+	_ = os.Chmod(tmpPath, perm)
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (s *Server) dedupeAgentsLocked() {

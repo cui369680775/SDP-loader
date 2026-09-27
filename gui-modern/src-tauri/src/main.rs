@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::thread;
 use std::time::Duration;
@@ -166,6 +166,7 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
             .arg(work_dir.to_string_lossy().to_string())
             .arg("-bundle-dir")
             .arg(bundle_dir.to_string_lossy().to_string());
+        attach_log(&mut cmd, &manager_data_dir.join("manager.log"));
         let pid = spawn_detached(cmd)?;
         write_runtime_pid(&root, "manager.pid", pid);
         manager_started = true;
@@ -195,6 +196,7 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
                 .arg(seed_loader_exe.to_string_lossy().to_string())
                 .arg("-work-dir")
                 .arg(work_dir.to_string_lossy().to_string());
+            attach_log(&mut cmd, &manager_data_dir.join("local-agent.log"));
             let pid = spawn_detached(cmd)?;
             write_runtime_pid(&root, "agent.pid", pid);
             agent_started = true;
@@ -577,6 +579,42 @@ fn spawn_detached(mut cmd: Command) -> Result<u32, String> {
     cmd.spawn()
         .map(|child| child.id())
         .map_err(|e| format!("spawn failed: {e}"))
+}
+
+// attach_log redirects a child's stdout/stderr into an append-only log file.
+// The GUI is a windowed process without a console, so without this the
+// child's `log` output (including [error] lines about a corrupt
+// agents.json) is silently discarded. Files above 5 MiB are rotated to a
+// single *.old generation first.
+fn attach_log(cmd: &mut Command, log_path: &Path) {
+    if let Some(dir) = log_path.parent() {
+        let _ = fs::create_dir_all(dir);
+        if let Ok(meta) = fs::metadata(log_path) {
+            if meta.len() > 5 * 1024 * 1024 {
+                if let Some(name) = log_path.file_name() {
+                    let mut old = name.to_os_string();
+                    old.push(".old");
+                    let _ = fs::rename(log_path, dir.join(old));
+                }
+            }
+        }
+    }
+    let file = match fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("open log {} failed: {err}", log_path.display());
+            return;
+        }
+    };
+    let err_file = match file.try_clone() {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("clone log handle {} failed: {err}", log_path.display());
+            return;
+        }
+    };
+    cmd.stdout(Stdio::from(file));
+    cmd.stderr(Stdio::from(err_file));
 }
 
 #[cfg(target_os = "windows")]
