@@ -28,7 +28,27 @@ export const PersistentHoverChart = React.forwardRef<any, PersistentHoverChartPr
   ref
 ) {
   const chartRef = useRef<any>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const hoverPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  // 容器尺寸变化（折叠面板展开、侧栏收起、Tab 切换、缩放）时画布不会自动重算，
+  // 旧宽度下排布的刻度会在新宽度里互相压盖；这里补一次 resize 触发重排。
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const inst = chartRef.current?.getEchartsInstance?.();
+      if (inst && !inst.isDisposed?.()) {
+        try {
+          inst.resize();
+        } catch {
+          // 容器卸载过程中忽略
+        }
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   React.useImperativeHandle(ref, () => chartRef.current, []);
 
@@ -61,6 +81,7 @@ export const PersistentHoverChart = React.forwardRef<any, PersistentHoverChartPr
 
   return (
     <div
+      ref={containerRef}
       style={{ position: "relative", width: "100%", ...(effectiveHeight !== undefined ? { height: effectiveHeight } : {}), ...style }}
       className={className}
       onMouseMove={(e) => {

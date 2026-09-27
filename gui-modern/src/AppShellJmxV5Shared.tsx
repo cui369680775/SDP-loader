@@ -48,7 +48,7 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import { APP_VERSION_LABEL as generatedAppVersionLabel, EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { semanticVersionAtLeast } from "./version";
 import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
-import { commonChartTooltip } from "./appShellChartOptions";
+import { commonChartTooltip, timeAxisLabelOption } from "./appShellChartOptions";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
 
 export { commonChartTooltip };
@@ -1970,7 +1970,7 @@ export function controlLatencyChartOption(points: TrendPoint[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "平均(ms)", "P95(ms)"], bottom: 0 },
     grid: { left: 44, right: 50, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: true },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: true },
     yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "ms" }],
     series: [
       { name: "TPS", type: "bar", data: points.map((item) => item.tps), barMaxWidth: 22 },
@@ -1985,7 +1985,7 @@ export function controlThroughputChartOption(points: TrendPoint[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "并发数"], bottom: 0 },
     grid: { left: 44, right: 44, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
     yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "并发" }],
     series: [
       { name: "TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.tps), lineStyle: { width: 3 } },
@@ -2003,7 +2003,7 @@ export function tunnelThroughputChartOption(samples: TunnelSampleRow[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: [`发送 ${unit}`, `接收 ${unit}`], bottom: 0 },
     grid: { left: 54, right: 18, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
+    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), axisLabel: timeAxisLabelOption(samples.map((item) => item.sampledAt)), boundaryGap: false },
     yAxis: { type: "value", name: unit },
     series: [
       { name: `发送 ${unit}`, type: "line", smooth: false, showSymbol: false, data: samples.map((item) => roundNumber(Number(item.sentMbps || 0) / factor, 3)), lineStyle: { width: 2 } },
@@ -2048,7 +2048,7 @@ export function tunnelLossChartOption(samples: TunnelSampleRow[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["丢包率(%)", "Jitter(ms)"], bottom: 0 },
     grid: { left: 54, right: 44, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
+    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), axisLabel: timeAxisLabelOption(samples.map((item) => item.sampledAt)), boundaryGap: false },
     yAxis: [{ type: "value", name: "丢包率" }, { type: "value", name: "Jitter" }],
     series: [
       { name: "丢包率(%)", type: "line", smooth: true, showSymbol: false, data: samples.map((item) => item.lossPercent === undefined ? null : roundNumber(item.lossPercent, 3)), lineStyle: { width: 3 } },
@@ -2062,7 +2062,7 @@ export function tunnelTcpReliabilityChartOption(samples: TunnelSampleRow[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["TCP 重传", "发送/接收差值 Mbps"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
+    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), axisLabel: timeAxisLabelOption(samples.map((item) => item.sampledAt)), boundaryGap: false },
     yAxis: [{ type: "value", name: "重传" }, { type: "value", name: "Mbps" }],
     series: [
       { name: "TCP 重传", type: "line", smooth: true, showSymbol: false, data: samples.map((item) => item.retransmits === undefined ? null : Number(item.retransmits || 0)), lineStyle: { width: 3 } },
@@ -2092,7 +2092,7 @@ export function businessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["平均(ms)", "并发量"], bottom: 0 },
     grid: { left: 54, right: 44, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
     yAxis: [{ type: "value", name: "ms" }, { type: "value", name: "并发" }],
     series: [
       { name: "平均(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 3 } },
@@ -2106,7 +2106,7 @@ export function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["业务TPS", "下载 Mbps", "上传 Mbps", "连接数"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 54 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
     yAxis: [{ type: "value", name: "TPS/Mbps" }, { type: "value", name: "连接" }],
     series: [
       { name: "业务TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.rps.toFixed(2))), lineStyle: { width: 3 } },
@@ -2140,7 +2140,7 @@ export function wireGuardBusinessLatencyTrendChartOption(points: BusinessTrendPo
     tooltip: { ...commonChartTooltip },
     legend: { data: ["平均(ms)"], bottom: 0 },
     grid: { left: 54, right: 24, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
     yAxis: { type: "value", name: "ms" },
     series: [
       { name: "平均(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 3 } }

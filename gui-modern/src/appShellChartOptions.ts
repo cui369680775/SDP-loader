@@ -8,6 +8,44 @@ function shortTime(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString();
 }
 
+/**
+ * 时轴标签配置：始终开启防重叠；数据跨度超过 15 分钟时去掉秒（HH:mm:ss -> HH:mm），
+ * 让几十分钟~小时级压测的时间刻度更短、更不易互相压盖。短时程保持原样。
+ */
+export function timeAxisLabelOption(values: Array<string | number>): {
+  hideOverlap: boolean;
+  formatter: (label: string) => string;
+} {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const value of values) {
+    const time = typeof value === "number" ? value : new Date(value).getTime();
+    if (Number.isFinite(time)) {
+      if (time < min) min = time;
+      if (time > max) max = time;
+    }
+  }
+  let dropSeconds = Number.isFinite(min) && Number.isFinite(max) && max - min > 15 * 60 * 1000;
+  if (!Number.isFinite(min)) {
+    // 只有 HH:mm:ss 文本时按当日秒数估算跨度（跨午顶多漏掉去秒，不影响可读）。
+    let secMin = Number.POSITIVE_INFINITY;
+    let secMax = Number.NEGATIVE_INFINITY;
+    for (const value of values) {
+      const match = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(String(value));
+      if (match) {
+        const sec = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+        if (sec < secMin) secMin = sec;
+        if (sec > secMax) secMax = sec;
+      }
+    }
+    dropSeconds = Number.isFinite(secMin) && secMax - secMin > 15 * 60;
+  }
+  return {
+    hideOverlap: true,
+    formatter: (label: string) => (dropSeconds ? String(label).replace(/(\d{1,2}:\d{2}):\d{2}$/, "$1") : label)
+  };
+}
+
 function roundNumber(value: unknown, digits = 3): number {
   const number = Number(value || 0);
   return Number.isFinite(number) ? Number(number.toFixed(digits)) : 0;
@@ -26,7 +64,7 @@ export function controlLatencyChartOption(points: TrendPoint[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "平均(ms)", "P95(ms)"], bottom: 0 },
     grid: { left: 44, right: 50, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: true },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: true },
     yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "ms" }],
     series: [
       { name: "TPS", type: "bar", data: points.map((item) => item.tps), barMaxWidth: 22 },
@@ -41,7 +79,7 @@ export function controlThroughputChartOption(points: TrendPoint[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "并发数"], bottom: 0 },
     grid: { left: 44, right: 44, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
     yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "并发" }],
     series: [
       { name: "TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.tps), lineStyle: { width: 3 } },
@@ -55,7 +93,7 @@ export function tunnelThroughputChartOption(samples: TunnelSampleRecord[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["发送 Mbps", "接收 Mbps"], bottom: 0 },
     grid: { left: 54, right: 18, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
+    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), axisLabel: timeAxisLabelOption(samples.map((item) => item.sampledAt)), boundaryGap: false },
     yAxis: { type: "value", name: "Mbps" },
     series: [
       { name: "发送 Mbps", type: "line", smooth: false, showSymbol: false, data: samples.map((item) => roundNumber(item.sentMbps, 3)), lineStyle: { width: 2 } },
@@ -70,7 +108,7 @@ export function tunnelLossChartOption(samples: TunnelSampleRecord[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["丢包率(%)", "Jitter(ms)"], bottom: 0 },
     grid: { left: 54, right: 44, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), boundaryGap: false },
+    xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), axisLabel: timeAxisLabelOption(samples.map((item) => item.sampledAt)), boundaryGap: false },
     yAxis: [{ type: "value", name: "丢包率" }, { type: "value", name: "Jitter" }],
     series: [
       { name: "丢包率(%)", type: "line", smooth: true, showSymbol: false, data: samples.map((item) => item.lossPercent === undefined ? null : roundNumber(item.lossPercent, 3)), lineStyle: { width: 3 } },
@@ -100,7 +138,7 @@ export function businessLatencyTrendChartOption(points: BusinessTrendPoint[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["平均(ms)", "P95(ms)", "P99(ms)", "失败数"], bottom: 0 },
     grid: { left: 54, right: 44, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
     yAxis: [{ type: "value", name: "ms" }, { type: "value", name: "失败" }],
     series: [
       { name: "平均(ms)", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 3 } },
@@ -116,7 +154,7 @@ export function businessTrafficTrendChartOption(points: BusinessTrendPoint[]) {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["业务RPS", "下载 Mbps", "上传 Mbps", "连接数"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 54 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), boundaryGap: false },
+    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
     yAxis: [{ type: "value", name: "RPS/Mbps" }, { type: "value", name: "连接" }],
     series: [
       { name: "业务RPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => Number(item.rps.toFixed(2))), lineStyle: { width: 3 } },

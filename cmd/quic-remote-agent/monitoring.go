@@ -1683,7 +1683,11 @@ func remoteRateMetric(metric string) bool {
 
 func remoteRateFactor(metric string) float64 {
 	if metric == "disk_read_MBps" || metric == "disk_write_MBps" {
-		return 1 / (1024 * 1024)
+		// NOTE: `1 / (1024 * 1024)` would be untyped *integer* constant
+		// division in Go and truncate to 0, silently zeroing every disk
+		// bandwidth point (regression-tested by
+		// TestMonitoringRemoteWriteDiskBandwidthComputesMegabytesPerSecond).
+		return 1.0 / (1024 * 1024)
 	}
 	return 1
 }

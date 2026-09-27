@@ -1,6 +1,6 @@
 // Connection monitoring data models and ECharts options for SDP Max Concurrent Connections
 
-import { commonChartTooltip } from "./appShellChartOptions";
+import { commonChartTooltip, timeAxisLabelOption } from "./appShellChartOptions";
 
 export interface ConnectionMonitoringPoint {
   time: string;
@@ -171,6 +171,7 @@ export function concurrentConnectionsTrendOption(
     xAxis: {
       type: "category",
       data: points.map((p) => p.time),
+      axisLabel: timeAxisLabelOption(points.map((p) => p.timestamp)),
       boundaryGap: false
     },
     yAxis: [
@@ -290,6 +291,7 @@ export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint
     xAxis: {
       type: "category",
       data: plotted.map((p) => p.time),
+      axisLabel: timeAxisLabelOption(plotted.map((p) => p.timestamp)),
       boundaryGap: true
     },
     yAxis: [
@@ -373,6 +375,7 @@ export function newConnectionsRateTrendOption(
     xAxis: {
       type: "category",
       data: points.map((p) => p.time),
+      axisLabel: timeAxisLabelOption(points.map((p) => p.timestamp)),
       boundaryGap: false
     },
     yAxis: [
@@ -519,6 +522,7 @@ export function onlineUsersTrendOption(
     xAxis: {
       type: "category",
       data: times,
+      axisLabel: timeAxisLabelOption(times),
       boundaryGap: false
     },
     yAxis: {

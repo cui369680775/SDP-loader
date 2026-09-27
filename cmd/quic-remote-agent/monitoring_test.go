@@ -666,3 +666,78 @@ func TestNormalizeOfficialCategrafMetrics(t *testing.T) {
 		t.Fatal("logical volume sample must not duplicate the physical disk throughput curve")
 	}
 }
+
+func TestRemoteRateFactorDiskBandwidth(t *testing.T) {
+	want := 1.0 / (1024 * 1024)
+	if got := remoteRateFactor("disk_read_MBps"); got != want || got == 0 {
+		t.Fatalf("disk_read_MBps factor = %v, want %v (integer constant division would truncate to 0)", got, want)
+	}
+	if got := remoteRateFactor("disk_write_MBps"); got != want || got == 0 {
+		t.Fatalf("disk_write_MBps factor = %v, want %v", got, want)
+	}
+	if got := remoteRateFactor("disk_read_iops"); got != 1 {
+		t.Fatalf("disk_read_iops factor = %v, want 1", got)
+	}
+	if got := remoteRateFactor("network_rx_bps"); got != 1 {
+		t.Fatalf("network_rx_bps factor = %v, want 1", got)
+	}
+}
+
+// TestMonitoringRemoteWriteDiskBandwidthComputesMegabytesPerSecond is the
+// end-to-end guard for the disk throughput charts: two cumulative
+// diskio_read_bytes samples with a 10 MiB delta over 10s must land as
+// 1.0 MB/s in the snapshot. Before the remoteRateFactor fix the factor was
+// an untyped integer division (`1 / (1024 * 1024)` == 0), so every
+// disk_read_MBps / disk_write_MBps point across history was exactly 0 while
+// IOPS (factor 1) looked fine.
+func TestMonitoringRemoteWriteDiskBandwidthComputesMegabytesPerSecond(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-bandwidth-test",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01", LabelName: "ident", LabelValue: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-time.Minute)
+	request := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{
+		{
+			Labels: []prompb.Label{
+				{Name: "__name__", Value: "diskio_read_bytes"},
+				{Name: "ident", Value: "app-01"},
+				{Name: "name", Value: "sda"},
+			},
+			Samples: []prompb.Sample{
+				{Timestamp: base.UnixMilli(), Value: 0},
+				{Timestamp: base.Add(10 * time.Second).UnixMilli(), Value: 10 * 1024 * 1024},
+			},
+		},
+	}}
+	body, err := request.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{monitoring: manager}
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/monitor/runs/monitor-bandwidth-test/remote-write", strings.NewReader(string(snappy.Encode(nil, body))))
+	httpRequest.Header.Set("X-Monitor-Token", run.writeToken)
+	recorder := httptest.NewRecorder()
+	server.handleMonitoringRun(recorder, httpRequest)
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	snapshot := manager.snapshot(run, time.Time{})
+	var bandwidth *MonitoringSeries
+	for i := range snapshot.Series {
+		if snapshot.Series[i].Metric == "disk_read_MBps" {
+			bandwidth = &snapshot.Series[i]
+		}
+	}
+	if bandwidth == nil || len(bandwidth.Points) == 0 || bandwidth.Points[0].Value == nil {
+		t.Fatalf("disk_read_MBps series missing or empty: %+v", snapshot.Series)
+	}
+	got := *bandwidth.Points[0].Value
+	if got < 0.9999 || got > 1.0001 {
+		t.Fatalf("disk_read_MBps = %v, want 1.0 MB/s for a 10 MiB / 10s delta", got)
+	}
+}

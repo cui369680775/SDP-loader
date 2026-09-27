@@ -13,7 +13,7 @@ const metricLabel: Record<string, string> = {
   memory_used_pct: "内存使用率", memory_available_bytes: "MemAvailable", memory_swap_used_pct: "Swap 使用率",
   filesystem_used_pct: "文件系统使用率",
   disk_io_util_pct: "每 1 秒 I/O 操作耗时占比", disk_io_queue_depth: "队列长度", disk_read_latency_ms: "读延迟", disk_write_latency_ms: "写延迟", disk_io_await_ms: "平均 I/O 等待",
-  disk_read_iops: "读取 IOPS", disk_write_iops: "写入 IOPS",
+  disk_read_iops: "读取 IOPS", disk_write_iops: "写入 IOPS", disk_read_MBps: "读取带宽", disk_write_MBps: "写入带宽",
   network_rx_bps: "接收带宽", network_tx_bps: "发送带宽",
   cpu_softirq_pct: "软中断总计", nf_conntrack_count: "连接跟踪表"
 };
