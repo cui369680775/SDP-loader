@@ -1915,7 +1915,7 @@ export function AppShellJmxV5ContentB() {
                     title={
                       <SectionTitle
                         title="客户端专项创建与验证"
-                        help="会在选中的 Linux Agent 上真实创建 namespace 客户端池。请先用控制层按 per_user 或 per_worker 公钥策略生成 user_contexts.jsonl；执行器会读取 vip4、allowIps、l4gwVip、MTU、客户端私钥和服务端公钥来创建 wg interface 与路由。"
+                        help="会在选中的 Linux Agent 上真实创建 namespace 客户端池。缓存的 user_contexts.jsonl 缺失、过期或行数不足时，点击创建会先按 per_user 策略自动生成上下文再建池（也可先在「上下文」步按 CSV 独立生成）；执行器会读取 vip4、allowIps、l4gwVip、MTU、客户端私钥和服务端公钥来创建 wg interface 与路由。"
                       />
                     }
                   >
@@ -2272,7 +2272,7 @@ export function AppShellJmxV5ContentB() {
                             <ActionBar
                               primary={
                                 <Space size={8}>
-                                  <Button type="primary" onClick={() => confirmStartWithReadiness("客户端池创建", async () => { await startWireGuardClients(); })} loading={wireGuardClientsPhase === "starting"} disabled={wireGuardClientsRunning}>创建客户端池</Button>
+                                  <Button type="primary" onClick={() => confirmStartWithReadiness("客户端池创建", async () => { await startWireGuardClients(); })} loading={wireGuardClientsPhase === "starting" || wireGuardContextGenerating} disabled={wireGuardClientsRunning}>创建客户端池</Button>
                                   <Button onClick={() => setClientWorkStep("business")} disabled={!wireGuardClientsJobs.some((job) => job.status === "done")}>下一步：池内业务执行</Button>
                                 </Space>
                               }
@@ -2341,7 +2341,7 @@ export function AppShellJmxV5ContentB() {
                                   <Text type="secondary">allowIps样例: {wireGuardContextStats.allowedIps.slice(0, 20).join(", ") || "-"}</Text>
                             </>
                           ) : (
-                            <Text type="secondary">当前未缓存上下文内容。可在下方按 CSV 独立生成，不需要先运行控制层专项压测。</Text>
+                            <Text type="secondary">当前未缓存上下文内容。可在下方按 CSV 独立生成（点「创建客户端池」时也会自动生成），不需要先运行控制层专项压测。</Text>
                           )}
                           {!wireGuardContextStats && latestWireGuardContextError ? (
                             <Alert

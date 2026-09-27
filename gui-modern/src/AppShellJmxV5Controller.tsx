@@ -437,7 +437,7 @@ export function useAppShellJmxV5Controller() {
     wireGuardSelectedAgents, wireGuardSelectedWeightTotal, realBusinessFlowAssetMap, scenarioNames, controlLoadTotalDuration,
     phaseFromAllJobs, resolveExecutionTargets, createRunPayload, createTunnelPayload, businessSelectedScenarioIds,
     selectedBusinessScenarios, wireGuardBusinessScenarioIds, orderedWireGuardBusinessScenarios, wireGuardBusinessScenarios, createBusinessScenarioContent,
-    businessStepWeightTotal, latestControlContextPath, createBusinessPayload,
+    businessStepWeightTotal, latestControlContextPath, generateWireGuardContexts, createBusinessPayload,
   }, executionFutureDependencies);
   const {
     stopTunnelServerJobs, appendExecLog, appendCompositeLog, sleep, clearFinalPullTimers,

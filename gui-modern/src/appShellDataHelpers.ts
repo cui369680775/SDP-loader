@@ -1,7 +1,7 @@
-import type { AppModel } from "./types";
+import type { AppModel, ScenarioModel } from "./types";
 import type { Agent } from "./managerClient";
 import type { TrendPoint } from "./runHistory";
-import type { ControlLoadPhase } from "./scenarioBuilder";
+import { effectiveControlScenarioSteps, type ControlLoadPhase } from "./scenarioBuilder";
 import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { splitConcurrency } from "./runJob";
 import { defaultUnifiedLoadPlan, normalizeUnifiedLoadPlan, stageScenarioAssignments, type ScenarioAssignment } from "./loadModel";
@@ -426,4 +426,26 @@ export function resolveWireGuardPoolStartMode(options: {
 }): WireGuardPoolStartMode {
   if (options.contextUsable) return "context";
   return String(options.streamingScenarioId || "").trim() ? "streaming" : "blocked";
+}
+
+// 手动建池的流式兜底场景选择，与验收页 streamingFallbackScenario 同规则：
+// 只有“按用户/devId生成”公钥策略可以流式上线；优先取配置的上下文场景，
+// 其次按顺序找第一个含 accessPolicy 步骤的场景；找不到返回空串表示不可流式。
+export function pickWireGuardStreamingScenarioId(options: {
+  scenarios: ScenarioModel[];
+  preferredId?: string;
+  keyStrategy?: string;
+}): string {
+  if ((options.keyStrategy || "per_user") !== "per_user") return "";
+  const candidates: ScenarioModel[] = [];
+  const preferredId = String(options.preferredId || "").trim();
+  const preferred = preferredId ? options.scenarios.find((scenario) => scenario.id === preferredId) : undefined;
+  if (preferred) candidates.push(preferred);
+  for (const scenario of options.scenarios) {
+    if (!candidates.some((candidate) => candidate.id === scenario.id)) candidates.push(scenario);
+  }
+  const found = candidates.find((scenario) =>
+    effectiveControlScenarioSteps(scenario).some((step) => step.templateId === "accessPolicy" || step.alias === "accessPolicy")
+  );
+  return found ? found.id : "";
 }

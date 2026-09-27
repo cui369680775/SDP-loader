@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isWireGuardContextUsable, normalizeWireGuardContextContentInput, resolveWireGuardPoolStartMode, resolveWireGuardStartMode } from "./appShellDataHelpers";
+import { isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolveWireGuardPoolStartMode, resolveWireGuardStartMode } from "./appShellDataHelpers";
+import type { ScenarioModel, ScenarioStep } from "./types";
 
 const MAX_AGE_MS = 20 * 60 * 1000;
+
+const scenarioStep = (templateId: string): ScenarioStep => ({ templateId, alias: templateId, dependsOn: [], variableBindings: [] });
+const scenario = (id: string, ...templateIds: string[]): ScenarioModel => ({ id, name: id, steps: templateIds.map(scenarioStep) });
 
 describe("isWireGuardContextUsable", () => {
 	const nowMs = Date.parse("2026-09-25T10:00:00.000Z");
@@ -71,5 +75,36 @@ describe("normalizeWireGuardContextContentInput", () => {
 		expect(normalizeWireGuardContextContentInput("")).toBe("");
 		expect(normalizeWireGuardContextContentInput("   \n\t  ")).toBe("");
 		expect(normalizeWireGuardContextContentInput("{\"username\":\"alice\"}\n")).toBe("{\"username\":\"alice\"}\n");
+	});
+});
+
+describe("pickWireGuardStreamingScenarioId", () => {
+	it("blocks streaming when the key strategy is not per_user", () => {
+		expect(pickWireGuardStreamingScenarioId({ scenarios: [scenario("s1", "accessPolicy")], keyStrategy: "static" })).toBe("");
+		expect(pickWireGuardStreamingScenarioId({ scenarios: [scenario("s1", "accessPolicy")], keyStrategy: "per_worker" })).toBe("");
+	});
+
+	it("prefers the configured context scenario while it has accessPolicy", () => {
+		expect(pickWireGuardStreamingScenarioId({
+			scenarios: [scenario("s1", "login", "accessPolicy"), scenario("s2", "accessPolicy")],
+			preferredId: "s2"
+		})).toBe("s2");
+		expect(pickWireGuardStreamingScenarioId({ scenarios: [scenario("s1", "accessPolicy")] })).toBe("s1");
+	});
+
+	it("skips a configured scenario without accessPolicy", () => {
+		expect(pickWireGuardStreamingScenarioId({
+			scenarios: [scenario("s1", "login"), scenario("s2", "accessPolicy")],
+			preferredId: "s1"
+		})).toBe("s2");
+		expect(pickWireGuardStreamingScenarioId({
+			scenarios: [scenario("s1", "login"), scenario("s2", "login")],
+			preferredId: "s1"
+		})).toBe("");
+	});
+
+	it("returns empty when no scenario offers accessPolicy", () => {
+		expect(pickWireGuardStreamingScenarioId({ scenarios: [] })).toBe("");
+		expect(pickWireGuardStreamingScenarioId({ scenarios: [scenario("s1", "login"), scenario("s2")] })).toBe("");
 	});
 });

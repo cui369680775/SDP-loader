@@ -45,7 +45,7 @@ import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { semanticVersionAtLeast } from "./version";
 import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
-import { normalizeWireGuardContextContentInput, resolveWireGuardStartMode } from "./appShellDataHelpers";
+import { isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolveWireGuardStartMode } from "./appShellDataHelpers";
 
 import {
   WIREGUARD_CONTEXT_MAX_AGE_MS,
@@ -424,6 +424,7 @@ type AppShellJmxV5ExecutionControllerDependencies = Pick<
   | "createBusinessScenarioContent"
   | "businessStepWeightTotal"
   | "latestControlContextPath"
+  | "generateWireGuardContexts"
   | "createBusinessPayload"
 >;
 type AppShellJmxV5ExecutionFutureDependencies = {
@@ -504,7 +505,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     wireGuardSelectedAgents, wireGuardSelectedWeightTotal, realBusinessFlowAssetMap, scenarioNames, controlLoadTotalDuration,
     phaseFromAllJobs, resolveExecutionTargets, createRunPayload, createTunnelPayload, businessSelectedScenarioIds,
     selectedBusinessScenarios, wireGuardBusinessScenarioIds, orderedWireGuardBusinessScenarios, wireGuardBusinessScenarios, createBusinessScenarioContent,
-    businessStepWeightTotal, latestControlContextPath, createBusinessPayload,
+    businessStepWeightTotal, latestControlContextPath, generateWireGuardContexts, createBusinessPayload,
   } = dependencies;
 
   const stopTunnelServerJobs = async (reason: string) => {
@@ -1718,11 +1719,49 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     const effectiveWeights = hasValidCustomWeights ? targetWeights : activeTargets.map(() => 1);
     const allocations = splitConcurrency(effectiveClientCount, effectiveWeights);
 
-    const { explicitScenarioId, explicitScenarioContent, wantsStreaming } = resolveWireGuardStartMode(override);
+    // 上下文来源先于模式决策：缓存不可用时先自动补上下文（与验收页阶段一生成同款），
+    // 补不上再走流式兜底，最后才落严格校验——手动建池不再要求先到「上下文」页单独生成。
+    const rawContextContent = override?.contextContent !== undefined
+      ? override.contextContent
+      : model.business.contextContent;
+    // Whitespace-only context is treated as missing so the Agent never sees an empty materialize input.
+    let effectiveContextContent = normalizeWireGuardContextContentInput(rawContextContent);
+    let effectiveContextUpdatedAt = override?.contextUpdatedAt !== undefined
+      ? override.contextUpdatedAt
+      : model.business.contextUpdatedAt;
+    const contextUsable = () => isWireGuardContextUsable({
+      content: effectiveContextContent,
+      updatedAt: effectiveContextUpdatedAt,
+      requiredRows: effectiveClientCount,
+      maxAgeMs: WIREGUARD_CONTEXT_MAX_AGE_MS
+    });
+
+    const { explicitScenarioId, explicitScenarioContent, wantsStreaming: explicitWantsStreaming } = resolveWireGuardStartMode(override);
+    let wantsStreaming = explicitWantsStreaming;
+    let streamingFallbackScenarioId = "";
+    if (!wantsStreaming && !contextUsable()) {
+      if (generateWireGuardContexts) {
+        message.info(`缓存上下文不可用，先自动生成 ${effectiveClientCount} 条上下文，再继续创建客户端池…`);
+        const generated = await generateWireGuardContexts(effectiveClientCount);
+        const generatedContent = normalizeWireGuardContextContentInput(generated.contextContent);
+        if (generated.ok && generatedContent) {
+          effectiveContextContent = generatedContent;
+          effectiveContextUpdatedAt = new Date().toISOString();
+        }
+      }
+      if (!contextUsable()) {
+        streamingFallbackScenarioId = pickWireGuardStreamingScenarioId({
+          scenarios: model.scenarios,
+          preferredId: model.wireguardClientSim.contextControlScenarioId,
+          keyStrategy: model.run.wireGuardKeyStrategy
+        });
+        if (streamingFallbackScenarioId) wantsStreaming = true;
+      }
+    }
     const selectedScenario = explicitScenarioId
       ? model.scenarios.find((s) => s.id === explicitScenarioId)
       : (wantsStreaming
-        ? (model.scenarios.find((s) => s.id === model.wireguardClientSim.contextControlScenarioId) || model.scenarios[0])
+        ? (model.scenarios.find((s) => s.id === (streamingFallbackScenarioId || model.wireguardClientSim.contextControlScenarioId)) || model.scenarios[0])
         : undefined);
     const isStreamingOnboarding = Boolean(selectedScenario && wantsStreaming);
     if (isStreamingOnboarding) {
@@ -1775,15 +1814,6 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       }
       csvShards = buildCsvContentShards(streamingCsv, activeTargets.map((t, idx) => effectiveWeights[idx]));
     }
-
-    const rawContextContent = override?.contextContent !== undefined
-      ? override.contextContent
-      : model.business.contextContent;
-    // Whitespace-only context is treated as missing so the Agent never sees an empty materialize input.
-    const effectiveContextContent = normalizeWireGuardContextContentInput(rawContextContent);
-    const effectiveContextUpdatedAt = override?.contextUpdatedAt !== undefined
-      ? override.contextUpdatedAt
-      : model.business.contextUpdatedAt;
 
     const contextPath = wireGuardContextSourcePath();
     if (!isStreamingOnboarding) {
