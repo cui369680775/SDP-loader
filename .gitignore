@@ -50,3 +50,14 @@ tools/iperf3/src/
 enrollment-token.txt
 ~$*
 /*.docx
+*.docx.bak
+
+# Agent skills: canonical copy is .agents/skills; .claude/skills are junctions
+.claude/skills/
+.claude/settings.local.json
+
+# Runtime/debug artifacts
+cmd/quic-remote-agent/token_keepalive_runtime.json
+real_*.png
+stderr.log
+stdout.log
