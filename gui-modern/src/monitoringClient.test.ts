@@ -1,6 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { constrainMonitoringSnapshot, mergeMonitoringSnapshot } from "./monitoringClient";
+import type { CategrafDeployment } from "./managerClient";
+import { constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
 import type { MonitoringSnapshot } from "./monitoringTypes";
+
+function makeDeployment(overrides: Partial<CategrafDeployment> = {}): CategrafDeployment {
+  return {
+    id: "dep-1",
+    monitor_run_id: "monitor-1",
+    coordinator_agent_id: "agt-coord",
+    target_agent_id: "agt-target",
+    node_id: "243",
+    cleanup_on_stop: false,
+    status: "running",
+    ...overrides
+  };
+}
 
 function makeSnapshot(overrides: Partial<MonitoringSnapshot> = {}): MonitoringSnapshot {
   return {
@@ -127,5 +141,106 @@ describe("constrainMonitoringSnapshot", () => {
     expect(constrained.gaps).toEqual([]);
     expect(constrained.alerts).toEqual([]);
     expect(constrained.coverage).toEqual({ expected: 1, reporting: 1 });
+  });
+});
+
+describe("pendingCategrafDeployments", () => {
+  it("keeps only deployments that are still expected to report", () => {
+    const deployments = [
+      makeDeployment({ id: "dep-running", status: "running" }),
+      makeDeployment({ id: "dep-awaiting", status: "awaiting_samples" }),
+      makeDeployment({ id: "dep-stopped", status: "stopped" }),
+      makeDeployment({ id: "dep-failed", status: "failed" }),
+      makeDeployment({ id: "dep-unknown", status: "" })
+    ];
+
+    expect(pendingCategrafDeployments(deployments).map((item) => item.id)).toEqual(["dep-running", "dep-awaiting", "dep-unknown"]);
+  });
+
+  it("tolerates a missing list", () => {
+    expect(pendingCategrafDeployments([])).toEqual([]);
+  });
+});
+
+describe("mergeCategrafDeployments", () => {
+  it("applies updates for queried ids and keeps deployments that were not queried", () => {
+    const current = [
+      makeDeployment({ id: "dep-1", status: "running" }),
+      makeDeployment({ id: "dep-2", status: "stopped" }),
+      makeDeployment({ id: "dep-3", status: "running" })
+    ];
+    const updates = [makeDeployment({ id: "dep-1", status: "failed", error: "boom" })];
+
+    const merged = mergeCategrafDeployments(current, updates);
+
+    expect(merged.map((item) => [item.id, item.status])).toEqual([["dep-1", "failed"], ["dep-2", "stopped"], ["dep-3", "running"]]);
+    expect(merged[0].error).toBe("boom");
+  });
+
+  it("appends a deployment the caller did not know about yet", () => {
+    const current = [makeDeployment({ id: "dep-1" })];
+    const updates = [makeDeployment({ id: "dep-2", node_id: "244" })];
+
+    const merged = mergeCategrafDeployments(current, updates);
+
+    expect(merged.map((item) => item.id)).toEqual(["dep-1", "dep-2"]);
+  });
+});
+
+describe("newlyTerminalCategrafDeployments", () => {
+  it("reports a deployment that turned terminal during this poll", () => {
+    const previous = [makeDeployment({ id: "dep-1", status: "running" }), makeDeployment({ id: "dep-2", status: "running" })];
+    const latest = [makeDeployment({ id: "dep-1", status: "failed", error: "进程已退出" }), makeDeployment({ id: "dep-2", status: "running" })];
+
+    expect(newlyTerminalCategrafDeployments(previous, latest).map((item) => item.id)).toEqual(["dep-1"]);
+  });
+
+  it("ignores a deployment that was already terminal before the poll", () => {
+    const previous = [makeDeployment({ id: "dep-1", status: "stopped" }), makeDeployment({ id: "dep-2", status: "running" })];
+    const latest = [makeDeployment({ id: "dep-1", status: "stopped" }), makeDeployment({ id: "dep-2", status: "stopped" })];
+
+    expect(newlyTerminalCategrafDeployments(previous, latest).map((item) => item.id)).toEqual(["dep-2"]);
+  });
+
+  it("reports nothing when every deployment was already terminal", () => {
+    const previous = [makeDeployment({ id: "dep-1", status: "stopped" })];
+    const latest = [makeDeployment({ id: "dep-1", status: "stopped" })];
+
+    expect(newlyTerminalCategrafDeployments(previous, latest)).toEqual([]);
+  });
+});
+
+describe("troubledCategrafDeployments", () => {
+  it("keeps terminal deployments that carry a reason and drops healthy ones", () => {
+    const deployments = [
+      makeDeployment({ id: "dep-1", status: "failed", error: "boom" }),
+      makeDeployment({ id: "dep-2", status: "running", error: "boom" }),
+      makeDeployment({ id: "dep-3", status: "stopped", log_tail: "connection refused" }),
+      makeDeployment({ id: "dep-4", status: "stopped" })
+    ];
+
+    expect(troubledCategrafDeployments(deployments).map((item) => item.id)).toEqual(["dep-1", "dep-3"]);
+  });
+});
+
+describe("formatCategrafDeploymentFailures", () => {
+  it("labels each deployment with its node and prefers the recorded error", () => {
+    const deployments = [
+      makeDeployment({ id: "dep-1", node_id: "243", status: "failed", error: "Agent 上已无该采集任务" }),
+      makeDeployment({ id: "dep-2", node_id: "", target_agent_id: "agt-target", status: "failed", error: "进程已退出" })
+    ];
+
+    expect(formatCategrafDeploymentFailures(deployments)).toBe("243: Agent 上已无该采集任务；agt-target: 进程已退出");
+  });
+
+  it("falls back to the last log line and truncates it", () => {
+    const longLine = "x".repeat(300);
+    const deployments = [makeDeployment({ id: "dep-1", node_id: "243", status: "stopped", log_tail: `first line\n${longLine}` })];
+
+    expect(formatCategrafDeploymentFailures(deployments)).toBe(`243: ${longLine.slice(-200)}`);
+  });
+
+  it("falls back to a generic reason when the Agent reported nothing", () => {
+    expect(formatCategrafDeploymentFailures([makeDeployment({ id: "dep-1", node_id: "243", status: "failed" })])).toBe("243: 进程已退出");
   });
 });

@@ -21,7 +21,8 @@ import { AppShellJmxV5ContentB } from "./AppShellJmxV5ContentB";
 import { AppShellJmxV5ContentC } from "./AppShellJmxV5ContentC";
 import { AppShellJmxV5Overlays } from "./AppShellJmxV5Overlays";
 import { AcceptanceTaskView } from "./AcceptanceTaskView";
-import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
+import { AIAssessmentView } from "./AIAssessmentView";
+import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
 
 export function AppShellJmxV5Layout() {
   const {
@@ -1325,7 +1326,8 @@ export function AppShellJmxV5Layout() {
                 ]
               },
               { key: "history", label: "历史对比", icon: <HistoryOutlined /> },
-              { key: "report", label: "专项报告", icon: <FileTextOutlined /> }
+              { key: "report", label: "专项报告", icon: <FileTextOutlined /> },
+              { key: "aiAssessment", label: "AI智能评估", icon: <RobotOutlined /> }
             ]}
             onClick={(e) => {
               const key = e.key as NavKey;
@@ -1452,6 +1454,7 @@ export function AppShellJmxV5Layout() {
 
         <Content className="tree-content">
           {view === "acceptance" && <AcceptanceTaskView />}
+          {view === "aiAssessment" && <AIAssessmentView />}
           <AppShellJmxV5ContentA />
           <AppShellJmxV5ContentB />
           <AppShellJmxV5ContentC />

@@ -1,4 +1,4 @@
-import { proxyAgentRequest } from "./managerClient";
+import { proxyAgentRequest, type CategrafDeployment } from "./managerClient";
 import type { MonitoringSeries, MonitoringConfig, MonitoringSnapshot } from "./monitoringTypes";
 
 export async function startMonitoring(managerBase: string, agentBaseUrl: string, config: MonitoringConfig, testRunId: string): Promise<MonitoringSnapshot & { remote_write_token?: string; remote_write_path?: string }> {
@@ -86,4 +86,68 @@ export function constrainMonitoringSnapshot(snapshot: MonitoringSnapshot, nodeId
 
 export async function stopMonitoring(managerBase: string, agentBaseUrl: string, monitorRunId: string): Promise<MonitoringSnapshot> {
   return proxyAgentRequest(managerBase, agentBaseUrl, `/api/monitor/runs/${encodeURIComponent(monitorRunId)}/stop`, "POST") as Promise<MonitoringSnapshot>;
+}
+
+const TERMINAL_CATEGRAF_DEPLOYMENT_STATUSES = new Set(["stopped", "failed"]);
+
+export function isTerminalCategrafDeployment(deployment: CategrafDeployment): boolean {
+  return TERMINAL_CATEGRAF_DEPLOYMENT_STATUSES.has(String(deployment?.status || "").trim().toLowerCase());
+}
+
+/**
+ * pendingCategrafDeployments keeps the deployments that are still expected to
+ * report. Only those are worth querying: re-asking the Manager about a
+ * deployment it already marked stopped or failed just re-arms the same answer
+ * on every poll.
+ */
+export function pendingCategrafDeployments(deployments: CategrafDeployment[]): CategrafDeployment[] {
+  return (deployments || []).filter((deployment) => Boolean(deployment?.id) && !isTerminalCategrafDeployment(deployment));
+}
+
+/**
+ * mergeCategrafDeployments folds a status response back into the deployment
+ * list. The response only covers the ids that were queried, so a wholesale
+ * replacement would drop every deployment that was already terminal.
+ */
+export function mergeCategrafDeployments(current: CategrafDeployment[], updates: CategrafDeployment[]): CategrafDeployment[] {
+  const byId = new Map((updates || []).filter((update) => Boolean(update?.id)).map((update) => [update.id, update]));
+  const known = new Set<string>();
+  const merged = (current || []).map((deployment) => {
+    if (!deployment?.id) return deployment;
+    known.add(deployment.id);
+    return byId.get(deployment.id) || deployment;
+  });
+  for (const update of updates || []) {
+    if (update?.id && !known.has(update.id)) merged.push(update);
+  }
+  return merged;
+}
+
+/**
+ * newlyTerminalCategrafDeployments reports the deployments that were pending in
+ * the previous poll and are terminal in the current one -- the only transitions
+ * that mean "this collector stopped while the run was still going".
+ */
+export function newlyTerminalCategrafDeployments(previous: CategrafDeployment[], latest: CategrafDeployment[]): CategrafDeployment[] {
+  const asked = new Set(pendingCategrafDeployments(previous).map((deployment) => deployment.id));
+  if (!asked.size) return [];
+  return (latest || []).filter((deployment) => asked.has(deployment.id) && isTerminalCategrafDeployment(deployment));
+}
+
+/** Terminal deployments that carry a reason, i.e. the ones worth reporting. */
+export function troubledCategrafDeployments(deployments: CategrafDeployment[]): CategrafDeployment[] {
+  return (deployments || []).filter((deployment) => isTerminalCategrafDeployment(deployment) && Boolean(String(deployment?.error || "").trim() || String(deployment?.log_tail || "").trim()));
+}
+
+export function formatCategrafDeploymentFailures(deployments: CategrafDeployment[]): string {
+  return (deployments || []).map(formatCategrafDeploymentFailure).filter(Boolean).join("；");
+}
+
+function formatCategrafDeploymentFailure(deployment: CategrafDeployment): string {
+  const label = deployment.node_id || deployment.target_agent_id || deployment.id || "";
+  const error = String(deployment.error || "").trim();
+  if (error) return `${label}: ${error}`;
+  const lines = String(deployment.log_tail || "").split("\n").map((line) => line.trim()).filter(Boolean);
+  const lastLine = lines[lines.length - 1];
+  return `${label}: ${lastLine ? lastLine.slice(-200) : "进程已退出"}`;
 }

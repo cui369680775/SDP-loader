@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming } from "./runJob";
+import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming, transientPollingFallback } from "./runJob";
 
 describe("normalizePrecheckConcurrency", () => {
   it("keeps executor input valid when the precheck is disabled or misconfigured", () => {
@@ -242,6 +242,35 @@ describe("isTransientAgentPollingError", () => {
     expect(isTransientAgentPollingError(new Error("HTTP 400: invalid scenario"))).toBe(false);
     expect(isTransientAgentPollingError(new Error("HTTP 404: job not found"))).toBe(false);
     expect(isTransientAgentPollingError(new Error("reverse Agent agt-1 command failed: invalid scenario"))).toBe(false);
+  });
+});
+
+describe("transientPollingFallback", () => {
+  const notice = (attempt: number, detail: string) => `状态同步暂时中断（第 ${attempt} 次）：${detail}`;
+  const proxyTimeout = new Error("网络请求超时（30 秒）：http://127.0.0.1:18081/api/agent/proxy");
+
+  it("keeps a running job running when one status call times out", () => {
+    expect(transientPollingFallback({ status: "running" }, proxyTimeout, notice)).toEqual({
+      status: "running",
+      statusSyncFailures: 1,
+      error: "状态同步暂时中断（第 1 次）：网络请求超时（30 秒）：http://127.0.0.1:18081/api/agent/proxy"
+    });
+  });
+
+  it("promotes a starting job and counts consecutive failures", () => {
+    const fallback = transientPollingFallback({ status: "starting", statusSyncFailures: 2 }, "reverse Agent agt-1 is not connected", notice);
+    expect(fallback?.status).toBe("running");
+    expect(fallback?.statusSyncFailures).toBe(3);
+  });
+
+  it("never flips a finished job back to failed", () => {
+    expect(transientPollingFallback({ status: "done" }, proxyTimeout, notice)).toBeNull();
+    expect(transientPollingFallback({ status: "stopped" }, proxyTimeout, notice)).toBeNull();
+    expect(transientPollingFallback({ status: "failed", error: "exit status 1" }, proxyTimeout, notice)).toBeNull();
+  });
+
+  it("still fails a running job when the Agent reported a real error", () => {
+    expect(transientPollingFallback({ status: "running" }, new Error("HTTP 400: invalid scenario"), notice)).toBeNull();
   });
 });
 

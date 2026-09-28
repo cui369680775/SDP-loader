@@ -34,6 +34,7 @@ export type TunnelExecutionJob = {
   command?: string;
   outputDir?: string;
   error?: string;
+  statusSyncFailures?: number;
   summary?: any;
   iperf3ClientLog?: string;
   iperf3ClientLogPath?: string;
@@ -343,6 +344,39 @@ export function isTransientAgentPollingError(error: unknown): boolean {
     "网络请求超时",
     "请求超时"
   ].some((marker) => detail.includes(marker));
+}
+
+export type TransientPollingFallback = {
+  status: string;
+  statusSyncFailures: number;
+  error: string;
+};
+
+/**
+ * transientPollingFallback decides what a job looks like after one status
+ * request failed with a failure the link recovers from on its own: reverse
+ * channel jitter, a reconnect, or a busy node (a line-rate tunnel test makes
+ * status requests queue past the proxy timeout). The job keeps running on the
+ * Agent and the next successful poll overwrites the notice.
+ *
+ * Returns null when the caller must decide instead: a terminal job is left
+ * untouched, a still-running one fails. Every status poller shares this rule --
+ * tunnel polling used to skip it, so a single 30s proxy timeout flipped a run
+ * that had already finished back to "failed" and surfaced as a connection-fault
+ * diagnosis after the test completed.
+ */
+export function transientPollingFallback(
+  job: { status: string; statusSyncFailures?: number },
+  error: unknown,
+  notice: (attempt: number, detail: string) => string
+): TransientPollingFallback | null {
+  if (isTerminalJobStatus(job.status) || !isTransientAgentPollingError(error)) return null;
+  const statusSyncFailures = Number(job.statusSyncFailures || 0) + 1;
+  return {
+    status: job.status === "starting" ? "running" : job.status,
+    statusSyncFailures,
+    error: notice(statusSyncFailures, String((error as Error)?.message ?? error))
+  };
 }
 
 export function phaseFromJobs(jobs: ExecutionJob[]): RunPhase {

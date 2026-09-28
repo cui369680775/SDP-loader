@@ -19,12 +19,12 @@ import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resul
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
-import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
+import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, transientPollingFallback, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
 import { compileRealBusinessJourneySteps, defaultRealBusinessJourney, journeyModeFor, normalizeRealBusinessJourney, realBusinessJourneyFor } from "./realBusinessJourney";
-import { aggregateTunnelTransfer, buildTunnelSampleRows, normalizeTunnelSummary, type TunnelSampleRecord, type TunnelSummary } from "./tunnelResult";
+import { aggregateTunnelTransfer, applyServerConsoleToSummary, buildTunnelSampleRows, normalizeTunnelSummary, parseServerOutputIntervalList, type ServerIntervalStats, type TunnelSampleRecord, type TunnelSummary } from "./tunnelResult";
 import { LoadPlanEditor } from "./loadPlanEditor";
 import { validateBusinessConfiguration, validateBusinessInterfaceUrl } from "./businessValidation";
 import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadPlan, type UnifiedLoadStage } from "./loadModel";
@@ -872,14 +872,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         const detail = (e as Error).message;
         // 与业务/建池轮询同口径：反向通道抖动等瞬时错误不判失败，任务在 Agent
         // 侧照常执行，下一轮拿到真实终态即可自愈；连续失败计数只作提示。
-        if (!isTerminalJobStatus(job.status) && isTransientAgentPollingError(e)) {
-          const statusSyncFailures = Number(job.statusSyncFailures || 0) + 1;
-          nextJobs.push({
-            ...job,
-            status: job.status === "starting" ? "running" : job.status,
-            statusSyncFailures,
-            error: `状态同步暂时中断（第 ${statusSyncFailures} 次），控制层压测继续执行：${detail}`
-          });
+        const fallback = transientPollingFallback(job, e, (attempt, reason) => `状态同步暂时中断（第 ${attempt} 次），控制层压测继续执行：${reason}`);
+        if (fallback) {
+          nextJobs.push({ ...job, ...fallback });
         } else if (isTerminalJobStatus(job.status)) {
           nextJobs.push(job);
         } else {
@@ -976,9 +971,39 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
   };
 
+  /**
+   * 压测过程中接收速率/丢包率/Jitter 的唯一来源是 iperf3 服务端 console：
+   * 客户端自己的 interval 只有发送侧 sum，`--get-server-output` 的回传要等测试
+   * 结束才到。这里按轮询周期取一次服务端任务日志，取不到就按原样出图。
+   *
+   * 同一台 Server 上并发多条连接时 console 会交叉打印不同连接的行，无法归属到
+   * 某一个客户端，因此只在单客户端压测时启用（终态汇总仍会补齐接收侧）。
+   */
+  const loadTunnelServerConsoleIntervals = async (activeClientJobs: TunnelExecutionJob[]): Promise<ServerIntervalStats[]> => {
+    if (activeClientJobs.length !== 1) return [];
+    const serverJob = tunnelServerJobsRef.current.find((job) =>
+      job.jobId
+      && !isTerminalJobStatus(job.status)
+      // startTunnelTest 在 Manager 已持有 iperf lease 时会兜底成合成 ID，那个 ID
+      // 在 Agent 上并不存在，轮询它只会拿到 404。
+      && !job.jobId.startsWith("iperf-server-leased-")
+    );
+    if (!serverJob) return [];
+    try {
+      const status = await proxyAgent(serverJob.baseUrl, `/api/tunnel/iperf3/${encodeURIComponent(serverJob.jobId)}/status?log_tail=600`, "GET", undefined, 5000) as { logs?: string };
+      return parseServerOutputIntervalList(String(status.logs || ""));
+    } catch {
+      return [];
+    }
+  };
+
   const pollTunnelJobs = async (jobs: TunnelExecutionJob[], source = "status", runToken = tunnelRunTokenRef.current) => {
     if (runToken !== tunnelRunTokenRef.current) return;
     const currentJobs = tunnelJobsRef.current.length ? tunnelJobsRef.current : jobs;
+    // 与本轮状态查询并发取服务端 console，状态刷新不必为它多等一个来回。
+    const serverConsolePromise = loadTunnelServerConsoleIntervals(
+      currentJobs.filter((job) => job.jobId && !isTerminalJobStatus(job.status))
+    );
     const nextJobs: TunnelExecutionJob[] = [];
     for (const job of currentJobs) {
       if (runToken !== tunnelRunTokenRef.current) return;
@@ -1019,12 +1044,28 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           iperf3ClientLogTruncated: data.iperf3_client_log_truncated ?? job.iperf3ClientLogTruncated
         });
       } catch (error) {
-        nextJobs.push({ ...job, status: "failed", error: (error as Error).message });
+        const detail = (error as Error).message;
+        // 满吞吐压测时 Agent 被压满，状态请求可能排队到代理超时。判失败会把
+        // 已经跑完的隧道任务回写成 failed，并在验收页弹出“连接测试返回异常”，
+        // 所以与其余轮询同口径：瞬时错误保留现状，下一轮拿到真实终态自愈。
+        const fallback = transientPollingFallback(job, error, (attempt, reason) => `状态同步暂时中断（第 ${attempt} 次），隧道压测继续执行：${reason}`);
+        if (fallback) {
+          nextJobs.push({ ...job, ...fallback });
+        } else if (isTerminalJobStatus(job.status)) {
+          nextJobs.push(job);
+        } else {
+          nextJobs.push({ ...job, status: "failed", error: detail });
+        }
       }
     }
     if (runToken !== tunnelRunTokenRef.current) return;
+    // 接收速率/丢包率/Jitter 只在服务端 console 里有，补齐后再进卡片与采样行；
+    // 取不到时这里返回空数组，出图与改动前一致。
+    const serverConsoleIntervals = await serverConsolePromise;
+    const withServerConsole = (summary: TunnelSummary | null) =>
+      summary ? applyServerConsoleToSummary(summary, serverConsoleIntervals, summary.intervalStart, summary.intervalEnd) : null;
     const nextSummaries = nextJobs
-      .map((job) => normalizeTunnelSummary(job.summary, job.label))
+      .map((job) => withServerConsole(normalizeTunnelSummary(job.summary, job.label)))
       .filter((item): item is TunnelSummary => Boolean(item));
     const statusKey = nextJobs.map((job) => `${job.label}:${job.status}:${job.error || ""}`).join("|");
     const summaryKey = JSON.stringify(nextSummaries.map((item) => ({
@@ -1048,7 +1089,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     if (nextSummaries.length) {
       const sampledAt = new Date().toISOString();
       const nextSampleRows = nextJobs.flatMap((job) => {
-        const summary = normalizeTunnelSummary(job.summary, job.label);
+        const summary = withServerConsole(normalizeTunnelSummary(job.summary, job.label));
         if (!summary) return [];
         return buildTunnelSampleRows(job, summary, { sampledAt, terminal: isTerminalJobStatus(job.status) }) as TunnelSampleRow[];
       });
@@ -1175,14 +1216,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       } catch (error) {
         if (runGeneration !== businessRunGenerationRef.current) return false;
         const detail = (error as Error).message;
-        if (!isTerminalJobStatus(job.status) && isTransientAgentPollingError(error)) {
-          const statusSyncFailures = Number(job.statusSyncFailures || 0) + 1;
-          nextJobs.push({
-            ...job,
-            status: job.status === "starting" ? "running" : job.status,
-            statusSyncFailures,
-            error: `状态同步暂时中断（第 ${statusSyncFailures} 次），业务任务继续运行并等待 Agent 重连：${detail}`
-          });
+        const fallback = transientPollingFallback(job, error, (attempt, reason) => `状态同步暂时中断（第 ${attempt} 次），业务任务继续运行并等待 Agent 重连：${reason}`);
+        if (fallback) {
+          nextJobs.push({ ...job, ...fallback });
         } else if (isTerminalJobStatus(job.status)) {
           nextJobs.push(job);
         } else {
@@ -1602,14 +1638,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         }
       } catch (error) {
         const detail = (error as Error).message;
-        if (!isTerminalJobStatus(job.status) && isTransientAgentPollingError(error)) {
-          const statusSyncFailures = Number(job.statusSyncFailures || 0) + 1;
-          nextJobs.push({
-            ...job,
-            status: job.status === "starting" ? "running" : job.status,
-            statusSyncFailures,
-            error: `状态同步暂时中断（第 ${statusSyncFailures} 次），客户端池继续创建：${detail}`
-          });
+        const fallback = transientPollingFallback(job, error, (attempt, reason) => `状态同步暂时中断（第 ${attempt} 次），客户端池继续创建：${reason}`);
+        if (fallback) {
+          nextJobs.push({ ...job, ...fallback });
         } else if (isTerminalJobStatus(job.status)) {
           nextJobs.push(job);
         } else {
@@ -3807,11 +3838,17 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         } catch (startErr) {
           const errMsg = (startErr as Error).message || String(startErr);
           if (errMsg.includes("409") || errMsg.includes("already leased") || errMsg.includes("already running")) {
-            serverData = {
-              job_id: `iperf-server-leased-${tunnelConfig.port}`,
-              status: "running",
-              command: `iperf3 -s -p ${tunnelConfig.port} (already running)`
-            };
+            // Manager 已持有 iperf lease，说明 Server 先前就起来了。沿用已经记下的
+            // 真实任务 ID（准备阶段拿到的），否则合成 ID 在 Agent 上查不到任务，
+            // 压测中就没法读它的 console 来画接收速率/丢包/Jitter 曲线。
+            const existing = tunnelServerJobsRef.current.find((job) => job.jobId && !job.jobId.startsWith("iperf-server-leased-"));
+            serverData = existing
+              ? { job_id: existing.jobId, status: existing.status || "running", command: existing.command || "" }
+              : {
+                job_id: `iperf-server-leased-${tunnelConfig.port}`,
+                status: "running",
+                command: `iperf3 -s -p ${tunnelConfig.port} (already running)`
+              };
           } else {
             throw new Error(formatAgentRequestError(errMsg, `${serverTarget.label} Server`));
           }
@@ -4626,6 +4663,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     realBusinessCapacity: executionFutureDependencies.current.realBusinessCapacityConclusionRows,
     realBusinessAcceptance: executionFutureDependencies.current.realBusinessAcceptanceConclusion,
     assessment: runAssessment,
+    aiAnalysis: history.find((item) => item.id === activeHistoryId)?.aiAnalysis,
     realBusinessAgents: executionFutureDependencies.current.realBusinessAgentResultRows,
     realBusinessReadyDiagnostics: executionFutureDependencies.current.realBusinessReadyDiagnostics,
     realBusinessScenarioMetrics: executionFutureDependencies.current.realBusinessScenarioMetricRows,

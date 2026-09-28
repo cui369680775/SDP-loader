@@ -1,0 +1,316 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"quic-loader/internal/analysis"
+	"quic-loader/internal/llmclient"
+	"quic-loader/knowledge"
+)
+
+// analysisLLMRequest identifies one history record to diagnose. The record
+// itself is read from the Manager history store when record_id is given;
+// an inline record is accepted as a fallback for local-only records.
+type analysisLLMRequest struct {
+	RecordID         string                     `json:"record_id"`
+	Record           map[string]any             `json:"record"`
+	SuspiciousPoints []analysis.SuspiciousPoint `json:"suspicious_points"`
+	MaxChars         int                        `json:"max_chars"`
+	ExtraNotes       string                     `json:"extra_notes"`
+	// IncludeKnowledge defaults to true; false skips the product-background
+	// chapter (smaller prompt, no architecture grounding).
+	IncludeKnowledge *bool `json:"include_knowledge"`
+}
+
+type analysisLLMResponse struct {
+	Report        analysis.Report `json:"report"`
+	RecordID      string          `json:"record_id"`
+	Model         string          `json:"model"`
+	EvidenceKeys  []string        `json:"evidence_keys"`
+	Omitted       []string        `json:"omitted_sections"`
+	KnowledgeDocs []string        `json:"knowledge_docs"`
+	Truncated     bool            `json:"truncated"`
+	Warnings      []string        `json:"warnings"`
+	Usage         llmclient.Usage `json:"usage"`
+	AnalyzedAt    string          `json:"analyzed_at"`
+	Attempts      int             `json:"attempts"`
+}
+
+// handleAnalysisLLM runs the evidence-grounded LLM diagnosis for one run.
+// The API key never leaves this process: it is loaded from llm-config.json,
+// used for the outbound call, and only ever returned to the UI masked.
+func (s *Server) handleAnalysisLLM(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		writeJSON(w, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req analysisLLMRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	cfg := s.loadLLMConfig()
+	if !cfg.Usable() {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": "LLM 未配置：请先在「AI智能评估」页填写 base_url 与 model"})
+		return
+	}
+
+	record := req.Record
+	recordID := strings.TrimSpace(req.RecordID)
+	if len(record) == 0 && recordID != "" {
+		for _, item := range s.readHistoryRecords() {
+			if strings.TrimSpace(fmt.Sprintf("%v", item["id"])) == recordID {
+				record = item
+				break
+			}
+		}
+	}
+	if len(record) == 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": "未找到待分析的压测记录"})
+		return
+	}
+	if recordID == "" {
+		recordID = fmt.Sprintf("%v", record["id"])
+	}
+
+	includeKnowledge := req.IncludeKnowledge == nil || *req.IncludeKnowledge
+	var knowledgeDocs []analysis.KnowledgeDoc
+	if includeKnowledge {
+		knowledgeDocs = s.loadKnowledgeDocs()
+	}
+	// Egress policy comes from the saved LLM config: redact unless the
+	// operator explicitly opted into raw egress, and drop logs entirely
+	// when configured to withhold them.
+	built := analysis.BuildContextWithOptions(record, req.SuspiciousPoints, analysis.Options{
+		MaxChars:         req.MaxChars,
+		Knowledge:        knowledgeDocs,
+		IncludeKnowledge: includeKnowledge,
+		KeepSensitive:    cfg.KeepSensitive,
+		ExcludeLogs:      cfg.HideLogs,
+	})
+	messages := analysis.BuildMessages(built, req.ExtraNotes)
+
+	// Budget headroom for one repair round on top of the per-request timeout.
+	timeout := time.Duration(cfg.TimeoutSec)*time.Second + 90*time.Second
+	if timeout > 20*time.Minute {
+		timeout = 20 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	client := llmclient.New(cfg)
+	var report analysis.Report
+	var usage llmclient.Usage
+	var warnings []string
+	attempts := 0
+	for attempt := 0; attempt < 2; attempt++ {
+		attempts++
+		content, attemptUsage, err := client.Complete(ctx, messages)
+		if err != nil {
+			log.Printf("[analysis] llm call failed (record=%s model=%s attempt=%d): %v", recordID, cfg.Model, attempt+1, err)
+			w.WriteHeader(http.StatusBadGateway)
+			writeJSON(w, map[string]any{"error": err.Error(), "attempts": attempts, "evidence_keys": built.EvidenceKeys})
+			return
+		}
+		usage = attemptUsage
+		parsed, parseErr := analysis.ParseReport(content)
+		if parseErr != nil {
+			if attempt == 0 {
+				messages = analysis.BuildRepairMessages(built, req.ExtraNotes, []string{parseErr.Error()})
+				continue
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			writeJSON(w, map[string]string{"error": "LLM 输出无法解析: " + parseErr.Error()})
+			return
+		}
+		result := analysis.SanitizeReport(&parsed, built)
+		warnings = append(warnings, result.Warnings...)
+		if result.NeedsRepair() && attempt == 0 {
+			messages = analysis.BuildRepairMessages(built, req.ExtraNotes, result.Structural)
+			continue
+		}
+		if result.NeedsRepair() {
+			warnings = append(warnings, "经重试仍有未通过校验的结论: "+strings.Join(result.Structural, "; "))
+		}
+		report = parsed
+		break
+	}
+	if report.Summary == "" && len(report.Findings) == 0 {
+		w.WriteHeader(http.StatusBadGateway)
+		writeJSON(w, map[string]any{"error": "LLM 未返回可用结论", "attempts": attempts, "warnings": warnings})
+		return
+	}
+
+	log.Printf("[analysis] completed (record=%s model=%s attempts=%d findings=%d warnings=%d knowledge=%d)",
+		recordID, cfg.Model, attempts, len(report.Findings), len(warnings), len(built.Knowledge))
+	writeJSON(w, analysisLLMResponse{
+		Report:        report,
+		RecordID:      recordID,
+		Model:         cfg.Model,
+		EvidenceKeys:  built.EvidenceKeys,
+		Omitted:       built.Omitted,
+		KnowledgeDocs: built.Knowledge,
+		Truncated:     built.Truncated,
+		Warnings:      warnings,
+		Usage:         usage,
+		AnalyzedAt:    time.Now().UTC().Format(time.RFC3339),
+		Attempts:      attempts,
+	})
+}
+
+// handleAnalysisConfig reads/writes the LLM endpoint configuration. The key
+// is stored in llm-config.json (0600) and returned to clients only masked;
+// posting an empty api_key keeps the stored one.
+func (s *Server) handleAnalysisConfig(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		cfg := s.loadLLMConfig()
+		writeJSON(w, map[string]any{
+			"config":      cfg.Masked(),
+			"api_key_set": cfg.APIKey != "",
+			"configured":  cfg.Usable(),
+		})
+	case http.MethodPost:
+		var incoming llmclient.Config
+		if err := decodeJSON(w, r, &incoming); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		existing := s.loadLLMConfig()
+		if strings.TrimSpace(incoming.APIKey) == "" {
+			incoming.APIKey = existing.APIKey
+		}
+		cfg := incoming.WithDefaults()
+		if err := s.saveLLMConfig(cfg); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": "配置保存失败: " + err.Error()})
+			return
+		}
+		log.Printf("[analysis] config saved (base_url=%s model=%s api_key=%s)", cfg.BaseURL, cfg.Model, map[bool]string{true: "updated", false: "empty"}[cfg.APIKey != ""])
+		writeJSON(w, map[string]any{
+			"ok":          true,
+			"config":      cfg.Masked(),
+			"api_key_set": cfg.APIKey != "",
+			"configured":  cfg.Usable(),
+		})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		writeJSON(w, map[string]string{"error": "method not allowed"})
+	}
+}
+
+// handleAnalysisTest verifies the configured LLM endpoint without running an
+// analysis, so the UI can confirm connectivity before a long report run.
+func (s *Server) handleAnalysisTest(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		writeJSON(w, map[string]string{"error": "method not allowed"})
+		return
+	}
+	cfg := s.loadLLMConfig()
+	if !cfg.Usable() {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": "LLM 未配置：请先填写 base_url 与 model"})
+		return
+	}
+	note, err := llmclient.New(cfg).TestConnection(r.Context())
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "message": note, "model": cfg.Model})
+}
+
+// loadKnowledgeDocs resolves the product-background documents for one
+// analysis: an explicit -knowledge-dir (when readable and non-empty) replaces
+// the embedded set, otherwise the binary's built-in knowledge package is used.
+func (s *Server) loadKnowledgeDocs() []analysis.KnowledgeDoc {
+	if s.knowledgeDir != "" {
+		entries, err := os.ReadDir(s.knowledgeDir)
+		if err == nil {
+			docs := make([]analysis.KnowledgeDoc, 0, len(entries))
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+					continue
+				}
+				raw, err := os.ReadFile(filepath.Join(s.knowledgeDir, entry.Name()))
+				if err != nil {
+					log.Printf("[analysis] knowledge file unreadable (%s): %v", entry.Name(), err)
+					continue
+				}
+				docs = append(docs, analysis.KnowledgeDoc{Name: entry.Name(), Content: string(raw)})
+			}
+			if len(docs) > 0 {
+				return docs
+			}
+		}
+		log.Printf("[analysis] knowledge dir %q unavailable or empty, falling back to embedded documents", s.knowledgeDir)
+	}
+	embedded := knowledge.Docs()
+	docs := make([]analysis.KnowledgeDoc, 0, len(embedded))
+	for _, doc := range embedded {
+		docs = append(docs, analysis.KnowledgeDoc{Name: doc.Name, Content: doc.Content})
+	}
+	return docs
+}
+
+func (s *Server) loadLLMConfig() llmclient.Config {
+	if s.llmConfigPath == "" {
+		return llmclient.Config{}.WithDefaults()
+	}
+	data, err := os.ReadFile(s.llmConfigPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("[analysis] llm config unreadable (%s): %v", s.llmConfigPath, err)
+		}
+		return llmclient.Config{}.WithDefaults()
+	}
+	var cfg llmclient.Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		log.Printf("[analysis] llm config corrupt (%s): %v", s.llmConfigPath, err)
+		return llmclient.Config{}.WithDefaults()
+	}
+	return cfg.WithDefaults()
+}
+
+func (s *Server) saveLLMConfig(cfg llmclient.Config) error {
+	if s.llmConfigPath == "" {
+		return fmt.Errorf("llm config path is not configured")
+	}
+	if dir := filepath.Dir(s.llmConfigPath); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(s.llmConfigPath, data, 0o600)
+}

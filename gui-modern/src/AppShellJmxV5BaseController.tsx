@@ -14,7 +14,7 @@ import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, openBundleFolder, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
-import { constrainMonitoringSnapshot, mergeMonitoringSnapshot } from "./monitoringClient";
+import { constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
@@ -417,11 +417,21 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const monitoringStartPromiseRef = useRef<Promise<unknown> | null>(null);
   const monitoringPollInFlightRef = useRef(false);
   const monitoringRuntimeRef = useRef<{ runId: string; agentBaseUrl: string; historyId: string; nodeIds: string[]; deployments: CategrafDeployment[] }>({ runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [] });
+  // Deployments whose terminal state was already reported. A collector that is
+  // gone must warn on the transition, not on every poll that follows it.
+  const categrafTroubleNotifiedRef = useRef<Set<string>>(new Set());
   const clearMonitoringRuntime = () => {
     setMonitoringRunId("");
     setMonitoringAgentBaseUrl("");
     monitoringRuntimeRef.current = { runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [] };
     monitoringSawWorkloadRef.current = false;
+    categrafTroubleNotifiedRef.current.clear();
+  };
+  const notifyCategrafDeploymentTrouble = (deployments: CategrafDeployment[]) => {
+    const fresh = deployments.filter((item) => item.id && !categrafTroubleNotifiedRef.current.has(item.id));
+    if (!fresh.length) return;
+    fresh.forEach((item) => categrafTroubleNotifiedRef.current.add(item.id));
+    message.warning(`Categraf 采集进程异常: ${formatCategrafDeploymentFailures(fresh)}`);
   };
   const tunnelRunTokenRef = useRef(0);
   const tunnelTerminalHandledTokenRef = useRef(0);
@@ -1403,15 +1413,20 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     monitoringPollInFlightRef.current = true;
     setMonitoringLoading(true);
     try {
-      if (categrafDeployments.some((item) => !["stopped", "failed"].includes(item.status))) {
-        const deploymentStatus = await fetchOfficialCategrafStatus(managerBase, categrafDeployments.map((item) => item.id));
-        const latestDeployments = deploymentStatus.deployments || [];
+      // Only deployments that are still expected to report are queried: a
+      // terminal one would just hand back the same answer on every poll.
+      const pendingDeployments = pendingCategrafDeployments(categrafDeployments);
+      if (pendingDeployments.length) {
+        const deploymentStatus = await fetchOfficialCategrafStatus(managerBase, pendingDeployments.map((item) => item.id));
+        const latestDeployments = mergeCategrafDeployments(categrafDeployments, deploymentStatus.deployments || []);
+        const newlyTerminal = newlyTerminalCategrafDeployments(categrafDeployments, latestDeployments);
         setCategrafDeployments(latestDeployments);
         monitoringRuntimeRef.current.deployments = latestDeployments;
-        const failed = latestDeployments.filter((item) => item.status === "failed");
-        if (failed.length) {
-          throw new Error(`Categraf 采集进程失败: ${failed.map((item) => `${item.node_id || item.target_agent_id}: ${item.error || item.log_tail || "进程已退出"}`).join("；")}`);
-        }
+        // A collector that died mid-run is reported once and then left alone.
+        // It must NOT abort the snapshot fetch below: the nodes that are still
+        // reporting (and every Prometheus source) would otherwise stop drawing
+        // for the rest of the test.
+        notifyCategrafDeploymentTrouble(newlyTerminal);
       }
       // Poll incrementally once we have a cursor from a previous response: the
       // Agent's per-series point history has no upper bound on its own size
@@ -1465,15 +1480,18 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       let latest: MonitoringSnapshot | null = active ? monitoringSnapshotRef.current : null;
       let latestDeployments = categrafDeployments;
       while (Date.now() < deadline && monitorID && agentURL) {
-        if (latestDeployments.some((item) => !["stopped", "failed"].includes(item.status))) {
-          const deploymentStatus = await fetchOfficialCategrafStatus(managerBase, latestDeployments.map((item) => item.id));
-          latestDeployments = deploymentStatus.deployments || [];
+        const pendingDeployments = pendingCategrafDeployments(latestDeployments);
+        if (pendingDeployments.length) {
+          const deploymentStatus = await fetchOfficialCategrafStatus(managerBase, pendingDeployments.map((item) => item.id));
+          const nextDeployments = mergeCategrafDeployments(latestDeployments, deploymentStatus.deployments || []);
+          const newlyTerminal = newlyTerminalCategrafDeployments(latestDeployments, nextDeployments);
+          latestDeployments = nextDeployments;
           setCategrafDeployments(latestDeployments);
           monitoringRuntimeRef.current.deployments = latestDeployments;
-          const failed = latestDeployments.filter((item) => item.status === "failed");
-          if (failed.length) {
-            throw new Error(`Categraf 采集进程失败: ${failed.map((item) => `${item.node_id || item.target_agent_id}: ${item.error || item.log_tail || "进程已退出"}`).join("；")}`);
-          }
+          // A lost collector only shortens the coverage this loop waits for.
+          // Aborting here would hide the nodes that are reporting fine, so the
+          // shortfall is reported through coverage below instead.
+          notifyCategrafDeploymentTrouble(newlyTerminal);
         }
         const fetched = await proxyAgent(agentURL, `/api/monitor/runs/${encodeURIComponent(monitorID)}/snapshot${latest?.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`, "GET", undefined, 10_000) as MonitoringSnapshot;
         latest = mergeMonitoringSnapshot(latest, fetched);
@@ -1483,12 +1501,15 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         setMonitoringVerification({ status: "checking", detail: `等待资源样本回传：${latest.coverage.reporting}/${latest.coverage.expected || model.monitoring.nodes.length} 个节点，最多还等待 ${remainingSec} 秒` });
         await new Promise((resolve) => window.setTimeout(resolve, 1_000));
       }
+      const troubled = troubledCategrafDeployments(latestDeployments);
       if (!latest || latest.coverage.reporting < latest.coverage.expected) {
-        const deploymentHint = latestDeployments.map((item) => item.log_tail).filter(Boolean).join("\n");
-        const suffix = deploymentHint ? `；Categraf 日志：${deploymentHint.slice(-800)}` : "";
-        throw new Error(`仅 ${latest?.coverage.reporting || 0}/${latest?.coverage.expected || model.monitoring.nodes.length} 个节点返回样本${suffix}`);
+        const collectorSuffix = troubled.length ? `；采集进程异常：${formatCategrafDeploymentFailures(troubled)}` : "";
+        const deploymentHint = troubled.map((item) => item.log_tail).filter(Boolean).join("\n");
+        const logSuffix = deploymentHint ? `；Categraf 日志：${deploymentHint.slice(-800)}` : "";
+        throw new Error(`仅 ${latest?.coverage.reporting || 0}/${latest?.coverage.expected || model.monitoring.nodes.length} 个节点返回样本${collectorSuffix}${logSuffix}`);
       }
-      const detail = `${latest.source} 已验证：${latest.coverage.reporting}/${latest.coverage.expected} 个节点已回传资源样本`;
+      const collectorNote = troubled.length ? `；${troubled.length} 个采集进程已退出，详见采集部署列表` : "";
+      const detail = `${latest.source} 已验证：${latest.coverage.reporting}/${latest.coverage.expected} 个节点已回传资源样本${collectorNote}`;
       setMonitoringVerification({ status: "success", detail, checkedAt: new Date().toISOString() });
       message.success(detail);
       if (!active) {
@@ -1786,7 +1807,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   };
 
   useEffect(() => {
-    if (view === "history") {
+    if (view === "history" || view === "aiAssessment") {
       refreshHistory().catch(() => undefined);
     }
   }, [view, managerBase]);

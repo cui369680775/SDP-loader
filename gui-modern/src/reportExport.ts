@@ -1,6 +1,7 @@
 import type { BusinessAgentRow, BusinessFailureRow, BusinessGroupRow, BusinessTrendPoint } from "./businessResult";
 import type { LayeredResultRow } from "./resultGrouper";
 import type { TunnelSummary } from "./tunnelResult";
+import { aiReportSections } from "./analysisReport";
 
 export type FailureDetail = { label: string; errorType: string; errorMsg: string; count: number };
 
@@ -42,6 +43,7 @@ export type ReportMeta = {
   metricScope?: string;
   summary?: unknown;
   monitoring?: unknown;
+  aiAnalysis?: unknown;
   scope?: ReportScope;
   domain?: ReportDomain;
   domainLabel?: string;
@@ -739,6 +741,16 @@ function tunnelDiagnostics(tunnels: TunnelReportRow[] = []): string[] {
 
 type ReportDiagnosticSection = { key: string; title: string; lines: string[] };
 
+const AI_ANALYSIS_DISCLAIMER = "本段为 LLM 基于真实压测证据生成的诊断参考；容量验收判定以规则引擎（assessment）与纯函数结论为准。";
+
+/** AI 智能评估结论的导出视图；没有分析记录时返回空数组（各格式据此跳过整段）。 */
+function aiAnalysisSections(meta: ReportMeta): ReportDiagnosticSection[] {
+  const stored = objectValue(meta.aiAnalysis);
+  const report = stored?.report;
+  if (!report?.summary) return [];
+  return aiReportSections(report, { includeMeta: true, model: stored.model, analyzedAt: stored.analyzed_at });
+}
+
 function reportDiagnosticSections(
   meta: ReportMeta,
   rows: LayeredResultRow[],
@@ -1378,6 +1390,13 @@ export function buildMarkdownReport(
       ])
     );
   }
+  const aiSections = aiAnalysisSections(meta);
+  if (aiSections.length) {
+    sections.push("", "## AI 智能评估结论", `> ${AI_ANALYSIS_DISCLAIMER}`, "");
+    aiSections.forEach((section) => {
+      sections.push(`### ${section.title}`, section.lines.join("\n"), "");
+    });
+  }
   if (includeRealBusinessDetails && realBusinessScenarioMetricRows.length) {
     sections.push(
       "",
@@ -1663,6 +1682,28 @@ export function buildCsvReport(
       ] as Array<[string, unknown]>).map(([key, value]) => ["assessment", csvCell(key), csvCell(value)].join(","))
     ].join("\n"));
   }
+  const aiReport = objectValue(meta.aiAnalysis)?.report;
+  if (aiReport?.summary) {
+    const aiStored = objectValue(meta.aiAnalysis);
+    const aiRows: Array<[string, unknown]> = [
+      ["summary", aiReport.summary],
+      ["confidence", aiReport.confidence || ""],
+      ["data_quality", aiReport.data_quality || ""],
+      ["model", aiStored.model || ""],
+      ["analyzed_at", aiStored.analyzed_at || ""],
+      ["disclaimer", AI_ANALYSIS_DISCLAIMER],
+      ...arrayRows(aiReport.findings).map((finding, index) => [
+        `finding_${index + 1}`,
+        `[${finding.severity || "info"}] ${finding.title || ""}：${finding.detail || ""}（证据：${arrayRows(finding.evidence_refs).join(" ") || "-"}）`
+      ] as [string, unknown]),
+      ["limitations", arrayRows(aiReport.limitations).join("；")],
+      ["recommendations", arrayRows(aiReport.recommendations).join("；")]
+    ];
+    sections.push([
+      "ai_analysis,key,value",
+      ...aiRows.map(([key, value]) => ["ai_analysis", csvCell(key), csvCell(value)].join(","))
+    ].join("\n"));
+  }
   if (includeRealBusinessDetails && realBusinessScenarioMetricRows.length) {
     sections.push([
       "real_business_scenario_metric,scenario,tps,completed,failed,success_rate,avg_ms,p95_ms,p99_ms",
@@ -1849,6 +1890,7 @@ export function buildJsonReport(
     metricMappings: scopedMetricMappings,
     realBusinessAcceptance: includeRealBusinessDetails ? objectValue(meta.realBusinessAcceptance) : {},
     assessment: objectValue(meta.assessment),
+    aiAnalysis: objectValue(meta.aiAnalysis),
     controlRows: rows,
     controlFailures: failures,
     controlTrend,
@@ -1903,6 +1945,10 @@ export function buildHtmlReport(
     ["限制条件", arrayRows(assessment.limitations).join("；") || "-"],
     ["下一步建议", arrayRows(assessment.recommendations).join("；") || "-"]
   ].map((row) => `<tr><td>${htmlCell(row[0])}</td><td>${htmlCell(row[1])}</td></tr>`).join("") : "";
+  const aiSections = aiAnalysisSections(meta);
+  const aiAnalysisHtml = aiSections.length
+    ? `<h2>AI 智能评估结论</h2><p class="report-note">${htmlCell(AI_ANALYSIS_DISCLAIMER)}</p>${aiSections.map((section) => `<h3>${htmlCell(section.title)}</h3><ul class="conclusion">${section.lines.map((line) => `<li>${htmlCell(line.trim())}</li>`).join("")}</ul>`).join("")}`
+    : "";
   const realBusinessCapacityRows = arrayRows(meta.realBusinessCapacity).map((row) => `<tr><td>${htmlCell(row.name || "-")}</td><td>${htmlCell(row.value || "-")}</td><td>${htmlCell(row.status || "-")}</td><td>${htmlCell(row.detail || "-")}</td></tr>`).join("");
   const realBusinessScenarioMetricRows = arrayRows(meta.realBusinessScenarioMetrics).map((row) => `<tr><td>${htmlCell(row.scenarioName || "-")}</td><td>${fixed(row.scenarioTps)}</td><td>${row.completed ?? 0}</td><td>${row.failed ?? 0}</td><td>${fixed(Number(row.successRate || 0) * 100)}%</td><td>${fixed(row.avgMs)}</td><td>${row.p95Ms ? fixed(row.p95Ms) : "-"}</td><td>${row.p99Ms ? fixed(row.p99Ms) : "-"}</td></tr>`).join("");
   const realBusinessReadyDiagnostics = objectValue(meta.realBusinessReadyDiagnostics);
@@ -1976,6 +2022,7 @@ export function buildHtmlReport(
   <table><tbody>${metaTableRows}</tbody></table>
   ${includeRealBusinessDetails && realBusinessAcceptanceRows ? `<h2>真实业务验收结论</h2>${table(["项目", "内容"], realBusinessAcceptanceRows)}` : ""}
   ${assessmentRows ? `<h2>统一验收评估</h2>${table(["项目", "内容"], assessmentRows)}` : ""}
+  ${aiAnalysisHtml}
   ${includeRealBusinessDetails && realBusinessCapacityRows ? `<h2>真实业务容量评估</h2>${table(["评估项", "结论值", "状态", "解释"], realBusinessCapacityRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessScenarioMetricRows ? `<h2>业务场景性能</h2>${table(["场景", "场景TPS", "完成", "失败", "成功率", "平均(ms)", "P95(ms)", "P99(ms)"], realBusinessScenarioMetricRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessReadyRows ? `<h2>隧道 Ready 失败归因</h2>${table(["可信度", "主要归因", "观测模式", "阶段", "原因", "次数"], realBusinessReadyRows)}` : ""}

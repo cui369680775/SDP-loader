@@ -1,0 +1,327 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"quic-loader/internal/llmclient"
+)
+
+func TestAnalysisConfigRoundtrip(t *testing.T) {
+	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "llm-config.json")}
+
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.handleAnalysisConfig(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/config", strings.NewReader(body)))
+		return rec
+	}
+	if rec := post(`{"base_url":"http://llm.test/v1","api_key":"sk-secret-abcdef","model":"qwen-max"}`); rec.Code != http.StatusOK {
+		t.Fatalf("config save failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec := httptest.NewRecorder()
+	s.handleAnalysisConfig(rec, httptest.NewRequest(http.MethodGet, "/api/analysis/config", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("config read failed: %d", rec.Code)
+	}
+	var got struct {
+		Config struct {
+			BaseURL string `json:"base_url"`
+			APIKey  string `json:"api_key"`
+			Model   string `json:"model"`
+		} `json:"config"`
+		APIKeySet  bool `json:"api_key_set"`
+		Configured bool `json:"configured"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Config.APIKey == "sk-secret-abcdef" || got.Config.APIKey == "" || !strings.Contains(got.Config.APIKey, "****") {
+		t.Fatalf("api key must be returned masked, got %q", got.Config.APIKey)
+	}
+	if !got.APIKeySet || !got.Configured {
+		t.Fatalf("unexpected flags: %+v", got)
+	}
+
+	// Empty api_key on save must keep the stored secret.
+	if rec := post(`{"base_url":"http://llm.test/v2","model":"qwen2"}`); rec.Code != http.StatusOK {
+		t.Fatalf("config update failed: %d %s", rec.Code, rec.Body.String())
+	}
+	cfg := s.loadLLMConfig()
+	if cfg.APIKey != "sk-secret-abcdef" {
+		t.Fatalf("stored key lost on empty update: %q", cfg.APIKey)
+	}
+	if cfg.BaseURL != "http://llm.test/v2" || cfg.Model != "qwen2" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}
+
+func TestAnalysisLLMKnowledgeInjection(t *testing.T) {
+	var lastUserPrompt string
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, message := range body.Messages {
+			if message.Role == "user" {
+				lastUserPrompt = message.Content
+			}
+		}
+		_, _ = w.Write(llmJSONResponse(`{"summary":"ok","confidence":"medium","data_quality":"partial","findings":[{"title":"t","severity":"info","detail":"d","evidence_refs":["data.basic"]}],"limitations":[],"recommendations":[]}`))
+	}))
+	defer llm.Close()
+
+	dir := t.TempDir()
+	historyPath := filepath.Join(dir, "run-history.json")
+	if err := os.WriteFile(historyPath, []byte(`[{"id":"run-1","status":"done"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{historyPath: historyPath, llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL, Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 默认：注入内嵌知识库
+	rec := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analysis failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		KnowledgeDocs []string `json:"knowledge_docs"`
+		EvidenceKeys  []string `json:"evidence_keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.KnowledgeDocs) == 0 {
+		t.Fatalf("expected embedded knowledge docs, got none (evidence=%v)", resp.EvidenceKeys)
+	}
+	if !strings.Contains(lastUserPrompt, "data.knowledge") {
+		t.Fatalf("prompt must carry the knowledge chapter: %s", lastUserPrompt[:200])
+	}
+
+	// include_knowledge=false：关闭注入
+	rec2 := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec2, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("analysis failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 struct {
+		KnowledgeDocs []string `json:"knowledge_docs"`
+		EvidenceKeys  []string `json:"evidence_keys"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp2.KnowledgeDocs) != 0 {
+		t.Fatalf("knowledge must be disabled: %v", resp2.KnowledgeDocs)
+	}
+	if strings.Contains(lastUserPrompt, "data.knowledge") {
+		t.Fatal("knowledge chapter leaked into prompt when disabled")
+	}
+}
+
+func TestAnalysisTestEndpoint(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-v3"}]}`))
+	}))
+	defer llm.Close()
+
+	dir := t.TempDir()
+	s := &Server{llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL, Model: "deepseek-v3"}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.handleAnalysisTest(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "deepseek-v3") {
+		t.Fatalf("expected 200 with model note, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Unconfigured endpoint must fail fast with 400.
+	empty := &Server{llmConfigPath: filepath.Join(dir, "absent.json")}
+	rec2 := httptest.NewRecorder()
+	empty.handleAnalysisTest(rec2, httptest.NewRequest(http.MethodPost, "/api/analysis/test", nil))
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing config, got %d", rec2.Code)
+	}
+}
+
+func TestAnalysisLLMMissingConfig(t *testing.T) {
+	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "missing.json")}
+	rec := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"x"}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "未配置") {
+		t.Fatalf("expected 400 unconfigured, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAnalysisLLMUnknownRecord(t *testing.T) {
+	dir := t.TempDir()
+	historyPath := filepath.Join(dir, "run-history.json")
+	if err := os.WriteFile(historyPath, []byte(`[{"id":"run-1"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{historyPath: historyPath, llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: "http://llm.test/v1", Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"nope"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// llmJSONResponse wraps a raw report JSON string as an OpenAI chat response,
+// avoiding manual quote-escaping in test fixtures.
+func llmJSONResponse(content string) []byte {
+	payload, err := json.Marshal(map[string]any{
+		"choices": []any{
+			map[string]any{"message": map[string]any{"content": content}},
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return payload
+}
+
+func TestAnalysisLLMEndToEndWithMockLLM(t *testing.T) {
+	var calls int32
+	var lastAuth string
+	var lastUserPrompt string
+	reportJSON := `{"summary":"CPU 在 10:03 达到 96.4%，与业务超时日志时间吻合。","confidence":"high","data_quality":"partial","findings":[{"title":"CPU 尖峰","severity":"warning","detail":"cpu_usage_pct 峰值 96.4% 超过 85% 阈值，同期出现 dial timeout。","evidence_refs":["data.logs","data.nonexistent"]}],"limitations":["监控覆盖 1/2"],"recommendations":["排查 svc-a 上与压测重合的业务进程"]}`
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		lastAuth = r.Header.Get("Authorization")
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, message := range body.Messages {
+			if message.Role == "user" {
+				lastUserPrompt = message.Content
+			}
+		}
+		_, _ = w.Write(llmJSONResponse(reportJSON))
+	}))
+	defer llm.Close()
+
+	dir := t.TempDir()
+	historyPath := filepath.Join(dir, "run-history.json")
+	record := `[{"id":"run-1","name":"控制层","status":"done","domain":"control","rows":[{"label":"overall","samples":1000,"success":990,"fail":10,"tps":150}],"execLog":["2026-09-28T10:03:12 ERROR dial tcp timeout"]}]`
+	if err := os.WriteFile(historyPath, []byte(record), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{historyPath: historyPath, llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL, APIKey: "sk-test-key", Model: "test-model"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analysis failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Report struct {
+			Summary  string `json:"summary"`
+			Findings []struct {
+				Title        string   `json:"title"`
+				EvidenceRefs []string `json:"evidence_refs"`
+			} `json:"findings"`
+		} `json:"report"`
+		RecordID     string   `json:"record_id"`
+		Model        string   `json:"model"`
+		EvidenceKeys []string `json:"evidence_keys"`
+		Attempts     int      `json:"attempts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Report.Summary == "" || len(resp.Report.Findings) != 1 {
+		t.Fatalf("unexpected report: %+v", resp.Report)
+	}
+	if resp.RecordID != "run-1" || resp.Model != "test-model" || resp.Attempts != 1 {
+		t.Fatalf("unexpected response meta: %+v", resp)
+	}
+	if lastAuth != "Bearer sk-test-key" {
+		t.Fatalf("api key not forwarded: %q", lastAuth)
+	}
+	if !strings.Contains(lastUserPrompt, "run-1") || !strings.Contains(lastUserPrompt, "data.logs") {
+		t.Fatalf("prompt must carry record context and evidence keys: %s", lastUserPrompt)
+	}
+	have := map[string]bool{}
+	for _, key := range resp.EvidenceKeys {
+		have[key] = true
+	}
+	for _, want := range []string{"data.basic", "data.result_rows", "data.logs"} {
+		if !have[want] {
+			t.Errorf("missing evidence key %q in %v", want, resp.EvidenceKeys)
+		}
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("expected exactly 1 LLM call, got %d", calls)
+	}
+}
+
+func TestAnalysisLLMRepairsInvalidOutputOnce(t *testing.T) {
+	var calls int32
+	firstJSON := `{"summary":"ok","confidence":"high","data_quality":"partial","findings":[]}`
+	secondJSON := `{"summary":"ok","confidence":"high","data_quality":"partial","findings":[{"title":"t","severity":"info","detail":"d","evidence_refs":["data.basic"]}]}`
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			_, _ = w.Write(llmJSONResponse(firstJSON))
+			return
+		}
+		_, _ = w.Write(llmJSONResponse(secondJSON))
+	}))
+	defer llm.Close()
+
+	dir := t.TempDir()
+	historyPath := filepath.Join(dir, "run-history.json")
+	if err := os.WriteFile(historyPath, []byte(`[{"id":"run-1","status":"done"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{historyPath: historyPath, llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL, Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analysis failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("expected one repair retry (2 calls), got %d", calls)
+	}
+	var resp struct {
+		Attempts int `json:"attempts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Attempts != 2 {
+		t.Fatalf("expected attempts=2, got %d", resp.Attempts)
+	}
+}

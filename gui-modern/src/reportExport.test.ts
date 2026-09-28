@@ -253,3 +253,53 @@ describe("report data provenance", () => {
     expect(line).toContain("200");
   });
 });
+
+describe("AI 智能评估 report export", () => {
+  const meta = {
+    scope: "specialty",
+    domain: "control",
+    domainLabel: "控制层",
+    aiAnalysis: {
+      analyzed_at: "2026-09-28T12:00:00Z",
+      model: "qwen-max",
+      report: {
+        summary: "CPU 尖峰与业务超时日志时间吻合。",
+        confidence: "high",
+        data_quality: "partial",
+        findings: [
+          { title: "CPU 尖峰", severity: "warning", detail: "峰值 96.4%", evidence_refs: ["data.monitoring"] },
+          { title: "超时日志", severity: "critical", detail: "dial timeout", evidence_refs: ["data.logs"] }
+        ],
+        limitations: ["监控覆盖 1/2"],
+        recommendations: ["排查 svc-a"]
+      }
+    }
+  } as any;
+
+  it("renders the AI section with the acceptance disclaimer in every format", () => {
+    const markdown = buildMarkdownReport([], [], meta);
+    expect(markdown).toContain("## AI 智能评估结论");
+    expect(markdown).toContain("容量验收判定以规则引擎");
+    expect(markdown).toContain("### 整体结论");
+    expect(markdown).toContain("### 诊断发现（2）");
+
+    const html = buildHtmlReport([], [], meta);
+    expect(html).toContain("AI 智能评估结论");
+    expect(html).toContain("容量验收判定以规则引擎");
+
+    const json = buildJsonReport([], [], meta);
+    expect(json).toContain('"aiAnalysis"');
+    expect(json).toContain("CPU 尖峰与业务超时日志时间吻合。");
+
+    const csv = buildCsvReport([], [], [], meta);
+    expect(csv).toContain("ai_analysis,key,value");
+    expect(csv).toContain("finding_1");
+  });
+
+  it("omits the AI section entirely when no analysis was stored", () => {
+    expect(buildMarkdownReport([], [], {} as any)).not.toContain("AI 智能评估结论");
+    expect(buildHtmlReport([], [], {} as any)).not.toContain("AI 智能评估结论");
+    expect(buildJsonReport([], [], {} as any)).not.toContain('"aiAnalysis":{');
+    expect(buildCsvReport([], [], [], {} as any)).not.toContain("ai_analysis,key,value");
+  });
+});

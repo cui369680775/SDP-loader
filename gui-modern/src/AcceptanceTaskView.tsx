@@ -153,6 +153,7 @@ export function AcceptanceTaskView() {
     monitoringSnapshot,
     startTunnelTest,
 	stopTunnelTest,
+    tunnelServerJobsRef,
 	wireGuardClientsPhase,
 	wireGuardClientsRunning,
 	wireGuardClientReadyCount,
@@ -1258,6 +1259,18 @@ export function AcceptanceTaskView() {
           const sRes = await proxyAgent(serverTarget.base_url, "/api/tunnel/iperf3/server/start", "POST", { port: effectivePort }) as { job_id?: string; status?: string; error?: string };
           if (sRes?.job_id) {
             setServerRunningInfo({ agentLabel: agentName(serverTarget), port: effectivePort, startedAt: new Date().toLocaleTimeString() });
+            // 记下真实任务 ID：压测过程中要轮询它的 console（服务端逐秒接收行），
+            // startTunnelTest 撞到 409 already-leased 时会沿用它而不是合成 ID。
+            tunnelServerJobsRef.current = [{
+              kind: "tunnel",
+              agentId: serverTarget.id,
+              label: `${agentName(serverTarget)} Server`,
+              baseUrl: serverTarget.base_url,
+              jobId: sRes.job_id,
+              status: sRes.status || "running",
+              startedAt: new Date().toISOString(),
+              localStartedAtMs: Date.now()
+            }];
           } else {
             return { ok: false, error: sRes?.error || `${agentName(serverTarget)} 未返回 iperf3 服务任务` };
           }
@@ -3626,8 +3639,10 @@ export function AcceptanceTaskView() {
 
           {/* 4. 异常定界、峰值探测记录与运行日志 */}
           {acceptanceMetric === "tunnel" && (() => {
-            // 未达标是性能结论，不是连接故障。只有任务本身失败才进入逐层定界诊断。
-            const failedJob = tunnelJobs.find((j) => j.status === "failed" || j.error);
+            // 未达标是性能结论，不是连接故障。只有任务本身失败（或已终态却仍带错误）
+            // 才进入逐层定界诊断：运行中的“状态同步暂时中断”是链路抖动提示，
+            // 不是连接故障，弹在这里只会把跑完的测试说成异常。
+            const failedJob = tunnelJobs.find((j) => j.status === "failed" || (isTerminalJobStatus(j.status) && Boolean(j.error)));
             if (!failedJob) return null;
 
             const rawError = failedJob.error ? String(failedJob.error) : "隧道任务未完整成功结束";

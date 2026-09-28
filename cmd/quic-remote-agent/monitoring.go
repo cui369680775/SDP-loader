@@ -71,6 +71,11 @@ const (
 	// managedCategrafFingerprintLength is how much of the archive SHA-256 hex
 	// digest identifies a release directory.
 	managedCategrafFingerprintLength = 12
+	// categrafJobMetaFile is the sidecar a started collector leaves next to its
+	// pid file. The job table itself only lives in memory, so this file is what
+	// lets a fresh incarnation of the Agent rebuild it after a restart instead
+	// of answering status/stop with "Categraf job not found".
+	categrafJobMetaFile = "job.json"
 	// categrafStartMaxRequestBytes covers the base64-encoded archive (4/3 of the
 	// raw size) plus the surrounding JSON fields, with headroom.
 	categrafStartMaxRequestBytes = 96 << 20
@@ -199,6 +204,22 @@ type ManagedCategrafRequest struct {
 	InstallDir    string `json:"install_dir,omitempty"`
 	ArchiveBase64 string `json:"archive_base64,omitempty"`
 	ArchiveSHA256 string `json:"archive_sha256,omitempty"`
+	// HostsRun tells this Agent whether the monitoring run the collector feeds
+	// lives here (the Manager knows: it starts the run on the coordinator and
+	// only deploys collectors to targets). When omitted the Agent falls back to
+	// its own run table, which is correct only if the run was started first.
+	HostsRun *bool `json:"hosts_run,omitempty"`
+}
+
+// categrafJobMeta is the on-disk record behind categrafJobMetaFile.
+type categrafJobMeta struct {
+	MonitorRunID string `json:"monitor_run_id"`
+	NodeID       string `json:"node_id,omitempty"`
+	// HostsRun marks a collector whose run is hosted by THIS Agent. Only such
+	// jobs may be judged from the local run table: on a collector-only Agent
+	// the run is absent locally by design, and that absence must not be read as
+	// a terminal run (it used to stop every remote collector within one sweep).
+	HostsRun bool `json:"hosts_run"`
 }
 
 type managedCategraf struct {
@@ -210,6 +231,7 @@ type managedCategraf struct {
 	PID          int       `json:"pid"`
 	Status       string    `json:"status"`
 	StartedAt    time.Time `json:"started_at"`
+	HostsRun     bool      `json:"hosts_run"`
 	Error        string    `json:"error,omitempty"`
 	LogTail      string    `json:"log_tail,omitempty"`
 	Command      *exec.Cmd `json:"-"`
@@ -271,6 +293,18 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	hostsRun := false
+	if req.HostsRun != nil {
+		hostsRun = *req.HostsRun
+	} else if s.monitoring != nil {
+		if _, err := s.monitoring.get(req.MonitorRunID); err == nil {
+			hostsRun = true
+		}
+	}
+	if err := writeCategrafJobMeta(dir, categrafJobMeta{MonitorRunID: req.MonitorRunID, NodeID: req.NodeID, HostsRun: hostsRun}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("write Categraf job metadata: %v", err)})
+		return
+	}
 	if err := copyManagedCategrafConfig(binaryPath, filepath.Join(dir, "conf")); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -304,7 +338,7 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("write Categraf pid file: %v", err)})
 		return
 	}
-	item := &managedCategraf{ID: id, MonitorRunID: req.MonitorRunID, NodeID: req.NodeID, RemoteDir: dir, BinaryPath: binaryPath, PID: command.Process.Pid, Status: "running", StartedAt: time.Now(), Command: command, done: make(chan struct{})}
+	item := &managedCategraf{ID: id, MonitorRunID: req.MonitorRunID, NodeID: req.NodeID, RemoteDir: dir, BinaryPath: binaryPath, PID: command.Process.Pid, Status: "running", StartedAt: time.Now(), HostsRun: hostsRun, Command: command, done: make(chan struct{})}
 	s.mu.Lock()
 	if s.categrafJobs == nil {
 		s.categrafJobs = map[string]*managedCategraf{}
@@ -586,25 +620,191 @@ func (s *Server) handleCategrafStop(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, item)
 }
 
+// writeCategrafJobMeta persists the sidecar that lets a later incarnation of
+// this Agent rebuild the job table from the collector's directory.
+func writeCategrafJobMeta(dir string, meta categrafJobMeta) error {
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, categrafJobMetaFile), data, 0o600)
+}
+
+// readCategrafJobMeta returns the sidecar of a collector directory. A missing
+// sidecar yields a zero value, which marks a job written by an Agent version
+// that predates it: such a job is kept (never reaped) because whether it feeds
+// a local run cannot be established after the fact.
+func readCategrafJobMeta(dir string) categrafJobMeta {
+	var meta categrafJobMeta
+	data, err := os.ReadFile(filepath.Join(dir, categrafJobMetaFile))
+	if err != nil {
+		return meta
+	}
+	_ = json.Unmarshal(data, &meta)
+	return meta
+}
+
+// safeCategrafJobID keeps ids arriving on the query string or in a stop body
+// out of any path built from them.
+func safeCategrafJobID(id string) bool {
+	if id == "" || len(id) > 128 || id == "." || id == ".." {
+		return false
+	}
+	if strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+		return false
+	}
+	return filepath.Base(id) == id
+}
+
+// adoptCategrafJob rebuilds a job from the per-run directory a previous
+// incarnation of this Agent created. Status and stop both fall back to it, so
+// an Agent restart no longer turns a live collector into "Categraf job not
+// found" -- a 404 the Manager reported as a failed collector on every poll and
+// the GUI treated as a fatal refresh error.
+//
+// The process is only claimed when its pid can be tied back to the job
+// directory (Linux /proc cmdline). Elsewhere a pid file is neither adopted nor
+// signalled, matching the rule of never touching what cannot be identified.
+func (s *Server) adoptCategrafJob(id string) (*managedCategraf, bool) {
+	if !safeCategrafJobID(id) {
+		return nil, false
+	}
+	s.mu.Lock()
+	if existing := s.categrafJobs[id]; existing != nil {
+		s.mu.Unlock()
+		return existing, true
+	}
+	s.mu.Unlock()
+
+	dir := filepath.Join(s.workDir, "categraf", id)
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return nil, false
+	}
+	item := &managedCategraf{
+		ID:        id,
+		RemoteDir: dir,
+		Status:    "stopped",
+		StartedAt: info.ModTime(),
+	}
+	if meta := readCategrafJobMeta(dir); meta.MonitorRunID != "" || meta.HostsRun {
+		item.MonitorRunID = meta.MonitorRunID
+		item.NodeID = meta.NodeID
+		item.HostsRun = meta.HostsRun
+	}
+	if pidData, pidErr := os.ReadFile(filepath.Join(dir, "pid")); pidErr == nil {
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(pidData))); convErr == nil && pid > 1 {
+			if runtime.GOOS != "linux" {
+				return nil, false
+			}
+			if categrafProcessMatchesDir(pid, dir) {
+				item.PID = pid
+				item.Status = "running"
+			}
+		}
+	}
+	s.mu.Lock()
+	if existing := s.categrafJobs[id]; existing != nil {
+		s.mu.Unlock()
+		return existing, true
+	}
+	s.categrafJobs[id] = item
+	s.mu.Unlock()
+	log.Printf("categraf: re-adopted job %s from %s with status %q", id, dir, item.Status)
+	return item, true
+}
+
+// lookupCategrafJob resolves a job id, rebuilding it from disk when this
+// incarnation of the Agent does not know it yet.
+func (s *Server) lookupCategrafJob(id string) *managedCategraf {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	s.mu.Lock()
+	item := s.categrafJobs[id]
+	s.mu.Unlock()
+	if item != nil {
+		return item
+	}
+	item, _ = s.adoptCategrafJob(id)
+	return item
+}
+
+// refreshCategrafJobState re-checks the pid file of a job adopted from disk.
+// Such a job has no *exec.Cmd to Wait on, so a collector that exits on its own
+// would otherwise report "running" forever. Caller must hold s.mu.
+func refreshCategrafJobState(item *managedCategraf) {
+	if item.Command != nil || item.PID <= 0 || item.Status != "running" {
+		return
+	}
+	if alive, verified := categrafCollectorAlive(item.PID, item.RemoteDir); verified && !alive {
+		item.Status = "stopped"
+	}
+}
+
+// categrafCollectorAlive reports whether pid still belongs to dir's collector.
+// verified is false on platforms with no way to tie a pid to a directory, in
+// which case the caller must not signal that pid.
+func categrafCollectorAlive(pid int, dir string) (alive bool, verified bool) {
+	if pid <= 1 {
+		return false, true
+	}
+	if runtime.GOOS != "linux" {
+		return false, false
+	}
+	return categrafProcessMatchesDir(pid, dir), true
+}
+
+// signalAdoptedCategraf stops a collector this process did not spawn (adopted
+// after a restart). There is no *exec.Cmd to interrupt, so the pid file does
+// the work -- and only after the pid is positively identified as this job's
+// collector, otherwise the stop is reported as a failure instead of risking a
+// pid-reuse mis-kill.
+func (s *Server) signalAdoptedCategraf(item *managedCategraf) {
+	alive, verified := categrafCollectorAlive(item.PID, item.RemoteDir)
+	if !verified {
+		s.mu.Lock()
+		if current := s.categrafJobs[item.ID]; current != nil {
+			current.Status = "failed"
+			current.Error = "当前平台无法校验采集进程归属（缺少 /proc），已跳过停止信号以免误杀"
+			current.LogTail = readCategrafLogTail(current.RemoteDir)
+		}
+		s.mu.Unlock()
+		return
+	}
+	if !alive {
+		return
+	}
+	if err := terminateProcess(item.PID); err != nil {
+		log.Printf("categraf: adopted collector pid %d for %s not stopped: %v", item.PID, item.RemoteDir, err)
+	}
+}
+
 // stopCategrafJob stops a managed Categraf job and reports whether the job was
 // known. It is shared by the explicit stop API and the sweeper so both paths
 // drain the writer, update the status identically and (optionally) remove the
 // per-run directory.
 func (s *Server) stopCategrafJob(id string, cleanup bool) (*managedCategraf, bool) {
-	s.mu.Lock()
-	item := s.categrafJobs[strings.TrimSpace(id)]
-	if item != nil && item.Status == "running" {
-		item.Status = "stopping"
-	}
-	s.mu.Unlock()
+	item := s.lookupCategrafJob(id)
 	if item == nil {
 		return nil, false
 	}
-	if item.Command != nil && item.Command.Process != nil && item.Status == "stopping" {
-		// Let Categraf handle its normal interrupt path first so the writer can
-		// flush the final batch. Kill is only the bounded fallback below.
-		if err := item.Command.Process.Signal(os.Interrupt); err != nil {
-			_ = item.Command.Process.Kill()
+	s.mu.Lock()
+	if item.Status == "running" {
+		item.Status = "stopping"
+	}
+	stopping := item.Status == "stopping"
+	s.mu.Unlock()
+	if stopping {
+		if item.Command != nil && item.Command.Process != nil {
+			// Let Categraf handle its normal interrupt path first so the writer can
+			// flush the final batch. Kill is only the bounded fallback below.
+			if err := item.Command.Process.Signal(os.Interrupt); err != nil {
+				_ = item.Command.Process.Kill()
+			}
+		} else {
+			s.signalAdoptedCategraf(item)
 		}
 	}
 	if item.done != nil {
@@ -643,16 +843,19 @@ func (s *Server) stopCategrafJob(id string, cleanup bool) (*managedCategraf, boo
 
 func (s *Server) handleCategrafStatus(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
-	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	s.mu.Lock()
-	item := s.categrafJobs[id]
-	s.mu.Unlock()
+	item := s.lookupCategrafJob(r.URL.Query().Get("id"))
 	if item == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Categraf job not found"})
 		return
 	}
-	item.LogTail = readCategrafLogTail(item.RemoteDir)
-	writeJSON(w, http.StatusOK, item)
+	tail := readCategrafLogTail(item.RemoteDir)
+	s.mu.Lock()
+	refreshCategrafJobState(item)
+	report := *item
+	report.Command = nil
+	report.LogTail = tail
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, report)
 }
 
 func readCategrafLogTail(remoteDir string) string {
@@ -667,23 +870,24 @@ func readCategrafLogTail(remoteDir string) string {
 	return strings.TrimSpace(string(data))
 }
 
-// startCategrafSweeper reaps managed Categraf collectors that outlived the
-// monitoring run they were started for. Two leaks are covered:
+// startCategrafSweeper reattaches and reaps managed Categraf collectors that
+// outlived the monitoring run they were started for. Two leaks are covered:
 //
 //  1. The run reached a terminal state without the Manager's stop-by-run call
 //     (GUI closed, an API-only stop, or the run finishing on its own).
-//  2. This Agent restarted: the in-memory job table is empty but the spawned
-//     process survives, so the stop API can no longer reach it at all.
+//  2. This Agent restarted: the in-memory job table is empty, so the collector
+//     is re-adopted from its directory first (status/stop must keep reaching
+//     it), and only then reaped if the run it fed is over.
 //
 // Left alone, such a collector keeps burning CPU and pushing samples to a run
 // that no longer accepts them.
 func (s *Server) startCategrafSweeper() {
 	go func() {
-		s.reapOrphanCategrafProcesses()
+		s.sweepOrphanCategrafJobs()
 		ticker := time.NewTicker(categrafSweepInterval)
 		defer ticker.Stop()
 		for range ticker.C {
-			s.reapOrphanCategrafProcesses()
+			s.sweepOrphanCategrafJobs()
 			s.sweepCategrafJobsForRuns()
 		}
 	}()
@@ -691,7 +895,11 @@ func (s *Server) startCategrafSweeper() {
 
 // sweepCategrafJobsForRuns stops every running collector whose monitoring run
 // is terminal or no longer registered (pruned runs are terminal by
-// construction, see pruneRunsLocked).
+// construction, see pruneRunsLocked). Only jobs this Agent hosts are judged
+// from the local run table: a collector-only Agent has no local run at all,
+// and treating that absence as terminal used to stop every remote collector
+// within one sweep interval. Those jobs belong to the Manager's deployment
+// sweeper instead.
 func (s *Server) sweepCategrafJobsForRuns() {
 	if s.monitoring == nil {
 		return
@@ -699,7 +907,7 @@ func (s *Server) sweepCategrafJobsForRuns() {
 	s.mu.Lock()
 	var candidates []string
 	for id, item := range s.categrafJobs {
-		if item.Status == "running" {
+		if item.Status == "running" && item.HostsRun {
 			candidates = append(candidates, id)
 		}
 	}
@@ -721,6 +929,9 @@ func (s *Server) sweepCategrafJobsForRuns() {
 }
 
 func (s *Server) monitoringRunTerminal(runID string) bool {
+	if s.monitoring == nil || strings.TrimSpace(runID) == "" {
+		return false
+	}
 	run, err := s.monitoring.get(runID)
 	if err != nil {
 		return true
@@ -730,13 +941,17 @@ func (s *Server) monitoringRunTerminal(runID string) bool {
 	return isMonitoringTerminal(run.state)
 }
 
-// reapOrphanCategrafProcesses kills collectors left behind by a previous
-// incarnation of this Agent. A live job is tracked in s.categrafJobs, so any
-// pid file outside that table belongs to a dead incarnation. The process is
-// only signalled after its /proc cmdline is verified to reference the job
-// directory, which rules out pid reuse; on platforms without /proc nothing is
-// killed. Returns how many processes were reaped.
-func (s *Server) reapOrphanCategrafProcesses() int {
+// sweepOrphanCategrafJobs reconciles the collector directories left behind by
+// a previous incarnation of this Agent. Every job that can be positively
+// identified is re-adopted first, so status and stop keep reaching a collector
+// that survived the restart instead of reporting "Categraf job not found";
+// only the ones whose run THIS Agent hosted but no longer has are then reaped.
+// A collector feeding a run on another Agent must survive: its node would
+// otherwise stop reporting for the rest of the test. Adoption and signalling
+// stay behind /proc cmdline verification, which rules out pid reuse; on
+// platforms without /proc nothing is adopted or killed. Returns how many
+// collectors were reaped.
+func (s *Server) sweepOrphanCategrafJobs() int {
 	root := filepath.Join(s.workDir, "categraf")
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -756,27 +971,30 @@ func (s *Server) reapOrphanCategrafProcesses() int {
 			continue
 		}
 		dir := filepath.Join(root, entry.Name())
-		pidPath := filepath.Join(dir, "pid")
-		pidData, readErr := os.ReadFile(pidPath)
-		if readErr != nil {
+		if pidData, readErr := os.ReadFile(filepath.Join(dir, "pid")); readErr == nil {
+			if _, convErr := strconv.Atoi(strings.TrimSpace(string(pidData))); convErr != nil {
+				_ = os.Remove(filepath.Join(dir, "pid"))
+			}
+		}
+		item, ok := s.adoptCategrafJob(entry.Name())
+		if !ok || item.Status != "running" {
+			// Nothing identifiable is running under this directory: the
+			// collector already exited, the pid was reused, or the platform
+			// offers no way to verify ownership.
 			continue
 		}
-		pid, convErr := strconv.Atoi(strings.TrimSpace(string(pidData)))
-		if convErr != nil || pid <= 1 {
-			_ = os.Remove(pidPath)
+		if !item.HostsRun {
+			// Collector-only Agent: the run lives on another Agent, so its
+			// absence from the local run table says nothing about the run.
 			continue
 		}
-		if !categrafProcessMatchesDir(pid, dir) {
-			// PID reuse, an already-exited process, or an unverifiable
-			// platform: never signal what we cannot positively identify.
+		if !s.monitoringRunTerminal(item.MonitorRunID) {
 			continue
 		}
-		if err := terminateProcess(pid); err != nil {
-			log.Printf("categraf sweeper: orphan collector pid %d for %s not stopped: %v", pid, dir, err)
-			continue
+		log.Printf("categraf sweeper: stopping %s bound to terminal monitoring run %s", item.ID, item.MonitorRunID)
+		if _, ok := s.stopCategrafJob(item.ID, false); !ok {
+			log.Printf("categraf sweeper: job %s vanished while stopping", item.ID)
 		}
-		log.Printf("categraf sweeper: reaped orphan collector pid %d for %s", pid, dir)
-		_ = os.Remove(pidPath)
 		reaped++
 	}
 	return reaped

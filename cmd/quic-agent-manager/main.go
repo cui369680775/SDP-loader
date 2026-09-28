@@ -152,6 +152,8 @@ type Server struct {
 	localAgentProcess      *os.Process
 	bundleDir              string
 	historyPath            string
+	llmConfigPath          string
+	knowledgeDir           string
 	historyMu              sync.RWMutex
 	historyLoaded          bool
 	historyCache           []map[string]any
@@ -163,7 +165,6 @@ type Server struct {
 	enrollmentToken        string
 	iperfLeases            map[string]iperfLease
 }
-
 func main() {
 	port := flag.Int("port", 18081, "manager listen port")
 	workDir := flag.String("work-dir", "./manager-data", "directory for logs and results")
@@ -177,6 +178,8 @@ func main() {
 	localRunWorkDir := flag.String("local-work-dir", "./remote-jobs", "work dir for local quic-remote-agent")
 	bundleDir := flag.String("bundle-dir", "./dist/sdp-agent-v"+expectedLocalAgentVersion+"-"+runtime.GOARCH, "directory containing linux remote agent bundle binaries")
 	historyPath := flag.String("history-store", "./manager-data/run-history.json", "persistence store for run history records")
+	llmConfigFile := flag.String("llm-config", "./manager-data/llm-config.json", "persistence file for AI智能评估 LLM endpoint configuration (api key, 0600)")
+	knowledgeDirectory := flag.String("knowledge-dir", "", "directory of *.md knowledge documents for AI智能评估 (empty = built-in embedded knowledge)")
 	publicURL := flag.String("public-url", "", "stable public Manager URL advertised to Agents and install bundles")
 	enrollmentToken := flag.String("agent-enrollment-token", "", "shared enrollment token for first Agent registration; if empty, one is auto-generated and persisted next to -store")
 	flag.Parse()
@@ -208,6 +211,8 @@ func main() {
 		localRunWorkDir:        *localRunWorkDir,
 		bundleDir:              *bundleDir,
 		historyPath:            *historyPath,
+		llmConfigPath:          *llmConfigFile,
+		knowledgeDir:           strings.TrimSpace(*knowledgeDirectory),
 		sshTunnels:             make(map[string]*SSHTunnel),
 		categrafDeployments:    make(map[string]categrafDeployment),
 		reverseSessions:        make(map[string]*reverseSession),
@@ -237,10 +242,19 @@ func main() {
 	if abs, err := filepath.Abs(s.historyPath); err == nil {
 		s.historyPath = abs
 	}
+	if abs, err := filepath.Abs(s.llmConfigPath); err == nil {
+		s.llmConfigPath = abs
+	}
+	if s.knowledgeDir != "" {
+		if abs, err := filepath.Abs(s.knowledgeDir); err == nil {
+			s.knowledgeDir = abs
+		}
+	}
 	s.loadStore()
 	go s.restoreSSHTunnels()
 
 	go s.startHealthCheckLoop()
+	go s.startCategrafDeploymentSweeper()
 
 	http.HandleFunc("/api/agent/register", s.handleRegister)
 	http.HandleFunc("/api/agent/session/poll", s.handleReversePoll)
@@ -281,6 +295,9 @@ func main() {
 	http.HandleFunc("/api/bundle/linux-rpms/", s.handleBundleLinuxRPM)
 	http.HandleFunc("/api/health", s.handleHealth)
 	http.HandleFunc("/api/assessment/evaluate", s.handleAssessmentEvaluate)
+	http.HandleFunc("/api/analysis/llm", s.handleAnalysisLLM)
+	http.HandleFunc("/api/analysis/config", s.handleAnalysisConfig)
+	http.HandleFunc("/api/analysis/test", s.handleAnalysisTest)
 	http.HandleFunc("/api/local-agent/ensure", s.handleEnsureLocalAgent)
 	http.HandleFunc("/api/local-agent/stop", s.handleStopLocalAgent)
 	http.HandleFunc("/api/local-runtime/stop", s.handleStopLocalRuntime)

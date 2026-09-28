@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +19,10 @@ import (
 
 const (
 	categrafVersion = "v0.5.17"
+
+	// categrafDeploymentSweepInterval is how often deployments are checked
+	// against the monitoring run they were started for.
+	categrafDeploymentSweepInterval = 30 * time.Second
 
 	// maxInlineCategrafArchiveBytes limits the raw archive that may be inlined
 	// into a reverse-transport JSON command. The bundled v0.5.17 archives are
@@ -142,11 +147,19 @@ func (s *Server) stopCategrafDeployments(deploymentIDs []string, cleanupOverride
 		if strings.EqualFold(agent.Transport, "reverse") || strings.HasPrefix(strings.ToLower(agent.BaseURL), "reverse://") {
 			payload, _ := json.Marshal(map[string]any{"id": firstNonEmpty(item.RemoteJobID, item.ID), "cleanup": cleanup})
 			response, dispatchErr := s.dispatchAgentRequest(agent, http.MethodPost, "/api/monitor/categraf/stop", map[string]string{"Content-Type": "application/json"}, payload, 15*time.Second)
-			if dispatchErr != nil {
+			switch {
+			case dispatchErr != nil:
 				item.Status, item.Error = "failed", dispatchErr.Error()
-			} else if response.StatusCode < 200 || response.StatusCode >= 300 {
+			case response.StatusCode == http.StatusNotFound:
+				// The Agent rebuilds unknown jobs from disk, so a 404 here means
+				// the collector directory is already gone: nothing is left to
+				// stop, and reporting it as a failure would warn about a
+				// collector that is not running anywhere.
+				item.Status, item.Error = "stopped", "Agent 上已无该采集任务（Agent 可能已重启或任务已回收），无需停止"
+				item.LogTail = ""
+			case response.StatusCode < 200 || response.StatusCode >= 300:
 				item.Status, item.Error = "failed", fmt.Sprintf("reverse Agent Categraf stop HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(response.Body)))
-			} else {
+			default:
 				var stopped struct {
 					Status  string `json:"status"`
 					Error   string `json:"error"`
@@ -256,18 +269,32 @@ func (s *Server) handleCategrafStatus(w http.ResponseWriter, r *http.Request) {
 		remoteID := firstNonEmpty(item.RemoteJobID, item.ID)
 		if strings.EqualFold(agent.Transport, "reverse") || strings.HasPrefix(strings.ToLower(agent.BaseURL), "reverse://") {
 			response, err := s.dispatchAgentRequest(agent, http.MethodGet, "/api/monitor/categraf/status?id="+url.QueryEscape(remoteID), nil, nil, 10*time.Second)
-			if err != nil {
-				item.Status, item.Error = "failed", err.Error()
-			} else if response.StatusCode < 200 || response.StatusCode >= 300 {
+			switch {
+			case err != nil:
+				// Indeterminate: the Agent could not be reached. Only the error
+				// is recorded -- the deployment keeps its last known state, so a
+				// reconnecting Agent (or a busy channel) does not freeze a
+				// still-running collector as failed, which the GUI treats as
+				// terminal and stops polling.
+				item.Error = err.Error()
+			case response.StatusCode == http.StatusNotFound:
+				// The Agent rebuilds unknown jobs from disk, so a 404 here means
+				// the collector directory is really gone: report a terminal
+				// state with the reason instead of a failure that would keep
+				// interrupting the GUI's resource refresh.
+				item.Status = "stopped"
+				item.Error = "Agent 上已无该采集任务（Agent 可能已重启或任务已回收），采集进程已退出"
+				item.LogTail = ""
+			case response.StatusCode < 200 || response.StatusCode >= 300:
 				item.Status, item.Error = "failed", fmt.Sprintf("Agent Categraf status HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(response.Body)))
-			} else {
+			default:
 				var remote struct {
 					Status  string `json:"status"`
 					Error   string `json:"error"`
 					LogTail string `json:"log_tail"`
 				}
 				if err := json.Unmarshal(response.Body, &remote); err != nil {
-					item.Status, item.Error = "failed", err.Error()
+					item.Error = fmt.Sprintf("invalid Agent Categraf status response: %v", err)
 				} else {
 					item.Status, item.Error = firstNonEmpty(remote.Status, item.Status), remote.Error
 					item.LogTail = remote.LogTail
@@ -276,20 +303,25 @@ func (s *Server) handleCategrafStatus(w http.ResponseWriter, r *http.Request) {
 		} else {
 			client, err := sshDialFromRequest(sshRequestFromAgent(agent))
 			if err != nil {
-				item.Status, item.Error = "failed", fmt.Sprintf("ssh connect failed: %v", err)
+				item.Error = fmt.Sprintf("ssh connect failed: %v", err)
 			} else {
 				out, commandErr := runSSHCommand(client, fmt.Sprintf("if [ -f %s/pid ] && kill -0 $(cat %s/pid) 2>/dev/null; then echo running; else echo stopped; fi; tail -n 80 %s/categraf.log 2>/dev/null || true", shellQuote(item.RemoteDir), shellQuote(item.RemoteDir), shellQuote(item.RemoteDir)))
 				_ = client.Close()
 				lines := strings.SplitN(strings.TrimSpace(out), "\n", 2)
-				if commandErr != nil || len(lines) == 0 {
-					item.Status, item.Error = "failed", fmt.Sprintf("Categraf status failed: %v", commandErr)
-				} else {
+				switch {
+				case commandErr != nil:
+					item.Error = fmt.Sprintf("Categraf status probe failed: %v", commandErr)
+				case len(lines) == 0 || (lines[0] != "running" && lines[0] != "stopped"):
+					item.Error = "Categraf status probe returned no process state"
+				default:
 					item.Status = strings.TrimSpace(lines[0])
 					if len(lines) > 1 {
 						item.LogTail = strings.TrimSpace(lines[1])
 					}
 					if item.Status == "stopped" {
 						item.Error = "Categraf 进程已退出"
+					} else {
+						item.Error = ""
 					}
 				}
 			}
@@ -356,6 +388,10 @@ func (s *Server) deployCategrafToAgent(req categrafDeployRequest, targetID strin
 			"install_dir":    req.InstallDir,
 			"archive_base64": encodedArchive,
 			"archive_sha256": archiveSHA,
+			// The run lives on the coordinator, so a collector deployed to any
+			// other target must never be judged from that Agent's own run table
+			// -- its absence there is by design, not a terminal run.
+			"hosts_run": strings.EqualFold(strings.TrimSpace(targetID), strings.TrimSpace(req.CoordinatorAgentID)),
 		})
 		if marshalErr != nil {
 			return item, fmt.Errorf("encode Categraf deployment request: %w", marshalErr)
@@ -520,4 +556,117 @@ func scpTextToRemote(client *ssh.Client, value, remotePath string, mode os.FileM
 		return err
 	}
 	return scpFileToRemote(client, name, remotePath, mode)
+}
+
+// startCategrafDeploymentSweeper stops collectors whose monitoring run is over
+// even though nobody called stop-by-run: the GUI closed, an API-only stop ran,
+// or the Agent hosting the run restarted and dropped it from memory. The Agent
+// only sweeps runs it hosts itself, so collectors deployed to other targets
+// are covered here -- the coordinator's run table is authoritative for them.
+// The loop blocks, so it is started as its own goroutine (see main).
+func (s *Server) startCategrafDeploymentSweeper() {
+	ticker := time.NewTicker(categrafDeploymentSweepInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		s.sweepCategrafDeployments()
+	}
+}
+
+func (s *Server) sweepCategrafDeployments() {
+	type runGroup struct {
+		coordinatorID string
+		ids           []string
+	}
+	groups := map[string]*runGroup{}
+	s.mu.Lock()
+	for _, item := range s.categrafDeployments {
+		if categrafDeploymentTerminal(item.Status) {
+			continue
+		}
+		runID := strings.TrimSpace(item.MonitorRunID)
+		coordinatorID := strings.TrimSpace(item.CoordinatorID)
+		if runID == "" || coordinatorID == "" {
+			continue
+		}
+		group := groups[runID]
+		if group == nil {
+			group = &runGroup{coordinatorID: coordinatorID}
+			groups[runID] = group
+		}
+		group.ids = append(group.ids, item.ID)
+	}
+	s.mu.Unlock()
+	if len(groups) == 0 {
+		return
+	}
+	for runID, group := range groups {
+		s.mu.Lock()
+		coordinator, known := s.agents[group.coordinatorID]
+		s.mu.Unlock()
+		if !known {
+			continue
+		}
+		state, found, err := s.monitoringRunState(coordinator, runID)
+		if err != nil {
+			// The coordinator did not answer, so nothing about the run can be
+			// concluded; keep the collectors and try again next tick.
+			continue
+		}
+		if found && !categrafMonitoringRunTerminal(state) {
+			continue
+		}
+		label := "gone"
+		if found {
+			label = state
+		}
+		log.Printf("categraf sweeper: monitoring run %s on Agent %s is %s; stopping %d collector deployment(s)", runID, group.coordinatorID, label, len(group.ids))
+		s.stopCategrafDeployments(group.ids, nil)
+	}
+}
+
+// monitoringRunState reads the run table of the Agent that hosts it. A run the
+// Agent no longer lists is reported as not found, which covers both a pruned
+// run and an Agent that restarted without it.
+func (s *Server) monitoringRunState(agent Agent, runID string) (state string, found bool, err error) {
+	response, err := s.dispatchAgentRequest(agent, http.MethodGet, "/api/monitor/runs", nil, nil, 10*time.Second)
+	if err != nil {
+		return "", false, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return "", false, fmt.Errorf("Agent monitoring runs list HTTP %d", response.StatusCode)
+	}
+	var payload struct {
+		Runs []struct {
+			MonitorRunID string `json:"monitor_run_id"`
+			State        string `json:"state"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(response.Body, &payload); err != nil {
+		return "", false, fmt.Errorf("invalid Agent monitoring runs list: %w", err)
+	}
+	for _, run := range payload.Runs {
+		if run.MonitorRunID == runID {
+			return run.State, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// categrafMonitoringRunTerminal mirrors isMonitoringTerminal on the Agent side.
+func categrafMonitoringRunTerminal(state string) bool {
+	switch strings.TrimSpace(state) {
+	case "completed", "partial", "failed":
+		return true
+	default:
+		return false
+	}
+}
+
+func categrafDeploymentTerminal(status string) bool {
+	switch strings.TrimSpace(status) {
+	case "stopped", "failed":
+		return true
+	default:
+		return false
+	}
 }

@@ -3,6 +3,7 @@ import type { BusinessExecutionJob, ExecutionJob, TunnelExecutionJob, WireGuardC
 import type { BusinessTrendPoint } from "./businessResult";
 import type { TunnelSummary } from "./tunnelResult";
 import type { MonitoringSnapshot } from "./monitoringTypes";
+import type { AIStoredAnalysis } from "./analysisReport";
 
 const HISTORY_KEY = "quic-loader.run-history.v1";
 const MAX_HISTORY = 50;
@@ -61,6 +62,7 @@ export type RunHistoryRecord = {
   tunnelLog?: string[];
   businessLog?: string[];
   wireGuardClientsLog?: string[];
+  aiAnalysis?: AIStoredAnalysis;
 };
 
 export function historySampleCount(record: RunHistoryRecord): number {

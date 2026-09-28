@@ -1,0 +1,176 @@
+package llmclient
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestCompleteSuccessAndAuthHeader(t *testing.T) {
+	var gotAuth, gotPath string
+	var gotBody chatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"summary\":\"ok\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, APIKey: "secret-key", Model: "test-model"})
+	content, usage, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if content != `{"summary":"ok"}` {
+		t.Fatalf("unexpected content: %q", content)
+	}
+	if usage.PromptTokens != 10 || usage.CompletionTokens != 5 {
+		t.Fatalf("unexpected usage: %+v", usage)
+	}
+	if gotAuth != "Bearer secret-key" {
+		t.Fatalf("unexpected auth header: %q", gotAuth)
+	}
+	if gotPath != "/chat/completions" {
+		t.Fatalf("unexpected path: %q", gotPath)
+	}
+	if gotBody.Model != "test-model" || gotBody.Stream {
+		t.Fatalf("unexpected request body: %+v", gotBody)
+	}
+}
+
+func TestCompleteRetriesOn500(t *testing.T) {
+	var calls int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`boom`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"recovered"}}]}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, Model: "m"})
+	content, _, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if content != "recovered" {
+		t.Fatalf("unexpected content: %q", content)
+	}
+	if atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("expected 2 attempts, got %d", calls)
+	}
+}
+
+func TestCompleteDoesNotRetryOn400(t *testing.T) {
+	var calls int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad request"}}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, Model: "m"})
+	_, _, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("400 must not be retried, attempts=%d", calls)
+	}
+	if !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestCompleteRejectsEmptyConfig(t *testing.T) {
+	client := New(Config{})
+	if _, _, err := client.Complete(context.Background(), nil); err == nil {
+		t.Fatal("expected config error")
+	}
+}
+
+func TestMaskKey(t *testing.T) {
+	masked := MaskKey("sk-abcdefghijklmnop")
+	if masked == "" || masked == "sk-abcdefghijklmnop" || !strings.Contains(masked, "****") {
+		t.Fatalf("mask failed: %q", masked)
+	}
+	if MaskKey("") != "" {
+		t.Fatal("empty key must stay empty")
+	}
+	if MaskKey("short") != "****" {
+		t.Fatalf("short key must be fully masked, got %q", MaskKey("short"))
+	}
+}
+
+func TestTestConnectionViaModels(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen-max"}]}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, APIKey: "k", Model: "qwen-max"})
+	note, err := client.TestConnection(context.Background())
+	if err != nil {
+		t.Fatalf("TestConnection failed: %v", err)
+	}
+	if !strings.Contains(note, "qwen-max") {
+		t.Fatalf("unexpected note: %q", note)
+	}
+}
+
+func TestTestConnectionFallsBackToChat(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"pong"}}]}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, Model: "m"})
+	if _, err := client.TestConnection(context.Background()); err != nil {
+		t.Fatalf("TestConnection failed: %v", err)
+	}
+}
+
+func TestCompleteHonorsContextTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"late"}}]}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, Model: "m", TimeoutSec: 1})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, _, err := client.Complete(ctx, []Message{{Role: "user", Content: "hi"}}); err == nil {
+		t.Fatal("expected context timeout error")
+	}
+}
+
+func TestWithDefaults(t *testing.T) {
+	cfg := Config{BaseURL: "http://x/", Model: " m "}.WithDefaults()
+	if cfg.TimeoutSec != 180 || cfg.MaxTokens != 4096 {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if cfg.BaseURL != "http://x" || cfg.Model != "m" {
+		t.Fatalf("unexpected normalization: %+v", cfg)
+	}
+	if cfg.JSONMode {
+		t.Fatal("json_mode must default to off for provider compatibility")
+	}
+}
