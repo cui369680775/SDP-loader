@@ -8579,12 +8579,13 @@ type wireGuardTokenContext struct {
 }
 
 type wireGuardTokenClientKeepaliveStats struct {
-	Attempts  int64
-	Succeeded int64
-	Failed    int64
-	LastAt    time.Time
-	LastError string
-	Terminal  bool
+	Attempts   int64
+	Succeeded  int64
+	Failed     int64
+	Recoveries int64
+	LastAt     time.Time
+	LastError  string
+	Terminal   bool
 }
 
 // wireGuardTokenKeepaliveStats reports aggregate capacity information as well
@@ -8592,14 +8593,18 @@ type wireGuardTokenClientKeepaliveStats struct {
 // Phase distinguishes creation-time refresh (creating) from steady-state
 // observe refresh (steady) so the UI never mixes the two counters.
 type wireGuardTokenKeepaliveStats struct {
-	Workers      int
-	Clients      int
-	Interval     time.Duration
-	StartedAt    time.Time
-	Phase        string
-	Attempts     int64
-	Succeeded    int64
-	Failed       int64
+	Workers   int
+	Clients   int
+	Interval  time.Duration
+	StartedAt time.Time
+	Phase     string
+	Attempts  int64
+	Succeeded int64
+	Failed    int64
+	// Recoveries counts sessions that refreshToken reported as expired and
+	// that a credential-driven re-login rebuilt. Without it the UI cannot
+	// tell "the pool silently lost its sessions" from "it healed itself".
+	Recoveries   int64
 	LagMillis    int64
 	LagMaxMillis int64
 	mu           sync.RWMutex
@@ -8624,6 +8629,7 @@ func (s *wireGuardTokenKeepaliveStats) snapshot() map[string]any {
 			"attempts":   item.Attempts,
 			"succeeded":  item.Succeeded,
 			"failed":     item.Failed,
+			"recovered":  item.Recoveries,
 			"last_at":    item.LastAt,
 			"last_error": item.LastError,
 			"terminal":   item.Terminal,
@@ -8645,6 +8651,7 @@ func (s *wireGuardTokenKeepaliveStats) snapshot() map[string]any {
 		"attempts":              attempts,
 		"succeeded":             atomic.LoadInt64(&s.Succeeded),
 		"failed":                atomic.LoadInt64(&s.Failed),
+		"recovered":             atomic.LoadInt64(&s.Recoveries),
 		"schedule_lag_ms":       lagAverage,
 		"schedule_lag_avg_ms":   lagAverage,
 		"schedule_lag_max_ms":   atomic.LoadInt64(&s.LagMaxMillis),
@@ -8653,7 +8660,7 @@ func (s *wireGuardTokenKeepaliveStats) snapshot() map[string]any {
 	}
 }
 
-func (s *wireGuardTokenKeepaliveStats) record(namespace string, completed time.Time, err error) {
+func (s *wireGuardTokenKeepaliveStats) record(namespace string, completed time.Time, err error, recovered bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	item := s.byNS[namespace]
@@ -8664,6 +8671,9 @@ func (s *wireGuardTokenKeepaliveStats) record(namespace string, completed time.T
 	item.Attempts++
 	item.LastAt = completed
 	item.LastError = ""
+	if recovered {
+		item.Recoveries++
+	}
 	if err != nil {
 		item.Failed++
 		item.LastError = err.Error()
@@ -8687,6 +8697,9 @@ type wireGuardTokenRefreshResult struct {
 	completed time.Time
 	lag       time.Duration
 	err       error
+	// recovered marks a round where refreshToken reported the session as
+	// expired and a credential-driven re-login rebuilt it.
+	recovered bool
 }
 
 // startWireGuardTokenKeepalive uses a bounded namespace worker pool. Each task
@@ -8882,6 +8895,20 @@ func startWireGuardTokenKeepaliveDeferred(job *Job, instances []WireGuardClientI
 					}
 					started := time.Now()
 					nextToken, err := refreshWireGuardTokenInNamespaceFn(task.instance.Namespace, task.context, insecureTLS)
+					recovered := false
+					if err != nil && isExpiredTokenRefreshError(err) {
+						// The controller dropped the session outright, so
+						// refreshToken cannot revive it. Rebuild one from the
+						// credentials the context CSV carries before giving up
+						// on this namespace.
+						if freshToken, loginErr := wireGuardLoginInNamespaceFn(task.instance.Namespace, task.context, insecureTLS); loginErr == nil && freshToken != "" {
+							nextToken, err, recovered = freshToken, nil, true
+						} else if loginErr != nil {
+							err = fmt.Errorf("%w; re-login failed: %v", err, loginErr)
+						} else {
+							err = fmt.Errorf("%w; re-login returned no token", err)
+						}
+					}
 					if err == nil && nextToken != "" {
 						task.context.Token = nextToken
 						task.context.Data["token"] = nextToken
@@ -8889,7 +8916,7 @@ func startWireGuardTokenKeepaliveDeferred(job *Job, instances []WireGuardClientI
 							onTokenUpdate(task.index, nextToken)
 						}
 					}
-					result := wireGuardTokenRefreshResult{task: task, completed: time.Now(), lag: started.Sub(task.nextDue), err: err}
+					result := wireGuardTokenRefreshResult{task: task, completed: time.Now(), lag: started.Sub(task.nextDue), err: err, recovered: recovered}
 					select {
 					case <-stop:
 						return
@@ -8913,7 +8940,11 @@ func startWireGuardTokenKeepaliveDeferred(job *Job, instances []WireGuardClientI
 					result.task.queued = false
 					result.task.nextDue = result.completed.Add(interval)
 					atomic.AddInt64(&stats.Attempts, 1)
-					stats.record(result.task.instance.Namespace, result.completed, result.err)
+					stats.record(result.task.instance.Namespace, result.completed, result.err, result.recovered)
+					if result.recovered {
+						atomic.AddInt64(&stats.Recoveries, 1)
+						appendJobLog(job, fmt.Sprintf("[WARN] %s login expired; re-login restored a fresh token", result.task.instance.Namespace))
+					}
 					if result.err != nil {
 						atomic.AddInt64(&stats.Failed, 1)
 						appendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken failed: %v", result.task.instance.Namespace, result.err))
@@ -9115,7 +9146,158 @@ func refreshTokenValue(raw any) string {
 	return ""
 }
 
+// wireGuardLoginRequestFn is the transport the credential-driven re-login
+// uses. It is a variable so tests can drive the auth chain without a Linux
+// network namespace (namespaceQUICDo is Linux-only).
+var wireGuardLoginRequestFn = func(namespace, method, target string, headers map[string]string, body []byte, insecureTLS bool, timeout time.Duration) ([]byte, int, error) {
+	out, status, _, err := namespaceQUICDo(namespace, method, target, headers, body, insecureTLS, timeout)
+	return out, status, err
+}
+
+// wireGuardLoginInNamespace rebuilds a session the controller already dropped.
+// refreshToken only extends a live session (see refreshWireGuardTokenInNamespace),
+// so an expired login cannot be revived that way -- the authInfo -> mfa -> login
+// chain the control loader runs (builtinStep in cmd/quic-loader) is the only
+// path back to a usable token. The context CSV carries the credential, so the
+// keepalive can heal itself instead of abandoning the namespace.
+func wireGuardLoginInNamespace(namespace string, ctx wireGuardTokenContext, insecureTLS bool) (string, error) {
+	if ctx.Host == "" || ctx.Port == "" {
+		return "", errors.New("controller host/port missing")
+	}
+	credential := strings.TrimSpace(ctx.Data["code"])
+	if credential == "" {
+		return "", errors.New("context csv carries no credential (code); cannot re-login")
+	}
+	authType := firstNonEmptyString(ctx.Data["authType"], "PASSWORD")
+	riskData := buildWireGuardRefreshRiskData(ctx)
+	sessionID := ctx.Data["sessionId"]
+	post := func(path string, body map[string]any) ([]byte, error) {
+		payload, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		target := fmt.Sprintf("https://%s:%s%s", ctx.Host, ctx.Port, path)
+		out, status, err := wireGuardLoginRequestFn(namespace, http.MethodPost, target, map[string]string{"Content-Type": "application/json"}, payload, insecureTLS, 10*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		if status < http.StatusOK || status >= http.StatusMultipleChoices {
+			return nil, fmt.Errorf("HTTP %d: %s", status, strings.TrimSpace(string(out)))
+		}
+		return out, nil
+	}
+	if _, err := post("/controller/authn/authInfo", map[string]any{
+		"riskData": riskData,
+		"extData":  map[string]any{"sessionId": sessionID},
+	}); err != nil {
+		return "", fmt.Errorf("authInfo: %w", err)
+	}
+	mfaOut, err := post("/controller/authn/mfa", map[string]any{
+		"riskData": riskData,
+		"extData": map[string]any{
+			"authType":  authType,
+			"sessionId": sessionID,
+			"token":     "",
+			"principal": ctx.Username,
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("mfa: %w", err)
+	}
+	preTicket := wireGuardEnvelopeString(mfaOut, "preTicket")
+	if preTicket == "" {
+		return "", fmt.Errorf("mfa response did not contain a preTicket; body=%s", strings.TrimSpace(string(mfaOut)))
+	}
+	loginOut, err := post("/controller/authn/login", map[string]any{
+		"riskData": riskData,
+		"extData": map[string]any{
+			"token":        "",
+			"isSecondAuth": wireGuardIsSecondAuth(ctx),
+			"authn": map[string]any{
+				"authType":    authType,
+				"preTicket":   preTicket,
+				"credentials": map[string]any{"code": credential},
+			},
+			"devInfoExt": map[string]any{
+				"cpuArchitecture": firstNonEmptyString(ctx.Data["cpuArchitecture"], ctx.Data["architecture"]),
+				"brandName":       firstNonEmptyString(ctx.Data["brandName"], ctx.Data["brand"]),
+				"brandModel":      ctx.Data["brandModel"],
+			},
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("login: %w", err)
+	}
+	return parseWireGuardLoginResponse(loginOut)
+}
+
+// parseWireGuardLoginResponse keeps the same envelope contract as the refresh
+// parser so a business failure (including another 登录过期) stays recognisable
+// to isExpiredTokenRefreshError.
+func parseWireGuardLoginResponse(out []byte) (string, error) {
+	var response any
+	if err := json.Unmarshal(out, &response); err != nil {
+		return "", fmt.Errorf("invalid login response: %w; body=%s", err, strings.TrimSpace(string(out)))
+	}
+	if envelope, ok := response.(map[string]any); ok {
+		if code := strings.TrimSpace(stringFromAny(envelope["code"])); code != "" && code != "0" {
+			return "", fmt.Errorf("business code=%s msg=%s", code, stringFromAny(envelope["msg"]))
+		}
+	}
+	if token := wireGuardRefreshToken(response); token != "" {
+		return token, nil
+	}
+	return "", errors.New("login response did not contain a token")
+}
+
+// wireGuardEnvelopeString reads a scalar field from the usual controller
+// envelope shapes (root, data, data.content, result).
+func wireGuardEnvelopeString(out []byte, key string) string {
+	var response any
+	if err := json.Unmarshal(out, &response); err != nil {
+		return ""
+	}
+	envelope, ok := response.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if code := strings.TrimSpace(stringFromAny(envelope["code"])); code != "" && code != "0" {
+		return ""
+	}
+	for _, candidate := range []any{
+		envelope,
+		envelope["data"],
+		mapFromAny(envelope["data"])["content"],
+		envelope["result"],
+	} {
+		if value := strings.TrimSpace(stringFromAny(mapFromAny(candidate)[key])); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// wireGuardIsSecondAuth mirrors User.IsSecondAuthValue in cmd/quic-loader so
+// the recovery login sends the same isSecondAuth shape the control loader does.
+func wireGuardIsSecondAuth(ctx wireGuardTokenContext) any {
+	raw := strings.TrimSpace(ctx.Data["isSecondAuth"])
+	if i, err := strconv.Atoi(raw); err == nil {
+		return i
+	}
+	switch strings.ToLower(raw) {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	return false
+}
+
 var refreshWireGuardTokenInNamespaceFn = refreshWireGuardTokenInNamespace
+
+// wireGuardLoginInNamespaceFn is swapped by tests, mirroring
+// refreshWireGuardTokenInNamespaceFn above.
+var wireGuardLoginInNamespaceFn = wireGuardLoginInNamespace
 
 func isExpiredTokenRefreshError(err error) bool {
 	if err == nil {

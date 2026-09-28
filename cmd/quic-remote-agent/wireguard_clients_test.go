@@ -482,8 +482,8 @@ func TestNamespaceBusinessRenderValidationAndExtractors(t *testing.T) {
 func TestWireGuardObserveSummaryHasPerClientCountersAndNoTokens(t *testing.T) {
 	started := time.Now().Add(-time.Minute)
 	keepalive := &wireGuardTokenKeepaliveStats{Clients: 2, Workers: 8, Interval: 20 * time.Second, StartedAt: started, Attempts: 3, Succeeded: 2, Failed: 1, byNS: map[string]*wireGuardTokenClientKeepaliveStats{}}
-	keepalive.record("sdp-client-001", time.Now(), nil)
-	keepalive.record("sdp-client-002", time.Now(), errors.New("refresh failed"))
+	keepalive.record("sdp-client-001", time.Now(), nil, false)
+	keepalive.record("sdp-client-002", time.Now(), errors.New("refresh failed"), false)
 	health := []WireGuardClientHealth{
 		{Index: 1, Namespace: "sdp-client-001", Username: "alice", Ready: true},
 		{Index: 2, Namespace: "sdp-client-002", Username: "bob", Ready: false, Error: "handshake stale"},
@@ -1383,4 +1383,242 @@ func TestSweepExpiredWireGuardPools(t *testing.T) {
 	if _, err := readWireGuardPoolMeta(filepath.Join(workDir, "wg-clients-fresh", "output")); err != nil {
 		t.Fatalf("fresh pool meta should survive: %v", err)
 	}
+}
+
+func TestWireGuardLoginInNamespaceIssuesAuthChain(t *testing.T) {
+	originalRequest := wireGuardLoginRequestFn
+	defer func() { wireGuardLoginRequestFn = originalRequest }()
+
+	type call struct {
+		path      string
+		body      map[string]any
+		insecure  bool
+		namespace string
+	}
+	var calls []call
+	wireGuardLoginRequestFn = func(namespace, _, target string, _ map[string]string, body []byte, insecureTLS bool, _ time.Duration) ([]byte, int, error) {
+		decoded := map[string]any{}
+		if err := json.Unmarshal(body, &decoded); err != nil {
+			return nil, 0, err
+		}
+		calls = append(calls, call{path: target, body: decoded, insecure: insecureTLS, namespace: namespace})
+		switch len(calls) {
+		case 1:
+			return []byte(`{"code":"0"}`), http.StatusOK, nil
+		case 2:
+			return []byte(`{"code":"0","data":{"preTicket":"pre-ticket-1"}}`), http.StatusOK, nil
+		default:
+			return []byte(`{"code":"0","data":{"token":"fresh-login-token"}}`), http.StatusOK, nil
+		}
+	}
+
+	ctx := wireGuardTokenContext{
+		Username: "alice",
+		Host:     "sdp.example.com",
+		Port:     "8443",
+		Data: map[string]string{
+			"code":            "Trusfort@20151010",
+			"authType":        "PASSWORD",
+			"isSecondAuth":    "false",
+			"sessionId":       "session-1",
+			"cpuArchitecture": "x86_64",
+			"brandName":       "Kylin",
+			"brandModel":      "V10",
+		},
+	}
+	token, err := wireGuardLoginInNamespace("ns-1", ctx, true)
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if token != "fresh-login-token" {
+		t.Fatalf("token = %q, want fresh-login-token", token)
+	}
+	wantPaths := []string{
+		"https://sdp.example.com:8443/controller/authn/authInfo",
+		"https://sdp.example.com:8443/controller/authn/mfa",
+		"https://sdp.example.com:8443/controller/authn/login",
+	}
+	if len(calls) != len(wantPaths) {
+		t.Fatalf("calls = %d, want %d", len(calls), len(wantPaths))
+	}
+	for i, want := range wantPaths {
+		if calls[i].path != want {
+			t.Fatalf("call %d path = %s, want %s", i, calls[i].path, want)
+		}
+		if !calls[i].insecure {
+			t.Fatalf("call %d did not forward insecureTLS", i)
+		}
+		if calls[i].namespace != "ns-1" {
+			t.Fatalf("call %d namespace = %q, want ns-1", i, calls[i].namespace)
+		}
+	}
+	principal := stringFromAny(mapFromAny(calls[1].body["extData"])["principal"])
+	if principal != "alice" {
+		t.Fatalf("mfa principal = %q, want alice", principal)
+	}
+	loginExt := mapFromAny(calls[2].body["extData"])
+	authn := mapFromAny(loginExt["authn"])
+	if got := stringFromAny(mapFromAny(authn["credentials"])["code"]); got != "Trusfort@20151010" {
+		t.Fatalf("login credentials.code = %q", got)
+	}
+	if got := stringFromAny(authn["preTicket"]); got != "pre-ticket-1" {
+		t.Fatalf("login preTicket = %q", got)
+	}
+	if got := stringFromAny(authn["authType"]); got != "PASSWORD" {
+		t.Fatalf("login authType = %q", got)
+	}
+	if loginExt["isSecondAuth"] != false {
+		t.Fatalf("isSecondAuth = %#v, want false", loginExt["isSecondAuth"])
+	}
+}
+
+func TestWireGuardLoginRejectsMissingCredential(t *testing.T) {
+	_, err := wireGuardLoginInNamespace("ns-1", wireGuardTokenContext{Username: "alice", Host: "h", Port: "1", Data: map[string]string{}}, true)
+	if err == nil || !strings.Contains(err.Error(), "credential") {
+		t.Fatalf("err = %v, want credential rejection", err)
+	}
+	_, err = wireGuardLoginInNamespace("ns-1", wireGuardTokenContext{Username: "alice", Data: map[string]string{"code": "x"}}, true)
+	if err == nil || !strings.Contains(err.Error(), "host/port") {
+		t.Fatalf("err = %v, want host/port rejection", err)
+	}
+}
+
+func TestParseWireGuardLoginResponseKeepsBusinessError(t *testing.T) {
+	if _, err := parseWireGuardLoginResponse([]byte(`{"code":"1121B3044-1112B0103","msg":"登录过期，请重新登录"}`)); err == nil || !isExpiredTokenRefreshError(err) {
+		t.Fatalf("business failure must stay recognisable as expired: %v", err)
+	}
+	if _, err := parseWireGuardLoginResponse([]byte(`{"code":"0"}`)); err == nil {
+		t.Fatal("missing token must be an error")
+	}
+	token, err := parseWireGuardLoginResponse([]byte(`{"code":"0","data":{"token":"t-1"}}`))
+	if err != nil || token != "t-1" {
+		t.Fatalf("token=%q err=%v", token, err)
+	}
+}
+
+func TestKeepaliveRebuildsExpiredSessionWithLogin(t *testing.T) {
+	originalRefresh := refreshWireGuardTokenInNamespaceFn
+	originalLogin := wireGuardLoginInNamespaceFn
+	defer func() {
+		refreshWireGuardTokenInNamespaceFn = originalRefresh
+		wireGuardLoginInNamespaceFn = originalLogin
+	}()
+	refreshWireGuardTokenInNamespaceFn = func(string, wireGuardTokenContext, bool) (string, error) {
+		return "", errors.New("business code=1121B3044-1112B0103 msg=登录过期，请重新登录")
+	}
+	wireGuardLoginInNamespaceFn = func(string, wireGuardTokenContext, bool) (string, error) {
+		return "recovered-token", nil
+	}
+
+	job := &Job{ID: "token-login-recovery", Status: "running", OutputDir: t.TempDir()}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var published string
+	var publishedMu sync.Mutex
+	stats := startWireGuardTokenKeepalive(job, []WireGuardClientInstance{{Namespace: "ns1"}}, []json.RawMessage{
+		json.RawMessage(`{"user":"alice","control":{"token":"old-token","ipController":"127.0.0.1:1"}}`),
+	}, 1, true, stop, &wg, func(_ int, token string) {
+		publishedMu.Lock()
+		published = token
+		publishedMu.Unlock()
+	})
+	if stats == nil {
+		t.Fatal("keepalive did not start")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if int64FromAny(stats.snapshot()["recovered"]) >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+
+	if int64FromAny(stats.snapshot()["recovered"]) < 1 {
+		t.Fatalf("recovered counter = %#v, want >= 1 (published=%q log=%v)", stats.snapshot()["recovered"], published, job.LogLines)
+	}
+	publishedMu.Lock()
+	got := published
+	publishedMu.Unlock()
+	if got != "recovered-token" {
+		t.Fatalf("published token = %q, want recovered-token", got)
+	}
+	stats.mu.RLock()
+	terminal := stats.byNS["ns1"].Terminal
+	stats.mu.RUnlock()
+	if terminal {
+		t.Fatal("recovered namespace must not be marked terminal")
+	}
+	if !jobLogContains(job, "re-login restored a fresh token") {
+		t.Fatalf("job log must record the recovery: %v", job.LogLines)
+	}
+	if jobLogContains(job, "refreshToken stopped") {
+		t.Fatalf("recovery must not stop the keepalive: %v", job.LogLines)
+	}
+}
+
+func TestKeepaliveGivesUpWhenReLoginFails(t *testing.T) {
+	originalRefresh := refreshWireGuardTokenInNamespaceFn
+	originalLogin := wireGuardLoginInNamespaceFn
+	defer func() {
+		refreshWireGuardTokenInNamespaceFn = originalRefresh
+		wireGuardLoginInNamespaceFn = originalLogin
+	}()
+	refreshWireGuardTokenInNamespaceFn = func(string, wireGuardTokenContext, bool) (string, error) {
+		return "", errors.New("business code=1121B3044-1112B0103 msg=登录过期，请重新登录")
+	}
+	wireGuardLoginInNamespaceFn = func(string, wireGuardTokenContext, bool) (string, error) {
+		return "", errors.New("business code=1121B3044-1112B0103 msg=登录过期，请重新登录")
+	}
+
+	job := &Job{ID: "token-login-recovery-fail", Status: "running", OutputDir: t.TempDir()}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	stats := startWireGuardTokenKeepalive(job, []WireGuardClientInstance{{Namespace: "ns1"}}, []json.RawMessage{
+		json.RawMessage(`{"user":"alice","control":{"token":"old-token","ipController":"127.0.0.1:1"}}`),
+	}, 1, true, stop, &wg, nil)
+	if stats == nil {
+		t.Fatal("keepalive did not start")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		stats.mu.RLock()
+		item := stats.byNS["ns1"]
+		terminal := item != nil && item.Terminal
+		stats.mu.RUnlock()
+		if terminal {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+
+	stats.mu.RLock()
+	item := stats.byNS["ns1"]
+	stats.mu.RUnlock()
+	if item == nil || !item.Terminal {
+		t.Fatalf("namespace should stay terminal when re-login fails: %#v", item)
+	}
+	if !jobLogContains(job, "re-login failed") {
+		t.Fatalf("job log must carry the re-login failure: %v", job.LogLines)
+	}
+	if !jobLogContains(job, "refreshToken stopped") {
+		t.Fatalf("job log must record the terminal stop: %v", job.LogLines)
+	}
+	if int64FromAny(stats.snapshot()["recovered"]) != 0 {
+		t.Fatalf("recovered counter = %#v, want 0", stats.snapshot()["recovered"])
+	}
+}
+
+func jobLogContains(job *Job, needle string) bool {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	for _, line := range job.LogLines {
+		if strings.Contains(line, needle) {
+			return true
+		}
+	}
+	return false
 }
