@@ -13,12 +13,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +43,9 @@ const (
 	// The writer may need a short drain period after the process is stopped.
 	// The manager must wait for this before archiving the monitor run.
 	categrafStopWaitTimeout = 10 * time.Second
+	// categrafSweepInterval is how often collectors are checked against the
+	// lifecycle of the monitoring run they were started for.
+	categrafSweepInterval = 30 * time.Second
 	// monitoringMaxPointsPerSeries bounds each (node, metric) series. Without a
 	// cap, a long-running monitor run accumulates points indefinitely -- a full
 	// (since-less) snapshot of that series is what GUI polling used to fetch on
@@ -573,15 +578,27 @@ func (s *Server) handleCategrafStop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	item, ok := s.stopCategrafJob(req.ID, req.Cleanup)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Categraf job not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+// stopCategrafJob stops a managed Categraf job and reports whether the job was
+// known. It is shared by the explicit stop API and the sweeper so both paths
+// drain the writer, update the status identically and (optionally) remove the
+// per-run directory.
+func (s *Server) stopCategrafJob(id string, cleanup bool) (*managedCategraf, bool) {
 	s.mu.Lock()
-	item := s.categrafJobs[strings.TrimSpace(req.ID)]
+	item := s.categrafJobs[strings.TrimSpace(id)]
 	if item != nil && item.Status == "running" {
 		item.Status = "stopping"
 	}
 	s.mu.Unlock()
 	if item == nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Categraf job not found"})
-		return
+		return nil, false
 	}
 	if item.Command != nil && item.Command.Process != nil && item.Status == "stopping" {
 		// Let Categraf handle its normal interrupt path first so the writer can
@@ -616,12 +633,12 @@ func (s *Server) handleCategrafStop(w http.ResponseWriter, r *http.Request) {
 		item.LogTail = readCategrafLogTail(item.RemoteDir)
 	}
 	s.mu.Unlock()
-	if req.Cleanup {
+	if cleanup {
 		if item.Status == "stopped" || item.Status == "failed" {
 			_ = os.RemoveAll(item.RemoteDir)
 		}
 	}
-	writeJSON(w, http.StatusOK, item)
+	return item, true
 }
 
 func (s *Server) handleCategrafStatus(w http.ResponseWriter, r *http.Request) {
@@ -648,6 +665,158 @@ func readCategrafLogTail(remoteDir string) string {
 		data = data[len(data)-maxBytes:]
 	}
 	return strings.TrimSpace(string(data))
+}
+
+// startCategrafSweeper reaps managed Categraf collectors that outlived the
+// monitoring run they were started for. Two leaks are covered:
+//
+//  1. The run reached a terminal state without the Manager's stop-by-run call
+//     (GUI closed, an API-only stop, or the run finishing on its own).
+//  2. This Agent restarted: the in-memory job table is empty but the spawned
+//     process survives, so the stop API can no longer reach it at all.
+//
+// Left alone, such a collector keeps burning CPU and pushing samples to a run
+// that no longer accepts them.
+func (s *Server) startCategrafSweeper() {
+	go func() {
+		s.reapOrphanCategrafProcesses()
+		ticker := time.NewTicker(categrafSweepInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			s.reapOrphanCategrafProcesses()
+			s.sweepCategrafJobsForRuns()
+		}
+	}()
+}
+
+// sweepCategrafJobsForRuns stops every running collector whose monitoring run
+// is terminal or no longer registered (pruned runs are terminal by
+// construction, see pruneRunsLocked).
+func (s *Server) sweepCategrafJobsForRuns() {
+	if s.monitoring == nil {
+		return
+	}
+	s.mu.Lock()
+	var candidates []string
+	for id, item := range s.categrafJobs {
+		if item.Status == "running" {
+			candidates = append(candidates, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, id := range candidates {
+		s.mu.Lock()
+		item := s.categrafJobs[id]
+		s.mu.Unlock()
+		if item == nil || item.Status != "running" || !s.monitoringRunTerminal(item.MonitorRunID) {
+			continue
+		}
+		log.Printf("categraf sweeper: stopping %s bound to terminal monitoring run %s", id, item.MonitorRunID)
+		// The GUI keeps authority over directory cleanup, so the safety net only
+		// stops the process and leaves the per-run directory for inspection.
+		if _, ok := s.stopCategrafJob(id, false); !ok {
+			log.Printf("categraf sweeper: job %s vanished while stopping", id)
+		}
+	}
+}
+
+func (s *Server) monitoringRunTerminal(runID string) bool {
+	run, err := s.monitoring.get(runID)
+	if err != nil {
+		return true
+	}
+	run.mu.RLock()
+	defer run.mu.RUnlock()
+	return isMonitoringTerminal(run.state)
+}
+
+// reapOrphanCategrafProcesses kills collectors left behind by a previous
+// incarnation of this Agent. A live job is tracked in s.categrafJobs, so any
+// pid file outside that table belongs to a dead incarnation. The process is
+// only signalled after its /proc cmdline is verified to reference the job
+// directory, which rules out pid reuse; on platforms without /proc nothing is
+// killed. Returns how many processes were reaped.
+func (s *Server) reapOrphanCategrafProcesses() int {
+	root := filepath.Join(s.workDir, "categraf")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return 0
+	}
+	reaped := 0
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "categraf-") {
+			continue
+		}
+		s.mu.Lock()
+		tracked := s.categrafJobs[entry.Name()]
+		s.mu.Unlock()
+		if tracked != nil {
+			// Owned by this process; the stop API or the terminal-run sweep
+			// decides its fate.
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		pidPath := filepath.Join(dir, "pid")
+		pidData, readErr := os.ReadFile(pidPath)
+		if readErr != nil {
+			continue
+		}
+		pid, convErr := strconv.Atoi(strings.TrimSpace(string(pidData)))
+		if convErr != nil || pid <= 1 {
+			_ = os.Remove(pidPath)
+			continue
+		}
+		if !categrafProcessMatchesDir(pid, dir) {
+			// PID reuse, an already-exited process, or an unverifiable
+			// platform: never signal what we cannot positively identify.
+			continue
+		}
+		if err := terminateProcess(pid); err != nil {
+			log.Printf("categraf sweeper: orphan collector pid %d for %s not stopped: %v", pid, dir, err)
+			continue
+		}
+		log.Printf("categraf sweeper: reaped orphan collector pid %d for %s", pid, dir)
+		_ = os.Remove(pidPath)
+		reaped++
+	}
+	return reaped
+}
+
+func categrafProcessMatchesDir(pid int, dir string) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ReplaceAll(string(cmdline), "\x00", " "), filepath.Clean(dir))
+}
+
+func terminateProcess(pid int) error {
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	// SIGINT first so Categraf can flush its final batch, then a bounded wait
+	// before the hard kill -- the same drain the explicit stop API performs.
+	_ = process.Signal(os.Interrupt)
+	deadline := time.Now().Add(categrafStopWaitTimeout)
+	for time.Now().Before(deadline) {
+		if !categrafProcessAlive(pid) {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return process.Kill()
+}
+
+func categrafProcessAlive(pid int) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	return err == nil
 }
 
 func newMonitoringManager(workDir string) *monitoringManager {

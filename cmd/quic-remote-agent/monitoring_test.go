@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -810,5 +812,119 @@ func TestMonitoringPruneRunsDropsExpiredFinishedRuns(t *testing.T) {
 	}
 	if !hasFresh {
 		t.Fatal("recent finished run was pruned")
+	}
+}
+
+func TestCategrafSweeperStopsCollectorOfTerminalRun(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	finished := time.Now()
+	manager.runs["done"] = &monitoringRun{id: "done", state: "completed", finishedAt: &finished}
+	server := &Server{monitoring: manager, categrafJobs: map[string]*managedCategraf{}}
+	exited := make(chan struct{})
+	close(exited)
+	server.categrafJobs["categraf-done-1"] = &managedCategraf{ID: "categraf-done-1", MonitorRunID: "done", Status: "running", done: exited}
+
+	server.sweepCategrafJobsForRuns()
+
+	if got := server.categrafJobs["categraf-done-1"].Status; got != "stopped" {
+		t.Fatalf("collector bound to a terminal run is still %q, want stopped", got)
+	}
+}
+
+func TestCategrafSweeperStopsCollectorWhoseRunWasPruned(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	server := &Server{monitoring: manager, categrafJobs: map[string]*managedCategraf{}}
+	exited := make(chan struct{})
+	close(exited)
+	server.categrafJobs["categraf-ghost-1"] = &managedCategraf{ID: "categraf-ghost-1", MonitorRunID: "ghost", Status: "running", done: exited}
+
+	server.sweepCategrafJobsForRuns()
+
+	if got := server.categrafJobs["categraf-ghost-1"].Status; got != "stopped" {
+		t.Fatalf("collector of a pruned run is still %q, want stopped", got)
+	}
+}
+
+func TestCategrafSweeperKeepsCollectorOfActiveRun(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	manager.runs["live"] = &monitoringRun{id: "live", state: "collecting"}
+	server := &Server{monitoring: manager, categrafJobs: map[string]*managedCategraf{}}
+	server.categrafJobs["categraf-live-1"] = &managedCategraf{ID: "categraf-live-1", MonitorRunID: "live", Status: "running", done: make(chan struct{})}
+
+	server.sweepCategrafJobsForRuns()
+
+	if got := server.categrafJobs["categraf-live-1"].Status; got != "running" {
+		t.Fatalf("collector bound to an active run was stopped (status %q)", got)
+	}
+}
+
+func TestCategrafReaperKeepsUnverifiablePidFile(t *testing.T) {
+	workDir := t.TempDir()
+	dir := filepath.Join(workDir, "categraf", "categraf-stale-1")
+	if err := os.MkdirAll(filepath.Join(dir, "conf"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	pidPath := filepath.Join(dir, "pid")
+	if err := os.WriteFile(pidPath, []byte("999999999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{workDir: workDir, categrafJobs: map[string]*managedCategraf{}}
+
+	if reaped := server.reapOrphanCategrafProcesses(); reaped != 0 {
+		t.Fatalf("reaped %d processes without a verifiable cmdline, want 0", reaped)
+	}
+	if _, err := os.Stat(pidPath); err != nil {
+		t.Fatalf("pid file of an unverifiable process was removed: %v", err)
+	}
+}
+
+func TestCategrafReaperKillsOrphanAndSparesTrackedProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("orphan verification reads /proc cmdline")
+	}
+	workDir := t.TempDir()
+	startCollector := func(name string) (string, int) {
+		dir := filepath.Join(workDir, "categraf", name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		// The directory path is passed as $0 so the /proc cmdline references it
+		// exactly like a real Categraf invocation (-configs <dir>/conf).
+		command := exec.Command("sh", "-c", "sleep 60", dir)
+		if err := command.Start(); err != nil {
+			t.Fatal(err)
+		}
+		pid := command.Process.Pid
+		if err := os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = command.Process.Kill()
+			_, _ = command.Process.Wait()
+		})
+		return dir, pid
+	}
+	_, orphanPid := startCollector("categraf-orphan-1")
+	_, trackedPid := startCollector("categraf-tracked-1")
+	server := &Server{workDir: workDir, categrafJobs: map[string]*managedCategraf{}}
+	server.categrafJobs["categraf-tracked-1"] = &managedCategraf{ID: "categraf-tracked-1", MonitorRunID: "live", Status: "running", done: make(chan struct{})}
+
+	reaped := server.reapOrphanCategrafProcesses()
+
+	if reaped != 1 {
+		t.Fatalf("reaped %d orphan collectors, want 1", reaped)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for categrafProcessAlive(orphanPid) && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if categrafProcessAlive(orphanPid) {
+		t.Fatal("orphan collector process is still alive")
+	}
+	if !categrafProcessAlive(trackedPid) {
+		t.Fatal("collector tracked by this process must not be signalled by the reaper")
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "categraf", "categraf-tracked-1", "pid")); err != nil {
+		t.Fatalf("pid file of a tracked job was removed: %v", err)
 	}
 }

@@ -550,6 +550,7 @@ func main() {
 	// direct handler calls (reverse_session.go) are covered.
 	s.handler = recoverHandler("agent", mux)
 	s.startWireGuardPoolSweeper()
+	s.startCategrafSweeper()
 
 	log.Printf("quic-remote-agent id=%s transport=%s listening on %s config=%s", s.agentID, s.transport, cfg.Listen, options.ConfigPath)
 	if s.transport == agentconfig.TransportReverse {
