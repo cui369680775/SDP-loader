@@ -1415,7 +1415,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           });
           let data: RemoteStartResponse;
           try {
-            data = await proxyAgent(target.baseUrl, "/api/business/start", "POST", payload) as RemoteStartResponse;
+            data = await proxyAgent(target.baseUrl, "/api/business/start", "POST", payload, undefined, `business-${historyId}-${target.baseUrl}`) as RemoteStartResponse;
             if (runGeneration !== businessRunGenerationRef.current) return;
           } catch (error) {
             throw new Error(`${target.label} 业务阶段 ${phase.name} 启动失败: ${(error as Error).message}`);
@@ -1948,7 +1948,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           payload.context_name = `user_contexts-${i + 1}.jsonl`;
           payload.context_path = sendContext ? "" : contextPath;
         }
-        const data = await proxyAgent(target.base_url, "/api/wireguard/clients/start", "POST", payload) as RemoteStartResponse;
+        const data = await proxyAgent(target.base_url, "/api/wireguard/clients/start", "POST", payload, undefined, `wg-clients-${activeHistoryIdRef.current || "adhoc"}-${i}`) as RemoteStartResponse;
         if (!data.job_id) throw new Error(`${item.label} 未返回 WireGuard 客户端任务ID`);
         jobs.push({
           kind: "wireguard_clients",
@@ -3803,7 +3803,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         }
         let serverData: RemoteStartResponse;
         try {
-          serverData = await proxyAgent(serverTarget.baseUrl, "/api/tunnel/iperf3/server/start", "POST", { port: tunnelConfig.port }) as RemoteStartResponse;
+          serverData = await proxyAgent(serverTarget.baseUrl, "/api/tunnel/iperf3/server/start", "POST", { port: tunnelConfig.port }, undefined, `tunnel-server-${options.historyId || activeHistoryIdRef.current || "adhoc"}`) as RemoteStartResponse;
         } catch (startErr) {
           const errMsg = (startErr as Error).message || String(startErr);
           if (errMsg.includes("409") || errMsg.includes("already leased") || errMsg.includes("already running")) {
@@ -3854,7 +3854,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         }
         let data: RemoteStartResponse;
         try {
-          data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targetPayload) as RemoteStartResponse;
+          data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targetPayload, undefined, `tunnel-${options.historyId || activeHistoryIdRef.current || "adhoc"}-${target.baseUrl}`) as RemoteStartResponse;
         } catch (startErr) {
           throw new Error(formatAgentRequestError((startErr as Error).message, target.label));
         }
@@ -4307,7 +4307,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         if (allocation <= 0) continue;
         let data: RemoteStartResponse;
         try {
-          data = await proxyAgent(target.baseUrl, "/api/mixed/start", "POST", createMixedJourneyPayload(allocation, csvShards[i], target.baseUrl, agentPlans[i])) as RemoteStartResponse;
+          data = await proxyAgent(target.baseUrl, "/api/mixed/start", "POST", createMixedJourneyPayload(allocation, csvShards[i], target.baseUrl, agentPlans[i]), undefined, `mixed-${activeHistoryIdRef.current || "adhoc"}-${i}`) as RemoteStartResponse;
         } catch (error) {
           const messageText = (error as Error).message || "";
           if (messageText.includes("HTTP 404") || messageText.includes("404 page not found")) {

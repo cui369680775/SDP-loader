@@ -46,7 +46,7 @@ func postStart(t *testing.T, server *Server, requestID string, body []byte) *htt
 // launching a second loader against the same target.
 func TestHandleStartAnswersDuplicateWithExistingJob(t *testing.T) {
 	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
-	jobID := requestScopedJobID("run-1-s0-i0")
+	jobID := requestScopedJobID("", "run-1-s0-i0")
 	server.jobs[jobID] = &Job{ID: jobID, Status: "running", Command: "loader -concurrency 1"}
 
 	res := postStart(t, server, "run-1-s0-i0", startRequestBody(t, nil))
@@ -76,7 +76,7 @@ func TestHandleStartAnswersDuplicateWithExistingJob(t *testing.T) {
 
 func TestHandleStartRejectsSecondInFlightStartForSameRequestID(t *testing.T) {
 	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
-	server.startReservations[requestScopedJobID("run-2-s0-i0")] = time.Now()
+	server.startReservations[requestScopedJobID("", "run-2-s0-i0")] = time.Now()
 
 	res := postStart(t, server, "run-2-s0-i0", startRequestBody(t, nil))
 	if res.Code != http.StatusConflict {
@@ -105,17 +105,113 @@ func TestHandleStartReleasesReservationWhenRequestFails(t *testing.T) {
 }
 
 func TestRequestScopedJobIDIsDeterministicAndPathSafe(t *testing.T) {
-	first := requestScopedJobID("run-4-s0-i0")
-	if first != requestScopedJobID("run-4-s0-i0") {
+	first := requestScopedJobID("", "run-4-s0-i0")
+	if first != requestScopedJobID("", "run-4-s0-i0") {
 		t.Fatal("job id is not deterministic")
 	}
-	if first == requestScopedJobID("run-4-s0-i1") {
+	if first == requestScopedJobID("", "run-4-s0-i1") {
 		t.Fatal("different request ids mapped to the same job id")
 	}
-	if first != requestScopedJobID("  run-4-s0-i0  ") {
+	if first != requestScopedJobID("", "  run-4-s0-i0  ") {
 		t.Fatal("surrounding whitespace changed the job id")
 	}
 	if strings.ContainsAny(first, `/\:`) || len(first) > 64 {
 		t.Fatalf("job id %q is not path safe", first)
+	}
+}
+
+// Each job family keeps its prefix so logs and output directories stay
+// recognisable, while the id stays a pure function of the idempotency key.
+func TestRequestScopedJobIDKeepsFamilyPrefix(t *testing.T) {
+	for _, prefix := range []string{"", "business-", "mixed-", "seed-", "wg-", "wg-clients-", "tunnel-", "tunnel-server-"} {
+		id := requestScopedJobID(prefix, "run-9-s0-i0")
+		if prefix != "" && !strings.HasPrefix(id, prefix) {
+			t.Fatalf("job id %q lost prefix %q", id, prefix)
+		}
+		if strings.ContainsAny(strings.TrimPrefix(id, prefix), `/\:`) {
+			t.Fatalf("job id %q is not path safe", id)
+		}
+	}
+	if requestScopedJobID("business-", "k") == requestScopedJobID("tunnel-", "k") {
+		t.Fatal("different families produced the same job id")
+	}
+}
+
+// Every externally dispatched start handler goes through the same guard.
+func TestBeginRequestScopedStartDeduplicatesAcrossFamilies(t *testing.T) {
+	families := []string{"", "business-", "mixed-", "seed-", "wg-", "wg-clients-", "tunnel-", "tunnel-server-"}
+	for _, prefix := range families {
+		server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+		jobID := requestScopedJobID(prefix, "run-10-s0-i0")
+		server.jobs[jobID] = &Job{ID: jobID, Status: "running", Command: "loader"}
+
+		request := httptest.NewRequest(http.MethodPost, "/api/anything/start", nil)
+		request.Header.Set(requestIDHeader, "run-10-s0-i0")
+		res := httptest.NewRecorder()
+		resolved, handled := server.beginRequestScopedStart(res, request, prefix, "generated-id")
+		if !handled {
+			t.Fatalf("prefix %q: duplicate start was not handled", prefix)
+		}
+		if resolved != jobID {
+			t.Fatalf("prefix %q: job id = %q, want %q", prefix, resolved, jobID)
+		}
+		var response StartResponse
+		if err := json.Unmarshal(res.Body.Bytes(), &response); err != nil {
+			t.Fatalf("prefix %q: %v", prefix, err)
+		}
+		if !response.Duplicate || res.Code != http.StatusOK {
+			t.Fatalf("prefix %q: duplicate = %v code = %d", prefix, response.Duplicate, res.Code)
+		}
+	}
+}
+
+func TestBeginRequestScopedStartReservesAndConflicts(t *testing.T) {
+	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+	newRequest := func() *http.Request {
+		request := httptest.NewRequest(http.MethodPost, "/api/run/start", nil)
+		request.Header.Set(requestIDHeader, "run-11-s0-i0")
+		return request
+	}
+
+	first := httptest.NewRecorder()
+	jobID, handled := server.beginRequestScopedStart(first, newRequest(), "", "generated-1")
+	if handled {
+		t.Fatal("first start was treated as a duplicate")
+	}
+	if jobID != requestScopedJobID("", "run-11-s0-i0") {
+		t.Fatalf("job id = %q", jobID)
+	}
+	if len(server.startReservations) != 1 {
+		t.Fatalf("reservation missing: %v", server.startReservations)
+	}
+
+	second := httptest.NewRecorder()
+	if _, handled = server.beginRequestScopedStart(second, newRequest(), "", "generated-2"); !handled {
+		t.Fatal("in-flight duplicate was not rejected")
+	}
+	if second.Code != http.StatusConflict {
+		t.Fatalf("conflict status = %d", second.Code)
+	}
+
+	// Releasing the reservation lets an honest retry through.
+	server.releaseStartReservation(jobID)
+	third := httptest.NewRecorder()
+	if _, handled = server.beginRequestScopedStart(third, newRequest(), "", "generated-3"); handled {
+		t.Fatal("released reservation still blocked the retry")
+	}
+}
+
+func TestBeginRequestScopedStartPassesThroughWithoutRequestID(t *testing.T) {
+	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+	request := httptest.NewRequest(http.MethodPost, "/api/run/start", nil)
+	jobID, handled := server.beginRequestScopedStart(httptest.NewRecorder(), request, "business-", "business-generated")
+	if handled {
+		t.Fatal("a request without an idempotency key was deduplicated")
+	}
+	if jobID != "business-generated" {
+		t.Fatalf("job id = %q, want the generated one", jobID)
+	}
+	if len(server.startReservations) != 0 {
+		t.Fatalf("unexpected reservation: %v", server.startReservations)
 	}
 }

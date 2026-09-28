@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -277,16 +275,16 @@ const defaultWireGuardPoolTTLHours = 2.0
 // Agent. The pool outlives individual jobs: reuse refreshes LastUsedAt, and a
 // background sweeper reclaims pools past their TTL.
 type WireGuardClientPoolMeta struct {
-	PoolID        string    `json:"pool_id"`
-	ClientsJobID  string    `json:"clients_job_id"`
-	NamespacePrefix string  `json:"namespace_prefix,omitempty"`
-	ClientCount   int       `json:"client_count"`
-	ReadyClients  int       `json:"ready_clients"`
-	CreatedAt     time.Time `json:"created_at"`
-	LastUsedAt    time.Time `json:"last_used_at"`
-	TTLHours      float64   `json:"ttl_hours"`
-	OwnerHistory  string    `json:"owner_history,omitempty"`
-	KeepaliveOn   bool      `json:"keepalive_on"`
+	PoolID          string    `json:"pool_id"`
+	ClientsJobID    string    `json:"clients_job_id"`
+	NamespacePrefix string    `json:"namespace_prefix,omitempty"`
+	ClientCount     int       `json:"client_count"`
+	ReadyClients    int       `json:"ready_clients"`
+	CreatedAt       time.Time `json:"created_at"`
+	LastUsedAt      time.Time `json:"last_used_at"`
+	TTLHours        float64   `json:"ttl_hours"`
+	OwnerHistory    string    `json:"owner_history,omitempty"`
+	KeepaliveOn     bool      `json:"keepalive_on"`
 }
 
 func normalizeWireGuardPoolTTLHours(hours float64) float64 {
@@ -426,17 +424,17 @@ type JobInfo struct {
 }
 
 type Job struct {
-	ID         string
-	Status     string
-	ExitCode   int
-	Error      string
-	OutputDir  string
-	StartedAt  time.Time
-	FinishedAt time.Time
-	Command    string
-	LogLines   []string
-	Process    *os.Process
-	StopReason string
+	ID           string
+	Status       string
+	ExitCode     int
+	Error        string
+	OutputDir    string
+	StartedAt    time.Time
+	FinishedAt   time.Time
+	Command      string
+	LogLines     []string
+	Process      *os.Process
+	StopReason   string
 	Kind         string
 	LogMode      string
 	TunnelReq    TunnelStartRequest
@@ -747,6 +745,8 @@ func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	go s.runSelfUpdateJob(job, managerURL)
@@ -1193,7 +1193,11 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	jobID := "tunnel-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "tunnel-", "tunnel-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	outputDir := filepath.Join(jobDir, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -1251,6 +1255,8 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 
@@ -1348,7 +1354,11 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	jobID := "tunnel-server-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "tunnel-server-", "tunnel-server-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	outputDir := filepath.Join(jobDir, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -1381,6 +1391,8 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
@@ -1742,32 +1754,6 @@ func errorText(err error) string {
 	return err.Error()
 }
 
-// requestIDHeader carries the caller's idempotency key for job starts. The GUI
-// derives it from the run history id plus the shard index, so a retry after a
-// client-side timeout re-attaches to the job that is already running instead of
-// starting a second loader against the same target.
-const requestIDHeader = "X-Request-Id"
-
-// startReservationTTL bounds how long an accepted-but-unfinished start blocks a
-// duplicate. It only has to outlive the CSV/scenario staging writes.
-const startReservationTTL = 10 * time.Minute
-
-// requestScopedJobID maps an idempotency key onto a stable, filesystem-safe job
-// id. Hashing keeps the key out of the path (it can be any client string) while
-// staying deterministic across retries and Agent restarts.
-func requestScopedJobID(requestID string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(requestID)))
-	return "req-" + hex.EncodeToString(sum[:8])
-}
-
-func (s *Server) pruneStartReservationsLocked(now time.Time) {
-	for id, at := range s.startReservations {
-		if now.Sub(at) > startReservationTTL {
-			delete(s.startReservations, id)
-		}
-	}
-}
-
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if handleOptions(w, r) {
 		return
@@ -1787,54 +1773,12 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jobID := time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
-	// A retried start (client timeout followed by a second click) must not
-	// launch a second loader against the same target: that doubles the load
-	// and corrupts the acceptance numbers. When the caller supplies a request
-	// id, the job id becomes a pure function of it, so a retry maps onto the
-	// same job directory and the duplicate is answered with that job.
-	var releaseStartReservation func()
-	if requestID := strings.TrimSpace(r.Header.Get(requestIDHeader)); requestID != "" {
-		jobID = requestScopedJobID(requestID)
-		s.mu.Lock()
-		existing := s.jobs[jobID]
-		if existing == nil {
-			if _, pending := s.startReservations[jobID]; pending {
-				s.mu.Unlock()
-				writeJSON(w, http.StatusConflict, map[string]string{
-					"error":   "identical start already in progress",
-					"job_id":  jobID,
-					"request": requestID,
-				})
-				return
-			}
-			s.pruneStartReservationsLocked(time.Now())
-			s.startReservations[jobID] = time.Now()
-		}
-		s.mu.Unlock()
-		if existing != nil {
-			existing.mu.Lock()
-			status, command := existing.Status, existing.Command
-			existing.mu.Unlock()
-			writeJSON(w, http.StatusOK, StartResponse{
-				JobID:     jobID,
-				Status:    status,
-				Command:   command,
-				Duplicate: true,
-			})
-			return
-		}
-		releaseStartReservation = func() {
-			s.mu.Lock()
-			delete(s.startReservations, jobID)
-			s.mu.Unlock()
-		}
+	generatedID := time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "", generatedID)
+	if handled {
+		return
 	}
-	defer func() {
-		if releaseStartReservation != nil {
-			releaseStartReservation()
-		}
-	}()
+	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	if err := os.MkdirAll(jobDir, 0o755); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1939,10 +1883,12 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
-	s.mu.Unlock()
 	// The registered job now owns the id, so the in-flight reservation is done.
-	releaseStartReservation = nil
+	delete(s.startReservations, jobID)
+	s.mu.Unlock()
 
 	if err := cmd.Start(); err != nil {
 		job.mu.Lock()
@@ -2172,7 +2118,11 @@ func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	jobID := "seed-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "seed-", "seed-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	if err := os.MkdirAll(jobDir, 0o755); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -2210,6 +2160,8 @@ func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
@@ -2259,7 +2211,11 @@ func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jobID := "business-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "business-", "business-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	if err := os.MkdirAll(jobDir, 0o755); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -2354,6 +2310,8 @@ func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 
@@ -2398,7 +2356,11 @@ func (s *Server) handleMixedStart(w http.ResponseWriter, r *http.Request) {
 	if req.Concurrency <= 0 {
 		req.Concurrency = 1
 	}
-	jobID := "mixed-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "mixed-", "mixed-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	outputDir := filepath.Join(jobDir, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -2423,6 +2385,8 @@ func (s *Server) handleMixedStart(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	go s.runMixedJourneySkeleton(job, req)
@@ -6577,7 +6541,11 @@ func (s *Server) handleWGLoadStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jobID := "wg-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "wg-", "wg-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	outputDir := filepath.Join(jobDir, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -6636,6 +6604,8 @@ func (s *Server) handleWGLoadStart(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
@@ -6696,7 +6666,11 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 	// Stop any existing observe jobs when creating a new client pool.
 	s.stopActiveWireGuardObserveJobs("")
 
-	jobID := "wg-clients-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "wg-clients-", "wg-clients-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	outputDir := filepath.Join(jobDir, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -6721,10 +6695,12 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 			LogLines:  []string{fmt.Sprintf("streaming wireguard client onboarding pipeline started: %s", jobID)},
 			Kind:      "wireguard_clients",
 		}
-	s.mu.Lock()
-	s.jobs[jobID] = job
-	s.order = append(s.order, jobID)
-	s.mu.Unlock()
+		s.mu.Lock()
+		s.jobs[jobID] = job
+		// The job owns the id now, so any in-flight start reservation is done.
+		delete(s.startReservations, jobID)
+		s.order = append(s.order, jobID)
+		s.mu.Unlock()
 
 		go s.runStreamingWireGuardClientsPipeline(job, req)
 		writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command, StartedAt: job.StartedAt.Format(time.RFC3339Nano)})
@@ -6762,6 +6738,8 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 
@@ -6914,18 +6892,18 @@ func (s *Server) listWireGuardClientPools() []map[string]any {
 			alive = countWireGuardNamespaceAlive(instances)
 		}
 		out = append(out, map[string]any{
-			"pool_id":         meta.PoolID,
-			"clients_job_id":  meta.ClientsJobID,
+			"pool_id":          meta.PoolID,
+			"clients_job_id":   meta.ClientsJobID,
 			"namespace_prefix": meta.NamespacePrefix,
-			"client_count":    meta.ClientCount,
-			"ready_clients":   meta.ReadyClients,
-			"alive_clients":   alive,
-			"created_at":      meta.CreatedAt,
-			"last_used_at":    meta.LastUsedAt,
-			"ttl_hours":       meta.TTLHours,
-			"expired":         meta.expired(now),
-			"owner_history":   meta.OwnerHistory,
-			"keepalive_on":    meta.KeepaliveOn,
+			"client_count":     meta.ClientCount,
+			"ready_clients":    meta.ReadyClients,
+			"alive_clients":    alive,
+			"created_at":       meta.CreatedAt,
+			"last_used_at":     meta.LastUsedAt,
+			"ttl_hours":        meta.TTLHours,
+			"expired":          meta.expired(now),
+			"owner_history":    meta.OwnerHistory,
+			"keepalive_on":     meta.KeepaliveOn,
 		})
 	}
 	return out
@@ -7178,6 +7156,8 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 
@@ -7294,6 +7274,8 @@ func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *ht
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	baselineHealth := readWireGuardClientHealth(parent.OutputDir, limit)

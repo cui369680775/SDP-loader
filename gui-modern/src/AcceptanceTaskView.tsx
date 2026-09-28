@@ -1055,7 +1055,15 @@ export function AcceptanceTaskView() {
         namespace: remote ? activeNs : undefined,
         custom_args: protocol === "udp" ? "-l 1280" : undefined
       };
-      const startRes = await proxyAgent(targetAgent.base_url, "/api/tunnel/iperf3/start", "POST", probePayload, 5000) as { job_id?: string; error?: string };
+      // 5s 超时最容易触发重试，而隧道探针重复启动会互相抢端口，按幂等键去重。
+      const startRes = await proxyAgent(
+        targetAgent.base_url,
+        "/api/tunnel/iperf3/start",
+        "POST",
+        probePayload,
+        5000,
+        `tunnel-probe-${targetAgent.id || targetAgent.base_url}-${effectiveServer}-${effectivePort}-${protocol}`
+      ) as { job_id?: string; error?: string };
       if (!startRes?.job_id) {
         probeError = startRes?.error || "执行端未返回探测任务ID";
       } else {
