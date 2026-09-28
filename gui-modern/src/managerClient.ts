@@ -165,16 +165,20 @@ export async function refreshAgents(managerBase: string): Promise<void> {
   if (!resp.ok) throw new Error(`Agent 状态刷新失败: HTTP ${resp.status} | ${await resp.text()}`);
 }
 
-export async function proxyAgentRequest(managerBase: string, baseUrl: string, path: string, method = "GET", body?: unknown, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<unknown> {
+export async function proxyAgentRequest(managerBase: string, baseUrl: string, path: string, method = "GET", body?: unknown, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, requestId?: string): Promise<unknown> {
   const target = `${trimBaseUrl(baseUrl)}${path}`;
   const proxyUrl = `${trimBaseUrl(managerBase)}/api/agent/proxy`;
+  // The idempotency key is forwarded to the Agent, which turns a retried job
+  // start into the same job id instead of a second loader on the same target.
+  const forwardedHeaders: Record<string, string> = body === undefined ? {} : { "Content-Type": "application/json" };
+  if (requestId) forwardedHeaders["X-Request-Id"] = requestId;
   const resp = await fetchWithContext(proxyUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       target_url: target,
       method,
-      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      headers: forwardedHeaders,
       body: body === undefined ? "" : JSON.stringify(body)
     })
   }, timeoutMs);

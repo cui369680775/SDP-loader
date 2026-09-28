@@ -300,7 +300,7 @@ func main() {
 	// seconds while long-polling for a command (reverse_gateway.go). Body size
 	// is separately bounded per-handler via http.MaxBytesReader (decodeJSON,
 	// handleAgentProxy, handleReversePoll, handleReverseResult).
-	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second, Handler: managerHandler()}
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
@@ -1797,14 +1797,44 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(strings.TrimSuffix(requestPath, "?"), "/stop") {
 		s.prepareIperfStop(agent, requestPath)
 	}
+	// A start carries the caller's idempotency key. A duplicate that already
+	// resolved to a job is answered with that job so the GUI keeps polling the
+	// original run instead of adding a second loader against the same target.
+	requestID := strings.TrimSpace(req.Headers[requestIDHeader])
+	isStart := isJobStartRequest(req.Method, requestPath)
+	if isStart && requestID != "" {
+		if jobID, ok := resolvedStartJobID(agent.ID, requestID); ok {
+			writeJSON(w, map[string]any{"job_id": jobID, "status": "duplicate", "duplicate": true})
+			if lease != nil {
+				s.releaseIperfLease(*lease)
+			}
+			return
+		}
+		if !reserveStartKey(agent.ID, requestID) {
+			writeJSON(w, map[string]any{
+				"error":      "identical start already in flight",
+				"request_id": requestID,
+			})
+			if lease != nil {
+				s.releaseIperfLease(*lease)
+			}
+			return
+		}
+	}
 	dispatched, err := s.dispatchAgentRequest(agent, req.Method, requestPath, req.Headers, requestBody, 35*time.Second)
 	if err != nil {
 		if lease != nil {
 			s.releaseIperfLease(*lease)
 		}
+		if isStart && requestID != "" {
+			releaseStartKey(agent.ID, requestID)
+		}
 		log.Printf("[error] proxy failed for %s: %v", targetURL, err)
 		http.Error(w, err.Error(), 502)
 		return
+	}
+	if isStart && requestID != "" {
+		completeStartKey(agent.ID, requestID, dispatched.Body)
 	}
 	b := dispatched.Body
 	if dispatched.StatusCode >= 200 && dispatched.StatusCode < 300 {
@@ -3062,6 +3092,28 @@ func (s *Server) saveStore() {
 	if err := writeFileAtomic(s.storePath, data, 0o644); err != nil {
 		log.Printf("[error] persist agent store (%s) failed: %v", s.storePath, err)
 	}
+}
+
+// cloneHistoryRecord deep-copies one run-history record. readHistoryRecords
+// intentionally hands out a shallow slice copy so reads stay cheap, which means
+// the maps inside are still owned by historyCache; any caller that needs to
+// mutate must copy first, otherwise it races the write path that marshals that
+// cache under historyMu and the Go runtime kills the process outright.
+func cloneHistoryRecord(record map[string]any) map[string]any {
+	if record == nil {
+		return nil
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		log.Printf("[error] clone run history record failed: %v", err)
+		return record
+	}
+	var cloned map[string]any
+	if err := json.Unmarshal(raw, &cloned); err != nil {
+		log.Printf("[error] clone run history record failed: %v", err)
+		return record
+	}
+	return cloned
 }
 
 // writeFileAtomic writes data to path via a same-directory temp file and

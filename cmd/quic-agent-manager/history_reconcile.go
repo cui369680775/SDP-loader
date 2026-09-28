@@ -28,7 +28,7 @@ type historyJobProbe struct {
 // be between history creation and its first Agent job update.
 func (s *Server) reconcileHistoryRecords(records []map[string]any, now time.Time) ([]map[string]any, bool) {
 	changed := false
-	for _, record := range records {
+	for i, record := range records {
 		if !historyRunningState(stringValue(record["status"])) {
 			continue
 		}
@@ -36,6 +36,13 @@ func (s *Server) reconcileHistoryRecords(records []map[string]any, now time.Time
 		if age < historyProbeAfter {
 			continue
 		}
+
+		// readHistoryRecords 只复制切片，元素里的 map 仍归 historyCache 所有，
+		// 而 writeHistoryRecords 持 historyMu 正在 marshal 同一批 map。这里在
+		// 任何改写之前深拷贝：原地改会与它构成 map 读/写并发，Go 运行时直接
+		// 终止进程（concurrent map read and map write 不可 recover）。
+		record = cloneHistoryRecord(record)
+		records[i] = record
 
 		jobs := historyRecordJobs(record)
 		if len(jobs) == 0 {

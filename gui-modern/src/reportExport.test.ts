@@ -163,3 +163,93 @@ describe("assessment report export", () => {
     expect(report).not.toContain("控制层容量：样本 0，成功 0");
   });
 });
+
+describe("report measurement caveats", () => {
+  it("discloses Agent runtime limits in markdown, html and json", () => {
+    const meta = {
+      generatedAt: "2026-08-04T00:00:00Z",
+      runtimeLimitations: ["namespace request does not reuse connections across requests"]
+    } as any;
+    const markdown = buildMarkdownReport([], [], meta);
+    const html = buildHtmlReport([], [], meta);
+    const json = JSON.parse(buildJsonReport([], [], meta));
+
+    expect(markdown).toContain("namespace request does not reuse connections across requests");
+    expect(html).toContain("namespace request does not reuse connections across requests");
+    expect(json.caveats.join("\n")).toContain("namespace request does not reuse connections across requests");
+  });
+
+  it("marks a request-mode peak as unusable for hold-open acceptance", () => {
+    const meta = { connectionMode: "request", connectionPeakBasis: "" } as any;
+    const markdown = buildMarkdownReport([], [], meta);
+    expect(markdown).toContain("不作为 hold_open 交叠窗口口径的验收证据");
+  });
+
+  it("explains the tunnel sum versus max difference with multiple jobs", () => {
+    const markdown = buildMarkdownReport([], [], {} as any, [{ name: "t1" }, { name: "t2" }] as any);
+    expect(markdown).toContain("单任务最高接收吞吐");
+  });
+
+  it("states that wireguard ready excludes handshake verification", () => {
+    const markdown = buildMarkdownReport([], [], { wireguardClientSim: { enabled: true } } as any);
+    expect(markdown).toContain("不包含握手成功校验");
+  });
+
+  it("prefers explicit caveats over derived ones", () => {
+    const markdown = buildMarkdownReport([], [], { caveats: ["自定义限定"] } as any, [{ name: "t1" }, { name: "t2" }] as any);
+    expect(markdown).toContain("自定义限定");
+    expect(markdown).not.toContain("单任务最高接收吞吐");
+  });
+
+  it("adds no caveat section when nothing applies", () => {
+    const markdown = buildMarkdownReport([], [], {} as any);
+    expect(markdown).not.toContain("本次运行的测量限定");
+  });
+});
+
+describe("report data provenance", () => {
+  it("adds the collector source column to the monitoring series table", () => {
+    const meta = {
+      monitoring: {
+        source: "categraf",
+        series: [{ node_id: "app-01", metric: "cpu_usage_pct", unit: "pct", points: [{ at: "2026-08-04T00:00:00Z", value: 10 }, { at: "2026-08-04T00:01:00Z", value: 20 }] }]
+      }
+    } as any;
+    const csv = buildCsvReport([], [], [], meta);
+    expect(csv).toContain("monitoring_series,node,metric,source,samples");
+    const seriesLine = csv.split("\n").find((row) => row.includes("cpu_usage_pct") && row.includes("app-01")) || "";
+    expect(seriesLine).toContain("categraf");
+    expect(seriesLine).toContain("2");
+
+    const markdown = buildMarkdownReport([], [], meta);
+    expect(markdown).toContain("采集源");
+    expect(markdown).toContain("categraf");
+  });
+
+  it("warns that a mixed collector source mixes definitions", () => {
+    const markdown = buildMarkdownReport([], [], {
+      monitoring: { source: "mixed", series: [] }
+    } as any);
+    expect(markdown).toContain("混合模式");
+    expect(markdown).toContain("MemAvailable");
+  });
+
+  it("never exports a concrete percentile for a bucket marked as insufficient", () => {
+    const csv = buildCsvReport([], [], [], {}, {}, {}, [
+      { at: "2026-08-04T00:00:00Z", samples: 3, success: 3, fail: 0, tps: 1, avgMs: 5, p95: 123, p99: 123, latencyPercentilesHidden: true }
+    ]);
+    const line = csv.split("\n").find((row) => row.includes("2026-08-04T00:00:00Z")) || "";
+    expect(line).toContain("insufficient_samples");
+    // The percentile cells must be empty rather than carrying the hidden value.
+    expect(line).not.toContain("123");
+  });
+
+  it("still exports percentiles for buckets with enough samples", () => {
+    const csv = buildCsvReport([], [], [], {}, {}, {}, [
+      { at: "2026-08-04T00:00:00Z", samples: 900, success: 900, fail: 0, tps: 100, avgMs: 5, p95: 123, p99: 200 }
+    ]);
+    const line = csv.split("\n").find((row) => row.includes("2026-08-04T00:00:00Z")) || "";
+    expect(line).toContain("123");
+    expect(line).toContain("200");
+  });
+});

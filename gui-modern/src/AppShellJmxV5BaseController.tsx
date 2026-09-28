@@ -1153,8 +1153,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     }
   };
 
-  const proxyAgent = async (baseUrl: string, path: string, method = "GET", body?: any, timeoutMs?: number) => {
-    return proxyAgentRequest(managerBase, baseUrl, path, method, body, timeoutMs);
+  const proxyAgent = async (baseUrl: string, path: string, method = "GET", body?: any, timeoutMs?: number, requestId?: string) => {
+    return proxyAgentRequest(managerBase, baseUrl, path, method, body, timeoutMs, requestId);
   };
 
   const monitoringCoordinator = (preferredAgentIds: string[] = []) => {

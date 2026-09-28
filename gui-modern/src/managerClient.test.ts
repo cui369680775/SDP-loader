@@ -55,4 +55,32 @@ describe("manager client request lifecycle", () => {
     expect(detail).toContain("执行端过旧");
     expect(detail).toContain("更新到最新版本后重试");
   });
+
+  it("forwards the start idempotency key to the Agent", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ job_id: "req-1", status: "running" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await proxyAgentRequest("http://manager.test", "http://agent.test:18080", "/api/run/start", "POST", { host: "h" }, 10_000, "control-run-1-0-0");
+
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    const payload = JSON.parse(String(init.body));
+    expect(payload.headers["X-Request-Id"]).toBe("control-run-1-0-0");
+  });
+
+  it("omits the idempotency header when no key is supplied", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ job_id: "job-1" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await proxyAgentRequest("http://manager.test", "http://agent.test:18080", "/api/run/start", "POST", { host: "h" });
+
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    const payload = JSON.parse(String(init.body));
+    expect(payload.headers["X-Request-Id"]).toBeUndefined();
+  });
 });

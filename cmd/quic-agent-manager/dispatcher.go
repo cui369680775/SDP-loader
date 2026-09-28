@@ -90,6 +90,17 @@ func (s *Server) dispatchReverseRequest(agent Agent, method, requestPath string,
 	}
 }
 
+// directAgentTransport is shared by every direct dispatch. Building a Transport
+// per request discarded its idle connection pool each time, leaking a socket and
+// a read-loop goroutine per proxied call. The health client already asserts
+// DisableKeepAlives for the same reason (install_script_test.go).
+var directAgentTransport = &http.Transport{
+	TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Internal test Agents use self-signed certificates.
+	IdleConnTimeout:   90 * time.Second,
+	DisableKeepAlives: true,
+	MaxIdleConns:      0,
+}
+
 func dispatchDirectRequest(agent Agent, method, requestPath string, headers map[string]string, body []byte, timeout time.Duration) (dispatchedAgentResponse, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -108,7 +119,7 @@ func dispatchDirectRequest(agent Agent, method, requestPath string, headers map[
 	if strings.TrimSpace(agent.AuthToken) != "" {
 		request.Header.Set("X-Agent-Token", strings.TrimSpace(agent.AuthToken))
 	}
-	client := &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} //nolint:gosec // Existing internal test Agent compatibility.
+	client := &http.Client{Timeout: timeout, Transport: directAgentTransport}
 	response, err := client.Do(request)
 	if err != nil {
 		return dispatchedAgentResponse{}, err

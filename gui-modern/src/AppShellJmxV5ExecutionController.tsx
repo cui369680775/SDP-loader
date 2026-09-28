@@ -4048,7 +4048,17 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
             ? { model: "staircase", stages: continuousStages }
             : { model: "fixed", targetConcurrency: peakConcurrency, rampUpSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.rampUpSec : 0, holdSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.holdSec : model.run.durationSec };
           const payload = createRunPayload(content, peakConcurrency, { targetBaseUrl: target.baseUrl, loadPlan });
-          const data = await proxyAgent(target.baseUrl, "/api/run/start", "POST", payload) as RemoteStartResponse;
+          // Same history id + shard index => same key, so a retry after this
+          // caller's own timeout re-attaches to the running job instead of
+          // starting a second loader and doubling the load.
+          const data = await proxyAgent(
+            target.baseUrl,
+            "/api/run/start",
+            "POST",
+            payload,
+            undefined,
+            `control-${monitoringHistoryId}-${scenarioIndex}-${i}`
+          ) as RemoteStartResponse;
           if (!data.job_id) {
             throw new Error(`${target.label} 启动失败：执行端未返回任务ID`);
           }
@@ -4597,6 +4607,10 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     environment: { ...model.environment, businessBaseUrl: reportBusinessUrl || model.environment.businessBaseUrl },
     composite: model.composite,
     wireguardClientSim: { ...model.wireguardClientSim, businessProbeUrl: reportBusinessUrl || model.wireguardClientSim.businessProbeUrl },
+    // The Agent self-reported limits decide whether the numbers above can be
+    // read the way a reader will read them (e.g. connection reuse changes what
+    // a per-second connection rate costs), so the report must carry them.
+    runtimeLimitations: [...new Set(executionJobs.flatMap((job) => Array.isArray((job.summary as any)?.runtime_limitations) ? ((job.summary as any).runtime_limitations as unknown[]).map((item) => String(item)) : []))],
     realBusinessPlan: {
       model: realBusinessPlanSummary,
       scenarios: realBusinessReportScenarioPlanRows,
@@ -4645,7 +4659,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     avgMs: point.avgMs || 0,
     p95: point.p95 || 0,
     p99: point.p99 || 0,
-    concurrency: point.concurrency ?? 0
+    concurrency: point.concurrency ?? 0,
+    latencyPercentilesHidden: Boolean(point.latencyPercentilesHidden)
   }));
 
   const buildCurrentReportInput = () => {

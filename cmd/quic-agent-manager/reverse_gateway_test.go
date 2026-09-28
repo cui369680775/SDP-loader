@@ -11,6 +11,26 @@ import (
 	"quic-loader/internal/agentgateway"
 )
 
+// awaitReverseSession waits for a long-poll handler to register its session.
+// A fixed sleep raced the poll goroutine and failed intermittently under load,
+// so these tests poll with a deadline instead.
+func awaitReverseSession(t *testing.T, server *Server, agentID string) *reverseSession {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		server.mu.Lock()
+		session := server.reverseSessions[agentID]
+		server.mu.Unlock()
+		if session != nil {
+			return session
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reverse session for %s was not created within 5s", agentID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestReverseDispatcherRoundTrip(t *testing.T) {
 	server := &Server{
 		agents:          map[string]Agent{},
@@ -156,8 +176,8 @@ func TestUpsertReverseSnapshotAcceptsFullCapabilitySnapshot(t *testing.T) {
 	}
 	session := server.touchReverseSession("agt-2", "")
 	server.upsertReverseSnapshot("agt-2", "token-2", session, map[string]any{
-		"version":      "0.6.6",
-		"capabilities": []string{"resource_prometheus", "reverse_channel"},
+		"version":        "0.6.6",
+		"capabilities":   []string{"resource_prometheus", "reverse_channel"},
 		"namespace_mode": true,
 	})
 	server.mu.Lock()
@@ -200,16 +220,13 @@ func TestReversePollRegistersStableAgent(t *testing.T) {
 		server.handleReversePoll(recorder, request)
 		close(done)
 	}()
-	time.Sleep(20 * time.Millisecond)
+	session := awaitReverseSession(t, server, "agt-stable")
 	server.mu.Lock()
 	agent := server.agents["agt-stable"]
 	server.mu.Unlock()
 	if agent.ID != "agt-stable" || agent.Transport != "reverse" || agent.BaseURL != "reverse://agt-stable" {
 		t.Fatalf("unexpected registered Agent: %+v", agent)
 	}
-	server.mu.Lock()
-	session := server.reverseSessions["agt-stable"]
-	server.mu.Unlock()
 	session.Commands <- agentgateway.Command{ID: "finish", Method: "GET", Path: "/health", ExpiresAt: time.Now().Add(time.Second)}
 	<-done
 }
@@ -252,13 +269,7 @@ func TestReversePollMigratesOfflineAgentAfterIdentityReset(t *testing.T) {
 		server.handleReversePoll(recorder, httptest.NewRequest(http.MethodPost, "/api/agent/session/poll", bytes.NewReader(body)))
 		close(done)
 	}()
-	time.Sleep(20 * time.Millisecond)
-	server.mu.Lock()
-	session := server.reverseSessions["agt-new"]
-	server.mu.Unlock()
-	if session == nil {
-		t.Fatal("reverse session was not created for migrated Agent")
-	}
+	session := awaitReverseSession(t, server, "agt-new")
 	session.Commands <- agentgateway.Command{ID: "finish", Method: http.MethodGet, Path: "/health", ExpiresAt: time.Now().Add(time.Second)}
 	<-done
 
@@ -306,13 +317,7 @@ func TestReversePollPreservesManagerDisplayName(t *testing.T) {
 		server.handleReversePoll(recorder, httptest.NewRequest(http.MethodPost, "/api/agent/session/poll", bytes.NewReader(body)))
 		close(done)
 	}()
-	time.Sleep(20 * time.Millisecond)
-	server.mu.Lock()
-	session := server.reverseSessions["agt-renamed"]
-	server.mu.Unlock()
-	if session == nil {
-		t.Fatal("reverse session was not created")
-	}
+	session := awaitReverseSession(t, server, "agt-renamed")
 	session.Commands <- agentgateway.Command{ID: "finish", Method: http.MethodGet, Path: "/health", ExpiresAt: time.Now().Add(time.Second)}
 	<-done
 	server.mu.Lock()
@@ -345,13 +350,7 @@ func TestReversePollMigratesLegacyDefaultDisplayName(t *testing.T) {
 		server.handleReversePoll(recorder, httptest.NewRequest(http.MethodPost, "/api/agent/session/poll", bytes.NewReader(body)))
 		close(done)
 	}()
-	time.Sleep(20 * time.Millisecond)
-	server.mu.Lock()
-	session := server.reverseSessions["agt-legacy"]
-	server.mu.Unlock()
-	if session == nil {
-		t.Fatal("reverse session was not created")
-	}
+	session := awaitReverseSession(t, server, "agt-legacy")
 	session.Commands <- agentgateway.Command{ID: "finish", Method: http.MethodGet, Path: "/health", ExpiresAt: time.Now().Add(time.Second)}
 	<-done
 	server.mu.Lock()

@@ -162,32 +162,73 @@ function readAll(): RunHistoryRecord[] {
   }
 }
 
-function writeAll(records: RunHistoryRecord[]): void {
-  const compacted = records.slice(0, MAX_HISTORY).map(compactRecord);
-  try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(compacted));
-  } catch {
-    const minimal = compacted.slice(0, 20).map((record) => ({
+// localStorage 对同源约 5MB，而一条带监控快照的历史记录就能到几百 KB：50 条
+// 上限与每序列 720 点不可调和，原始实现只降级一次且不清 monitoringSnapshot，
+// 于是配额必然溢出，失败被 console.warn 吞掉，用户看到的是"历史凭空消失"。
+// 这里按"丢大块、保元信息"的顺序逐级降级，每一级都真删掉最大的体积来源。
+export type RunHistoryWriteResult =
+  | { ok: true; degraded: 0 }
+  | { ok: true; degraded: 1 | 2 }
+  | { ok: false; degraded: 3 };
+
+function degradedRecords(records: RunHistoryRecord[], level: 1 | 2): RunHistoryRecord[] {
+  if (level === 1) {
+    return records.slice(0, 20).map((record) => ({
       ...record,
       businessSummary: undefined,
       summary: undefined,
       rows: [],
       trend: [],
       businessTrend: [],
-      wireGuardClientHealthRows: (record.wireGuardClientHealthRows || []).slice(0, 2000),
       tunnelSummaries: [],
       tunnelSamples: [],
+      wireGuardClientHealthRows: (record.wireGuardClientHealthRows || []).slice(0, 200),
+      // 监控快照是单条记录里最大的块（20 序列 × 720 点），第一级就必须让位；
+      // 完整数据仍在 Manager 侧 run-history.json 中。
+      monitoringSnapshot: undefined,
       jobs: (record.jobs || []).map((job) => ({ ...job, summary: undefined })),
       businessJobs: (record.businessJobs || []).map((job) => ({ ...job, summary: undefined })),
       wireGuardClientsJobs: (record.wireGuardClientsJobs || []).map((job) => ({ ...job, summary: undefined })),
       tunnelJobs: (record.tunnelJobs || []).map((job) => ({ ...job, summary: undefined, iperf3ClientLog: undefined }))
     }));
+  }
+  return records.slice(0, 5).map((record) => ({
+    id: record.id,
+    name: record.name,
+    status: record.status,
+    mode: record.mode,
+    domain: record.domain,
+    startedAt: record.startedAt,
+    updatedAt: record.updatedAt,
+    finishedAt: record.finishedAt,
+    scenarioIds: (record.scenarioIds || []).slice(0, 20),
+    scenarioNames: (record.scenarioNames || []).slice(0, 20),
+    run: record.run,
+    jobs: [],
+    rows: [],
+    trend: [],
+    businessTrend: []
+  }));
+}
+
+export function writeRunHistory(records: RunHistoryRecord[]): RunHistoryWriteResult {
+  const compacted = records.slice(0, MAX_HISTORY).map(compactRecord);
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(compacted));
+    return { ok: true, degraded: 0 };
+  } catch {
+    // 第一级：丢掉体积最大的监控快照与行级明细。
+  }
+  for (const level of [1, 2] as const) {
     try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(minimal));
-    } catch (error) {
-      console.warn("无法保存压缩后的压测历史记录", error);
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(degradedRecords(compacted, level)));
+      return { ok: true, degraded: level };
+    } catch {
+      // 继续降级。
     }
   }
+  console.warn("压测历史超出浏览器存储配额，已降级到最简元信息；完整记录仍保存在 Manager 侧");
+  return { ok: false, degraded: 3 };
 }
 
 export function listRunHistory(): RunHistoryRecord[] {
@@ -196,7 +237,7 @@ export function listRunHistory(): RunHistoryRecord[] {
 
 export function saveRunHistory(record: RunHistoryRecord): void {
   const records = readAll().filter((item) => item.id !== record.id);
-  writeAll([record, ...records]);
+  writeRunHistory([record, ...records]);
 }
 
 export function updateRunHistory(id: string, patch: Partial<RunHistoryRecord>): RunHistoryRecord | null {
@@ -205,16 +246,16 @@ export function updateRunHistory(id: string, patch: Partial<RunHistoryRecord>): 
   if (index < 0) return null;
   const next = { ...records[index], ...patch, updatedAt: new Date().toISOString() };
   records[index] = next;
-  writeAll(records);
+  writeRunHistory(records);
   return next;
 }
 
 export function deleteRunHistory(id: string): void {
-  writeAll(readAll().filter((item) => item.id !== id));
+  writeRunHistory(readAll().filter((item) => item.id !== id));
 }
 
 export function clearRunHistory(): void {
-  writeAll([]);
+  writeRunHistory([]);
 }
 
 export function buildTrendPoint(rows: ResultRow[]): TrendPoint | null {

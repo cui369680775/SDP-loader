@@ -26,6 +26,13 @@ export type ReportMeta = {
   realBusinessPlan?: unknown;
   realBusinessAttribution?: unknown;
   metricMappings?: ReportMetricMappingRow[];
+  // runtimeLimitations is what the Agent reported about its own runtime; those
+  // limits decide how the numbers in this report may be read.
+  runtimeLimitations?: string[];
+  // Caveats are the measurement limits that actually applied to this run. They
+  // are collected from the run's own data instead of being hardcoded, so a
+  // report cannot claim a limit that did not happen, or hide one that did.
+  caveats?: string[];
   realBusinessCapacity?: unknown;
   realBusinessAcceptance?: unknown;
   assessment?: unknown;
@@ -79,6 +86,9 @@ export type ControlTrendReportPoint = {
   p95: number;
   p99: number;
   concurrency?: number;
+  // Carried through so an exported percentile cannot silently become a concrete
+  // number that the UI is careful enough to mark as "insufficient samples".
+  latencyPercentilesHidden?: boolean;
 };
 
 export type WireGuardClientReportRow = {
@@ -351,6 +361,7 @@ type MonitoringSeriesStat = {
   node: string;
   metric: string;
   unit: string;
+  source: string;
   count: number;
   latest: number | null;
   min: number | null;
@@ -359,13 +370,18 @@ type MonitoringSeriesStat = {
 };
 
 function monitoringSeriesStats(monitoring: unknown): MonitoringSeriesStat[] {
-  const snapshot = monitoring as { series?: Array<{ node_id?: string; metric?: string; unit?: string; points?: Array<{ value: number | null }> }> } | undefined;
+  const snapshot = monitoring as { source?: string; series?: Array<{ node_id?: string; metric?: string; unit?: string; points?: Array<{ value: number | null }> }> } | undefined;
+  // The snapshot records which collector produced the series. Without it a
+  // reader cannot tell that "average cpu_softirq_pct" may mix the Prometheus
+  // definition (max across cores) with the categraf one (cpu-total average).
+  const source = String(snapshot?.source || "").trim() || "-";
   return (snapshot?.series || []).map((item) => {
     const values = (item.points || []).map((point) => point.value).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
     return {
       node: item.node_id || "-",
       metric: item.metric || "-",
       unit: item.unit || "-",
+      source,
       count: values.length,
       latest: values.length ? values[values.length - 1] : null,
       min: values.length ? Math.min(...values) : null,
@@ -469,6 +485,66 @@ function arrayRows(value: unknown): any[] {
 
 function objectValue(value: unknown): Record<string, any> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
+}
+
+// buildReportCaveats lists the measurement limits that actually applied to this
+// run. Each entry is derived from the run's own evidence, so it neither claims a
+// limit that did not happen nor hides one that did. The acceptance rules in
+// AGENTS.md forbid deriving numbers from planned values; several of these limits
+// are what would silently break that rule if the report did not say so.
+export function buildReportCaveats(meta: ReportMeta, tunnels: TunnelReportRow[] = []): string[] {
+  const caveats: string[] = [];
+
+  const limitations = collectStrings(meta, "runtimeLimitations");
+  for (const item of limitations) {
+    caveats.push(`执行端运行时限制：${item}`);
+  }
+
+  const peakBasis = stringField(meta, "connectionPeakBasis");
+  const rateBasis = stringField(meta, "connectionRateBasis");
+  const capacityMode = stringField(meta, "connectionMode");
+  if (capacityMode && capacityMode !== "hold_open" && peakBasis) {
+    caveats.push("并发连接口径：本次为请求期并发口径，峰值不等于 hold_open 持续维持的连接数，不能用于并发容量验收。");
+  }
+  if (!peakBasis && capacityMode) {
+    caveats.push("并发连接口径：未提供 connection_peak_basis，报告中的连接峰值为观测值，不作为 hold_open 交叠窗口口径的验收证据。");
+  }
+  if (rateBasis) {
+    caveats.push(`新建连接速率口径：${rateBasis}；统计对象为完成 TCP connect 的秒桶，TLS 握手失败仍计入该秒。`);
+  } else if (capacityMode) {
+    caveats.push("新建连接速率口径：未提供 connection_rate_basis，报告中的速率不作为一秒桶稳态速率的验收证据。");
+  }
+
+  if (tunnels.length > 1) {
+    caveats.push("隧道吞吐口径：报告表格为单任务最高接收吞吐，多任务合计吞吐以「目标验收」页的求和口径为准，两者不可直接比较。");
+  }
+
+  if (meta.wireguardClientSim) {
+    caveats.push("WireGuard ready 口径：ready 表示 namespace/接口/地址/路由/peer 配置就绪，不包含握手成功校验；需要连通性结论请另看握手与探测证据。");
+  }
+
+  const snapshotSource = String((meta.monitoring as { source?: unknown } | undefined)?.source ?? "").toLowerCase();
+  if (snapshotSource === "mixed") {
+    caveats.push("资源采集源为混合模式：同名指标可能来自 Prometheus 与 categraf，两者定义不同（如 softirq 为核间最大值对 cpu-total 平均值、可用内存为 MemAvailable 对 MemFree），平均值仅供趋势参考。");
+  }
+
+  return caveats;
+}
+
+function collectStrings(meta: ReportMeta, key: string): string[] {
+  const value = (meta as unknown as Record<string, unknown>)[key];
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (typeof value === "string" && value.trim()) {
+    return [value.trim()];
+  }
+  return [];
+}
+
+function stringField(meta: ReportMeta, key: string): string {
+  const value = collectStrings(meta, key)[0] || "";
+  return value;
 }
 
 function capacityConclusion(rows: LayeredResultRow[], tunnels: TunnelReportRow[], business: BusinessReportData = {}, wireguard: WireGuardClientsReportData = {}, meta: ReportMeta = {}): string[] {
@@ -1518,18 +1594,26 @@ export function buildMarkdownReport(
       `采集口径：${monitoringSummaryText(meta.monitoring)}。资源指标仅表达与性能结果的时间相关性，不自动判定根因。`,
       "",
       mdTable(
-        ["节点", "指标", "采样点", "平均", "最小", "最大", "单位"],
-        monitoringStats.map((stat) => [stat.node, stat.metric, stat.count, statValue(stat.average), statValue(stat.min), statValue(stat.max), stat.unit])
+        ["节点", "指标", "采集源", "采样点", "平均", "最小", "最大", "单位"],
+        monitoringStats.map((stat) => [stat.node, stat.metric, stat.source, stat.count, statValue(stat.average), statValue(stat.min), statValue(stat.max), stat.unit])
       )
     );
   }
 
+  const caveats = meta.caveats?.length ? meta.caveats : buildReportCaveats(meta, tunnels);
   sections.push(
     "",
     "## 数据边界",
     "- Markdown 报告用于评审、结论撰写和交付底稿，不包含完整原始 iperf3 日志和业务请求/响应体。",
     "- 完整机器可解析数据请同时归档 JSON；需要 Excel 透视或横向对比时请导出 CSV；需要带图表的评审件请导出 HTML。"
   );
+  if (caveats.length) {
+    sections.push(
+      "",
+      "## 本次运行的测量限定",
+      ...caveats.map((item) => `- ${item}`)
+    );
+  }
 
   return `${sections.join("\n")}\n`;
 }
@@ -1648,11 +1732,25 @@ export function buildCsvReport(
     ].join("\n"));
   }
   if (controlTrend.length) {
+    // The percentile column is blanked for buckets whose percentile was hidden
+    // in the UI, so an export cannot turn "not enough samples" into a number.
     sections.push([
-      "control_trend_time,samples,success,fail,error_rate,tps,avg_ms,p95,p99",
+      "control_trend_time,samples,success,fail,error_rate,tps,avg_ms,p95,p99,percentiles_hidden",
       ...controlTrend.map((row) => {
         const errorRate = Number(row.samples || 0) > 0 ? (Number(row.fail || 0) / Number(row.samples || 0)) * 100 : 0;
-        return [csvCell(row.at), row.samples, row.success, row.fail, fixed(errorRate, 4), row.tps, row.avgMs, row.p95, row.p99].join(",");
+        const hidden = Boolean(row.latencyPercentilesHidden);
+        return [
+          csvCell(row.at),
+          row.samples,
+          row.success,
+          row.fail,
+          fixed(errorRate, 4),
+          row.tps,
+          row.avgMs,
+          hidden ? "" : row.p95,
+          hidden ? "" : row.p99,
+          hidden ? "insufficient_samples" : ""
+        ].join(",");
       })
     ].join("\n"));
   }
@@ -1712,8 +1810,8 @@ export function buildCsvReport(
   const monitoringStats = monitoringSeriesStats(meta.monitoring);
   if (monitoringStats.length) {
     sections.push([
-      "monitoring_series,node,metric,samples,average,min,max,unit",
-      ...monitoringStats.map((stat) => ["monitoring", csvCell(stat.node), csvCell(stat.metric), stat.count, csvCell(statValue(stat.average)), csvCell(statValue(stat.min)), csvCell(statValue(stat.max)), csvCell(stat.unit)].join(","))
+      "monitoring_series,node,metric,source,samples,average,min,max,unit",
+      ...monitoringStats.map((stat) => ["monitoring", csvCell(stat.node), csvCell(stat.metric), csvCell(stat.source), stat.count, csvCell(statValue(stat.average)), csvCell(statValue(stat.min)), csvCell(statValue(stat.max)), csvCell(stat.unit)].join(","))
     ].join("\n"));
     sections.push([
       "monitoring_sample_at,node,metric,value,unit",
@@ -1738,6 +1836,7 @@ export function buildJsonReport(
   const scopedMetricMappings = metricMappingRows(meta);
   return JSON.stringify({
     meta: { generatedAt: new Date().toISOString(), ...meta, metricMappings: scopedMetricMappings },
+    caveats: meta.caveats?.length ? meta.caveats : buildReportCaveats(meta, tunnels),
     capacityConclusion: capacityConclusion(rows, tunnels, business, wireguard, meta),
     diagnostics: diagnosticMap,
     controlDiagnostics: diagnosticMap.control || [],
@@ -1772,6 +1871,10 @@ export function buildHtmlReport(
   const conclusionRows = capacityConclusion(rows, tunnels, business, wireguard, meta).map((line) => `<li>${htmlCell(line)}</li>`).join("");
   const diagnosticSections = reportDiagnosticSections(meta, rows, failures, business, wireguard, tunnels);
   const diagnosticHtml = diagnosticSections.map((section) => `<h2>${htmlCell(section.title)}</h2><ul class="conclusion">${section.lines.map((line) => `<li>${htmlCell(line)}</li>`).join("")}</ul>`).join("");
+  const reportCaveats = meta.caveats?.length ? meta.caveats : buildReportCaveats(meta, tunnels);
+  const caveatsHtml = reportCaveats.length
+    ? `<h2>本次运行的测量限定</h2><ul class="conclusion">${reportCaveats.map((item) => `<li>${htmlCell(item)}</li>`).join("")}</ul>`
+    : "";
   const includeRealBusinessDetails = meta.scope !== "specialty" || meta.domain === "realBusiness";
   const includeControl = meta.scope !== "specialty" || meta.domain === "control";
   const hasClientBusinessResults = meta.domain === "wireguard" && Number(business.summary?.total_requests || 0) > 0;
@@ -1867,6 +1970,7 @@ export function buildHtmlReport(
   <div class="meta">报告生成时间：${htmlCell(meta.generatedAt || new Date().toLocaleString())}</div>
   <h2>容量结论</h2>
   <ul class="conclusion">${conclusionRows}</ul>
+  ${caveatsHtml}
   ${diagnosticHtml}
   <h2>测试信息</h2>
   <table><tbody>${metaTableRows}</tbody></table>

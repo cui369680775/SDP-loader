@@ -76,12 +76,43 @@ function successfulDialBuckets(capacity: any): Array<{ second: number; value: nu
     .sort((left, right) => left.second - right.second);
 }
 
+// 一秒桶只记录"该秒有成功建连"，空秒不入图。因此仅取中位数会让两次孤立爆发
+// 冒充稳态：桶 {1:1295, 500:1295} 的中位数是 1295/s，而窗口内真实平均只有
+// 2590/500 ≈ 5.2/s。要形成验收结论，证据必须同时满足"样本足够"和"覆盖连续"。
+export const minSteadyDialBuckets = 5;
+export const minDialBucketCoverage = 0.5;
+
+export type DialRateEvidence = {
+  rate?: number;
+  rejection?: string;
+  bucketCount: number;
+  coverage: number;
+};
+
 // 验收看稳态一秒桶，而不是启动瞬间的最高一秒。只有一两秒样本时，这一秒本身就是全部证据。
-function sustainedSuccessfulDialRate(buckets: Array<{ second: number; value: number }>): number | undefined {
-  if (!buckets.length) return undefined;
+export function sustainedSuccessfulDialRate(buckets: Array<{ second: number; value: number }>): DialRateEvidence {
+  if (!buckets.length) {
+    return { rejection: "任务没有返回任何成功建连的一秒桶，无法判断。", bucketCount: 0, coverage: 0 };
+  }
   const steady = buckets.length > 4 ? buckets.slice(1, -1) : buckets;
+  if (steady.length < minSteadyDialBuckets) {
+    return {
+      rejection: `稳态一秒桶只有 ${steady.length} 个，少于 ${minSteadyDialBuckets} 个，不足以代表稳态新建速率。`,
+      bucketCount: steady.length,
+      coverage: 1
+    };
+  }
+  const spanSeconds = steady[steady.length - 1].second - steady[0].second + 1;
+  const coverage = spanSeconds > 0 ? steady.length / spanSeconds : 1;
+  if (coverage < minDialBucketCoverage) {
+    return {
+      rejection: `成功建连只覆盖了 ${steady.length}/${spanSeconds} 秒（覆盖率 ${(coverage * 100).toFixed(0)}%），其余时段无建连，不能按稳态速率判定。`,
+      bucketCount: steady.length,
+      coverage
+    };
+  }
   const values = [...steady.map((item) => item.value)].sort((left, right) => left - right);
-  return values[Math.floor((values.length - 1) / 2)];
+  return { rate: values[Math.floor((values.length - 1) / 2)], bucketCount: steady.length, coverage };
 }
 
 function terminalCapacityState(input: { target: number; actual?: number; phase: string; unit: CapacityAcceptanceResult["unit"]; measured: boolean; valid: boolean; validExplanation: string; passExplanation: string; failExplanation: string }): CapacityAcceptanceResult {
@@ -121,18 +152,19 @@ export function evaluateCapacityAcceptance(input: {
   const isConnectionPeak = input.metric === "concurrent_connections";
   const heldPeak = isConnectionPeak ? holdOpenPeak(capacity.hold_open_connection_windows) : undefined;
   const dialBuckets = isConnectionPeak ? [] : successfulDialBuckets(capacity);
-  const dialBucketValues = dialBuckets.map((item) => item.value);
-  const sustainedDialRate = sustainedSuccessfulDialRate(dialBuckets);
+  const dialEvidence = isConnectionPeak ? { bucketCount: 0, coverage: 0 } : sustainedSuccessfulDialRate(dialBuckets);
+  // A rejected dial-rate sample must not fall back to the startup peak: that
+  // number is exactly what the acceptance rules forbid using as evidence.
   const actual = finiteNumber(isConnectionPeak
     ? heldPeak ?? capacity.max_business_tcp_tls_connections
-    : sustainedDialRate ?? capacity.new_business_connections_per_sec_peak);
-	const valid = isConnectionPeak
-		? capacity.connection_mode === "hold_open"
-			&& capacity.connection_peak_basis === "overlapping_hold_open_windows"
-			&& (heldPeak !== undefined || actual === 0)
-		: capacity.connection_mode === "request"
-			&& capacity.connection_rate_basis === "successful_dials_one_second_bucket"
-			&& dialBucketValues.length > 0;
+    : dialEvidence.rate);
+  const valid = isConnectionPeak
+    ? capacity.connection_mode === "hold_open"
+      && capacity.connection_peak_basis === "overlapping_hold_open_windows"
+      && (heldPeak !== undefined || actual === 0)
+    : capacity.connection_mode === "request"
+      && capacity.connection_rate_basis === "successful_dials_one_second_bucket"
+      && dialEvidence.rate !== undefined;
   return terminalCapacityState({
     target: input.target,
     actual,
@@ -141,8 +173,8 @@ export function evaluateCapacityAcceptance(input: {
     measured: actual !== undefined,
     valid,
     validExplanation: isConnectionPeak
-			? "任务没有返回同一观察时段的保持 TCP/TLS 连接证据，无法判断。"
-		: "任务没有声明按真实一秒桶汇总成功建连，无法判断。",
+      ? "任务没有返回同一观察时段的保持 TCP/TLS 连接证据，无法判断。"
+      : dialEvidence.rejection || "任务没有声明按真实一秒桶汇总成功建连，无法判断。",
     passExplanation: isConnectionPeak ? "隧道内实际保持的 TCP/TLS 连接峰值达到任务目标。" : "稳态期间同一秒成功新建连接数达到任务目标，不以启动尖峰判定。",
     failExplanation: isConnectionPeak ? "隧道内实际保持的 TCP/TLS 连接峰值低于任务目标。" : "稳态期间同一秒成功新建连接数低于任务目标。启动瞬间的更高峰值不计入达标。"
   });

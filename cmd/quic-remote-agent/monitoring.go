@@ -30,10 +30,12 @@ import (
 )
 
 const (
-	monitoringMaxRequestBytes  = 8 << 20
-	monitoringMaxAlerts        = 100
-	monitoringRunRetention     = time.Hour
-	monitoringMaxRetainedRuns  = 128
+	monitoringMaxRequestBytes = 8 << 20
+	monitoringMaxAlerts       = 100
+	monitoringRunRetention    = time.Hour
+	monitoringMaxRetainedRuns = 128
+	// monitoringSweepInterval is how often finished runs are reaped.
+	monitoringSweepInterval    = 5 * time.Minute
 	monitoringTimelineMaxBytes = 64 << 20
 	monitoringTimelineBackups  = 3
 	// The writer may need a short drain period after the process is stopped.
@@ -649,7 +651,22 @@ func readCategrafLogTail(remoteDir string) string {
 }
 
 func newMonitoringManager(workDir string) *monitoringManager {
-	return &monitoringManager{workDir: workDir, runs: map[string]*monitoringRun{}}
+	manager := &monitoringManager{workDir: workDir, runs: map[string]*monitoringRun{}}
+	// Retention used to be enforced only from start(), so a manager that never
+	// started another run kept every finished run (and its in-memory points)
+	// for the lifetime of the process. A single sweeper covers both cases.
+	go manager.sweepFinishedRuns()
+	return manager
+}
+
+func (m *monitoringManager) sweepFinishedRuns() {
+	ticker := time.NewTicker(monitoringSweepInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		m.mu.Lock()
+		m.pruneRunsLocked(time.Now())
+		m.mu.Unlock()
+	}
 }
 
 func monitoringHasSource(nodes []MonitoringNode, source string) bool {
@@ -1208,14 +1225,36 @@ func (m *monitoringManager) addPoint(run *monitoringRun, nodeID, metric, unit st
 		series = &MonitoringSeries{NodeID: nodeID, Metric: metric, Unit: unit}
 		run.series[key] = series
 	}
-	for _, existing := range series.Points {
-		if existing.At.Equal(point.At) {
+	// The points of a series are kept sorted, so the tail comparison below
+	// settles both the duplicate and the out-of-order case in O(1). Scanning
+	// the whole slice and re-sorting on every point made a 24h run cost
+	// billions of comparisons under the write lock, which also blocked every
+	// concurrent snapshot read.
+	last := len(series.Points) - 1
+	if last >= 0 && !series.Points[last].At.Before(point.At) {
+		dropped := 0
+		for i := last; i >= 0; i-- {
+			if series.Points[i].At.Equal(point.At) {
+				dropped = 1
+				break
+			}
+			if series.Points[i].At.Before(point.At) {
+				break
+			}
+		}
+		if dropped > 0 {
 			run.mu.Unlock()
 			return
 		}
+		// Late arrival: insert in place. Rare (clock skew, replayed batch), so
+		// paying for a full sort here is acceptable.
+		index := sort.Search(len(series.Points), func(i int) bool { return point.At.Before(series.Points[i].At) })
+		series.Points = append(series.Points, MonitoringPoint{})
+		copy(series.Points[index+1:], series.Points[index:])
+		series.Points[index] = point
+	} else {
+		series.Points = append(series.Points, point)
 	}
-	series.Points = append(series.Points, point)
-	sort.Slice(series.Points, func(i, j int) bool { return series.Points[i].At.Before(series.Points[j].At) })
 	if len(series.Points) > monitoringMaxPointsPerSeries {
 		series.Points = series.Points[len(series.Points)-monitoringMaxPointsPerSeries:]
 	}

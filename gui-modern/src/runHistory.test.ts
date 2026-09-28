@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearRunHistory, historySampleCount, saveRunHistory } from "./runHistory";
+import { clearRunHistory, historySampleCount, saveRunHistory, writeRunHistory } from "./runHistory";
 
 const minimalRecord = {
   id: "run-1",
@@ -21,15 +21,88 @@ afterEach(() => {
 });
 
 describe("run history persistence", () => {
-  it("does not throw when both normal and compact writes exceed storage quota", () => {
+  it("degrades step by step and reports the outcome instead of dropping history silently", () => {
+    const originalStorage = globalThis.localStorage;
+    // 配额只容得下第二级（最简元信息）；前两级必须被拒，最后一级成功。
+    const attempts: number[] = [];
+    const setItem = vi.fn((_key: string, value: string) => {
+      attempts.push(value.length);
+      if (attempts.length < 3) throw new DOMException("quota", "QuotaExceededError");
+    });
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => "[]", setItem } });
+
+    const bulky = {
+      ...minimalRecord,
+      rows: Array.from({ length: 200 }, (_item, index) => ({ label: `scenario-${index}`, samples: index })),
+      summary: { note: "s".repeat(4000) },
+      monitoringSnapshot: {
+        state: "completed",
+        series: [{ metric: "cpu_usage_pct", points: Array.from({ length: 720 }, (_item, index) => [`2026-08-11T00:${String(index % 60).padStart(2, "0")}:00+08:00`, index]) }]
+      }
+    };
+    const result = writeRunHistory([bulky as any]);
+
+    expect(result).toEqual({ ok: true, degraded: 2 });
+    // 原始写入 + 两级降级，共三次尝试。
+    expect(setItem).toHaveBeenCalledTimes(3);
+    // 降级必须真的变小，否则配额永远回不来。
+    expect(attempts[2]).toBeLessThan(attempts[1]);
+    expect(attempts[1]).toBeLessThan(attempts[0]);
+
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
+  });
+
+  it("reports failure when even the minimal fallback exceeds the quota", () => {
     const originalStorage = globalThis.localStorage;
     const setItem = vi.fn(() => { throw new DOMException("quota", "QuotaExceededError"); });
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => "[]", setItem } });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    expect(() => saveRunHistory(minimalRecord)).not.toThrow();
-    expect(setItem).toHaveBeenCalledTimes(2);
+    expect(writeRunHistory([minimalRecord])).toEqual({ ok: false, degraded: 3 });
+    expect(setItem).toHaveBeenCalledTimes(3);
     expect(warn).toHaveBeenCalledOnce();
+
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
+  });
+
+  it("does not throw when storage rejects every write", () => {
+    const originalStorage = globalThis.localStorage;
+    const setItem = vi.fn(() => { throw new DOMException("quota", "QuotaExceededError"); });
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => "[]", setItem } });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    expect(() => saveRunHistory(minimalRecord)).not.toThrow();
+    expect(() => clearRunHistory()).not.toThrow();
+
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
+  });
+
+  it("drops the monitoring snapshot before anything else when degrading", () => {
+    const originalStorage = globalThis.localStorage;
+    const written: string[] = [];
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: () => "[]",
+        setItem: (_key: string, value: string) => {
+          written.push(value);
+          if (written.length === 1) throw new DOMException("quota", "QuotaExceededError");
+        }
+      }
+    });
+
+    const result = writeRunHistory([{
+      ...minimalRecord,
+      monitoringSnapshot: {
+        state: "completed",
+        series: [{ metric: "cpu_usage_pct", points: Array.from({ length: 720 }, (_item, index) => [`2026-08-11T00:${String(index % 60).padStart(2, "0")}:00+08:00`, index]) }]
+      }
+    } as any]);
+
+    expect(result).toEqual({ ok: true, degraded: 1 });
+    const degraded = JSON.parse(written[1]);
+    expect(degraded[0].monitoringSnapshot).toBeUndefined();
+    expect(degraded[0].id).toBe("run-1");
 
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
   });

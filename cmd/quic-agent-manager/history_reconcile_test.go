@@ -132,3 +132,53 @@ func TestHandleHistoryListPersistsReconciledRecords(t *testing.T) {
 		t.Fatalf("reconciled status was not persisted: %#v", stored[0])
 	}
 }
+
+// The reconcile pass runs on a shallow slice copy of historyCache, so it must
+// copy before writing. Mutating in place races writeHistoryRecords, which
+// marshals that same cache under historyMu, and Go kills the process with an
+// unrecoverable "concurrent map read and map write".
+func TestReconcileHistoryDoesNotMutateSharedCacheInPlace(t *testing.T) {
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	server := &Server{historyPath: filepath.Join(t.TempDir(), "run-history.json")}
+	if err := server.writeHistoryRecords([]map[string]any{{
+		"id": "run-shared", "status": "running",
+		"startedAt": now.Format(time.RFC3339Nano), "updatedAt": now.Format(time.RFC3339Nano),
+		"jobs": []any{}, "businessJobs": []any{},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	reconciled, changed := server.reconcileHistoryRecords(server.readHistoryRecords(), now.Add(10*time.Minute))
+	if !changed {
+		t.Fatal("stale record was not reconciled")
+	}
+	if got := reconciled[0]["status"]; got != "interrupted" {
+		t.Fatalf("returned record status = %v, want interrupted", got)
+	}
+	if got := stringValue(server.historyCache[0]["status"]); got != "running" {
+		t.Fatalf("history cache mutated in place: status = %v, want running until persisted", got)
+	}
+	if err := server.writeHistoryRecords(reconciled); err != nil {
+		t.Fatal(err)
+	}
+	if got := stringValue(server.readHistoryRecords()[0]["status"]); got != "interrupted" {
+		t.Fatalf("persisted status = %v, want interrupted", got)
+	}
+}
+
+func TestCloneHistoryRecordIsDeepCopy(t *testing.T) {
+	original := map[string]any{
+		"id": "run-clone", "status": "running",
+		"jobs": []any{map[string]any{"jobId": "job-1", "status": "running"}},
+	}
+	cloned := cloneHistoryRecord(original)
+	cloned["status"] = "interrupted"
+	cloned["jobs"].([]any)[0].(map[string]any)["status"] = "interrupted"
+
+	if original["status"] != "running" {
+		t.Fatalf("original status mutated: %v", original["status"])
+	}
+	if got := stringValue(original["jobs"].([]any)[0].(map[string]any)["status"]); got != "running" {
+		t.Fatalf("nested job mutated: %v", got)
+	}
+}

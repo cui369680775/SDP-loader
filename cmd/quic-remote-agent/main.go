@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -352,6 +354,9 @@ type StartResponse struct {
 	Status    string `json:"status"`
 	Command   string `json:"command"`
 	StartedAt string `json:"started_at,omitempty"`
+	// Duplicate marks a start that was already accepted under the same request
+	// id, so the caller keeps polling the original job instead of adding load.
+	Duplicate bool `json:"duplicate,omitempty"`
 }
 
 type StatusResponse struct {
@@ -465,6 +470,7 @@ type Server struct {
 	authTokenPersistPending string
 	authTokenPersistRunning bool
 	handler                 http.Handler
+	startReservations       map[string]time.Time
 	categrafJobs            map[string]*managedCategraf
 
 	// Reverse polling must remain independent from workload and health handlers.
@@ -536,12 +542,15 @@ func main() {
 		monitoring:        newMonitoringManager(cfg.WorkDir),
 		authToken:         effectiveAuthToken,
 		jobs:              map[string]*Job{},
+		startReservations: map[string]time.Time{},
 		runtimeJobs:       map[string]agentRuntimeSnapshot{},
 		categrafJobs:      map[string]*managedCategraf{},
 	}
 
 	mux := buildAgentMux(s)
-	s.handler = mux
+	// Wrapped once here so both the real listener and the reverse channel's
+	// direct handler calls (reverse_session.go) are covered.
+	s.handler = recoverHandler("agent", mux)
 	s.startWireGuardPoolSweeper()
 
 	log.Printf("quic-remote-agent id=%s transport=%s listening on %s config=%s", s.agentID, s.transport, cfg.Listen, options.ConfigPath)
@@ -958,7 +967,9 @@ func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName strin
 		"allowed_roles": append([]string(nil), allowedRoles...),
 		"labels":        cloneStringMap(labels),
 	}
-	for attempt := 1; ; attempt++ {
+	attempt := 0
+	for {
+		attempt++
 		if token := strings.TrimSpace(authToken()); token != "" {
 			payload["auth_token"] = token
 		} else {
@@ -968,12 +979,16 @@ func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName strin
 			log.Printf("agent self registration failed attempt=%d manager=%s error=%v", attempt, managerURL, err)
 		} else {
 			log.Printf("agent self registered to manager=%s base_url=%s", managerURL, baseURL)
-			_, _ = client.Get(refreshURL)
-			if attempt >= 12 {
-				time.Sleep(1 * time.Minute)
-			} else {
-				time.Sleep(15 * time.Second)
+			// The body must be closed, otherwise this loop leaks a connection
+			// and its read loop every cycle for the life of the process.
+			if resp, refreshErr := client.Get(refreshURL); refreshErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+				_ = resp.Body.Close()
 			}
+			// A successful registration resets the backoff, so a Manager
+			// restart is picked up at the fast cadence again.
+			attempt = 0
+			time.Sleep(15 * time.Second)
 			continue
 		}
 		if attempt < 12 {
@@ -1727,6 +1742,32 @@ func errorText(err error) string {
 	return err.Error()
 }
 
+// requestIDHeader carries the caller's idempotency key for job starts. The GUI
+// derives it from the run history id plus the shard index, so a retry after a
+// client-side timeout re-attaches to the job that is already running instead of
+// starting a second loader against the same target.
+const requestIDHeader = "X-Request-Id"
+
+// startReservationTTL bounds how long an accepted-but-unfinished start blocks a
+// duplicate. It only has to outlive the CSV/scenario staging writes.
+const startReservationTTL = 10 * time.Minute
+
+// requestScopedJobID maps an idempotency key onto a stable, filesystem-safe job
+// id. Hashing keeps the key out of the path (it can be any client string) while
+// staying deterministic across retries and Agent restarts.
+func requestScopedJobID(requestID string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(requestID)))
+	return "req-" + hex.EncodeToString(sum[:8])
+}
+
+func (s *Server) pruneStartReservationsLocked(now time.Time) {
+	for id, at := range s.startReservations {
+		if now.Sub(at) > startReservationTTL {
+			delete(s.startReservations, id)
+		}
+	}
+}
+
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if handleOptions(w, r) {
 		return
@@ -1747,6 +1788,53 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jobID := time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	// A retried start (client timeout followed by a second click) must not
+	// launch a second loader against the same target: that doubles the load
+	// and corrupts the acceptance numbers. When the caller supplies a request
+	// id, the job id becomes a pure function of it, so a retry maps onto the
+	// same job directory and the duplicate is answered with that job.
+	var releaseStartReservation func()
+	if requestID := strings.TrimSpace(r.Header.Get(requestIDHeader)); requestID != "" {
+		jobID = requestScopedJobID(requestID)
+		s.mu.Lock()
+		existing := s.jobs[jobID]
+		if existing == nil {
+			if _, pending := s.startReservations[jobID]; pending {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"error":   "identical start already in progress",
+					"job_id":  jobID,
+					"request": requestID,
+				})
+				return
+			}
+			s.pruneStartReservationsLocked(time.Now())
+			s.startReservations[jobID] = time.Now()
+		}
+		s.mu.Unlock()
+		if existing != nil {
+			existing.mu.Lock()
+			status, command := existing.Status, existing.Command
+			existing.mu.Unlock()
+			writeJSON(w, http.StatusOK, StartResponse{
+				JobID:     jobID,
+				Status:    status,
+				Command:   command,
+				Duplicate: true,
+			})
+			return
+		}
+		releaseStartReservation = func() {
+			s.mu.Lock()
+			delete(s.startReservations, jobID)
+			s.mu.Unlock()
+		}
+	}
+	defer func() {
+		if releaseStartReservation != nil {
+			releaseStartReservation()
+		}
+	}()
 	jobDir := filepath.Join(s.workDir, jobID)
 	if err := os.MkdirAll(jobDir, 0o755); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1853,6 +1941,8 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	s.jobs[jobID] = job
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
+	// The registered job now owns the id, so the in-flight reservation is done.
+	releaseStartReservation = nil
 
 	if err := cmd.Start(); err != nil {
 		job.mu.Lock()
@@ -6631,10 +6721,10 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 			LogLines:  []string{fmt.Sprintf("streaming wireguard client onboarding pipeline started: %s", jobID)},
 			Kind:      "wireguard_clients",
 		}
-		s.mu.Lock()
-		s.jobs[jobID] = job
-		s.order = append(s.order, jobID)
-		s.mu.Unlock()
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
 
 		go s.runStreamingWireGuardClientsPipeline(job, req)
 		writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command, StartedAt: job.StartedAt.Format(time.RFC3339Nano)})
@@ -7534,6 +7624,9 @@ func readLinesFromOffset(path string, skipLines int) []string {
 				out = append(out, line)
 			}
 		}
+	}
+	if err := sc.Err(); err != nil {
+		log.Printf("[error] read log file aborted at line %d: %v", current, err)
 	}
 	return out
 }
@@ -10871,7 +10964,11 @@ func lastTunnelLogDetail(lines []string) string {
 }
 
 func (s *Server) streamLogs(job *Job, r io.Reader, prefix string) {
+	// A loader that prints one line longer than the scanner buffer stops this
+	// loop silently: the pipe is never drained again, the child blocks on write
+	// and the job stays "running" forever with no error anywhere.
 	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		job.mu.Lock()
 		job.LogLines = append(job.LogLines, prefix+sc.Text())
@@ -10879,6 +10976,16 @@ func (s *Server) streamLogs(job *Job, r io.Reader, prefix string) {
 			job.LogLines = job.LogLines[len(job.LogLines)-2000:]
 		}
 		job.mu.Unlock()
+	}
+	if err := sc.Err(); err != nil {
+		message := fmt.Sprintf("%slog stream aborted: %v", prefix, err)
+		job.mu.Lock()
+		job.LogLines = append(job.LogLines, message)
+		if len(job.LogLines) > 2000 {
+			job.LogLines = job.LogLines[len(job.LogLines)-2000:]
+		}
+		job.mu.Unlock()
+		log.Printf("[error] job %s log stream aborted: %v", job.ID, err)
 	}
 }
 

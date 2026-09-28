@@ -42,7 +42,8 @@ describe("tunnel acceptance task", () => {
 	});
 
 	it("requires same-second successful-dial evidence for new connections", () => {
-		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", connection_rate_basis: "successful_dials_one_second_bucket", new_business_connections_per_sec_peak: 780, new_business_connections_per_sec_buckets: { "100": 780 } } }).state).toBe("pass");
+		const steadyBuckets = { "100": 780, "101": 800, "102": 790, "103": 810, "104": 770, "105": 800, "106": 795 };
+		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", connection_rate_basis: "successful_dials_one_second_bucket", new_business_connections_per_sec_peak: 780, new_business_connections_per_sec_buckets: steadyBuckets } }).state).toBe("pass");
 		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", connection_rate_basis: "successful_dials_one_second_bucket", new_business_connections_per_sec_peak: 780 } }).state).toBe("inconclusive");
 		expect(evaluateCapacityAcceptance({ metric: "new_connections", target: 780, phase: "done", capacity: { connection_mode: "request", new_business_connections_per_sec_peak: 780 } }).state).toBe("inconclusive");
 		expect(evaluateCapacityAcceptance({
@@ -53,9 +54,68 @@ describe("tunnel acceptance task", () => {
 				connection_mode: "request",
 				connection_rate_basis: "successful_dials_one_second_bucket",
 				new_business_connections_per_sec_peak: 1295,
-				new_business_connections_per_sec_buckets: { "1": 1295, "2": 900, "3": 880, "4": 860, "5": 400 }
+				new_business_connections_per_sec_buckets: { "1": 1295, "2": 900, "3": 880, "4": 860, "5": 840, "6": 820, "7": 400 }
 			}
 		}).state).toBe("fail");
+	});
+
+	it("rejects a single second bucket instead of trusting one second of evidence", () => {
+		const result = evaluateCapacityAcceptance({
+			metric: "new_connections",
+			target: 780,
+			phase: "done",
+			capacity: {
+				connection_mode: "request",
+				connection_rate_basis: "successful_dials_one_second_bucket",
+				new_business_connections_per_sec_peak: 780,
+				new_business_connections_per_sec_buckets: { "100": 780 }
+			}
+		});
+		expect(result.state).toBe("inconclusive");
+		expect(result.actual).toBeUndefined();
+		expect(result.explanation).toContain("不足以代表稳态");
+	});
+
+	// Two bursts separated by a long idle gap: enough buckets to pass the
+	// sample count, but the window is mostly idle. It used to read as a
+	// 1295/s steady rate and pass a 1000/s target, while the real average was
+	// 5.2/s.
+	it("rejects sparse bursts that do not cover a continuous window", () => {
+		const result = evaluateCapacityAcceptance({
+			metric: "new_connections",
+			target: 1000,
+			phase: "done",
+			capacity: {
+				connection_mode: "request",
+				connection_rate_basis: "successful_dials_one_second_bucket",
+				new_business_connections_per_sec_peak: 1295,
+				new_business_connections_per_sec_buckets: { "1": 1295, "2": 1290, "3": 1288, "500": 1295, "501": 1290, "502": 1288, "503": 1280 }
+			}
+		});
+		expect(result.state).toBe("inconclusive");
+		expect(result.actual).toBeUndefined();
+		expect(result.explanation).toContain("覆盖率");
+	});
+
+	it("never falls back to the startup peak when the bucket evidence is rejected", () => {
+		const buckets: Record<string, number> = {};
+		for (let second = 0; second < 10; second += 1) buckets[String(second)] = 1200;
+		buckets["900"] = 1295;
+		const result = evaluateCapacityAcceptance({
+			metric: "new_connections",
+			target: 1000,
+			phase: "done",
+			capacity: {
+				connection_mode: "request",
+				connection_rate_basis: "successful_dials_one_second_bucket",
+				new_business_connections_per_sec_peak: 5000,
+				new_business_connections_per_sec_buckets: buckets
+			}
+		});
+		// The steady window is contiguous and sustained at 1200/s, so the huge
+		// peak must not leak into the result either way.
+		expect(result.state).toBe("pass");
+		expect(result.actual).toBe(1200);
 	});
 
   it("uses the task's supplied target as the pass threshold", () => {

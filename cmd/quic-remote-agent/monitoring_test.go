@@ -741,3 +741,74 @@ func TestMonitoringRemoteWriteDiskBandwidthComputesMegabytesPerSecond(t *testing
 		t.Fatalf("disk_read_MBps = %v, want 1.0 MB/s for a 10 MiB / 10s delta", got)
 	}
 }
+
+// addPoint must settle duplicates and out-of-order arrivals without scanning or
+// re-sorting the whole series, otherwise a 24h run costs billions of
+// comparisons while holding the write lock that snapshot reads need.
+func TestMonitoringAddPointKeepsSeriesOrderedAndDeduplicated(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-order-test",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-time.Hour)
+	add := func(offset time.Duration, value float64) {
+		manager.addPoint(run, "app-01", "cpu_usage_pct", "pct", MonitoringPoint{At: base.Add(offset), Value: &value})
+	}
+
+	add(2*time.Second, 2)
+	add(time.Second, 1) // late arrival, must land in order
+	add(3*time.Second, 3)
+	add(2*time.Second, 99) // duplicate timestamp, must be ignored
+	add(0, 0)              // earlier than everything, must land first
+
+	snapshot := manager.snapshot(run, time.Time{})
+	points := snapshot.Series[0].Points
+	if len(points) != 4 {
+		t.Fatalf("points = %d, want 4 (duplicate must be dropped): %+v", len(points), points)
+	}
+	wantValues := []float64{0, 1, 2, 3}
+	for i, point := range points {
+		if *point.Value != wantValues[i] {
+			t.Fatalf("point %d value = %v, want %v", i, *point.Value, wantValues[i])
+		}
+		if i > 0 && point.At.Before(points[i-1].At) {
+			t.Fatalf("point %d is out of order", i)
+		}
+	}
+}
+
+// Retention used to be enforced only from start(), so a long-lived Agent that
+// finished its runs and stopped starting new ones never released their points.
+func TestMonitoringPruneRunsDropsExpiredFinishedRuns(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	finished := time.Now().Add(-2 * monitoringRunRetention)
+	manager.mu.Lock()
+	manager.runs["expired"] = &monitoringRun{
+		id:         "expired",
+		state:      "completed",
+		finishedAt: &finished,
+		series:     map[string]*MonitoringSeries{},
+	}
+	manager.runs["fresh"] = &monitoringRun{
+		id:         "fresh",
+		state:      "completed",
+		finishedAt: func() *time.Time { now := time.Now(); return &now }(),
+		series:     map[string]*MonitoringSeries{},
+	}
+	manager.pruneRunsLocked(time.Now())
+	_, hasExpired := manager.runs["expired"]
+	_, hasFresh := manager.runs["fresh"]
+	manager.mu.Unlock()
+
+	if hasExpired {
+		t.Fatal("expired finished run was retained")
+	}
+	if !hasFresh {
+		t.Fatal("recent finished run was pruned")
+	}
+}

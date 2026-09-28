@@ -29,10 +29,14 @@ func (s *Server) persistMonitoringTerminalSnapshot(requestPath string, body []by
 	}
 	records := s.readHistoryRecords()
 	found := false
-	for _, record := range records {
+	for i, record := range records {
 		if strings.TrimSpace(stringValue(record["id"])) != historyID {
 			continue
 		}
+		// 与 reconcileHistoryRecords 同理：先深拷贝再改，避免与持锁
+		// marshal historyCache 的写路径构成 map 读写并发。
+		record = cloneHistoryRecord(record)
+		records[i] = record
 		record["monitoring"] = monitoringHistorySummary(payload)
 		record["monitoringSnapshot"] = compactMonitoringSnapshot(payload)
 		record["updatedAt"] = time.Now().UTC().Format(time.RFC3339Nano)
