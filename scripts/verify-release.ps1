@@ -170,6 +170,23 @@ function Assert-AgentVersionSource {
   Write-Host "[OK] Agent, Manager, and frontend use release-version.json: $expectedAgentVersion."
 }
 
+function Assert-LicensePublicKeySource {
+  $publicKeyPath = Join-Path $root "license-public-key.txt"
+  $bindingPath = Join-Path $root "internal\license\publickey_generated.go"
+  if (-not (Test-Path $publicKeyPath)) {
+    throw "license-public-key.txt is missing; licenses would be unverifiable."
+  }
+  $key = (Get-Content -Raw -LiteralPath $publicKeyPath).Trim()
+  if (-not $key) {
+    throw "license-public-key.txt is empty."
+  }
+  $expectation = "const EmbeddedPublicKeyBase64 = `"$key`""
+  if (-not (Test-Path $bindingPath) -or -not ((Get-Content -Raw -LiteralPath $bindingPath) -match [regex]::Escape($expectation))) {
+    throw "license public key binding is missing or stale: $bindingPath (run scripts/build_desktop.ps1)."
+  }
+  Write-Host "[OK] License public key binding matches license-public-key.txt."
+}
+
 function Assert-SeedLoaderSafety {
   $seedMain = Join-Path $root "cmd\seed-loader\main.go"
   $seedTest = Join-Path $root "cmd\seed-loader\main_test.go"
@@ -325,6 +342,7 @@ function Assert-AcceptanceSmokeScript {
 Step "Release source guards"
 Assert-FrontendEntry
 Assert-AgentVersionSource
+Assert-LicensePublicKeySource
 Assert-AgentSelfRegistration
 Assert-SeedLoaderSafety
 

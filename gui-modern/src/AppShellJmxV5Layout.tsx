@@ -22,6 +22,8 @@ import { AppShellJmxV5ContentC } from "./AppShellJmxV5ContentC";
 import { AppShellJmxV5Overlays } from "./AppShellJmxV5Overlays";
 import { AcceptanceTaskView } from "./AcceptanceTaskView";
 import { AIAssessmentView } from "./AIAssessmentView";
+import { LicenseView } from "./LicenseView";
+import { LicenseGate } from "./LicenseGate";
 import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
 
 export function AppShellJmxV5Layout() {
@@ -1250,13 +1252,37 @@ export function AppShellJmxV5Layout() {
                 </Button>
               </Popconfirm>
             )}
-            <Tooltip
-              title="SDP性能测试平台：主要用于 SDP（软件定义边界）产品的性能测试，覆盖最大隧道吞吐、最大在线用户、最大并发连接、新建连接速率四项容量验收，以及控制层、客户端、业务访问、网络链路专项诊断。作者：cuinan"
+            <Dropdown
               placement="bottomRight"
-              overlayStyle={{ maxWidth: 360 }}
+              trigger={["hover", "click"]}
+              menu={{
+                items: [
+                  { key: "about", label: "关于本平台", icon: <QuestionCircleOutlined /> },
+                  { type: "divider" },
+                  { key: "license", label: "License授权", icon: <SafetyCertificateOutlined /> }
+                ],
+                onClick: ({ key }) => {
+                  if (key === "about") {
+                    Modal.info({
+                      title: "关于SDP性能测试平台",
+                      content:
+                        "SDP性能测试平台：主要用于 SDP（软件定义边界）产品的性能测试，覆盖最大隧道吞吐、最大在线用户、最大并发连接、新建连接速率四项容量验收，以及控制层、客户端、业务访问、网络链路专项诊断。作者：cuinan",
+                      okText: "知道了"
+                    });
+                  }
+                  if (key === "license") {
+                    setView("license");
+                  }
+                }
+              }}
             >
-              <Button size="middle" type="text" icon={<QuestionCircleOutlined style={{ fontSize: 18, color: "#8c8c8c" }} />} aria-label="关于SDP性能测试平台" />
-            </Tooltip>
+              <Button
+                size="middle"
+                type="text"
+                icon={<QuestionCircleOutlined style={{ fontSize: 18, color: "#8c8c8c" }} />}
+                aria-label="关于与License授权"
+              />
+            </Dropdown>
           </Space>
         </div>
       </header>
@@ -1455,12 +1481,14 @@ export function AppShellJmxV5Layout() {
         <Content className="tree-content">
           {view === "acceptance" && <AcceptanceTaskView />}
           {view === "aiAssessment" && <AIAssessmentView />}
+          {view === "license" && <LicenseView />}
           <AppShellJmxV5ContentA />
           <AppShellJmxV5ContentB />
           <AppShellJmxV5ContentC />
         </Content>
       </Layout>
       <AppShellJmxV5Overlays />
+      <LicenseGate />
     </div>
   );
 }

@@ -12,6 +12,8 @@ import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
+import { probeLicense, readLicenseStartupFailure } from "./licenseBridge";
+import { isLicenseBlocking } from "./licenseStatus";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, openBundleFolder, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
 import { constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
@@ -1115,10 +1117,28 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      ensureDesktopLocalServices()
-        .catch((error) => {
+      void (async () => {
+        // Manager and Agent refuse to start without a usable license, so do not
+        // even try: LicenseGate reads the file itself and explains what is wrong.
+        const evaluation = await probeLicense();
+        if (evaluation && isLicenseBlocking(evaluation.state)) return;
+        const attemptedAt = Date.now();
+        try {
+          await ensureDesktopLocalServices();
+        } catch (error) {
+          // Some refusals (forged signature, backwards clock) look perfectly
+          // valid when dates are read from the payload alone; the Manager's own
+          // fatal line is the only place that says so. Only lines from this
+          // attempt count, so an older refusal cannot blame the license for an
+          // unrelated startup failure.
+          const failure = await readLicenseStartupFailure(attemptedAt - 15000);
+          if (failure) {
+            const gated = await probeLicense(failure);
+            if (gated && isLicenseBlocking(gated.state)) return;
+          }
           message.warning((error as Error).message);
-        });
+        }
+      })();
     }, 500);
     return () => window.clearTimeout(timer);
   }, []);

@@ -28,6 +28,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"quic-loader/internal/agentgateway"
 	"quic-loader/internal/assessment"
+	"quic-loader/internal/license"
 )
 
 type Agent struct {
@@ -165,6 +166,34 @@ type Server struct {
 	enrollmentToken        string
 	iperfLeases            map[string]iperfLease
 }
+
+// resolveLicensePath falls back to the machine-wide license location when the
+// operator did not pass -license, so Manager and Agent share one file.
+func resolveLicensePath(configured string) string {
+	if value := strings.TrimSpace(configured); value != "" {
+		return value
+	}
+	return license.DefaultPath()
+}
+
+// requireLicense gates Manager startup. Every refusal mode (missing file,
+// bad signature, out-of-window dates, backwards clock) terminates here, which
+// is what lets the GUI show a precise re-authorization prompt instead of a
+// generic bind failure.
+func requireLicense(path, statePath string) *license.Claims {
+	publicKey, err := license.EmbeddedPublicKey()
+	if err != nil {
+		log.Fatalf("license check failed: %v", err)
+	}
+	claims, err := license.Enforce(path, statePath, publicKey, time.Now())
+	if err != nil {
+		log.Fatalf("license check failed: %v", err)
+	}
+	log.Printf("license ok id=%s customer=%s valid_until=%s (%d days left)",
+		claims.LicenseID, claims.Customer, claims.NotAfter, claims.DaysRemaining(time.Now()))
+	return claims
+}
+
 func main() {
 	port := flag.Int("port", 18081, "manager listen port")
 	workDir := flag.String("work-dir", "./manager-data", "directory for logs and results")
@@ -182,7 +211,13 @@ func main() {
 	knowledgeDirectory := flag.String("knowledge-dir", "", "directory of *.md knowledge documents for AI智能评估 (empty = built-in embedded knowledge)")
 	publicURL := flag.String("public-url", "", "stable public Manager URL advertised to Agents and install bundles")
 	enrollmentToken := flag.String("agent-enrollment-token", "", "shared enrollment token for first Agent registration; if empty, one is auto-generated and persisted next to -store")
+	licenseFile := flag.String("license", "", "license file path (default: license.dat next to the Agent config)")
 	flag.Parse()
+
+	// Refuse to serve without a valid license: an expired deployment must not
+	// keep running, and the GUI surfaces this reason to the operator.
+	licenseStatePath := filepath.Join(*workDir, "license-state.json")
+	requireLicense(resolveLicensePath(*licenseFile), licenseStatePath)
 
 	if err := os.MkdirAll(*workDir, 0o755); err != nil {
 		log.Fatalf("failed to create work dir: %v", err)

@@ -169,6 +169,46 @@ GUI 默认读取 `samples/users_base_info.csv`。打包脚本会把该文件复�
 - [SDP 规格验收技术设计与开发计划](docs/SDP规格验收技术设计与开发计划.md)
 - [项目建设历史与需求设计素材](docs/SDP压测工具建设历史与需求设计素材.md)
 
+## License 授权
+
+平台采用**离线时间授权**：只校验签名与有效期，不绑定机器、不限功能。Manager 与 Agent 在**启动时**校验，以下任一情况直接拒绝启动：
+
+- 许可证文件缺失，或内容无法解析
+- ed25519 签名校验失败（文件被改动）
+- 当前时间不在 `not_before` ~ `not_after` 区间内（到期日当天仍可用）
+- 系统时间比上次记录的时间回拨超过 24 小时
+
+### 许可证文件位置
+
+与 `agent.yaml` 同目录，Manager 与 Agent 共用一份：
+
+| 平台 | 路径 |
+|---|---|
+| Windows | `%ProgramData%\sdp-perf-agent\license.dat` |
+| Linux | `/etc/sdp-perf-agent/license.dat` |
+
+Agent 可用 `-license` 指定其它路径，Manager 侧用 `-license` 覆盖默认位置。
+
+### 签发
+
+私钥 `license-private.key` 位于仓库根目录并已加入 `.gitignore`，**不得提交**；公钥 `license-public-key.txt` 入库，`scripts/build_desktop.ps1` 会据此生成 `internal/license/publickey_generated.go` 编译进二进制，`scripts/verify-release.ps1` 会校验两者一致。
+
+```powershell
+# 首次或密钥轮换：生成密钥对（私钥不入库）
+go run ./cmd/licensectl keygen -private license-private.key -public license-public-key.txt
+
+# 签发：-days 365 表示含首尾共 365 天；也可用 -until 2027-09-28 指定到期日
+go run ./cmd/licensectl issue -private license-private.key -customer "客户名" -days 365 -out license.dat
+
+# 校验与查看
+go run ./cmd/licensectl verify -in license.dat -public license-public-key.txt
+go run ./cmd/licensectl inspect -in license.dat
+```
+
+### 导入
+
+GUI 右上角问号 → **License授权**：页面展示激活日期、生效日期、到期日期、剩余天数与授权记录，可导入 `license.dat` 并重启本地服务。许可证缺失或过期时，GUI 在启动阶段弹出授权提示，且不会启动 Manager/Agent。
+
 ## 版本管理
 
 当前 `v2.0.0-rc1` 是发布候选版本。验收通过后建议：

@@ -30,6 +30,7 @@ import (
 	"quic-loader/internal/agentcapacity"
 	"quic-loader/internal/agentconfig"
 	"quic-loader/internal/flow"
+	"quic-loader/internal/license"
 	"quic-loader/internal/loadplan"
 	"quic-loader/internal/workload"
 )
@@ -488,6 +489,30 @@ type Server struct {
 	mockServer  *managedMockServer
 }
 
+// requireAgentLicense is the Agent half of the startup gate. The Agent lives
+// in the customer's test environment and frequently runs without a GUI, so it
+// must reject an invalid license on its own instead of waiting for the Manager
+// to notice. Placed here rather than in parseAgentStartupOptions so -h and the
+// existing startup unit tests stay free of license I/O.
+func requireAgentLicense(options agentStartupOptions, cfg agentconfig.Config) *license.Claims {
+	path := strings.TrimSpace(options.LicensePath)
+	if path == "" {
+		path = license.PathBeside(options.ConfigPath)
+	}
+	statePath := filepath.Join(cfg.WorkDir, "license-state.json")
+	publicKey, err := license.EmbeddedPublicKey()
+	if err != nil {
+		log.Fatalf("license check failed: %v", err)
+	}
+	claims, err := license.Enforce(path, statePath, publicKey, time.Now())
+	if err != nil {
+		log.Fatalf("license check failed: %v", err)
+	}
+	log.Printf("license ok id=%s customer=%s valid_until=%s (%d days left)",
+		claims.LicenseID, claims.Customer, claims.NotAfter, claims.DaysRemaining(time.Now()))
+	return claims
+}
+
 func main() {
 	options, err := parseAgentStartupOptions(os.Args[1:], os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
@@ -497,6 +522,7 @@ func main() {
 		log.Fatalf("invalid Agent configuration: %v", err)
 	}
 	cfg := options.Config
+	requireAgentLicense(options, cfg)
 	autoTuneLinuxKernelParameters()
 	managerURL := ""
 	if len(cfg.Manager.URLs) > 0 {
@@ -11429,6 +11455,14 @@ func buildIperf3IntervalSummary(data map[string]any, req TunnelStartRequest) map
 	out := baseIperf3Summary(req)
 	out["partial"] = true
 	sum := mapValue(data, "sum")
+	// 区间边界用于把服务端 console 的接收侧行按区间对上：压测过程中接收速率、
+	// 丢包率与 Jitter 只有服务端逐秒行才有，客户端 interval 只有发送侧数据。
+	if start, ok := optionalNumberValue(sum["start"]); ok {
+		out["interval_start"] = start
+	}
+	if end, ok := optionalNumberValue(sum["end"]); ok {
+		out["interval_end"] = end
+	}
 	// iperf3 客户端的 interval 只有本端发送侧的 sum，接收速率要等 end 块里服务端
 	// 回报的 sum_received。把发送值复制成 received_mbps 会让界面得出
 	// 「平均接收 == 平均发送」这种伪结论，所以未测得时不要上报该字段。

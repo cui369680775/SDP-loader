@@ -52,6 +52,10 @@ enrollment-token.txt
 /*.docx
 *.docx.bak
 
+# License signing key: only license-public-key.txt may be committed.
+# Regenerate both halves with `licensectl keygen` if this key is lost or leaked.
+license-*.key
+
 # Agent skills: canonical copy is .agents/skills; .claude/skills are junctions
 .claude/skills/
 .claude/settings.local.json

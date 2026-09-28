@@ -867,6 +867,121 @@ fn resolve_bundle_dir(root: &std::path::Path) -> std::path::PathBuf {
     dist.join("sdp-agent-v0.6.6-amd64")
 }
 
+// ---------------------------------------------------------------------------
+// License
+//
+// Manager and Agent refuse to start without a valid license, so the shell is
+// the only component still alive at that moment. It therefore has to read and
+// replace the license file itself instead of asking the Manager API.
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LicenseFileResp {
+    path: String,
+    content: Option<String>,
+}
+
+/// Mirrors `internal/agentconfig.DefaultPath` plus `internal/license.PathBeside`
+/// so shell, Manager and Agent resolve one location without extra arguments.
+fn license_file_path() -> PathBuf {
+    if let Ok(config) = std::env::var("SDP_AGENT_CONFIG") {
+        let config = config.trim();
+        if !config.is_empty() {
+            match Path::new(config).parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => return dir.join("license.dat"),
+                _ => return PathBuf::from("license.dat"),
+            }
+        }
+    }
+    if cfg!(target_os = "windows") {
+        if let Ok(base) = std::env::var("ProgramData") {
+            let base = base.trim();
+            if !base.is_empty() {
+                return Path::new(base).join("sdp-perf-agent").join("license.dat");
+            }
+        }
+        return PathBuf::from("license.dat");
+    }
+    PathBuf::from("/etc/sdp-perf-agent/license.dat")
+}
+
+#[tauri::command]
+fn read_license_file() -> Result<LicenseFileResp, String> {
+    let path = license_file_path();
+    let content = match fs::read_to_string(&path) {
+        Ok(value) => Some(value),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "读取许可证失败: {} ({})",
+                path.to_string_lossy(),
+                err
+            ))
+        }
+    };
+    Ok(LicenseFileResp {
+        path: path.to_string_lossy().to_string(),
+        content,
+    })
+}
+
+#[tauri::command]
+fn import_license(content: String) -> Result<String, String> {
+    let path = license_file_path();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("创建许可证目录失败: {e}"))?;
+    }
+    // Write beside the target and rename, so an interrupted import can never
+    // leave a half-written license that would lock the operator out.
+    let temp = path.with_extension("dat.tmp");
+    fs::write(&temp, content.as_bytes()).map_err(|e| format!("写入许可证失败: {e}"))?;
+    if let Err(err) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("替换许可证失败: {err}"));
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Parses the `2026/09/28 21:02:08` prefix Manager's `log` package writes.
+fn license_failure_timestamp(line: &str) -> Option<i64> {
+    let prefix: String = line.trim().chars().take(19).collect();
+    let naive = chrono::NaiveDateTime::parse_from_str(&prefix, "%Y/%m/%d %H:%M:%S").ok()?;
+    let local = naive.and_local_timezone(chrono::Local).single()?;
+    Some(local.timestamp_millis())
+}
+
+/// The Manager's most recent "license check failed" line, restricted to those
+/// written at or after `since_ms`.
+///
+/// The filter matters: manager.log is append-only, so without it a refusal from
+/// an earlier attempt would keep opening the license gate long after the
+/// operator fixed the file.
+#[tauri::command]
+fn read_license_startup_failure(since_ms: i64) -> String {
+    // Manager's fatal line is redirected into manager.log by attach_log, which
+    // is how the shell learns *why* the service refused to start (a tampered
+    // signature, for instance, looks perfectly valid when dates are only read
+    // from the payload).
+    let root = match resolve_workspace_root() {
+        Ok(root) => root,
+        Err(_) => return String::new(),
+    };
+    let log_path = persistent_manager_data_dir(&root).join("manager.log");
+    let raw = match fs::read(&log_path) {
+        Ok(raw) => raw,
+        Err(_) => return String::new(),
+    };
+    let start = raw.len().saturating_sub(256 * 1024);
+    String::from_utf8_lossy(&raw[start..])
+        .lines()
+        .filter(|line| line.contains("license check failed"))
+        .filter(|line| license_failure_timestamp(line).map_or(true, |at| at >= since_ms))
+        .last()
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 fn open_offline_bundle_folder() -> Result<String, String> {
     let root = resolve_workspace_root()?;
@@ -918,7 +1033,10 @@ fn main() {
             check_delivery_readiness,
             save_download_file,
             read_csv_preview,
-            open_offline_bundle_folder
+            open_offline_bundle_folder,
+            read_license_file,
+            import_license,
+            read_license_startup_failure
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

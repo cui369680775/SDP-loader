@@ -15,6 +15,9 @@ import (
 type agentStartupOptions struct {
 	ConfigPath string
 	Config     agentconfig.Config
+	// LicensePath is the -license override; empty means the license sits next
+	// to ConfigPath so one file drop covers the host.
+	LicensePath string
 }
 
 func parseAgentStartupOptions(args []string, output io.Writer) (agentStartupOptions, error) {
@@ -70,6 +73,7 @@ Options:`)
 	publicURL := fs.String("public-url", cfg.PublicURL, "direct mode public Agent URL advertised to Manager")
 	agentName := fs.String("agent-name", cfg.DisplayName, "Agent display name")
 	authToken := fs.String("auth-token", cfg.Manager.AuthToken, "legacy shared token; prefer protected config or environment provisioning")
+	licensePath := fs.String("license", "", "license file path (default: license.dat in the config directory)")
 	if err := fs.Parse(args); err != nil {
 		return agentStartupOptions{}, err
 	}
@@ -113,7 +117,7 @@ Options:`)
 			return agentStartupOptions{}, fmt.Errorf("persist default Agent display name: %w", err)
 		}
 	}
-	return agentStartupOptions{ConfigPath: configPath, Config: cfg}, nil
+	return agentStartupOptions{ConfigPath: configPath, Config: cfg, LicensePath: strings.TrimSpace(*licensePath)}, nil
 }
 
 func defaultAgentDisplayName(hostname, agentID string) string {

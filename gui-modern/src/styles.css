@@ -424,6 +424,15 @@ body,
   box-sizing: border-box;
 }
 
+/* License page: single column, reachable from the header's question menu. */
+.license-page {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: var(--ui-space-sm) var(--ui-space-sm) var(--ui-space-xl);
+  box-sizing: border-box;
+}
+
 .acceptance-dashboard-layout {
   display: grid;
   grid-template-columns: minmax(380px, 40%) minmax(520px, 60%);
