@@ -19,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1435,14 +1436,29 @@ func (s *Server) handleBundleOneClickInstaller(w http.ResponseWriter, r *http.Re
 	if ok {
 		if data, err := os.ReadFile(scriptPath); err == nil {
 			content := string(data)
-			content = strings.Replace(content, `DEFAULT_MANAGER_URL=""`, fmt.Sprintf(`DEFAULT_MANAGER_URL=%s`, shellQuote(base)), 1)
-			content = strings.Replace(content, `DEFAULT_TOKEN="sdp-perf-token-2026"`, fmt.Sprintf(`DEFAULT_TOKEN=%s`, shellQuote(token)), 1)
+			// 离线包里的 install.sh 被打包脚本写死了构建机地址（见
+			// build-linux-bundle.ps1 的 DEFAULT_MANAGER_URL 替换），精确匹配
+			// “空默认值”那套替换永远命中不了，管道安装就会把目标机注册到构建机上。
+			// 按赋值行整体替换，保证“谁提供脚本，默认就连谁”。
+			content = replaceShellAssignment(content, "DEFAULT_MANAGER_URL", base)
+			content = replaceShellAssignment(content, "DEFAULT_TOKEN", token)
 			w.Header().Set("Content-Type", "text/x-shellscript")
 			_, _ = w.Write([]byte(content))
 			return
 		}
 	}
 	s.handleInstallScript(w, r)
+}
+
+// replaceShellAssignment rewrites one top-level shell assignment whatever value
+// it currently carries. The replacement is produced by a function so that `$`
+// in the value is never treated as a regex capture reference.
+func replaceShellAssignment(content, name, value string) string {
+	pattern := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + `=.*$`)
+	replacement := name + "=" + shellQuote(value)
+	return pattern.ReplaceAllStringFunc(content, func(string) string {
+		return replacement
+	})
 }
 
 // bundleArchiveName resolves the versioned sdp-agent tarball, e.g.

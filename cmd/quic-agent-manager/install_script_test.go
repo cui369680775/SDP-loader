@@ -42,6 +42,66 @@ func TestInstallScriptIncludesNetworkDependencyInstall(t *testing.T) {
 	}
 }
 
+// 离线包里的 install.sh 被 build-linux-bundle.ps1 写死了构建机地址；如果不按赋值行
+// 整体替换，管道安装就会把目标机注册到构建机上，而不是提供脚本的这台 Manager。
+func TestOneClickInstallerRebakesBundledManagerDefault(t *testing.T) {
+	bundleDir := t.TempDir()
+	bundled := "#!/usr/bin/env bash\n" +
+		"DEFAULT_MANAGER_URL=\"http://172.11.3.16:18081\"\n" +
+		"DEFAULT_TOKEN=\"sdp-perf-token-2026\"\n"
+	if err := os.WriteFile(filepath.Join(bundleDir, "install.sh"), []byte(bundled), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{bundleDir: bundleDir, enrollmentToken: "enroll-secret"}
+	rec := httptest.NewRecorder()
+
+	server.handleBundleOneClickInstaller(rec, httptest.NewRequest(http.MethodGet, "http://manager.local:18081/api/bundle/install.sh", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d", rec.Code)
+	}
+	script := rec.Body.String()
+	if strings.Contains(script, "172.11.3.16") {
+		t.Fatalf("served script still advertises the build machine:\n%s", script)
+	}
+	if !strings.Contains(script, "DEFAULT_MANAGER_URL='http://manager.local:18081'") {
+		t.Fatalf("served script does not default to the serving Manager:\n%s", script)
+	}
+	if !strings.Contains(script, "DEFAULT_TOKEN='enroll-secret'") {
+		t.Fatalf("served script did not carry the enrollment token:\n%s", script)
+	}
+}
+
+// `curl ... | sudo bash` 时 $0 是 bash，ROOT 会退化成当前目录（通常是 /root），
+// 直接执行到最后一行就是「没有那个文件或目录」。脚本必须在随包文件缺失时回拉离线包，
+// 拉取的文件清单还要与 install-agent.sh 的校验清单一致，否则它会以 incomplete 退出。
+func TestOneClickInstallScriptBootstrapsWhenPiped(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	for _, want := range []string{
+		`if [ ! -f "$ROOT/install-agent.sh" ]; then`,
+		`BOOTSTRAP_BASE="${DEFAULT_MANAGER_URL:-}"`,
+		"command -v curl",
+		`BOOTSTRAP_DIR="$(mktemp -d)"`,
+		`trap 'rm -rf "$BOOTSTRAP_DIR"' EXIT`,
+		"install-agent.sh quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader manifest.json SHA256SUMS",
+		`"$BOOTSTRAP_BASE/api/bundle/$file"`,
+		"/api/bundle/iperf3",
+		`ROOT="$BOOTSTRAP_DIR"`,
+		`"$ROOT/install-agent.sh" --manager-url "$MANAGER_URL" --mode "$MODE"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("one-click install script missing %q", want)
+		}
+	}
+	if strings.Contains(script, "%!") {
+		t.Fatalf("one-click install script contains fmt formatting error: %s", script)
+	}
+}
+
 func TestAgentInstallerVerifiesOnlyInstalledBundleFiles(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install-agent.sh"))
 	if err != nil {
