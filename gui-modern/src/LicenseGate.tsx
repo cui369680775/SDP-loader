@@ -63,12 +63,18 @@ export function LicenseGate() {
 
   const startServices = useCallback(async () => {
     setStarting(true);
+    const attemptedAt = Date.now();
     try {
       await restartLocalServices();
     } catch (error) {
+      const raw = (error as Error).message || String(error);
+      // Report what the Manager actually said instead of the bare port
+      // number: a refused license and a busy port look identical otherwise.
+      const failure = await readLicenseStartupFailure(attemptedAt - 15000);
+      const evaluation = failure ? await probeLicense(failure) : null;
       Modal.error({
         title: "本地服务启动失败",
-        content: (error as Error).message || String(error)
+        content: evaluation && evaluation.state !== "valid" ? evaluation.reason : raw
       });
     } finally {
       setStarting(false);

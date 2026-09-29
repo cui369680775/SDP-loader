@@ -700,3 +700,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 提交前验证：go build + go test 563 通过、tsc -b、vitest 326 通过、vite build、git diff --check 全绿
 
 ---
+
+## 2026-09-29 :: 89d22db :: fix(agent,gui): 自更新失败改为当场可见，菜单切换不再整屏冻结
+
+- Agent：systemd 单元只是「已排队」，此前任务立刻收工为 done，安装脚本实际没跑也无人上报，GUI 只能空等 2 分钟且给不出原因；新增 verifyDetachedSelfUpdateStart 等 20s 看日志是否落盘，没落盘就把 systemctl status 现场写进任务并置为 failed
+- GUI updateRemoteAgent：先看版本再看任务（版本到位即成功，不被任务日志噪音反判）；任务每轮都查（原先 done 后即停止查询，失败永远看不见）；窗口 120s -> 180s（自更新需按需拉取离线包）；超时报错附带任务日志尾巴
+- GUI 菜单切换：状态更新整体包进 React18 startTransition，目标子树首次挂载的重渲染分片执行，点击后界面保持可响应，不再整屏卡住
+- 实测取证：冷代码缓存下 25 个菜单首帧 15~423ms、热缓存 55~205ms，点击处理器本身仅 1.1ms，CPU 热点落在 antd 分片（组件渲染/样式）
+- 新增 selfupdate_test.go 覆盖「脚本没跑起来 -> 任务变 failed 并带 systemd 现场」与「日志出现 -> 保持 done」；顺带 gofmt 两个测试文件
+
+---

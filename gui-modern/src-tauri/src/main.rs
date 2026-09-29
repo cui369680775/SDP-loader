@@ -129,6 +129,8 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
     let mut agent_running = is_port_open("127.0.0.1:18080");
     let mut manager_started = false;
     let mut agent_started = false;
+    let mut manager_attempt_ms = 0i64;
+    let mut agent_attempt_ms = 0i64;
 
     if !manager_running {
         if !manager_exe.exists() {
@@ -167,18 +169,24 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
             .arg("-bundle-dir")
             .arg(bundle_dir.to_string_lossy().to_string());
         attach_log(&mut cmd, &manager_data_dir.join("manager.log"));
+        manager_attempt_ms = wall_clock_ms();
         let pid = spawn_detached(cmd)?;
         write_runtime_pid(&root, "manager.pid", pid);
         manager_started = true;
-        manager_running = wait_port("127.0.0.1:18081", 5, 100);
+        manager_running = wait_port("127.0.0.1:18081", 50, 100);
     }
 
     if !manager_running {
-        return Err("manager start failed on 18081".to_string());
+        return Err(startup_failure(
+            "manager start failed on 18081",
+            &manager_data_dir.join("manager.log"),
+            manager_attempt_ms.saturating_sub(2000),
+        ));
     }
 
     if !agent_running {
         // Prefer manager-managed startup to keep one process owner.
+        agent_attempt_ms = wall_clock_ms();
         let ok = call_manager_ensure();
         if !ok {
             if !agent_exe.exists() {
@@ -203,11 +211,15 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
         } else {
             agent_started = true;
         }
-        agent_running = wait_port("127.0.0.1:18080", 5, 100);
+        agent_running = wait_port("127.0.0.1:18080", 50, 100);
     }
 
     if !agent_running {
-        return Err("agent start failed on 18080".to_string());
+        return Err(startup_failure(
+            "agent start failed on 18080",
+            &manager_data_dir.join("local-agent.log"),
+            agent_attempt_ms.saturating_sub(2000),
+        ));
     }
 
     let (version_mismatch, version_hint) = local_version_mismatch_hint(&root)?;
@@ -535,6 +547,43 @@ fn wait_port(addr: &str, attempts: usize, sleep_ms: u64) -> bool {
         thread::sleep(Duration::from_millis(sleep_ms));
     }
     false
+}
+
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A start failure plus the last line the child logged after this attempt.
+///
+/// The bare port number tells the operator nothing: Manager and Agent die on
+/// license refusals, bind conflicts and missing loader binaries, and the GUI
+/// window has no console to show that output. Without a log line the plain
+/// prefix is kept so the message stays honest.
+fn startup_failure(prefix: &str, log_path: &Path, since_ms: i64) -> String {
+    match last_log_line_after(log_path, since_ms) {
+        Some(line) => format!("{prefix}: {line}"),
+        None => prefix.to_string(),
+    }
+}
+
+/// The most recent log line stamped at or after `since_ms`.
+///
+/// The time filter keeps an older fatal line from being blamed on this
+/// attempt, and only the tail is read so a multi-megabyte log stays cheap.
+fn last_log_line_after(log_path: &Path, since_ms: i64) -> Option<String> {
+    let raw = fs::read(log_path).ok()?;
+    let start = raw.len().saturating_sub(256 * 1024);
+    String::from_utf8_lossy(&raw[start..])
+        .lines()
+        .filter_map(|line| {
+            let at = log_line_timestamp(line)?;
+            (at >= since_ms).then(|| line.trim().to_string())
+        })
+        .filter(|line| !line.is_empty())
+        .last()
 }
 
 fn call_manager_ensure() -> bool {
@@ -943,8 +992,9 @@ fn import_license(content: String) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-/// Parses the `2026/09/28 21:02:08` prefix Manager's `log` package writes.
-fn license_failure_timestamp(line: &str) -> Option<i64> {
+/// Parses the `2026/09/28 21:02:08` prefix the standard library `log` package
+/// writes. Shared by the license gate and by start-failure reporting.
+fn log_line_timestamp(line: &str) -> Option<i64> {
     let prefix: String = line.trim().chars().take(19).collect();
     let naive = chrono::NaiveDateTime::parse_from_str(&prefix, "%Y/%m/%d %H:%M:%S").ok()?;
     let local = naive.and_local_timezone(chrono::Local).single()?;
@@ -976,7 +1026,7 @@ fn read_license_startup_failure(since_ms: i64) -> String {
     String::from_utf8_lossy(&raw[start..])
         .lines()
         .filter(|line| line.contains("license check failed"))
-        .filter(|line| license_failure_timestamp(line).map_or(true, |at| at >= since_ms))
+        .filter(|line| log_line_timestamp(line).map_or(true, |at| at >= since_ms))
         .last()
         .map(|line| line.trim().to_string())
         .unwrap_or_default()

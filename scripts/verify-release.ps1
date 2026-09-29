@@ -187,6 +187,21 @@ function Assert-LicensePublicKeySource {
   Write-Host "[OK] License public key binding matches license-public-key.txt."
 }
 
+# Signing keys under dist are how a staging folder turns into a leaked
+# signing capability: whoever receives the release could mint licenses.
+function Assert-NoSigningKeyInDist {
+  $distDir = Join-Path $root "dist"
+  if (-not (Test-Path $distDir)) {
+    return
+  }
+  $leaked = @(Get-ChildItem -Path $distDir -Recurse -File -Filter "license-*.key" -ErrorAction SilentlyContinue)
+  if ($leaked.Count -gt 0) {
+    $names = ($leaked | ForEach-Object { $_.FullName }) -join "; "
+    throw "license signing key found in the release staging area (delete it and keep only the root copy): $names"
+  }
+  Write-Host "[OK] No license signing key material under dist."
+}
+
 function Assert-SeedLoaderSafety {
   $seedMain = Join-Path $root "cmd\seed-loader\main.go"
   $seedTest = Join-Path $root "cmd\seed-loader\main_test.go"
@@ -343,6 +358,7 @@ Step "Release source guards"
 Assert-FrontendEntry
 Assert-AgentVersionSource
 Assert-LicensePublicKeySource
+Assert-NoSigningKeyInDist
 Assert-AgentSelfRegistration
 Assert-SeedLoaderSafety
 

@@ -72,16 +72,23 @@ export function LicenseView() {
 
   const restartServices = useCallback(async () => {
     setRestarting(true);
+    const attemptedAt = Date.now();
     try {
       await restartLocalServices();
       message.success("本地服务已重启，许可证已生效");
     } catch (error) {
-      message.error(`本地服务重启失败：${(error as Error).message || String(error)}`);
+      const raw = (error as Error).message || String(error);
+      // The bare "start failed on 18081" hides why: the Manager's own fatal
+      // line (bad signature, backwards clock) is only in manager.log.
+      const failure = await readLicenseStartupFailure(attemptedAt - 15000);
+      const evaluation = failure ? evaluateLicense(content, new Date(), failure) : null;
+      const reason = evaluation && evaluation.state !== "valid" ? evaluation.reason : "";
+      message.error(`本地服务重启失败：${reason || raw}`);
     } finally {
       setRestarting(false);
       await refresh();
     }
-  }, [refresh]);
+  }, [content, refresh]);
 
   const handlePick = async (file?: File) => {
     if (!file) return;

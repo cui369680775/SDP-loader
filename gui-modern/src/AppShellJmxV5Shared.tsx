@@ -786,8 +786,15 @@ export async function ensureDesktopLocalServices(): Promise<void> {
   try {
     await invoke("ensure_local_services");
   } catch (error) {
+    const detail = (error as Error).message || String(error);
+    // The shell appends the service's own fatal line when it has one; adding
+    // the "check your ports" hint on top would send the operator looking in
+    // the wrong direction (a refused license is not a port problem).
+    const explained = /license check failed|许可证/i.test(detail);
     throw new Error(
-      `本地运行时启动失败：${(error as Error).message || String(error)}。请确认复制的是完整发布目录，且 tools 下包含 quic-agent-manager.exe、quic-remote-agent.exe、quic-loader.exe、business-loader.exe，并且 18081/18080 端口未被其他程序占用。`
+      explained
+        ? `本地运行时启动失败：${detail}`
+        : `本地运行时启动失败：${detail}。请确认复制的是完整发布目录，且 tools 下包含 quic-agent-manager.exe、quic-remote-agent.exe、quic-loader.exe、business-loader.exe，并且 18081/18080 端口未被其他程序占用。`
     );
   }
 }

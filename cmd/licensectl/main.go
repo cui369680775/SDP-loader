@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
 	"flag"
@@ -57,8 +58,15 @@ Usage:
 Commands:
   keygen    Create the ed25519 signing pair. The private file must stay out of
             git; the public file is the source build_desktop.ps1 compiles in.
+            Refuses to rotate a key that is already compiled into the
+            binaries unless -force is given, because that invalidates every
+            license already issued.
   issue     Sign a license. not_after is inclusive, so -days 365 covers
             365 calendar days starting at -not-before (default: today).
+            The result is verified against the public key compiled into this
+            build; a mismatch is an error, not a file left behind to be
+            rejected later by Manager and Agent. Use -skip-verify only for
+            licenses targeting a custom build.
   verify    Check a license against the public key and report its window.
   inspect   Decode a license body without verifying the signature. For
             troubleshooting only.
@@ -74,6 +82,7 @@ func runKeygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	privatePath := fs.String("private", "license-private.key", "private key file to create (keep out of git)")
 	publicPath := fs.String("public", "license-public-key.txt", "public key file to create (safe to commit)")
+	force := fs.Bool("force", false, "rotate a signing key that is already compiled into the binaries")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -81,6 +90,17 @@ func runKeygen(args []string) error {
 		return fmt.Errorf("%s already exists; refusing to overwrite an existing signing key", *privatePath)
 	}
 	publicKey, privateKey := license.NewKeyPair()
+	// Rotating silently is how a deployment ends up with licenses nobody can
+	// verify: every already-shipped binary still carries the old public key.
+	if embedded, err := license.EmbeddedPublicKey(); err == nil && !bytes.Equal(embedded, publicKey) {
+		if !*force {
+			return fmt.Errorf(
+				"a public key is already compiled into Manager/Agent (%s); rotating it invalidates every issued license\n"+
+					"re-run with -force only if you also rebuild and redeploy every binary (scripts/build_desktop.ps1 regenerates internal/license/publickey_generated.go)",
+				license.EncodePublicKey(embedded))
+		}
+		fmt.Println("rotating the signing key: existing licenses will stop verifying after the rebuild")
+	}
 	if err := license.WriteKeyPair(*privatePath, privateKey); err != nil {
 		return err
 	}
@@ -103,6 +123,7 @@ func runIssue(args []string) error {
 	notBefore := fs.String("not-before", "", "not_before as YYYY-MM-DD (default: today)")
 	issuedAt := fs.String("issued-at", "", "issued_at as YYYY-MM-DD (default: not_before)")
 	output := fs.String("out", "license.dat", "license file to write")
+	skipVerify := fs.Bool("skip-verify", false, "skip the self-check against the public key compiled into this build")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -153,11 +174,45 @@ func runIssue(args []string) error {
 	if err := os.WriteFile(*output, envelope, 0o644); err != nil {
 		return fmt.Errorf("write license %s: %w", *output, err)
 	}
+	if !*skipVerify {
+		// A license signed with the wrong key pair still decodes and still
+		// looks valid on the GUI license page, so the operator only learns
+		// about the mismatch when Manager and Agent refuse to start. Check
+		// here instead, while the fix is still one flag away.
+		if err := verifyAgainstEmbedded(*output); err != nil {
+			_ = os.Remove(*output)
+			return fmt.Errorf(
+				"issued license is not accepted by this build: %w\n"+
+					"%s was removed so it cannot be imported by mistake; sign with the key matching the public key compiled into these binaries (scripts/build_desktop.ps1 regenerates it from license-public-key.txt), or pass -skip-verify when targeting a custom build",
+				err, *output)
+		}
+	}
 	fmt.Printf("issued %s\n", claims.LicenseID)
 	fmt.Printf("  customer    %s\n", claims.Customer)
 	fmt.Printf("  valid from  %s\n", claims.NotBefore)
 	fmt.Printf("  valid until %s\n", claims.NotAfter)
 	fmt.Printf("  written to  %s\n", *output)
+	if !*skipVerify {
+		fmt.Printf("  verified    signature matches this build's public key\n")
+	}
+	return nil
+}
+
+// verifyAgainstEmbedded decodes path with the public key compiled into this
+// binary. Only the signature is checked: a future not_before is a legitimate
+// license the GUI already explains, not a key mismatch.
+func verifyAgainstEmbedded(path string) error {
+	publicKey, err := license.EmbeddedPublicKey()
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read issued license: %w", err)
+	}
+	if _, err := license.Decode(raw, publicKey); err != nil {
+		return err
+	}
 	return nil
 }
 
