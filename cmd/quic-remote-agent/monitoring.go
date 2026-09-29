@@ -2030,6 +2030,10 @@ func (s *Server) handleMonitoringRemoteWrite(w http.ResponseWriter, r *http.Requ
 		at                   time.Time
 		value                float64
 	}{}
+	// 某个设备这一拍算不出速率时，同拍的汇总就成了「少了这个设备」的假低值
+	// （网络带宽看起来掉到 0、iops 骤降），比缺一个点更容易被误判。这里按
+	// (node, metric, timestamp) 记下原因，汇总阶段直接不发这个点并记一条缺口。
+	incompleteRates := map[string]string{}
 	for _, item := range request.Timeseries {
 		labels := map[string]string{}
 		metricName := ""
@@ -2054,6 +2058,7 @@ func (s *Server) handleMonitoringRemoteWrite(w http.ResponseWriter, r *http.Requ
 			}
 			if remoteRateMetric(metric) {
 				counterKey := nodeID + "\x00" + metric + "\x00" + firstNonEmptyString(labels["interface"], labels["name"], labels["device"])
+				rateKey := nodeID + "\x00" + metric + "\x00" + strconv.FormatInt(sample.Timestamp, 10)
 				run.mu.Lock()
 				if _, exists := run.remoteCounters[counterKey]; !exists && len(run.remoteCounters) >= monitoringMaxRemoteCounters {
 					pruneOldestRemoteCounterLocked(run.remoteCounters)
@@ -2061,15 +2066,21 @@ func (s *Server) handleMonitoringRemoteWrite(w http.ResponseWriter, r *http.Requ
 				previous, exists := run.remoteCounters[counterKey]
 				run.remoteCounters[counterKey] = remoteCounter{at: time.UnixMilli(sample.Timestamp), value: sample.Value}
 				run.mu.Unlock()
-				if !exists || sample.Timestamp <= previous.at.UnixMilli() || sample.Value < previous.value {
-					continue
+				switch {
+				case !exists:
+					incompleteRates[rateKey] = "设备首次出现，缺少上一拍计数器"
+				case sample.Timestamp <= previous.at.UnixMilli():
+					incompleteRates[rateKey] = "设备计数器样本乱序或重复"
+				case sample.Value < previous.value:
+					incompleteRates[rateKey] = "设备计数器重置"
+				default:
+					rate := (sample.Value - previous.value) * 1000 / float64(sample.Timestamp-previous.at.UnixMilli()) * remoteRateFactor(metric)
+					key := rateKey
+					entry := aggregatedRates[key]
+					entry.nodeID, entry.metric, entry.unit, entry.at = nodeID, metric, unit, time.UnixMilli(sample.Timestamp)
+					entry.value += rate
+					aggregatedRates[key] = entry
 				}
-				rate := (sample.Value - previous.value) * 1000 / float64(sample.Timestamp-previous.at.UnixMilli()) * remoteRateFactor(metric)
-				key := nodeID + "\x00" + metric + "\x00" + strconv.FormatInt(sample.Timestamp, 10)
-				entry := aggregatedRates[key]
-				entry.nodeID, entry.metric, entry.unit, entry.at = nodeID, metric, unit, time.UnixMilli(sample.Timestamp)
-				entry.value += rate
-				aggregatedRates[key] = entry
 				continue
 			}
 			value := sample.Value
@@ -2077,7 +2088,19 @@ func (s *Server) handleMonitoringRemoteWrite(w http.ResponseWriter, r *http.Requ
 			accepted++
 		}
 	}
-	for _, entry := range aggregatedRates {
+	for key, entry := range aggregatedRates {
+		if reason, incomplete := incompleteRates[key]; incomplete {
+			// 有设备这一拍没算出速率：发出的汇总会比真实值偏低，看起来像
+			// 「带宽掉到 0」「iops 骤降」，会直接污染后评估结论。宁可缺一个点
+			// 并记一条缺口，也不发假低值。
+			s.monitoring.recordGap(run, MonitoringGap{
+				NodeID: entry.nodeID,
+				Metric: entry.metric,
+				At:     entry.at,
+				Reason: reason + "，本拍不汇总",
+			})
+			continue
+		}
 		value := entry.value
 		s.monitoring.addPoint(run, entry.nodeID, entry.metric, entry.unit, MonitoringPoint{At: entry.at, Value: &value})
 		accepted++
@@ -2166,8 +2189,14 @@ func normalizeRemoteMetric(name string, labels map[string]string) (string, strin
 		return "cpu_iowait_pct", "percent", true
 	case "memory_used_pct", "quic_monitor_memory_used_pct", "mem_used_percent":
 		return "memory_used_pct", "percent", true
-	case "memory_available_bytes", "quic_monitor_memory_available_bytes", "mem_available", "memavailable", "mem_available_bytes", "node_memory_MemAvailable_bytes", "mem_free":
+	case "memory_available_bytes", "quic_monitor_memory_available_bytes", "mem_available", "memavailable", "mem_available_bytes", "node_memory_MemAvailable_bytes":
 		return "memory_available_bytes", "bytes", true
+	case "mem_free", "quic_monitor_memory_free", "node_memory_MemFree_bytes":
+		// MemFree 与 MemAvailable 是两个不同的量，Categraf 一次上报会把两者都
+		// 推上来。把 MemFree 也别名到 memory_available_bytes，会让同一时间戳上
+		// 出现两个值，addPoint 只保留先到的那条，可用内存曲线因此在「MemAvailable
+		// （反推出的总内存恒为 13.32G）」和「MemFree（1~2G）」之间来回跳。
+		return "memory_free_bytes", "bytes", true
 	case "memory_swap_used_pct", "quic_monitor_memory_swap_used_pct", "mem_swap_used_percent":
 		return "memory_swap_used_pct", "percent", true
 	case "load_1", "quic_monitor_load_1", "system_load1":

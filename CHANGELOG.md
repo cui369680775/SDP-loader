@@ -670,3 +670,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - curl|sudo bash 时 $0 是 bash，ROOT 退化成当前目录，末行找不到 install-agent.sh；随包文件缺失时改为从控制中心按需拉取（清单与 install-agent.sh 的 AGENT_BUNDLE_FILES + SHA256SUMS 一致，另带可选 iperf3），临时目录由 trap 清理
 - Manager 注入改为按赋值行整体替换：离线包里的 install.sh 被 build-linux-bundle.ps1 写死构建机地址，精确匹配空默认值那套替换永远命中不了
 - 新增 2 条测试覆盖包内脚本改写与管道自举；桩测（$0=bash + 空目录）验证 bootstrap → 拉取 → install-agent.sh 正常调用
+
+---
+
+## 2026-09-29 :: ab55948 :: docs: 汇总历史提交信息到根目录 CHANGELOG 并约定后续追加
+
+- 根目录新增 CHANGELOG.md：一次性汇总全部 126 条提交（日期 :: 短哈希 :: 标题 :: 正文），时间正序，文件末尾即最新提交
+- 文件头部写明维护约定与追加格式模板，后续只追加、不改写历史条目
+- AGENTS.md 新增规则：每次 git commit 后把完整提交信息追加到 CHANGELOG.md 末尾，作为统一查阅入口
+
+---

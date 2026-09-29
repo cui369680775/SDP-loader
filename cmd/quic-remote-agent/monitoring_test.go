@@ -637,6 +637,7 @@ func TestNormalizeOfficialCategrafMetrics(t *testing.T) {
 		{"cpu_usage_iowait", "cpu_iowait_pct", map[string]string{"cpu": "cpu-total"}},
 		{"mem_used_percent", "memory_used_pct", nil},
 		{"mem_available", "memory_available_bytes", nil},
+		{"mem_free", "memory_free_bytes", nil},
 		{"mem_swap_used_percent", "memory_swap_used_pct", nil},
 		{"system_load1", "load_1", nil},
 		{"system_load5", "load_5", nil},
@@ -666,6 +667,106 @@ func TestNormalizeOfficialCategrafMetrics(t *testing.T) {
 	}
 	if _, _, ok := normalizeRemoteMetric("diskio_read_bytes", map[string]string{"name": "dm-0"}); ok {
 		t.Fatal("logical volume sample must not duplicate the physical disk throughput curve")
+	}
+	// MemFree 与 MemAvailable 同拍各来一条时会撞在同一时间戳上，addPoint 只留
+	// 先到的那条，可用内存曲线就在两个量之间来回跳（历史 run 反推总内存波动
+	// 高达1600%）。两者必须分开落库。
+	if got, _, _ := normalizeRemoteMetric("mem_free", nil); got == "memory_available_bytes" {
+		t.Fatal("mem_free must not share memory_available_bytes with mem_available")
+	}
+}
+
+// 速率类指标按设备求和，只要有一个设备这一拍没算出速率，汇总就比真实值低，
+// 看起来就是「网络带宽掉到 0」「iops 骤降」。这里断言这种拍不发点、改记缺口。
+func TestMonitoringRemoteWriteSkipsPartialRateAggregate(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run, err := manager.start(MonitoringStartRequest{
+		MonitorRunID: "monitor-rate-guard",
+		Source:       "categraf",
+		Nodes:        []MonitoringNode{{NodeID: "app-01", LabelName: "ident", LabelValue: "app-01"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-2 * time.Minute)
+	ts := func(offsetSec int) int64 { return base.Add(time.Duration(offsetSec) * time.Second).UnixMilli() }
+	request := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{
+		{
+			Labels: []prompb.Label{
+				{Name: "__name__", Value: "net_bits_recv"},
+				{Name: "ident", Value: "app-01"},
+				{Name: "interface", Value: "eth0"},
+			},
+			Samples: []prompb.Sample{
+				{Timestamp: ts(0), Value: 0},
+				{Timestamp: ts(10), Value: 1000},
+				{Timestamp: ts(20), Value: 500},   // 计数器重置
+				{Timestamp: ts(30), Value: 1500},
+			},
+		},
+		{
+			Labels: []prompb.Label{
+				{Name: "__name__", Value: "net_bits_recv"},
+				{Name: "ident", Value: "app-01"},
+				{Name: "interface", Value: "eth1"},
+			},
+			Samples: []prompb.Sample{
+				{Timestamp: ts(0), Value: 0},
+				{Timestamp: ts(10), Value: 2000},
+				{Timestamp: ts(20), Value: 3000},
+				{Timestamp: ts(30), Value: 4000},
+			},
+		},
+	}}
+	body, err := request.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{monitoring: manager}
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/monitor/runs/monitor-rate-guard/remote-write", strings.NewReader(string(snappy.Encode(nil, body))))
+	httpRequest.Header.Set("X-Monitor-Token", run.writeToken)
+	recorder := httptest.NewRecorder()
+	server.handleMonitoringRun(recorder, httpRequest)
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	snapshot := manager.snapshot(run, time.Time{})
+	var series *MonitoringSeries
+	for i := range snapshot.Series {
+		if snapshot.Series[i].Metric == "network_rx_bps" {
+			series = &snapshot.Series[i]
+		}
+	}
+	if series == nil {
+		t.Fatalf("network_rx_bps series missing: %+v", snapshot.Series)
+	}
+
+	values := map[int64]float64{}
+	for _, point := range series.Points {
+		values[point.At.UnixMilli()] = *point.Value
+	}
+	if len(series.Points) != 2 {
+		t.Fatalf("points=%d, want 2 (首拍 priming 不算，重置那拍不发)", len(series.Points))
+	}
+	if got := values[ts(10)]; got != 300 {
+		t.Fatalf("point at +10s = %v, want 300 (eth0 100 + eth1 200)", got)
+	}
+	if got := values[ts(30)]; got != 200 {
+		t.Fatalf("point at +30s = %v, want 200 (eth0 100 + eth1 100)", got)
+	}
+	if _, leaked := values[ts(20)]; leaked {
+		t.Fatal("partial aggregate at +20s must not be emitted as a fake low value")
+	}
+
+	foundGap := false
+	for _, gap := range snapshot.Gaps {
+		if gap.At.UnixMilli() == ts(20) && strings.Contains(gap.Reason, "计数器重置") {
+			foundGap = true
+		}
+	}
+	if !foundGap {
+		t.Fatalf("gaps=%+v, want a 计数器重置 gap at +20s", snapshot.Gaps)
 	}
 }
 
