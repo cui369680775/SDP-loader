@@ -12,7 +12,7 @@ import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
-import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
+import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, uninstallAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
 import { constrainMonitoringSnapshot, mergeMonitoringSnapshot } from "./monitoringClient";
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
@@ -1571,6 +1571,54 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
     }
   };
 
+  /**
+   * 卸载 Agent：把目标机上的压测环境清掉（服务、二进制、配置、残留任务与
+   * sdp-client-* 命名空间），成功后才从列表移除。失败保留记录，可直接重试。
+   */
+  const uninstallAgentFromHost = (agent: Agent) => {
+    if (agent.id === "local") {
+      message.warning("本地 Agent 由 Manager 托管，不能卸载；如需从列表移除请使用「删除」。");
+      return;
+    }
+    Modal.confirm({
+      title: `卸载 Agent：${agentDisplayName(agent)}`,
+      width: 600,
+      okText: "确认卸载",
+      okButtonProps: { danger: true },
+      cancelText: "取消",
+      content: (
+        <Space direction="vertical" size={6}>
+          <Text>将清理该节点上的压测现场环境：</Text>
+          <ul style={{ paddingLeft: 18, margin: 0 }}>
+            <li>停止并禁用 sdp-perf-agent 服务，删除安装目录与配置</li>
+            <li>停止该节点残留的压测任务与 Categraf 采集进程</li>
+            <li>删除 sdp-client-* WireGuard 网络命名空间</li>
+            <li>清理成功后从终端列表移除该 Agent（失败则保留以便重试）</li>
+          </ul>
+          <Text type="secondary">
+            卸载方式：优先使用 Manager 保存的 SSH 凭据；没有 SSH 凭据时改为让 Agent 自行清理。
+          </Text>
+          <Text type="danger">该操作不可撤销，请确认该节点上的压测已经停止。</Text>
+        </Space>
+      ),
+      onOk: async () => {
+        const result = await uninstallAgent(managerBase, agent.id);
+        await fetchAgents();
+        const methodLabel = result.method === "ssh" ? "SSH 远程卸载" : "Agent 自清理";
+        Modal.info({
+          title: `Agent 已卸载（${methodLabel}）`,
+          width: 640,
+          okText: "知道了",
+          content: (
+            <pre style={{ background: "#f5f5f5", padding: 12, borderRadius: 4, whiteSpace: "pre-wrap", margin: 0 }}>
+              {(result.steps || []).join("\n") || "卸载完成，未返回详细步骤。"}
+            </pre>
+          )
+        });
+      }
+    });
+  };
+
   const editAgentToken = (agent: Agent) => {
     let nextToken = "";
     Modal.confirm({
@@ -2561,7 +2609,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     addStepToScenario, removeStep, readCsvForRemote, updateRunCsvPath, saveManualAgent,
     patchSSHAgentForm, sshAgentPayload, testSSHAgent, connectSSHAgent, disconnectSSHAgent,
     updateSelectedAgentIds, patchAgentWeight, updateWireGuardSelectedAgentIds, patchWireGuardAgentWeight, renderMonitoringServicePicker,
-    renderAgentAssignmentCard, renderSSHManagedAgentPanel, deleteAgent, editAgentToken, recoverReverseAgentConnection,
+    renderAgentAssignmentCard, renderSSHManagedAgentPanel, deleteAgent, uninstallAgentFromHost, editAgentToken, recoverReverseAgentConnection,
     updateRemoteAgent, saveAgentDisplayName, openAgentPolicy, saveAgentPolicy, diagnoseAgent,
     showAgentRuntimeInfo, runRuntimeCheck, createRunPayload, generateBusinessContextOnce, wireGuardContextScenario,
     handleWireGuardContextScenarioChange, generateWireGuardContexts, createTunnelPayload, businessScenarioOrder, businessScenarioFallbackIds,

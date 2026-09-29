@@ -471,6 +471,9 @@ type Server struct {
 	handler                 http.Handler
 	startReservations       map[string]time.Time
 	categrafJobs            map[string]*managedCategraf
+	// uninstalling guards the one-shot self-uninstall: the destructive part
+	// runs in-process, so a second request must not start it again.
+	uninstalling atomic.Bool
 
 	// Reverse polling must remain independent from workload and health handlers.
 	// The cache is refreshed asynchronously so a blocked health request cannot
@@ -622,6 +625,7 @@ func buildAgentMux(s *Server) *http.ServeMux {
 	mux.HandleFunc("/api/mock/stop", guard(s.handleMockStop))
 	mux.HandleFunc("/api/self/update/preflight", guard(s.handleSelfUpdatePreflight))
 	mux.HandleFunc("/api/self/update", guard(s.handleSelfUpdate))
+	mux.HandleFunc("/api/self/uninstall", guard(s.handleSelfUninstall))
 	return mux
 }
 

@@ -1079,6 +1079,7 @@ export function AppShellJmxV5ContentB() {
     tunnelWorkStep,
     uniqueRealBusinessVars,
     uniqueStrings,
+    uninstallAgentFromHost,
     updateAgent,
     updateAgentAuthToken,
     updateAgentPolicy,
@@ -1393,6 +1394,7 @@ export function AppShellJmxV5ContentB() {
                                         ? [{ key: "disconnect", label: "断开 SSH 隧道", onClick: () => disconnectSSHAgent(agent) }]
                                         : []),
                                       { type: "divider" as const },
+                                      { key: "uninstall", label: "卸载 Agent（清理压测现场）", danger: true, onClick: () => uninstallAgentFromHost(agent) },
                                       { key: "delete", label: "删除该节点", danger: true, onClick: () => deleteAgent(agent) }
                                     ]
                                   }}
@@ -3607,6 +3609,7 @@ export function AppShellJmxV5ContentB() {
                                 ? [{ key: "disconnect", label: "断开 SSH 隧道", onClick: () => disconnectSSHAgent(agent) }]
                                 : []),
                               { type: "divider" as const },
+                              { key: "uninstall", label: "卸载 Agent（清理压测现场）", danger: true, onClick: () => uninstallAgentFromHost(agent) },
                               { key: "delete", label: "删除该节点", danger: true, onClick: () => deleteAgent(agent) }
                             ]
                           }}

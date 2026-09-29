@@ -237,6 +237,29 @@ export async function deleteAgentById(managerBase: string, id: string): Promise<
   if (!resp.ok) throw new Error(await resp.text());
 }
 
+export type AgentUninstallResult = {
+  ok: boolean;
+  /** ssh = 走 Manager 保存的 SSH 凭据；self = 让 Agent 自己清理 */
+  method: "ssh" | "self" | string;
+  steps: string[];
+  removed: string;
+};
+
+/**
+ * 卸载远端 Agent：Manager 先清掉目标机上的服务、二进制、配置与 sdp-client-*
+ * 命名空间，**成功后**才把记录从列表里移除；失败会保留记录以便重试。
+ * 超时给到 90 秒：SSH 连接 + 脚本执行，失败后还要回退到 Agent 自清理。
+ */
+export async function uninstallAgent(managerBase: string, id: string): Promise<AgentUninstallResult> {
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/uninstall`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id })
+  }, 90_000);
+  if (!resp.ok) throw new Error(await resp.text());
+  return resp.json();
+}
+
 
 export async function renameAgent(managerBase: string, agent: Pick<Agent, "id" | "base_url">, displayName: string): Promise<void> {
   const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/rename`, {

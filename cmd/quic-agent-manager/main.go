@@ -296,6 +296,7 @@ func main() {
 	http.HandleFunc("/api/agent/session/result", s.handleReverseResult)
 	http.HandleFunc("/api/agent/list", s.handleList)
 	http.HandleFunc("/api/agent/delete", s.handleDelete)
+	http.HandleFunc("/api/agent/uninstall", s.handleAgentUninstall)
 	http.HandleFunc("/api/agent/refresh", s.handleRefresh)
 	http.HandleFunc("/api/agent/deploy", s.handleDeploy)
 	http.HandleFunc("/api/agent/ssh/test", s.handleSSHTest)
