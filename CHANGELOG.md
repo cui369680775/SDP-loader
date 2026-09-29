@@ -1,0 +1,672 @@
+# 提交记录（CHANGELOG）
+
+本文件汇总每一次 Git 提交的完整信息（日期 :: 短哈希 :: 标题 :: 正文），供随时查阅。
+条目按时间正序排列：**文件末尾永远是最新的提交**。
+
+## 维护约定
+
+- 每次 `git commit` 之后，把该提交的完整信息**追加到本文件末尾**，保持时间正序，只追加、不改写历史条目。
+- 追加格式与下文一致：
+
+  ```markdown
+  ## <YYYY-MM-DD> :: <短哈希> :: <提交标题>
+
+  - <提交正文要点，逐条列出>
+
+  ---
+  ```
+
+- 首次历史由 `git log --reverse --date=short` 一次性生成；之后按上面的格式手工或脚本追加。
+- 本文件与代码一同入库，回滚、发布、排查问题时可直接检索提交备注。
+
+---
+
+## 2026-06-02 :: aa49a26 :: chore: establish project baseline
+
+---
+
+## 2026-06-02 :: 3e9b1c5 :: docs: plan wireguard key strategy implementation
+
+---
+
+## 2026-06-02 :: 77b9205 :: feat: add wireguard key generation
+
+---
+
+## 2026-06-02 :: 7b4e07b :: feat: add wireguard key strategy manager
+
+---
+
+## 2026-06-02 :: 5758def :: fix: harden wireguard key strategy manager
+
+---
+
+## 2026-06-02 :: 65368ad :: feat: configure wireguard key strategy
+
+---
+
+## 2026-06-02 :: 7ff45b8 :: feat: apply wireguard keys during load
+
+---
+
+## 2026-06-02 :: e5b32ba :: feat: expose wireguard key strategy in gui
+
+---
+
+## 2026-06-03 :: 935e038 :: fix: include wireguard strategy in debug runs
+
+---
+
+## 2026-06-03 :: 6c1c885 :: docs: describe wireguard key strategy
+
+---
+
+## 2026-06-03 :: 467a3b9 :: fix: persist wireguard strategy in scenario exports
+
+---
+
+## 2026-06-03 :: 6ffd408 :: fix: align builtin control requests with real api
+
+---
+
+## 2026-06-03 :: 15c5b99 :: feat: extract wireguard tunnel context
+
+---
+
+## 2026-07-09 :: 0fa4deb :: chore: clean repository outputs and offline assets
+
+---
+
+## 2026-07-09 :: 0ff38be :: feat: add seed loader and portable sample data
+
+---
+
+## 2026-07-09 :: 135988d :: feat: stabilize distributed real business engine
+
+---
+
+## 2026-07-09 :: 3e7102f :: feat: refine desktop gui workflows and reporting
+
+---
+
+## 2026-07-09 :: d10f0cd :: chore: add icon generation helper
+
+---
+
+## 2026-07-09 :: f466731 :: docs: capture real business simulation roadmap
+
+---
+
+## 2026-07-09 :: 04376ce :: Initial commit
+
+---
+
+## 2026-07-09 :: b897f05 :: docs: add project readme
+
+---
+
+## 2026-07-09 :: d62a45b :: docs: remove internal superpowers plans
+
+---
+
+## 2026-07-09 :: b4e4dae :: Delete docs directory
+
+---
+
+## 2026-07-09 :: ae0141b :: fix: normalize remote csv sample paths
+
+---
+
+## 2026-07-09 :: f32d5b3 :: merge release v2.0.0 rc
+
+# Conflicts:
+#	README.md
+
+---
+
+## 2026-07-09 :: 55dcf81 :: Merge release v2.0.0 RC
+
+Merge SDP performance tool release branch into main.
+
+Includes CSV path normalization for remote Linux agents and Agent version 0.4.41.
+---
+
+## 2026-07-09 :: b29b81f :: fix: package remote agent bundle and send csv content
+
+---
+
+## 2026-07-10 :: 9804931 :: docs: design load model agent result schema
+
+---
+
+## 2026-07-10 :: 344235f :: docs: add result page design requirements
+
+---
+
+## 2026-07-10 :: bedebcf :: docs: plan load model result phase one
+
+---
+
+## 2026-07-10 :: a2ca2ff :: feat: improve staged result aggregation
+
+---
+
+## 2026-07-10 :: 4b4f747 :: chore: ignore local worktrees
+
+---
+
+## 2026-07-13 :: da6f987 :: docs: define unified load model
+
+---
+
+## 2026-07-13 :: b93faf6 :: docs: plan unified load model migration
+
+---
+
+## 2026-07-13 :: c1a5150 :: feat: add unified load plan contract
+
+---
+
+## 2026-07-13 :: 4d6fe3c :: feat: add shared virtual user scheduler
+
+---
+
+## 2026-07-13 :: 62a2412 :: feat: route mixed scenarios through unified scheduler
+
+---
+
+## 2026-07-13 :: 5a16a14 :: feat: adopt unified scheduler for control and business loads
+
+---
+
+## 2026-07-13 :: 8afa3c0 :: feat: add deterministic agent plan partitioning
+
+---
+
+## 2026-07-13 :: a1e19eb :: feat: unify fixed and staircase load scheduling
+
+---
+
+## 2026-07-13 :: aaf1f3d :: docs: define control results consolidation
+
+---
+
+## 2026-07-13 :: 3836e9a :: feat: consolidate control layer results
+
+---
+
+## 2026-07-14 :: b2be0e2 :: fix: align staged load results and scenario selection
+
+---
+
+## 2026-07-14 :: 4eb62ac :: fix: simplify business load controls and select journeys
+
+---
+
+## 2026-07-15 :: 15c7235 :: fix: configure real business scenarios per stage
+
+---
+
+## 2026-07-15 :: b82a724 :: feat: carry scenario assignments through load stages
+
+---
+
+## 2026-07-15 :: c9723b2 :: fix: scope control and business scenarios to stages
+
+---
+
+## 2026-07-15 :: ca62e26 :: feat: execute control stages independently
+
+---
+
+## 2026-07-15 :: 5beb6c1 :: fix: unify fixed plan scenario configuration
+
+---
+
+## 2026-07-24 :: 3d1f125 :: feat: complete flow orchestration
+
+---
+
+## 2026-07-24 :: ce1ee9c :: fix: expose flow editor in business scenario
+
+---
+
+## 2026-07-24 :: 865c12a :: fix: polish flow editor layout
+
+---
+
+## 2026-07-24 :: cbe6a14 :: feat: extend flow editor to specialty tests
+
+---
+
+## 2026-07-24 :: 75caa85 :: fix: make flow tree the sole journey editor
+
+---
+
+## 2026-07-24 :: bf9ffe6 :: feat: improve flow tree composition
+
+---
+
+## 2026-07-24 :: 2453bea :: feat: make flow trees drive online capacity tests
+
+---
+
+## 2026-09-14 :: ae93af6 :: chore: consolidate client acceptance and clean workspace
+
+---
+
+## 2026-09-14 :: 070a4c8 :: docs: mark cleaned local evidence outputs
+
+---
+
+## 2026-09-16 :: e0ecc10 :: fix: format available memory metric and group flow tree scenario results
+
+---
+
+## 2026-09-17 :: 80c3066 :: feat: add SDP specification acceptance profiles
+
+---
+
+## 2026-09-17 :: 7d85ef5 :: feat: add guided tunnel throughput acceptance
+
+---
+
+## 2026-09-17 :: da6b247 :: feat: add guided tunnel peak probing
+
+---
+
+## 2026-09-17 :: 29e25db :: refactor: make tunnel acceptance targets configurable
+
+---
+
+## 2026-09-17 :: 56123a7 :: feat: complete configurable SDP capacity acceptance
+
+---
+
+## 2026-09-18 :: c7a53cb :: fix: verify remote capacity acceptance prerequisites
+
+---
+
+## 2026-09-18 :: 3bb78d0 :: feat(目标验收): 重构最大隧道吞吐量测试逻辑、增加RBAC路由拦截检测与自定义命令参数
+
+- 修复目标验收中缺少服务端端口配置及无法选择已有 Agent 作为 Server 的问题
+- 完善底层虚拟隧道打流逻辑，支持通过指定网络命名空间(sdp-ns)经由 WireGuard 发起打流
+- 新增 SDP RBAC 路由拦截检测，发压前校验 AllowedIPs 是否放行 iperf server 并提供弹窗指引
+- 支持自定义/覆盖测试账号、密码及控制器地址
+- 支持自定义 iperf3 命令参数并提供实时组装预览
+
+---
+
+## 2026-09-18 :: 9ea97a8 :: feat(页面重构): 目标验收拆分4个子菜单并重构全局布局与双栏协同仪表盘
+
+---
+
+## 2026-09-18 :: 033cc7a :: fix(acceptance): 修复端口输入框截断、外露打流参数输入、RBAC动态核验提示与规格指标隔离
+
+---
+
+## 2026-09-18 :: 4255c6d :: fix(acceptance): 保持验收页面闭环不跳出、透出打流错误明细并增加连接被拒智能排查提示
+
+---
+
+## 2026-09-18 :: d535992 :: feat(acceptance): 增加iperf3服务端连通性探测、逐层定界诊断弹窗与启动前预检拦截
+
+---
+
+## 2026-09-18 :: 1836ad2 :: fix(acceptance): 修正未建链时RBAC误报逻辑矛盾，支持指令启动Server服务与全流程阶段校验
+
+---
+
+## 2026-09-18 :: 318482a :: fix(acceptance): 修复iperf3 server启动409租约容错，支持点击验收重新登录拉取AllowedIPs建链及20s保活
+
+---
+
+## 2026-09-18 :: f4959cf :: fix(acceptance): 支持WireGuard客户端创建参数覆盖与Ref状态同步，闭环验收执行链路
+
+---
+
+## 2026-09-18 :: 9337315 :: fix(acceptance): 强制绑定WireGuard客户端命名空间，防范直连误测，动态解析命令预览与探测
+
+---
+
+## 2026-09-18 :: ac059d2 :: fix(acceptance): 修复Server节点解析使用tunnelServerAgents避免错误回退到客户端Agent问题
+
+---
+
+## 2026-09-19 :: 973f8ce :: fix(diagnostics): 优化内核网络错误诊断优先级，精准识别命名空间路由不可达
+
+---
+
+## 2026-09-19 :: 0e351b6 :: feat(acceptance): 最大在线用户数支持稳态保持观测期与自动Observe保活调度
+
+---
+
+## 2026-09-19 :: ccfa5f9 :: feat(acceptance): 优化最大在线用户数refreshToken请求参数与1000并发实测验证
+
+---
+
+## 2026-09-19 :: b432235 :: feat(agent): 支持Linux Agent安装与启动时自动配置高并发内核网络与连接参数
+
+---
+
+## 2026-09-19 :: f0f2a3b :: feat(acceptance): 实现SDP最大并发连接专项验收、RBAC前置鉴权与双端对齐连接监控
+
+---
+
+## 2026-09-19 :: 97195b5 :: test(acceptance): 添加SDP最大并发连接数专项验收与双端对齐实测脚本
+
+---
+
+## 2026-09-19 :: 9611b36 :: feat(acceptance): 实现SDP新建连接数(CPS)专项验收、短连接调度与专属时序监控
+
+---
+
+## 2026-09-20 :: 5d4ec02 :: feat(gui): 目标验收四大指标页面UI/UX深度重构，优化布局、快捷标签、Radio卡片、CTA按钮与全宽图表
+
+---
+
+## 2026-09-20 :: c5079b4 :: feat(gui): 全站界面视觉与交互体验系统性重构与细节打磨
+
+---
+
+## 2026-09-20 :: e074f31 :: fix(gui): 修复隧道吞吐验收时上下文闭包未同步与打流参数输入框超出边界问题
+
+---
+
+## 2026-09-20 :: 632cf50 :: feat(agent): optimize startup reverse connection UX and backoff interval
+
+- Reduce reverse Agent backoff sleep from 30s to 3s for fast reconnect
+- Add 35s startup grace period in Manager, marking pending reverse agents as connecting
+- Add animated connecting status tag, metric tile summary, and alert banner in GUI
+- Protect recover reverse credential button during connecting state to avoid accidental resets
+- Ignore temporary Office lock and root docx files
+
+---
+
+## 2026-09-20 :: a509374 :: fix(gui): 修复打流采样时计时器锁死0秒问题，增强建连阶段交互与端口超时诊断
+
+---
+
+## 2026-09-20 :: 4263150 :: fix(gui): 修复资源监控可用内存等双Y轴指标在Tooltip浮层中单位被误格式化为百分比的问题
+
+---
+
+## 2026-09-20 :: 3442e06 :: fix(chart): 解决监控图表轮询刷新导致鼠标悬停Tooltip闪退消失的问题
+
+1. 新增 PersistentHoverChart 悬停持久化图表组件，记录鼠标相对坐标并在数据更新时自动恢复 showTip 浮层；
+2. 统一配置 commonChartTooltip（enterable: true, hideDelay: 500, transitionDuration: 0, confine: true）；
+3. 全面替换控制台、业务、隧道、资源监控以及验收任务中的折线图组件，确保鼠标悬停查看数据时永不闪退消失。
+
+---
+
+## 2026-09-20 :: f68a9f5 :: fix(metrics): 修复P95/P99分位数统计逻辑、直方图线性插值及压测尾部残余尖刺
+
+---
+
+## 2026-09-20 :: 6bd1e87 :: fix(acceptance): 修复隧道验收上下文刷新失败导致清空、完成弹窗错误跳转控制层及资源监控Y轴标签重叠挤压
+
+---
+
+## 2026-09-20 :: 5f823d0 :: feat: 优化最大在线用户数验收体验，支持场景自动生成上下文、3秒动态轮询刷新与多Agent协同；修复压测执行耗时与UDP MTU分片
+
+---
+
+## 2026-09-20 :: a078e40 :: fix(tunnel): 彻底修复压测执行耗时显示0秒及UDP失败全链路诊断全绿假象
+
+---
+
+## 2026-09-20 :: 3ec4fe3 :: fix(acceptance): fix context gen reentrancy race and idle trend chart redraw
+
+---
+
+## 2026-09-20 :: 2038902 :: fix(acceptance): 修复UDP单流约束、在线数动态更新、Mock Agent支持及点击卡死问题
+
+---
+
+## 2026-09-20 :: d596554 :: test(acceptance): 添加UDP单流约束与任务汇总就绪数的自动化实测用例
+
+---
+
+## 2026-09-21 :: 890d3b1 :: fix(acceptance): 修复在线趋势动态轮询中断、多Agent均衡分摊与客户端池复用销毁生命周期
+
+---
+
+## 2026-09-21 :: bbad077 :: fix(acceptance): eliminate duplicate confirm modal on pool cleanup and support silent cleanup on pool rebuild
+
+---
+
+## 2026-09-22 :: 870d634 :: fix(tunnel): UDP禁用反向模式并按目标解析WireGuard命名空间
+
+UDP模式下不再传递-P/-R，后端与前端统一关闭reverse；隧道验收按每个目标Agent解析ready命名空间，避免多Agent共用固定命名空间导致的直连假达标。
+
+---
+
+## 2026-09-24 :: 365bab5 :: fix(wireguard): 修复池启动 empty input 与流式上线，并完善监控/离线包/任务状态
+
+- GUI/Agent 分流流式与上下文输入：forceEnable 不再误走流式，发送前校验 scenario+CSV 与非空白 context，Agent classifyWireGuardClientsStartInput 返回明确 400
+- 客户端池/观测/keepalive 生命周期：单活跃 observe、创建即 refresh、live 进度精简与 Ready 发布、historyId/holdMonitoring 挂接
+- 任务 finished_at 零时间与状态归一，避免运行中耗时卡死；验收新建连接看稳态一秒桶
+- Manager/桌面包：离线包归档下载与打开目录、bootstrap 注册 token、install.sh 注入
+- 监控补充 softirq/conntrack 与图表展示；流程树节点上下移；移除控制层场景接口顺序死代码
+- 新增相关单测（classify 输入、startMode、finished_at、稳态连接率）
+
+---
+
+## 2026-09-26 :: cb8c51f :: feat: UDP丢包抖动时序数据链路、验收超发与反向注册快照修复 (v0.6.6)
+
+- 隧道UDP客户端新增 --get-server-output，GUI解析 server_output_text 事件还原服务端逐秒丢包率/Jitter/接收速率，丢包抖动时序图不再空白（服务端receiver行按区间匹配，SUM优先，总结行/零长尾行忽略）
+- UDP隧道验收出口按目标1.25×超发（udpOfferMbps），判定口径不变：接收侧实测 >= 目标、无容忍
+- 反向注册冷启动不丢健康/能力字段：Manager preserveReverseHealthFields 保留上次观测值，Agent 快照预热并固定携带 allowed_roles/labels
+- WireGuard 客户端池默认 TTL 2h 与用例补强；安装/构建/校验脚本适配，版本 0.6.4 -> 0.6.6
+- 清理 ContentA/defaults_jmx 行尾格式；验证全绿：go test 395、vitest 209、tsc+vite build、git diff --check
+
+---
+
+## 2026-09-26 :: e40ebe0 :: fix(acceptance): 终态汇总与就绪证据加固，在线验收改无容忍区间最小值判定
+
+- Agent 终态 status 优先读 summary.json（readSummaryPreferLive 传入 terminal 标志，三处调用点分流），杜绝 live_summary 最多滞后一个轮询周期的陈旧总览与趋势图不一致
+- WireGuard 池终态健康检查改为全量真实采样（worker pool 并发），删除 >256 客户端伪造 ready 分支；GUI 就绪数只认 ready_clients 去掉 created 兜底，provisioned 去掉未终态乐观判定
+- 在线用户验收去掉 95% 容忍：保持期按区间最低就绪对目标判定（与 evaluateCapacityAcceptance/AGENTS 同口径）；新增 capacityBannerVerdict（fail 优先、busy 不采信 capacityResult），横幅不会被旧数据或未完成阶段顶成 PASS
+- capacityResult 在任务 busy 阶段固定 running，新任务不再继承上一轮业务结论；历史落盘超限时先剥离 failure_samples 请求/响应大字段而非整体 stub，rows 保留首行+尾部
+- 验证：go 396 / vitest 215 / tsc+vite build / git diff --check 全绿；现场冒烟终态 summary_source=summary.json，在线验收 (1/1、30s) PASS 且横幅采用最低就绪新文案
+
+---
+
+## 2026-09-26 :: 0c7b3b7 :: fix(specialties): 专项执行互斥与历史恢复加固，清除结果页造数与口径缺陷
+
+- 五个专项（控制/业务/隧道/真实业务/建池）启动互斥：共用单槽 activeHistoryIdRef 任一时刻只允许一个专项在跑，防止轮询把结果写进对方历史；真实业务按钮同步禁用
+- 历史恢复回写 tunnel/business/composite 三个 phase，结果页"状态"不再显示残留值；真实业务完成补写 rows（与结果页同源）与 businessSummary，历史对比不再全 0
+- 控制层轮询三连修复：在途锁（final 补拉排队、周期 tick 撞锁跳过）、瞬时网络错误与业务/建池同口径容忍计数、启动状态先落 await 前消除双击竞态
+- interrupted 入 isTerminalJobStatus 且 phase 映射 stopped，Manager 对账中断的任务恢复后不再显示 running
+- 清除结果页伪数据：容量规划器缺监控不再伪造 CPU/内存水位（valid=false + 基准不可用警告）、去掉 1000/20% 兜底；AutoHunting 卡标注"模拟推演·演示"并声明不驱动真实加压
+- 证据链外露：业务结果页新增连接模式/峰值口径/速率口径 tile；隧道运行 tile 改读本次任务（时长/协议/并行流）；远程隧道找不到就绪命名空间改为可诊断报错而非猜名
+- UDP 三处文案对齐（留空默认 100M、并行流固定 1 禁用、readiness 同步），协议切换不再清 reverse；控制层阶段统计标注计划口径；全局停止补 stopWireGuardObserve
+- 验证：vitest 219（+4 新用例）、go 396、tsc+vite build、git diff --check 全绿；桌面版重建后网络链路专项页冒烟通过
+
+---
+
+## 2026-09-26 :: c9c0a3d :: feat(execution): 启动自动接回中断任务轮询，修复刷新/重启后任务失联
+
+- 挂载时扫描历史记录中含非终态任务的最新一条（单槽 activeHistoryIdRef 一次只接一个），按域接回轮询：隧道/控制层/业务/客户端池分别重建 jobs、运行态与 setInterval（周期=日志拉取频率），终态由既有收尾逻辑完成闭环
+- 业务轮询定时器首次真正落地（businessPollTimerRef 此前只 clear 从不 set）
+- 控制层补拉完成时置 autoBusinessStarted 抑制“自动启动业务层”的意外动作；真实业务编排循环不支持外部续跑，仅提示到历史页恢复；StrictMode/重复挂载用模块级守卫只接一次
+- 验证：tsc+vite build、vitest 219、git diff --check 全绿
+
+---
+
+## 2026-09-26 :: a8dcd26 :: chore(gui): 清除 46 个不可达文件与隐藏死 UI，消除双实现漂移源
+
+- import 图遍历（入口=main.tsx+全部测试，静态/动态/再导出全覆盖）定位 46 个不可达文件并删除：整层旧 Run/Result 视图（ControlRunView/TunnelRunView/ResultView 及7个子视图）、旧外壳 AppShellChrome/AppShellOverlays、整套被 AppShellJmxV5*Controller 取代的 use* 钩子（含 108KB 的 useAppShellResultData 平行实现）、defaults/defaults_clean/historyCompare/jmx_import 等遗留模块
+- 删除 ContentB 三块隐藏死 UI（display:none 旧压测模型卡片、display:none 重复池内业务卡片、{false&&} 资源监控块，共约1.99万字符）
+- 删除 appShellDataHelpers 尾部与 Shared 重复的四件套双实现（buildBusinessLoadPhases/agentLoadPlan/agentLoadPlanDurationSec/buildControlLoadPhasesPreview 及 BusinessLoadPhase 类型），杜绝两份实现语义漂移
+- ResultController 移除永不命中的 label.includes("WG客户端池") 死判定，客户端池业务只认 strategy 字段
+- 删除前已核对：无动态 import、无 import.meta.glob、测试入口全保留；删除后二遍遍历 dead=0
+- 验证：tsc+vite build（bundle 模块数不变，佐证死代码本不在图）、vitest 219、git diff --check 全绿；桌面版重建后四页（控制器/真实业务/历史对比/测试结果）冒烟无崩溃，Agent 2 在线
+
+---
+
+## 2026-09-26 :: 90e2821 :: fix(results): 场景分位数改直方图合并，补结束保护看门狗与口径收尾
+
+- 场景/总体 P95/P99 改为合并步骤级直方图重算（ResultRow 携带 histogramSuccess 并向总体行传递），加权平均仅作无直方图回退；合并 summary 的 overall_p95 随之取真分位（新增 resultParser.test 5 例锁定合并/回退/elapsed 行为）
+- mergeSummaries 补 elapsed_sec（并行 Agent 取最大墙钟），修复 elapsed 回退链恒空
+- 控制层结束保护看门狗：计划时长+180s+轮询缓冲到点后自动停止任务（60s 节流重试、终态清零），Agent 失联不再永久“执行中”
+- summary 导入清除 activeHistoryId 门禁与旧任务列表，结果页不再把刚导入数据挡成“不是本专项”
+- 报告 HTML/MD/CSV 的业务 P95/P99 与页面同口径：隐藏值渲染 “-”/空，杜绝 0.00 被读成“延迟极好”（8 处）
+- 客户端池观测区区分“创建中”与“池已结束观测未运行”（历史恢复不再显示误导性创建中文案）
+- 验证：tsc+vite build、vitest 224、git diff --check 全绿；桌面版已重建
+
+---
+
+## 2026-09-26 :: ae22c7c :: fix(control): 趋势与阶段并发改用运行时实测在线，计划值不再冒充实测
+
+- 趋势点 concurrency 优先取运行时快照实测在线（Snapshot.Online），旧快照缺字段回退逐拍 target，最后才用阶段配置兜底；多 Agent 合并仍是各端实测之和
+- 阶段统计表新增「实测并发(峰值)」列：按阶段窗口对 runtime_timeline 在线求峰值，与「计划并发」并列；列说明同步改为计划/实测双口径（样本窗口与执行器分桶同一套阶段时长）
+- 执行器侧样本本就按实际时间戳经 Plan.StageAt 分桶，无需改 Go；阶段 TPS 窗口口径已在说明中标注
+- timelineParser 新增 2 例（实测优先 / 旧快照回退）
+- 验证：tsc+vite build、vitest 226、git diff --check 全绿；桌面版已重建
+
+---
+
+## 2026-09-26 :: 4f4d882 :: fix(history): 历史对账放开到全专项域，补齐超时/口径/文案收尾
+
+- refreshHistory 从“仅隧道域”放开到控制/业务/客户端/真实业务：按域选择任务数组与 status 路径（business 复用 businessJobApiPath），非终态记录打开历史页即向执行端对账收尾，不再依赖 Manager 15 分钟规则
+- 上下文生成 while 轮询加 10 分钟死线，超时抛可诊断错误（此前 Agent 卡死则页面永久等待）
+- 业务运行页终态回退末阶段时，样本数/TPS 卡标注“末阶段口径”（businessLiveObservation.basis）
+- 业务页步骤条补齐「接口与变量」「场景编排」两项，ActionBar 跳转后步骤高亮不再丢失
+- 资源监控报告文案改为事实描述：快照单序列上限 720 点、JSON/CSV 与报告同源、全量原始采样在 Agent 输出 resource_summary.json（原“导出即完整”不成立）
+- 验证：tsc+vite build、vitest 226、git diff --check 全绿；桌面版已重建
+
+---
+
+## 2026-09-26 :: 7dbccae :: fix(reports): 隧道停止态口径与专项报告连接口径收尾
+
+- 隧道总览「平均发送」footnote 三态：终态汇总 / 任务已结束（部分数据）interval 均值 / 运行中均值——被 stop 的任务不再显示“运行中”口径
+- 专项报告业务域结论新增“连接口径”行：连接模式、峰值口径、速率口径原文外露，并写明并发峰值=交叠保持窗口扫掠、CPS=稳态一秒桶、启动峰值不计入达标（与验收判定同口径）
+- 验证：tsc+vite build、vitest 226、git diff --check 全绿；桌面版已重建
+
+---
+
+## 2026-09-26 :: 367cc81 :: fix(acceptance): 隧道缺接收侧证据判 inconclusive，补 ns 就绪阻断与执行日志入历史
+
+- 隧道验收终态若部分任务未回传接收侧汇总，不再对有数据任务部分求和下结论，按 AGENTS 缺证据判 inconclusive（新增测试）
+- 网络链路专项就绪检查新增 block：远程模式且无手动 namespace 时未发现就绪客户端池即阻断，与启动时 resolveTargetNamespace 报错前后呼应
+- 控制层执行日志写入历史（execLog 镜像解决功能性 setState 拿不到合并结果的问题）：append/启动初始化/恢复三处同步，恢复历史后执行日志不再空白；compact 保留最近 300 行
+- 验证：tsc+vite build、vitest 227、git diff --check 全绿；桌面版已重建
+
+---
+
+## 2026-09-26 :: 9c257aa :: fix(history): 三专项日志入历史、菜单不再打断跑测、隧道终态补拉
+
+- 隧道/业务/客户端池日志 setter 重包装：ref 为唯一真源同步计算 next（42 处调用点零改动），变更即写入历史记录并同步 Manager；恢复历史后三份日志不再空白（compact 各自保留200/240/260行）
+- 菜单跳步守卫：跑测中点控制器/真实业务菜单不再重置步骤，执行状态页不被踢回配置页
+- 隧道终态 1.5s/4s 两次补拉：只刷新数据不重放终态副作用（token 已消费自然跳过），截断/迟到的终态回包可自愈
+- 验证：tsc+vite build、vitest 227、git diff --check 全绿；桌面版已重建
+
+---
+
+## 2026-09-27 :: 028aedc :: chore(skills): 纳入 taste-skill 技能包并忽略本地临时产物
+
+---
+
+## 2026-09-27 :: 9b99095 :: feat(client-pool): 建池时自动补上下文并加流式兜底
+
+---
+
+## 2026-09-27 :: b87d25c :: style(gui): 统一调色板与焦点可达性并移除死样式
+
+---
+
+## 2026-09-27 :: bcf2a9a :: fix(manager): 持久化原子写与坏库隔离，GUI 捕获 Manager 日志
+
+---
+
+## 2026-09-27 :: 73cee9c :: fix(monitoring): 磁盘带宽整数除法归零修复与长时程图表刻度防重叠
+
+---
+
+## 2026-09-28 :: af449c0 :: fix(platform): 消除进程终止级竞争与双跑，收紧速率验收并补齐报告口径披露
+
+P0 稳定性：历史记录读改写前深拷贝（消除 concurrent map read/write 进程终止）；Manager/Agent 入口与反向通道加 recover；任务启动按 X-Request-Id 幂等去重（Agent 权威 + Manager 代理）；localStorage 历史三级配额降级并返回可观察结果；报告按本次数据生成测量限定。
+
+P1 性能与可信度：addPoint 改 O(1) 尾部判重并跳排序、prune 挂后台 sweeper；补 resp.Body Close 与 sc.Err()、代理改共享 Transport；一秒桶速率加最少桶数与覆盖率防护且不回退启动峰值；报告补采集源列与样本不足标记。
+
+顺带修正 4 处固定 20ms 睡眠导致的偶发失败。go test 420 通过，vitest 256 通过。
+
+---
+
+## 2026-09-28 :: 55d2ca1 :: fix(agent): 幂等去重覆盖全部对外启动路径并保留任务族前缀
+
+抽出 beginRequestScopedStart 统一处理业务层/混合旅程/WireGuard 打流与客户端池/隧道及其 server 的重复启动：请求带 X-Request-Id 时 jobID 变为键的纯函数，重复请求直接返回既有 job 而不再起第二个进程；保留原有任务族前缀便于日志与输出目录识别。注册时清除在途预约，失败路径经 defer 释放。
+
+GUI 侧为业务层、混合旅程、WireGuard 客户端池、隧道与 5s 超时的隧道探针传入幂等键；seed 播种保持不加键，避免 cleanup 语义被误判为重复。go test 424 通过，vitest 256 通过。
+
+---
+
+## 2026-09-28 :: 87b6259 :: fix(agent): Categraf 收割器兜底回收脱离监控 run 的采集进程
+
+run 终态停止与 Agent 重启两条路径原先都会遗留孤儿 Categraf：
+GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop API
+再也够不到存活进程，收集器持续空推并占用 CPU。
+
+- 抽出 stopCategrafJob 供显式 stop 与看门狗共用
+- 30s 轮询停掉绑定终态（含已 prune）run 的采集进程
+- 按 pid 文件回收上一代孤儿，先校验 /proc cmdline 归属再发信号，
+  无法校验的平台一律不杀，避免 PID 复用误杀
+- 新增 5 个测试，含 Linux 真进程回收与豁免校验
+
+---
+
+## 2026-09-28 :: 5211513 :: fix(agent): 登录过期时凭 CSV 凭证重新登录恢复保活而非终止任务
+
+---
+
+## 2026-09-28 :: 68dd45b :: feat: AI 智能评估与 Categraf 采集异常可观测性
+
+- AI 智能评估：Manager 新增 LLM 配置/连通性/评估接口与 knowledge-dir 参数，
+  前端新增评估页面并接入报告导出；分析侧补齐上下文组装、提示词、脱敏与
+  报告生成（internal/analysis、internal/llmclient）及对应单测
+- Categraf：新增部署看门狗；采集进程异常改为一次性告警，采集轮询只查询
+  未终态部署，单个采集器退出不再中断整轮样本采集
+- 监控、运行任务、报告导出、隧道结果与验收页的数据结构同步调整
+
+---
+
+## 2026-09-28 :: 13469fd :: feat(license): 离线时间授权与 GUI License 授权页
+
+- internal/license：ed25519 签发验签、有效期窗口（到期日当天仍可用）、
+  24 小时时钟回拨检测；Manager 与 Agent 共用与 agent.yaml 同目录的
+  license.dat
+- licensectl：keygen / issue / verify / inspect 离线签发与校验工具
+- Manager 与 Agent 启动即校验，许可证缺失、过期、签名不符或系统时间
+  回拨一律拒绝启动，失败原因写入日志供前端定位
+- GUI 右上角问号新增「License授权」：独立页面展示激活日期、到期日期、
+  剩余天数与授权记录并支持导入；许可证无效时启动阶段不拉起本地服务，
+  改由弹窗引导导入（Tauri 直读直写文件，不依赖 Manager 存活）
+- build_desktop.ps1 依据 license-public-key.txt 生成公钥绑定，
+  verify-release.ps1 断言两者一致；私钥 license-private.key 不入库
+
+---
+
+## 2026-09-29 :: 37b077c :: test(monitoring): 补隧道实时曲线的区间边界与服务端 console 解析测试
+
+---
+
+## 2026-09-29 :: 0ba057b :: fix(gui): 新建连接验收的采集摘要跟随日志拉取频率刷新
+
+---
+
+## 2026-09-29 :: 0a2d7db :: feat(agent): 终端管理支持按节点卸载 Agent 并清理压测现场
+
+- 终端管理两张 Agent 表的「更多」菜单新增「卸载 Agent（清理压测现场）」，确认后逐节点执行，完成后展示远端逐步日志
+- Manager 新增 POST /api/agent/uninstall：优先走保存的 SSH 凭据（离线也能清、可删 systemd unit），无 SSH 时回退到 Agent 自清理；成功才删记录与反向会话，失败保留记录可重试，ssh_tunnel 顺带断开本机隧道
+- Agent 新增 POST /api/self/uninstall：同步停残留任务与采集器、删安装产物与配置、清 sdp-client-* 命名空间，停服务交给延迟子进程执行（systemctl stop 会带走本进程，Restart=always 下自杀会被拉起）
+- 安全护栏：Manager 本地 Agent 拒绝卸载；与其它程序共用的目录只删 Agent 文件、非安装布局直接拒绝 rm -rf；SSH 脚本的进程匹配串运行时拼出，避免 pkill -f 打死执行它的 shell
+- 新增 11 条 Go 测试覆盖目录护栏、脚本守卫与自清理回退
+
+---
+
+## 2026-09-29 :: ec5e536 :: fix(install): 一键部署脚本在管道执行时可自举离线包
+
+- curl|sudo bash 时 $0 是 bash，ROOT 退化成当前目录，末行找不到 install-agent.sh；随包文件缺失时改为从控制中心按需拉取（清单与 install-agent.sh 的 AGENT_BUNDLE_FILES + SHA256SUMS 一致，另带可选 iperf3），临时目录由 trap 清理
+- Manager 注入改为按赋值行整体替换：离线包里的 install.sh 被 build-linux-bundle.ps1 写死构建机地址，精确匹配空默认值那套替换永远命中不了
+- 新增 2 条测试覆盖包内脚本改写与管道自举；桩测（$0=bash + 空目录）验证 bootstrap → 拉取 → install-agent.sh 正常调用

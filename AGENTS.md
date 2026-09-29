@@ -4,6 +4,7 @@
 - Preserve unrelated worktree changes. Do not use destructive Git reset or checkout commands.
 - Use `apply_patch` for source and documentation edits.
 - Before handing off cross-layer changes, run `rtk go test ./...`, `rtk npm test`, `rtk npm run build`, and `rtk git diff --check`.
+- After every `git commit`, append that commit's full message (date `::` short hash `::` subject, then its body bullets, then `---`) to the end of the root `CHANGELOG.md`, keeping chronological order. Never rewrite existing entries; that file is the single place where release/commit notes are reviewed.
 
 ## SDP Capacity Acceptance
 
