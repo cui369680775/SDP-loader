@@ -732,3 +732,9 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 验证：rtk go test ./... 575 通过、rtk npm test 326 通过、rtk npm run build 成功、rtk git diff --check 干净；浏览器实测四个页签全流程，生成的 license.dat 经 licensectl verify 复验通过
 
 ---
+
+## 2026-09-29 :: 7a73fb2 :: docs: 追加 518a35c 的提交备注
+
+- 把 518a35c 的完整提交备注追加到根 CHANGELOG 末尾，按约定保持时间顺序
+
+---
