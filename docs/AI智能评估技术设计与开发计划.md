@@ -1,8 +1,7 @@
 # AI 智能评估 技术设计与开发计划
 
 > 首期范围（Phase 1-3）已实现：LLM 接入层、GUI 独立导航页、可疑点标记、历史写回与报告导出。
-> **Phase 5（产品知识库）已实现**：`knowledge/` 内嵌文档注入分析上下文（见 §7）。
-> Phase 4（授权式 Agent 排查）仅做挂载点预留。
+> **Phase 4（授权式 Agent 排查）与 Phase 5（产品知识库）均已实现**（见 §6、§7）。
 
 ## 1. 功能定位
 
@@ -92,11 +91,28 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
 - 前端 vitest：`analysisReport`(7) / `suspiciousPoints`(6) / `llmClient`(5) / `reportExport` AI 段(2)
 - 全量门禁：`rtk go test ./...`、`rtk npm test`、`rtk npm run build`、`rtk git diff --check`
 
-## 6. Phase 4 预留：授权式 Agent 排查（未实现）
+## 6. Phase 4：授权式 Agent 排查（已实现）
 
-- Agent 新增白名单**只读**采集端点 `/api/diag/collect`（pidstat/ss/dmesg/日志 grep/短窗 perf stat），采集结果落盘为 evidence
-- Manager 暴露 tool schema → LLM tool-use 循环；每个 tool call 先返回 `pending_authorization{command, target, risk_desc}` → GUI 弹框人工批准/拒绝 → 继续或终止
-- 挂载点：`handleAnalysisLLM` 的重试循环结构即为循环骨架；写操作命令永久禁用
+- **协议**：采用 prompt 内 `action` 协议（不依赖 function calling，任意 OpenAI 兼容
+  端点可用）。深度排查模式下模型输出
+  `{"action":{"tool":"<kind>","args":{...},"reason":"..."}}` 请求只读采集；
+  Manager 将会话挂起为 `pending_authorization`。
+- **人工授权**：GUI「深度排查（逐条授权）」按钮发起 → 弹框展示工具、将执行的命令、
+  目标执行端、模型理由、固定风险文案 → 批准/拒绝 → `POST /api/analysis/diag/authorize`
+  继续循环；轮次过程显示在页面日志区。
+- **执行**：批准后 Manager 经 `dispatchAgentRequest`（支持 direct/reverse 双通道）
+  调 Agent `POST /api/diag/collect`；采集输出**先脱敏**再以「工具执行结果」消息回灌
+  LLM，并追加 evidence_ref `diag.N`（findings 可引用）；拒绝则提示模型基于已有证据
+  继续且不得重复请求。
+- **Agent 白名单**（`cmd/quic-remote-agent/diag.go`）：`system/process/sockets/dmesg`
+  为固定 argv（sh -c 常量，无用户输入）；`log_grep` 仅允许
+  `/home/xindun/sdp/<服务>/logs/*` 与 `/home/xindun/agw/logs/*`，pattern 字符集白名单 +
+  禁止前导 `-` + `--` 分隔 + 15s 超时 + 64KB 输出上限；**无 shell 注入面，写操作永久禁用**。
+- **循环边界**：采集轮数上限 5（超出强制收敛输出报告）、非法工具自动拒绝并重提示、
+  解析/校验失败最多重试至轮数上限、会话 30 分钟 TTL（`Server.diagSessions`）。
+- **端点**：`POST /api/analysis/diag/start`、`POST /api/analysis/diag/authorize`。
+- 测试：Agent `diag_test.go`（类型白名单/路径逃逸/pattern 注入/HTTP）、
+  Manager `analysis_diag_test.go`（批准流含采集脱敏断言/拒绝流/非法工具/会话回收）。
 
 ## 7. Phase 5：产品知识库（已实现）
 
@@ -112,3 +128,24 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
 - **配置**：Manager flag `-knowledge-dir <dir>`（默认空 = 内嵌；指定目录读 `*.md`
   替代内嵌，不可用时回退）；请求体 `include_knowledge: false` 可关闭（默认开启）；
   响应 `knowledge_docs` 列出实际注入的文档，UI 显示"知识库 N 篇"。
+
+## 8. 数据出境与脱敏（外发风险防护）
+
+**风险**：SDP 的 access.log 明文含 `Authorization` 头、错误日志含 devFp/userId，
+日志切片随上下文发往 LLM（公有云时即出网）。三层防护：
+
+1. **出站脱敏（默认开启）**：`internal/analysis/redact.go` 对整个上下文 JSON 运行
+   11 条规则——`<key>[:=][value]` 组合规则兼容三种形态（明文日志 / JSON 字段 /
+   日志内嵌转义 JSON），覆盖 Authorization/Token/Password/API Key/JWT/密钥
+   （含 WireGuard 44 位 base64）/devFp/Sdp-Device/userId/手机号/邮箱/身份证/长哈希；
+   替换符不含引号，保证 payload 仍是合法 JSON；`evidence_keys` 不经过脱敏。
+   出站红线样例见 `knowledge/sdp-日志与监控.md`。
+2. **出境开关（llm-config）**：`keep_sensitive=true` 关闭脱敏（仅建议内网自建端点）；
+   `hide_logs=true` 日志章节与可疑点关联日志**完全不发送**（`ExcludeLogs`，
+   `data.logs` 证据键同步移除）。附加说明 `extra_notes` 同样脱敏。
+3. **UI 披露**：配置区常驻「数据出境说明」——列出发送内容清单、去向 base_url、
+   脱敏覆盖范围、API Key 存放位置（Manager 本地 0600）。
+
+知识库文档本身零凭据（`knowledge/README.md` 维护规则），随二进制内嵌分发。
+测试：`internal/analysis/redact_test.go`（规则用例 / JSON 保形 / 默认脱敏 /
+keep_sensitive / exclude_logs）、`cmd/quic-agent-manager` 出境策略端到端。

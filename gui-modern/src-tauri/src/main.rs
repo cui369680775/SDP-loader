@@ -839,7 +839,7 @@ mod tests {
 }
 
 /// Bundle dirs are versioned as sdp-agent-v<version>-<arch>, e.g.
-/// sdp-agent-v0.6.6-amd64. Prefer the newest versioned dir and keep the
+/// sdp-agent-v0.6.7-amd64. Prefer the newest versioned dir and keep the
 /// legacy quic-remote-bundle-linux-amd64 name as a fallback.
 fn resolve_bundle_dir(root: &std::path::Path) -> std::path::PathBuf {
     let dist = root.join("dist");
@@ -864,7 +864,7 @@ fn resolve_bundle_dir(root: &std::path::Path) -> std::path::PathBuf {
     if legacy.exists() {
         return legacy;
     }
-    dist.join("sdp-agent-v0.6.6-amd64")
+    dist.join("sdp-agent-v0.6.7-amd64")
 }
 
 // ---------------------------------------------------------------------------

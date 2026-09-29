@@ -471,6 +471,37 @@ let execLogMirror: string[] = [];
 let controlPollInFlight = false;
 let controlPollInFlightPromise: Promise<void> | null = null;
 
+// Agent 的惊群重连风暴响应字段（wireguard_storm.go）。GUI 曾读 reconnected_clients /
+// rto_ms（均不存在），导致"成功恢复 0、最大RTO 0ms"恒成立的错误结论。
+type WireGuardStormItem = {
+  label?: string;
+  ok?: boolean;
+  job_id?: string;
+  total_clients?: number;
+  triggered_clients?: number;
+  trigger_failed?: number;
+  trigger_duration_ms?: number;
+  trigger_errors?: string[];
+  recovered_clients?: number;
+  recovery_rate_percent?: number;
+  recovery_duration_ms?: number;
+  max_recovery_ms?: number;
+  avg_recovery_ms?: number;
+  messages?: string[];
+};
+type WireGuardStormState = {
+  total: number;
+  triggered: number;
+  triggerFailed: number;
+  recovered: number;
+  recoveryRate: number;
+  maxRto: number;
+  avgRto: number;
+  triggerMs: number;
+  recoveryMs: number;
+  items: WireGuardStormItem[];
+};
+
 export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5ExecutionControllerDependencies, executionFutureDependencies: { current: AppShellJmxV5ExecutionFutureDependencies }) {
   const {
     view, model, setView, setRunDomain, runOrder, runEnabled,
@@ -2078,7 +2109,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
   };
 
   const [wireGuardStormRunning, setWireGuardStormRunning] = useState(false);
-  const [wireGuardStormResult, setWireGuardStormResult] = useState<any>(null);
+  // Agent 响应字段与历史错位（reconnected_clients/rto_ms 不存在）的修复见模块顶部
+  // WireGuardStormItem 注释；结果状态此前从未被渲染。
+  const [wireGuardStormResult, setWireGuardStormResult] = useState<WireGuardStormState | null>(null);
 
   const triggerWireGuardReconnectStorm = async () => {
     const activeJobs = wireGuardClientsJobsRef.current.filter((job) => job.status === "done" || job.status === "running");
@@ -2087,26 +2120,53 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       return;
     }
     setWireGuardStormRunning(true);
-    setWireGuardClientsLog((prev) => [...prev, `[STORM] 正在向 ${activeJobs.length} 个 Agent 发起惊群重连风暴打击...`].slice(-260));
+    setWireGuardStormResult(null);
+    setWireGuardClientsLog((prev) => [...prev, `[STORM] 正在向 ${activeJobs.length} 个 Agent 的客户端池发起惊群重连风暴（并发 64，恢复探测上限 30s）...`].slice(-260));
     try {
-      const results = await Promise.allSettled(activeJobs.map(async (job) => {
-        const res = await proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/storm`, "POST", { mode: "reconnect", workers: 64 }) as any;
+      const results = await Promise.allSettled(activeJobs.map(async (job): Promise<WireGuardStormItem> => {
+        const res = await proxyAgent(job.baseUrl, `/api/wireguard/clients/${job.jobId}/storm`, "POST", { concurrency: 64, probe_sync: true, timeout_sec: 30 }) as WireGuardStormItem;
         return { label: job.label, ...res };
       }));
       const fulfilled = results
-        .filter((r): r is PromiseFulfilledResult<any> => r.status === "fulfilled")
+        .filter((r): r is PromiseFulfilledResult<WireGuardStormItem> => r.status === "fulfilled")
         .map((r) => r.value);
       const rejected = results
         .filter((r): r is PromiseRejectedResult => r.status === "rejected")
         .map((r) => r.reason);
 
       if (fulfilled.length > 0) {
-        const total = fulfilled.reduce((acc, cur) => acc + (cur.total_clients || 0), 0);
-        const reconnected = fulfilled.reduce((acc, cur) => acc + (cur.reconnected_clients || 0), 0);
-        const maxRto = Math.max(...fulfilled.map((cur) => cur.rto_ms || 0));
-        setWireGuardStormResult({ total, reconnected, maxRto, items: fulfilled });
-        message.success(`惊群重连风暴完成：总数 ${total}，成功恢复 ${reconnected}，最大RTO ${maxRto}ms`);
-        setWireGuardClientsLog((prev) => [...prev, `[STORM] 重连风暴打击结束: 恢复率 ${(reconnected/Math.max(1, total)*100).toFixed(1)}%, 最大RTO: ${maxRto}ms`].slice(-260));
+        const total = fulfilled.reduce((acc, cur) => acc + Number(cur.total_clients || 0), 0);
+        const triggered = fulfilled.reduce((acc, cur) => acc + Number(cur.triggered_clients || 0), 0);
+        const triggerFailed = fulfilled.reduce((acc, cur) => acc + Number(cur.trigger_failed || 0), 0);
+        const recovered = fulfilled.reduce((acc, cur) => acc + Number(cur.recovered_clients || 0), 0);
+        const recoveryRate = total > 0 ? Math.round((recovered / total) * 1000) / 10 : 0;
+        const maxRto = Math.max(0, ...fulfilled.map((cur) => Number(cur.max_recovery_ms || 0)));
+        const recoveredWeighted = fulfilled.reduce((acc, cur) => acc + Number(cur.recovered_clients || 0), 0);
+        const avgRto = recoveredWeighted > 0
+          ? Math.round(fulfilled.reduce((acc, cur) => acc + Number(cur.avg_recovery_ms || 0) * Number(cur.recovered_clients || 0), 0) / recoveredWeighted)
+          : 0;
+        const triggerMs = Math.max(0, ...fulfilled.map((cur) => Number(cur.trigger_duration_ms || 0)));
+        const recoveryMs = Math.max(0, ...fulfilled.map((cur) => Number(cur.recovery_duration_ms || 0)));
+        setWireGuardStormResult({ total, triggered, triggerFailed, recovered, recoveryRate, maxRto, avgRto, triggerMs, recoveryMs, items: fulfilled });
+
+        const summary = `总数 ${total}，触发成功 ${triggered}，触发失败 ${triggerFailed}，恢复 ${recovered}（${recoveryRate}%），最大恢复耗时 ${maxRto}ms，平均 ${avgRto}ms`;
+        if (triggerFailed > 0) {
+          message.warning(`惊群重连风暴完成，但有触发失败：${summary}`);
+        } else if (recovered === 0) {
+          message.warning(`惊群重连风暴完成，但未观测到握手恢复：${summary}。请检查隧道连通性与目标网关状态`);
+        } else {
+          message.success(`惊群重连风暴完成：${summary}`);
+        }
+        setWireGuardClientsLog((prev) => [
+          ...prev,
+          `[STORM] 打击结束: ${summary}`,
+          ...fulfilled.flatMap((item) => (item.messages || []).map((line) => `[STORM][${item.label || item.job_id || "agent"}] ${line}`))
+        ].slice(-260));
+
+        // 风暴效果要体现在界面上：立即拉一轮客户端健康，让表格反映中断与恢复。
+        if (wireGuardClientsJobsRef.current.length) {
+          void pollWireGuardClientsJobs(wireGuardClientsJobsRef.current).catch(() => undefined);
+        }
       }
       if (rejected.length > 0) {
         message.error(`部分 Agent 重连风暴触发失败 (${rejected.length} 个失败)`);

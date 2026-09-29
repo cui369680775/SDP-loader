@@ -29,7 +29,7 @@ foreach ($binding in @(
     throw "Version binding is stale or missing: $binding. Run scripts\build_desktop.ps1 to regenerate release bindings."
   }
 }
-# Bundle naming: sdp-agent-v<agent_version>-<goarch>, e.g. sdp-agent-v0.6.6-amd64.
+# Bundle naming: sdp-agent-v<agent_version>-<goarch>, e.g. sdp-agent-v0.6.7-amd64.
 # The version tracks release-version.json; the arch suffix tracks GoArch so
 # arm64 builds produce sdp-agent-vX.Y.Z-arm64 automatically after unpacking.
 $bundleLeaf = "sdp-agent-v$agentVersion-$GoArch"

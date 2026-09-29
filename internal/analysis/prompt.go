@@ -40,8 +40,18 @@ JSON Schema（严格遵守字段名与取值）：
 严重度参考：critical=导致压测失败或验收证据失效；warning=明显异常但未必致命；info=事实性观察。
 confidence 参考：high=数据完整且证据链闭合；medium=证据基本充分但有缺口；low=数据残缺只能给出初步判断。`
 
+// SystemPrompt returns the default system prompt (used by the deep-dive
+// loop, which appends its own action protocol section).
+func SystemPrompt() string { return systemPrompt }
+
 // BuildMessages assembles the chat messages for one analysis run.
 func BuildMessages(built BuiltContext, extraNotes string) []llmclient.Message {
+	return BuildMessagesWithSystem(systemPrompt, built, extraNotes)
+}
+
+// BuildMessagesWithSystem is BuildMessages with a caller-supplied system
+// prompt (the Phase-4 diag loop appends the action protocol to it).
+func BuildMessagesWithSystem(system string, built BuiltContext, extraNotes string) []llmclient.Message {
 	var user strings.Builder
 	user.WriteString("请对以下压测执行做智能评估分析。\n\n<context>\n")
 	user.WriteString(built.JSON)
@@ -64,7 +74,7 @@ func BuildMessages(built BuiltContext, extraNotes string) []llmclient.Message {
 	}
 	user.WriteString("\n只输出 JSON 对象。")
 	return []llmclient.Message{
-		{Role: "system", Content: systemPrompt},
+		{Role: "system", Content: system},
 		{Role: "user", Content: user.String()},
 	}
 }

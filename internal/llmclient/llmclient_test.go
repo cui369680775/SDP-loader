@@ -162,6 +162,49 @@ func TestCompleteHonorsContextTimeout(t *testing.T) {
 	}
 }
 
+func TestListModels(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer k" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"deepseek-v3"},{"id":"qwen-max"},{"id":"deepseek-v3"}]}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, APIKey: "k", Model: "deepseek-v3"})
+	models, err := client.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels failed: %v", err)
+	}
+	joined := strings.Join(models, ",")
+	if joined != "deepseek-v3,qwen-max" {
+		t.Fatalf("expected deduped model ids, got %q", joined)
+	}
+}
+
+func TestListModelsRejectsEmptyAndUnreachable(t *testing.T) {
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer empty.Close()
+	if _, err := New(Config{BaseURL: empty.URL, Model: "m"}).ListModels(context.Background()); err == nil {
+		t.Fatal("empty model list must be an error so callers fall back to manual input")
+	}
+
+	missing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer missing.Close()
+	if _, err := New(Config{BaseURL: missing.URL, Model: "m"}).ListModels(context.Background()); err == nil {
+		t.Fatal("endpoints without /models must fall back gracefully")
+	}
+}
+
 func TestWithDefaults(t *testing.T) {
 	cfg := Config{BaseURL: "http://x/", Model: " m "}.WithDefaults()
 	if cfg.TimeoutSec != 180 || cfg.MaxTokens != 4096 {

@@ -156,6 +156,8 @@ type Server struct {
 	historyPath            string
 	llmConfigPath          string
 	knowledgeDir           string
+	diagSessions           map[string]*diagSession
+	diagMu                 sync.Mutex
 	historyMu              sync.RWMutex
 	historyLoaded          bool
 	historyCache           []map[string]any
@@ -249,6 +251,7 @@ func main() {
 		historyPath:            *historyPath,
 		llmConfigPath:          *llmConfigFile,
 		knowledgeDir:           strings.TrimSpace(*knowledgeDirectory),
+		diagSessions:           map[string]*diagSession{},
 		sshTunnels:             make(map[string]*SSHTunnel),
 		categrafDeployments:    make(map[string]categrafDeployment),
 		reverseSessions:        make(map[string]*reverseSession),
@@ -335,6 +338,8 @@ func main() {
 	http.HandleFunc("/api/analysis/llm", s.handleAnalysisLLM)
 	http.HandleFunc("/api/analysis/config", s.handleAnalysisConfig)
 	http.HandleFunc("/api/analysis/test", s.handleAnalysisTest)
+	http.HandleFunc("/api/analysis/diag/start", s.handleAnalysisDiagStart)
+	http.HandleFunc("/api/analysis/diag/authorize", s.handleAnalysisDiagAuthorize)
 	http.HandleFunc("/api/local-agent/ensure", s.handleEnsureLocalAgent)
 	http.HandleFunc("/api/local-agent/stop", s.handleStopLocalAgent)
 	http.HandleFunc("/api/local-runtime/stop", s.handleStopLocalRuntime)
@@ -1462,7 +1467,7 @@ func replaceShellAssignment(content, name, value string) string {
 }
 
 // bundleArchiveName resolves the versioned sdp-agent tarball, e.g.
-// sdp-agent-v0.6.6-amd64.tar.gz. The name tracks release-version.json and
+// sdp-agent-v0.6.7-amd64.tar.gz. The name tracks release-version.json and
 // GOARCH so one glance shows the version and target architecture.
 func bundleArchiveName() string {
 	return fmt.Sprintf("sdp-agent-v%s-%s.tar.gz", expectedLocalAgentVersion, runtime.GOARCH)
@@ -1596,6 +1601,31 @@ func (s *Server) applyBundleUpdateState(agent *Agent) {
 		return
 	}
 	agent.UpdateAvailable = !agentVersionAtLeast(agent.Version, expectedLocalAgentVersion)
+	// 修订闸门只针对"语义版本相同但构建不同"的情况：0.6.6 时期 agent 源码在版本号
+	// 未 bump 的情况下继续演进（10+ 次提交），同版本旧构建被版本闸门放行、GUI 恒显
+	// "已最新"、更新按钮被禁用，双端修复只生效一半时看起来像"修过的问题在新包里复现"。
+	// 版本更低仍由版本闸门提示；版本更高的 Agent 不反向打扰。
+	sameVersion := agentVersionAtLeast(agent.Version, expectedLocalAgentVersion) &&
+		agentVersionAtLeast(expectedLocalAgentVersion, agent.Version)
+	if !sameVersion {
+		return
+	}
+	expected := strings.TrimSpace(s.expectedBundleRevision())
+	actual := strings.TrimSpace(agent.BundleRevision)
+	if expected == "" || actual == "" || actual == expected {
+		return
+	}
+	agent.BundleMismatch = true
+	agent.BundleMismatchReason = fmt.Sprintf("Agent 构建修订 %s 与 Manager 发布包 %s 不一致（版本号同为 %s），请在终端管理更新 Agent",
+		revisionPrefix(actual), revisionPrefix(expected), agent.Version)
+	agent.UpdateAvailable = true
+}
+
+func revisionPrefix(value string) string {
+	if len(value) > 12 {
+		return value[:12]
+	}
+	return value
 }
 
 func agentVersionAtLeast(version, expected string) bool {

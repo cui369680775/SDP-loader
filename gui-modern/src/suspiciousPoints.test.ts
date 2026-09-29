@@ -139,4 +139,24 @@ describe("extractSuspiciousPoints", () => {
     expect(extractSuspiciousPoints(record({ monitoringSnapshot: undefined }))).toEqual([]);
     expect(extractSuspiciousPoints(undefined)).toEqual([]);
   });
+
+  it("explains relative jumps with label, ratio, baseline and judgment", () => {
+    const diskSeries = {
+      node_id: "svc-a",
+      metric: "disk_read_MBps",
+      unit: "MB/s",
+      points: [3, 3, 3, 3, 3, 3, 3, 3, 118, 118, 3, 3].map((value, index) => ({ at: iso(BASE, index * 10), value }))
+    };
+    const points = extractSuspiciousPoints(record({ monitoringSnapshot: snapshot({ alerts: [], series: [diskSeries] }) }));
+    const disk = points.find((point) => point.metric === "disk_read_MBps");
+    expect(disk).toBeTruthy();
+    // 理由必须自解释：中文名+原始指标、基线、峰值、倍数、判读口径
+    expect(disk!.reason).toContain("磁盘读取带宽");
+    expect(disk!.reason).toContain("disk_read_MBps");
+    expect(disk!.reason).toContain("3 MB/s");
+    expect(disk!.reason).toContain("118 MB/s");
+    expect(disk!.reason).toContain("39.3×");
+    expect(disk!.reason).toContain("判读：");
+    expect(disk!.peak_value).toBe(118);
+  });
 });

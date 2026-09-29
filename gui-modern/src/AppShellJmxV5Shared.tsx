@@ -1507,6 +1507,10 @@ export function agentVersionState(version?: string) {
 }
 
 export function agentUpdateState(agent: Pick<Agent, "version" | "update_available" | "bundle_mismatch">) {
+  // 修订不一致优先于版本号：同版本不同构建必须提示更新。此前版本号判定排在
+  // 前面，旧构建 Agent 恒显"已最新"、更新按钮被禁用，双端修复只生效一半时
+  // 看起来像"修过的问题在新包里复现"。
+  if (agent.bundle_mismatch) return { status: "stale_build", label: "构建过旧", color: "gold" };
   if (agentVersionAtLeast(agent.version || "", EXPECTED_AGENT_VERSION)) {
     return { status: "latest", label: "已最新", color: "green" };
   }

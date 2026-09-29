@@ -1,8 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
-import { Alert, Button, Card, Empty, Input, message, Space, Spin, Table, Tag, Typography } from "antd";
-import { RobotOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Alert, AutoComplete, Button, Card, Empty, Input, message, Modal, Space, Spin, Switch, Table, Tag, Typography } from "antd";
+import { RobotOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
-import { fetchLLMConfig, runAIAnalysis, saveLLMConfig, testLLMConnection, type LLMConfig } from "./llmClient";
+import {
+  authorizeDiagAction,
+  fetchLLMConfig,
+  runAIAnalysis,
+  saveLLMConfig,
+  startDiagAnalysis,
+  testLLMConnection,
+  type DiagResponse,
+  type LLMConfig
+} from "./llmClient";
 import {
   AI_CONFIDENCE_LABEL,
   AI_DATA_QUALITY_LABEL,
@@ -12,7 +21,7 @@ import {
   type AIAnalysisResponse,
   type AIStoredAnalysis
 } from "./analysisReport";
-import { extractSuspiciousPoints, type SuspiciousPoint } from "./suspiciousPoints";
+import { extractSuspiciousPoints, formatMetricValue, formatPointTime, metricMeta, type SuspiciousPoint } from "./suspiciousPoints";
 import { listRunHistory, updateRunHistory, type RunHistoryRecord } from "./runHistory";
 import { upsertManagerHistory } from "./managerClient";
 import { FieldGrid, Field, Section, Stack } from "./ui/Layout";
@@ -57,6 +66,11 @@ export function AIAssessmentView() {
   const [analysisError, setAnalysisError] = useState("");
   const [result, setResult] = useState<AIAnalysisResponse | null>(null);
   const [resultIssues, setResultIssues] = useState<string[]>([]);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [pendingDiag, setPendingDiag] = useState<DiagResponse | null>(null);
+  const [diagLog, setDiagLog] = useState<string[]>([]);
+  const diagPointsRef = useRef<SuspiciousPoint[]>([]);
+  const [modelOptions, setModelOptions] = useState<string[]>([]);
 
   const records = useMemo(
     () => [...(history || [])].sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()),
@@ -109,12 +123,45 @@ export function AIAssessmentView() {
     setTesting(true);
     try {
       const response = await testLLMConnection(managerBase);
-      message.success(`连接测试通过：${response.message || "连通正常"}（${response.model || config.model}）`);
+      const models = (response.models || []).map((item) => String(item || "").trim()).filter(Boolean);
+      setModelOptions(models);
+      if (models.length) {
+        setConfig((prev) => ({
+          ...prev,
+          model: prev.model && models.includes(prev.model) ? prev.model : prev.model || models[0]
+        }));
+        message.success(`连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型，请在下拉中选择`);
+      } else {
+        message.success(`连接测试通过：${response.message || "连通正常"}（端点未返回模型列表，可手动输入模型名称）`);
+      }
     } catch (error) {
       message.error(`连接测试失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setTesting(false);
     }
+  };
+
+  const finalizeAnalysis = (response: AIAnalysisResponse, points: SuspiciousPoint[]) => {
+    const issues = validateAnalysisResponse(response);
+    const stored: AIStoredAnalysis = {
+      report: response.report,
+      analyzed_at: response.analyzed_at,
+      model: response.model,
+      evidence_keys: response.evidence_keys,
+      warnings: [...(response.warnings || []), ...issues],
+      omitted_sections: response.omitted_sections,
+      knowledge_docs: response.knowledge_docs,
+      truncated: response.truncated,
+      suspicious_points: points
+    };
+    const updated = updateRunHistory(selectedId, { aiAnalysis: stored });
+    if (updated) upsertManagerHistory(managerBase, updated).catch(() => undefined);
+    setHistory(listRunHistory());
+    setResult(response);
+    setResultIssues(issues);
+    if (issues.length) message.warning("结论已生成，但部分引用未通过校验（已在结果中标注）");
+    else message.success("AI 智能评估完成，已写入历史记录");
+    return issues;
   };
 
   const handleAnalyze = async () => {
@@ -130,29 +177,77 @@ export function AIAssessmentView() {
         suspicious_points: points,
         extra_notes: extraNotes.trim()
       });
-      const issues = validateAnalysisResponse(response);
-      const stored: AIStoredAnalysis = {
-        report: response.report,
-        analyzed_at: response.analyzed_at,
-        model: response.model,
-        evidence_keys: response.evidence_keys,
-        warnings: [...(response.warnings || []), ...issues],
-        omitted_sections: response.omitted_sections,
-        knowledge_docs: response.knowledge_docs,
-        truncated: response.truncated,
-        suspicious_points: points
-      };
-      const updated = updateRunHistory(selected.id, { aiAnalysis: stored });
-      if (updated) upsertManagerHistory(managerBase, updated).catch(() => undefined);
-      setHistory(listRunHistory());
-      setResult(response);
-      setResultIssues(issues);
-      if (issues.length) message.warning("结论已生成，但部分引用未通过校验（已在结果中标注）");
-      else message.success("AI 智能评估完成，已写入历史记录");
+      finalizeAnalysis(response, points);
     } catch (error) {
       setAnalysisError(error instanceof Error ? error.message : String(error));
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const handleDiagResponse = (resp: DiagResponse) => {
+    if (resp.status === "pending_authorization" && resp.action && resp.session_id) {
+      const action = resp.action;
+      setDiagLog((prev) => [...prev, `第 ${resp.iterations} 轮：请求采集【${action.summary}】— ${action.reason}`]);
+      setPendingDiag(resp);
+      return;
+    }
+    if (resp.report) {
+      const normalized: AIAnalysisResponse = {
+        report: resp.report,
+        record_id: resp.record_id || selectedId,
+        model: resp.model || "",
+        evidence_keys: resp.evidence_keys || [],
+        omitted_sections: resp.omitted_sections || [],
+        knowledge_docs: resp.knowledge_docs,
+        truncated: Boolean(resp.truncated),
+        warnings: resp.warnings || [],
+        analyzed_at: resp.analyzed_at || new Date().toISOString(),
+        attempts: resp.attempts || resp.iterations
+      };
+      finalizeAnalysis(normalized, diagPointsRef.current);
+      setDiagLog((prev) => [...prev, `完成：${normalized.attempts} 轮调用，产出 ${normalized.report.findings.length} 条发现`]);
+      return;
+    }
+    setAnalysisError("排查结束但未返回结论");
+  };
+
+  const handleDiagStart = async () => {
+    if (!selected) return;
+    setDiagBusy(true);
+    setAnalysisError("");
+    setResult(null);
+    setResultIssues([]);
+    setDiagLog(["发起深度排查：LLM 可在你逐条授权后于执行端做只读采集…"]);
+    try {
+      const points = extractSuspiciousPoints(selected);
+      diagPointsRef.current = points;
+      const resp = await startDiagAnalysis(managerBase, {
+        record_id: selected.id,
+        suspicious_points: points,
+        extra_notes: extraNotes.trim()
+      });
+      handleDiagResponse(resp);
+    } catch (error) {
+      setAnalysisError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const handleDiagDecision = async (approve: boolean) => {
+    const current = pendingDiag;
+    if (!current?.session_id) return;
+    setPendingDiag(null);
+    setDiagBusy(true);
+    setDiagLog((prev) => [...prev, approve ? "→ 已授权，执行只读采集…" : "→ 已拒绝该采集请求，模型将基于已有证据继续"]);
+    try {
+      const resp = await authorizeDiagAction(managerBase, current.session_id, approve);
+      handleDiagResponse(resp);
+    } catch (error) {
+      setAnalysisError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDiagBusy(false);
     }
   };
 
@@ -177,6 +272,13 @@ export function AIAssessmentView() {
   }, [result, resultIssues, selected]);
 
   const configured = Boolean(config.base_url && config.model);
+
+  const selectRecord = (record: RunHistoryRecord) => {
+    setSelectedId(record.id);
+    setResult(null);
+    setResultIssues([]);
+    setAnalysisError("");
+  };
 
   const columns = [
     {
@@ -208,7 +310,12 @@ export function AIAssessmentView() {
       title: "完成时间",
       key: "finishedAt",
       width: 170,
-      render: (_: unknown, record: RunHistoryRecord) => (record.finishedAt || record.startedAt || "").replace("T", " ").slice(0, 19)
+      render: (_: unknown, record: RunHistoryRecord) => {
+        const at = record.finishedAt || record.startedAt || "";
+        if (!at) return "-";
+        const date = new Date(at);
+        return Number.isNaN(date.getTime()) ? at : date.toLocaleString("zh-CN", { hour12: false });
+      }
     },
     {
       title: "证据",
@@ -268,13 +375,29 @@ export function AIAssessmentView() {
                 onChange={(event) => setConfig({ ...config, base_url: event.target.value })}
               />
             </Field>
-            <Field label="模型名称">
-              <Input
-                value={config.model}
-                placeholder="qwen-max / deepseek-v3 / llama3 等"
-                onChange={(event) => setConfig({ ...config, model: event.target.value })}
-              />
-            </Field>
+            {modelOptions.length > 0 ? (
+              <Field label="模型名称（测试连接已获取可用列表）" hint="可下拉选择，也支持手动输入其它模型名">
+                <AutoComplete
+                  value={config.model}
+                  options={[...new Set([config.model, ...modelOptions])].filter(Boolean).map((value) => ({ value }))}
+                  placeholder="请选择或输入模型名称"
+                  onChange={(value) => setConfig({ ...config, model: value })}
+                  filterOption={(input, option) => String(option?.value || "").toLowerCase().includes(input.toLowerCase())}
+                />
+              </Field>
+            ) : config.model ? (
+              <Field label="模型名称" hint="点击「测试连接」可刷新为下拉选择">
+                <Input
+                  value={config.model}
+                  placeholder="qwen-max / deepseek-v3 / llama3 等"
+                  onChange={(event) => setConfig({ ...config, model: event.target.value })}
+                />
+              </Field>
+            ) : (
+              <Field label="模型名称" hint="先填写 Base URL 与 API Key，点击「测试连接」后自动获取可用模型列表">
+                <Input disabled placeholder="测试连接后可从下拉选择" />
+              </Field>
+            )}
             <Field label={`API Key${apiKeySet ? "（已保存，留空保持不变）" : ""}`}>
               <Input.Password
                 value={apiKeyInput}
@@ -304,31 +427,66 @@ export function AIAssessmentView() {
                 onChange={(event) => setConfig({ ...config, temperature: Number(event.target.value) })}
               />
             </Field>
+            <Field label="发送前脱敏（推荐保持开启）" hint="Authorization/Token/JWT/密钥/设备指纹/手机号等出站前替换为 [REDACTED]">
+              <Switch
+                checked={!config.keep_sensitive}
+                onChange={(checked) => setConfig({ ...config, keep_sensitive: !checked })}
+              />
+            </Field>
+            <Field label="不发送任何日志内容" hint="勾选后上下文完全不含日志行与可疑点关联日志">
+              <Switch
+                checked={Boolean(config.hide_logs)}
+                onChange={(checked) => setConfig({ ...config, hide_logs: checked })}
+              />
+            </Field>
           </FieldGrid>
         )}
         <Alert
           style={{ marginTop: 12 }}
-          type="info"
+          type="warning"
           showIcon
-          message="配置保存在 Manager 侧 llm-config.json（0600），API Key 不会出现在页面回显或日志中。支持公有云与内网自建的 OpenAI 兼容端点。"
+          message="数据出境说明（本页分析会将数据发往上方 Base URL 指向的 LLM 服务）"
+          description={
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              <li>
+                发送内容：结果统计与评估证据、资源指标摘要、可疑点标记、
+                {config.hide_logs ? "（日志已按配置禁止发送）" : "日志错误切片（默认脱敏后发送）"}、
+                产品知识库文档、你填写的补充说明。
+              </li>
+              <li>默认脱敏覆盖：Authorization/Token/JWT/API Key/WireGuard 密钥/设备指纹/用户 ID/手机号/邮箱。</li>
+              <li>公有云端点请保持脱敏开启；内网自建（vLLM/Ollama）如需原始日志细节，可临时关闭脱敏。</li>
+              <li>API Key 仅存 Manager 本地 llm-config.json（0600 权限），不会出现在回显或日志中。</li>
+            </ul>
+          }
         />
       </Section>
 
       <Section title="2. 选择压测记录">
+        <Alert
+          style={{ marginBottom: 12 }}
+          type="info"
+          showIcon
+          message="勾选要分析的记录（每项分析针对单条记录）"
+          description="勾选框与行点击等效；切换勾选会清空上一次的分析展示。证据列标出该记录可用的结果/监控/规则评估/日志与自动检出的可疑点数量。"
+        />
         <Table
           rowKey="id"
           size="small"
           columns={columns}
           dataSource={records}
           pagination={{ pageSize: 8, showSizeChanger: false }}
+          rowSelection={{
+            type: "checkbox",
+            selectedRowKeys: selectedId ? [selectedId] : [],
+            onSelect: (record, selected) => {
+              // 单选语义：勾选即切换；取消勾选不释放选择（分析必须有目标记录）。
+              if (selected) selectRecord(record as RunHistoryRecord);
+            },
+            getCheckboxProps: () => ({ name: "ai-analysis-record" })
+          }}
           rowClassName={(record) => (record.id === selectedId ? "ant-table-row-selected" : "")}
           onRow={(record) => ({
-            onClick: () => {
-              setSelectedId(record.id);
-              setResult(null);
-              setResultIssues([]);
-              setAnalysisError("");
-            }
+            onClick: () => selectRecord(record)
           })}
           locale={{ emptyText: <Empty description="暂无历史记录，请先完成一次压测" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
         />
@@ -336,22 +494,45 @@ export function AIAssessmentView() {
           <Card size="small" style={{ marginTop: 12 }} title={`可疑点预览：${selected.name || selected.id}`} extra={<Tag>{suspiciousPoints.length} 个</Tag>}>
             {suspiciousPoints.length ? (
               <Stack gap="xs">
-                {suspiciousPoints.map((point, index) => (
-                  <div key={`${point.metric}-${index}`}>
-                    <Space size={6} wrap>
-                      <Tag color={SEVERITY_COLOR[point.severity] || "default"}>{AI_SEVERITY_LABEL[point.severity] || point.severity}</Tag>
-                      <Text strong>{point.node_id ? `${point.node_id} · ` : ""}{point.metric}</Text>
-                      <Text type="secondary">峰值 {point.peak_value}</Text>
-                      {point.start_at ? (
-                        <Text type="secondary">
-                          {point.start_at.replace("T", " ").slice(11, 19)} ~ {point.end_at.replace("T", " ").slice(11, 19)}
-                        </Text>
+                {suspiciousPoints.map((point, index) => {
+                  const meta = metricMeta(point.metric);
+                  const startMs = Date.parse(point.start_at);
+                  const endMs = Date.parse(point.end_at);
+                  const durationSec = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs ? Math.round((endMs - startMs) / 1000) : 0;
+                  return (
+                    <div key={`${point.metric}-${index}`} style={{ padding: "8px 10px", border: "1px solid #f0f0f0", borderRadius: 6, background: "#fff" }}>
+                      <Space size={6} wrap>
+                        <Tag color={SEVERITY_COLOR[point.severity] || "default"}>{AI_SEVERITY_LABEL[point.severity] || point.severity}</Tag>
+                        <Text strong>{point.node_id ? `${point.node_id} · ` : ""}{meta.label}</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>{point.metric}</Text>
+                        <Text>峰值 {formatMetricValue(point.metric, point.peak_value)}</Text>
+                        {point.start_at ? (
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            {formatPointTime(point.start_at)} ~ {formatPointTime(point.end_at)}{durationSec > 0 ? `（持续 ${durationSec}s）` : ""}
+                          </Text>
+                        ) : (
+                          <Text type="secondary" style={{ fontSize: 12 }}>阈值告警（无采样窗口）</Text>
+                        )}
+                      </Space>
+                      <div style={{ marginTop: 4 }}>
+                        <Text type="secondary" style={{ fontSize: 12 }}>{point.reason}</Text>
+                      </div>
+                      {point.related_log_lines?.length ? (
+                        <div style={{ marginTop: 6 }}>
+                          <Text type="secondary" style={{ fontSize: 12 }}>关联日志（{point.related_log_lines.length} 条）：</Text>
+                          {point.related_log_lines.map((line, lineIndex) => (
+                            <div
+                              key={lineIndex}
+                              style={{ marginTop: 2, padding: "2px 6px", background: "#f8fafc", border: "1px solid #eef2f7", borderRadius: 4, fontFamily: "Consolas, monospace", fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-all" }}
+                            >
+                              {line}
+                            </div>
+                          ))}
+                        </div>
                       ) : null}
-                      {point.related_log_lines?.length ? <Tag color="purple">{point.related_log_lines.length} 条关联日志</Tag> : null}
-                    </Space>
-                    <div><Text type="secondary" style={{ fontSize: 12 }}>{point.reason}</Text></div>
-                  </div>
-                ))}
+                    </div>
+                  );
+                })}
               </Stack>
             ) : (
               <Text type="secondary">未检测到指标异常窗口（监控告警/尖峰/对齐日志均无命中）。</Text>
@@ -371,23 +552,75 @@ export function AIAssessmentView() {
             />
           </Field>
         </FieldGrid>
-        <Space style={{ marginTop: 12 }}>
+        <Space style={{ marginTop: 12 }} wrap>
           <Button
             type="primary"
             icon={<ThunderboltOutlined />}
             loading={analyzing}
-            disabled={!selected || !configured}
+            disabled={!selected || !configured || diagBusy}
             onClick={handleAnalyze}
           >
             {analyzing ? "分析中（约 30-90 秒）..." : "开始智能评估"}
           </Button>
+          <Button
+            icon={<SafetyCertificateOutlined />}
+            loading={diagBusy}
+            disabled={!selected || !configured || analyzing}
+            onClick={handleDiagStart}
+          >
+            {diagBusy ? "排查进行中..." : "深度排查（逐条授权）"}
+          </Button>
           {selected && !configured ? <Text type="danger">请先完成 LLM 配置</Text> : null}
           {selected && configured ? <Text type="secondary">将分析「{selected.name || selected.id}」，含 {suspiciousPoints.length} 个可疑点</Text> : null}
         </Space>
+        {diagLog.length ? (
+          <div style={{ marginTop: 10, padding: "8px 12px", background: "#f8fafc", border: "1px solid #e4e7ec", borderRadius: 6 }}>
+            {diagLog.map((line, index) => (
+              <div key={index}>
+                <Text type="secondary" style={{ fontSize: 12 }}>{line}</Text>
+              </div>
+            ))}
+          </div>
+        ) : null}
         {analysisError ? (
           <Alert style={{ marginTop: 12 }} type="error" showIcon message="分析失败" description={analysisError} />
         ) : null}
       </Section>
+
+      <Modal
+        title="深度排查 · 采集授权"
+        open={Boolean(pendingDiag?.action)}
+        onCancel={() => handleDiagDecision(false)}
+        footer={[
+          <Button key="deny" onClick={() => handleDiagDecision(false)}>拒绝</Button>,
+          <Button key="approve" type="primary" onClick={() => handleDiagDecision(true)}>批准执行</Button>
+        ]}
+      >
+        {pendingDiag?.action ? (
+          <Stack gap="xs">
+            <Space wrap>
+              <Tag color="orange">{pendingDiag.action.tool}</Tag>
+              <Text strong>{pendingDiag.action.summary}</Text>
+            </Space>
+            <div>
+              <Text type="secondary">目标执行端：</Text>
+              <Text code>{pendingDiag.action.target}</Text>
+            </div>
+            <div>
+              <Text type="secondary">将执行（只读）：</Text>
+              <Text code style={{ whiteSpace: "pre-wrap" }}>{pendingDiag.action.command}</Text>
+            </div>
+            <div>
+              <Text type="secondary">模型申请理由：</Text>
+              <Text>{pendingDiag.action.reason}</Text>
+            </div>
+            <Alert type="warning" showIcon message="风险说明" description={pendingDiag.action.risk} />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              拒绝后模型将基于已有证据继续分析，不会重复请求同一工具。采集输出经脱敏后才会发给 LLM。
+            </Text>
+          </Stack>
+        ) : null}
+      </Modal>
 
       {display ? (
       <Section

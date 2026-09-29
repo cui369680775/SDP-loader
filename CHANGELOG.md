@@ -680,3 +680,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - AGENTS.md 新增规则：每次 git commit 后把完整提交信息追加到 CHANGELOG.md 末尾，作为统一查阅入口
 
 ---
+
+## 2026-09-29 :: d841dc2 :: fix(monitoring): 拆分 MemFree 与 MemAvailable，并拒绝部分设备的假低值速率
+
+- mem_free 此前与 mem_available 一起别名到 memory_available_bytes：同一时间戳出现两个值，addPoint 只留先到的那条，可用内存曲线在「MemAvailable（反推总内存恒为 13.32G）」与「MemFree（1~2G）」之间随机跳；抽查的历史 run 反推总内存波动 230%~1604%，存量内存曲线不可用于后评估，现拆为独立指标 memory_free_bytes
+- 速率类指标按设备求和，只要有一个设备该拍算不出速率（首拍/计数器重置/样本乱序），汇总就比真实值低，看起来像带宽掉到 0 或 iops 骤降；现改为该拍不发点并记一条带原因的缺口，宁缺勿假
+- 新增测试：mem_free 拆分断言，以及两设备四拍（含计数器重置）的端到端用例，断言重置那拍不发点、只记缺口
+
+---

@@ -620,6 +620,7 @@ func buildAgentMux(s *Server) *http.ServeMux {
 	mux.HandleFunc("/api/monitor/categraf/start", guard(s.handleCategrafStart))
 	mux.HandleFunc("/api/monitor/categraf/stop", guard(s.handleCategrafStop))
 	mux.HandleFunc("/api/monitor/categraf/status", guard(s.handleCategrafStatus))
+	mux.HandleFunc("/api/diag/collect", guard(handleDiagCollect))
 	mux.HandleFunc("/api/mock/start", guard(s.handleMockStart))
 	mux.HandleFunc("/api/mock/status", guard(s.handleMockStatus))
 	mux.HandleFunc("/api/mock/stop", guard(s.handleMockStop))

@@ -248,6 +248,57 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	return "连通正常（chat/completions 探测）", nil
 }
 
+// ListModels returns model ids advertised by GET /models. Endpoints that do
+// not implement it return an error; callers treat that as "no list available"
+// and fall back to manual model entry.
+func (c *Client) ListModels(ctx context.Context) ([]string, error) {
+	if !c.cfg.Usable() {
+		return nil, fmt.Errorf("LLM 未配置：base_url 与 model 为必填")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(c.cfg.BaseURL, "/models"), nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("模型列表获取失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("模型列表读取失败: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("模型列表获取失败: HTTP %d %s", resp.StatusCode, snippet(raw))
+	}
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("模型列表解析失败: %w", err)
+	}
+	seen := map[string]bool{}
+	models := make([]string, 0, len(parsed.Data))
+	for _, item := range parsed.Data {
+		id := strings.TrimSpace(item.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		models = append(models, id)
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("模型列表为空")
+	}
+	return models, nil
+}
+
 func jsonFormat(enabled bool) *responseFormat {
 	if !enabled {
 		return nil

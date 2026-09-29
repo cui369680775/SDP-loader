@@ -25,7 +25,11 @@ export function agentVersionState(version?: string) {
   return { status: "updatable", label: "可更新", color: "blue" };
 }
 
-export function agentUpdateState(agent: Pick<Agent, "version" | "update_available">) {
+export function agentUpdateState(agent: Pick<Agent, "version" | "update_available" | "bundle_mismatch">) {
+  // 与 AppShellJmxV5Shared.agentUpdateState 保持同一判定顺序：修订不一致优先，
+  // 同版本不同构建必须提示更新而不是"已最新"。
+  if (agent.bundle_mismatch) return { status: "stale_build", label: "构建过旧", color: "gold" };
+  if (agentVersionAtLeast(agent.version || "", EXPECTED_AGENT_VERSION)) return { status: "latest", label: "已最新", color: "green" };
   if (agent.update_available) return { status: "updatable", label: "需更新", color: "gold" };
   return agentVersionState(agent.version);
 }

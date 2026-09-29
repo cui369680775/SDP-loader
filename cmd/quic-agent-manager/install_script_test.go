@@ -196,11 +196,14 @@ func TestAgentVersionMarksOlderAgentForUpdate(t *testing.T) {
 
 	current := Agent{Version: expectedLocalAgentVersion, BundleRevision: "different-build"}
 	server.applyBundleUpdateState(&current)
-	if current.UpdateAvailable {
-		t.Fatal("expected matching semantic version with a different build revision to remain current")
+	// 策略变更（0.6.6 事故复盘）：旧断言曾要求"同版本不同构建仍算最新、修订不影响
+	// 更新状态"，导致版本号未 bump 期间的旧构建 Agent 恒显已最新、更新按钮被禁用，
+	// 修复只在新包生效的假象。现在同版本异构建必须要求更新并打 bundle_mismatch。
+	if !current.UpdateAvailable {
+		t.Fatal("expected matching semantic version with a different build revision to require an update")
 	}
-	if current.BundleMismatch {
-		t.Fatal("expected build revision not to affect semantic version update state")
+	if !current.BundleMismatch {
+		t.Fatal("expected matching semantic version with a different build revision to be flagged as bundle mismatch")
 	}
 
 	versionParts := strings.Split(expectedLocalAgentVersion, ".")

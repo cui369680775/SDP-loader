@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchLLMConfig, runAIAnalysis, saveLLMConfig, testLLMConnection } from "./llmClient";
+import { authorizeDiagAction, fetchLLMConfig, runAIAnalysis, saveLLMConfig, startDiagAnalysis, testLLMConnection } from "./llmClient";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -70,5 +70,25 @@ describe("llm client", () => {
     const assertion = expect(request).rejects.toThrow("网络请求超时（300 秒）");
     await vi.advanceTimersByTimeAsync(300_000);
     await assertion;
+  });
+
+  it("starts a deep-dive session and posts authorization decisions", async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => new Response(JSON.stringify({
+      status: "pending_authorization",
+      session_id: "sess-1",
+      iterations: 1,
+      action: { tool: "process", summary: "进程快照", command: "pidstat -tur 1 3", reason: "CPU 归因", risk: "只读", target: "http://a" }
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = await startDiagAnalysis("http://manager.test", { record_id: "run-1" });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://manager.test/api/analysis/diag/start");
+    expect(pending.status).toBe("pending_authorization");
+    expect(pending.action?.tool).toBe("process");
+
+    await authorizeDiagAction("http://manager.test", "sess-1", false);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("http://manager.test/api/analysis/diag/authorize");
+    const body = JSON.parse(String((fetchMock.mock.calls[1]?.[1] as RequestInit).body));
+    expect(body).toEqual({ session_id: "sess-1", approve: false });
   });
 });

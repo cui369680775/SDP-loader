@@ -132,6 +132,83 @@ func TestAnalysisLLMKnowledgeInjection(t *testing.T) {
 	}
 }
 
+func TestAnalysisLLMEgressPolicyFromConfig(t *testing.T) {
+	var lastUserPrompt string
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, message := range body.Messages {
+			if message.Role == "user" {
+				lastUserPrompt = message.Content
+			}
+		}
+		_, _ = w.Write(llmJSONResponse(`{"summary":"ok","confidence":"medium","data_quality":"partial","findings":[{"title":"t","severity":"info","detail":"d","evidence_refs":["data.basic"]}],"limitations":[],"recommendations":[]}`))
+	}))
+	defer llm.Close()
+
+	dir := t.TempDir()
+	historyPath := filepath.Join(dir, "run-history.json")
+	record := `[{"id":"run-1","status":"done","execLog":["2026-09-28T10:03:12 ERROR dial failed Authorization: TgJb1K2Mdaua4G27FCt75Pzf7OfLC4FN"]}]`
+	if err := os.WriteFile(historyPath, []byte(record), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{historyPath: historyPath, llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	// hide_logs=true + 默认脱敏
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL, Model: "m", HideLogs: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analysis failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		EvidenceKeys []string `json:"evidence_keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range resp.EvidenceKeys {
+		if key == "data.logs" {
+			t.Fatal("hide_logs must remove the logs chapter")
+		}
+	}
+	if strings.Contains(lastUserPrompt, "data.logs") {
+		t.Fatal("logs leaked into prompt with hide_logs=true")
+	}
+
+	// keep_sensitive=true 关闭脱敏
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL, Model: "m", KeepSensitive: true}); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec2, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("analysis failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	if !strings.Contains(lastUserPrompt, "TgJb1K2Mdaua4G27FCt75Pzf7OfLC4FN") {
+		t.Fatal("keep_sensitive must send the raw token")
+	}
+	// 默认配置（无 hide_logs）日志仍在
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL, Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	rec3 := httptest.NewRecorder()
+	s.handleAnalysisLLM(rec3, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("analysis failed: %d %s", rec3.Code, rec3.Body.String())
+	}
+	if !strings.Contains(lastUserPrompt, "data.logs") || strings.Contains(lastUserPrompt, "TgJb1K2Mdaua4G27FCt75Pzf7OfLC4FN") {
+		t.Fatal("default config must include logs but redact the token")
+	}
+}
+
 func TestAnalysisTestEndpoint(t *testing.T) {
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/models" {
@@ -151,6 +228,15 @@ func TestAnalysisTestEndpoint(t *testing.T) {
 	s.handleAnalysisTest(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/test", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "deepseek-v3") {
 		t.Fatalf("expected 200 with model note, got %d %s", rec.Code, rec.Body.String())
+	}
+	var testResp struct {
+		Models []string `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &testResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(testResp.Models) == 0 || testResp.Models[0] != "deepseek-v3" {
+		t.Fatalf("test endpoint must surface the model list for the GUI dropdown, got %v", testResp.Models)
 	}
 
 	// Unconfigured endpoint must fail fast with 400.

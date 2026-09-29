@@ -2292,6 +2292,51 @@ export function AppShellJmxV5ContentB() {
                               message={`状态: ${wireGuardClientsPhase}　清理策略: 手动清理`}
                               description={`任务: ${wireGuardClientsJobs.map((job) => `${job.label}:${job.jobId}`).join(" | ") || "-"}`}
                             />
+                            {wireGuardStormResult ? (
+                              <Section
+                                title="惊群重连风暴结果"
+                                bordered={false}
+                                extra={
+                                  <Tag color={wireGuardStormResult.recovered > 0 ? "green" : wireGuardStormResult.triggerFailed > 0 ? "orange" : "red"}>
+                                    {wireGuardStormResult.recovered > 0 ? "已观测到握手恢复" : wireGuardStormResult.triggerFailed > 0 ? "存在触发失败" : "未观测到握手恢复"}
+                                  </Tag>
+                                }
+                              >
+                                <div style={{ display: "flex", flexWrap: "wrap", gap: 16, marginBottom: 8 }}>
+                                  <MetricTile label="客户端总数" value={wireGuardStormResult.total} />
+                                  <MetricTile label="触发成功" value={`${wireGuardStormResult.triggered}/${wireGuardStormResult.total}`} />
+                                  <MetricTile label="触发失败" value={wireGuardStormResult.triggerFailed} />
+                                  <MetricTile label="握手恢复" value={`${wireGuardStormResult.recovered}（${wireGuardStormResult.recoveryRate}%）`} />
+                                  <MetricTile label="最大恢复耗时" value={`${wireGuardStormResult.maxRto} ms`} />
+                                  <MetricTile label="平均恢复耗时" value={`${wireGuardStormResult.avgRto} ms`} />
+                                  <MetricTile label="触发耗时" value={`${wireGuardStormResult.triggerMs} ms`} />
+                                  <MetricTile label="恢复探测耗时" value={`${wireGuardStormResult.recoveryMs} ms`} />
+                                </div>
+                                <Table
+                                  {...dataTable()}
+                                  rowKey={(item) => String(item.job_id || item.label || "agent")}
+                                  dataSource={wireGuardStormResult.items}
+                                  pagination={false}
+                                  locale={{ emptyText: "无风暴结果" }}
+                                  columns={[
+                                    nameCol({ title: "Agent", dataIndex: "label", width: 160 }),
+                                    numCol({ title: "总数", dataIndex: "total_clients", width: 80 }),
+                                    numCol({ title: "触发成功", dataIndex: "triggered_clients", width: 90 }),
+                                    numCol({ title: "触发失败", dataIndex: "trigger_failed", width: 90 }),
+                                    numCol({ title: "恢复", dataIndex: "recovered_clients", width: 80 }),
+                                    numCol({ title: "恢复率", width: 90, render: (_: unknown, item) => `${Number(item.recovery_rate_percent || 0).toFixed(1)}%` }),
+                                    numCol({ title: "最大恢复(ms)", dataIndex: "max_recovery_ms", width: 110 }),
+                                    numCol({ title: "平均恢复(ms)", dataIndex: "avg_recovery_ms", width: 110 }),
+                                    numCol({ title: "探测耗时(ms)", dataIndex: "recovery_duration_ms", width: 110 }),
+                                    nameCol({
+                                      title: "消息 / 触发错误",
+                                      render: (_: unknown, item) => (item.messages || []).join("；")
+                                        || ((item.trigger_errors || []).length ? `触发错误: ${item.trigger_errors.join("；")}` : "-")
+                                    })
+                                  ]}
+                                />
+                              </Section>
+                            ) : null}
                             <Table
                               {...dataTable({ scrollX: 1400 })}
                               rowKey="jobId"

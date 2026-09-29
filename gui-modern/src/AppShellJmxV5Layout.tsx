@@ -1329,17 +1329,6 @@ export function AppShellJmxV5Layout() {
                 ]
               },
               {
-                key: "acceptance",
-                label: "目标验收",
-                icon: <SafetyCertificateOutlined />,
-                children: [
-                  { key: "acceptanceTunnel", label: "最大隧道吞吐量", icon: <ThunderboltOutlined /> },
-                  { key: "acceptanceOnlineUsers", label: "最大在线用户数", icon: <TeamOutlined /> },
-                  { key: "acceptanceConcurrentConnections", label: "最大并发连接", icon: <LinkOutlined /> },
-                  { key: "acceptanceNewConnections", label: "新建连接数/秒", icon: <FieldTimeOutlined /> }
-                ]
-              },
-              {
                 key: "outputs",
                 label: "测试结果",
                 icon: <BarChartOutlined />,
@@ -1349,6 +1338,17 @@ export function AppShellJmxV5Layout() {
                   { key: "resultBusiness", label: "业务层结果", icon: <ApiOutlined /> },
                   { key: "resultTunnel", label: "隧道链路结果", icon: <CloudServerOutlined /> },
                   { key: "resultScenario", label: "真实业务场景结果", icon: <BarChartOutlined /> }
+                ]
+              },
+              {
+                key: "acceptance",
+                label: "目标验收",
+                icon: <SafetyCertificateOutlined />,
+                children: [
+                  { key: "acceptanceTunnel", label: "最大隧道吞吐量", icon: <ThunderboltOutlined /> },
+                  { key: "acceptanceOnlineUsers", label: "最大在线用户数", icon: <TeamOutlined /> },
+                  { key: "acceptanceConcurrentConnections", label: "最大并发连接", icon: <LinkOutlined /> },
+                  { key: "acceptanceNewConnections", label: "新建连接数/秒", icon: <FieldTimeOutlined /> }
                 ]
               },
               { key: "history", label: "历史对比", icon: <HistoryOutlined /> },

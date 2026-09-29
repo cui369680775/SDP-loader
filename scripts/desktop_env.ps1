@@ -102,7 +102,7 @@ function Find-VersionedBundleDirHelper {
   if ($found) { return $found.FullName }
   $legacy = Join-Path $dist "quic-remote-bundle-linux-amd64"
   if (Test-Path $legacy) { return $legacy }
-  return (Join-Path $dist "sdp-agent-v0.6.6-amd64")
+  return (Join-Path $dist "sdp-agent-v0.6.7-amd64")
 }
 
 function Assert-PortFree {

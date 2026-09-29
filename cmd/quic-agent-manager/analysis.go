@@ -244,7 +244,15 @@ func (s *Server) handleAnalysisTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "message": note, "model": cfg.Model})
+	// 连通后尽力拉取可用模型列表（GET /models）；不支持的端点返回空列表，
+	// GUI 退回手动输入模型名。
+	models := []string{}
+	listCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	if ids, listErr := llmclient.New(cfg).ListModels(listCtx); listErr == nil {
+		models = ids
+	}
+	writeJSON(w, map[string]any{"ok": true, "message": note, "model": cfg.Model, "models": models})
 }
 
 // loadKnowledgeDocs resolves the product-background documents for one

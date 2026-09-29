@@ -32,6 +32,70 @@ const SEVERITY_RANK: Record<string, number> = { critical: 0, warning: 1, info: 2
 // the monitoring points instead of being reinterpreted as local time.
 const LOG_TIME_PATTERN = /(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)/;
 
+export type MetricMeta = {
+  /** 中文名，用于列表展示与理由文案 */
+  label: string;
+  /** 展示单位（% / MB/s / IOPS / ms / 空；bps 指标按 Mbps 换算展示） */
+  unit: string;
+  /** 为什么这个指标会异常、怎么判读——直接回答"这跳变算什么问题" */
+  judgment: string;
+};
+
+/** 指标展示与判读元数据（判读口径与 ResourceCorrelationPanel 各面板 help 一致）。 */
+export const METRIC_META: Record<string, MetricMeta> = {
+  cpu_usage_pct: { label: "CPU 总使用率", unit: "%", judgment: "持续 ≥85% 时优先做进程级定位；单点尖峰需结合 P95/调度延迟是否同段恶化，孤立尖峰通常不构成瓶颈证据" },
+  cpu_user_pct: { label: "CPU 用户态", unit: "%", judgment: "用户态偏高指向业务进程自身耗 CPU，需结合具体进程与线程定位" },
+  cpu_system_pct: { label: "CPU 系统态", unit: "%", judgment: "系统态偏高常见于系统调用/软中断密集，需结合网络收包与上下文切换判断" },
+  cpu_iowait_pct: { label: "CPU I/O Wait", unit: "%", judgment: "I/O 等待升高说明 CPU 在等磁盘，必须结合磁盘 I/O 指标与业务延迟定位" },
+  load_1: { label: "1 分钟负载", unit: "", judgment: "负载持续高于 CPU 核数意味着任务堆积；与 CPU、P95 同段升高才指向调度瓶颈" },
+  load_5: { label: "5 分钟负载", unit: "", judgment: "5 分钟趋势比单点更能说明持续压力；高于核数需查进程与 D 状态任务" },
+  memory_used_pct: { label: "内存使用率", unit: "%", judgment: "持续走高且 Swap 上升时有换页/OOM 风险，常表现为响应抖动与超时；单次波动不能单独定根因" },
+  memory_swap_used_pct: { label: "Swap 使用率", unit: "%", judgment: "Swap 被使用说明物理内存吃紧，常引发 GC 停顿或页换入换出导致的长尾延迟" },
+  filesystem_used_pct: { label: "文件系统使用率", unit: "%", judgment: "接近容量上限会导致日志与临时文件写入失败，应结合测试期间增长趋势评估容量风险" },
+  disk_io_util_pct: { label: "磁盘 I/O 耗时占比", unit: "%", judgment: "≥85% 且伴随 P95>200ms 或错误率上升才判定为磁盘瓶颈；孤立升高只说明磁盘忙" },
+  disk_read_MBps: { label: "磁盘读取带宽", unit: "MB/s", judgment: "读带宽跳变常见于日志读取/批量加载等一次性行为；只有同时出现 I/O 占比或延迟恶化时才构成存储瓶颈证据" },
+  disk_write_MBps: { label: "磁盘写入带宽", unit: "MB/s", judgment: "写带宽跳变常见于日志落盘/归档；需与 I/O 占比、延迟及业务错误率同段判断" },
+  disk_read_iops: { label: "磁盘读取 IOPS", unit: "IOPS", judgment: "IOPS 突增本身不一定异常；只有伴随延迟升高或业务性能下降才说明存储接近瓶颈" },
+  disk_write_iops: { label: "磁盘写入 IOPS", unit: "IOPS", judgment: "同读 IOPS：需与延迟、业务 P95 同段恶化一起看才有结论价值" },
+  disk_read_latency_ms: { label: "磁盘读延迟", unit: "ms", judgment: "读延迟升高会直接放大依赖磁盘的请求耗时，优先核对同时段 P95 与错误率" },
+  disk_write_latency_ms: { label: "磁盘写延迟", unit: "ms", judgment: "写延迟升高常伴随日志/落盘路径变慢，核对同时段业务错误与超时" },
+  disk_io_await_ms: { label: "磁盘 I/O 平均等待", unit: "ms", judgment: "I/O 等待时间升高说明队列拥堵，结合队列长度与耗时占比判断存储压力" },
+  network_rx_bps: { label: "网络接收带宽", unit: "bps", judgment: "接近链路上限时会导致排队、重传与业务吞吐受限；需与隧道丢包、接口延迟同步判断" },
+  network_tx_bps: { label: "网络发送带宽", unit: "bps", judgment: "接近链路上限时会导致排队与重传；需与业务并发、隧道吞吐同步判断" },
+  cpu_softirq_pct: { label: "单核软中断占比", unit: "%", judgment: "单核软中断偏高而总 CPU 不高时，网卡收包可能集中在一个核，UDP/WireGuard 更易丢包" },
+  nf_conntrack_count: { label: "连接跟踪表项数", unit: "", judgment: "接近表容量上限时内核会直接丢弃新建连接，需对照并发连接与新建速率验收" },
+  memory_available_bytes: { label: "可用内存", unit: "B", judgment: "持续下降并伴随 Swap 上升时需警惕 OOM 与 GC 停顿" }
+};
+
+export function metricMeta(metric: string): MetricMeta {
+  return METRIC_META[metric] || {
+    label: metric,
+    unit: "",
+    judgment: "该指标无内置判读说明，请结合指标业务含义与同时段业务性能（TPS/P95/错误率）变化综合判断"
+  };
+}
+
+/** Format a raw metric value for humans (units, rounding, bps → Mbps). */
+export function formatMetricValue(metric: string, value: number): string {
+  if (!Number.isFinite(value)) return "-";
+  if (metric.endsWith("_bps")) return `${Math.round((value / 1_000_000) * 100) / 100} Mbps`;
+  const meta = metricMeta(metric);
+  if (meta.unit === "%") return `${Math.round(value * 10) / 10}%`;
+  if (meta.unit === "MB/s") return `${Math.round(value * 10) / 10} MB/s`;
+  if (meta.unit === "IOPS") return `${Math.round(value)} IOPS`;
+  if (meta.unit === "ms") return `${Math.round(value * 10) / 10} ms`;
+  return meta.unit ? `${Math.round(value * 100) / 100} ${meta.unit}` : `${Math.round(value * 100) / 100}`;
+}
+
+/** Local-time HH:MM:SS — raw ISO strings are UTC, slicing them showed clock
+ * time 8 hours off for CN users. */
+export function formatPointTime(iso: string): string {
+  if (!iso) return "-";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleTimeString("zh-CN", { hour12: false });
+}
+
 /**
  * extractSuspiciousPoints marks anomalous metric windows for one finished run
  * and aligns business logs to each window. The result is the L2 evidence fed
@@ -60,9 +124,9 @@ export function extractSuspiciousPoints(record: RunHistoryRecord | undefined, op
         node_id: alert.node_id,
         start_at: "",
         end_at: "",
-        peak_value: Number(alert.value || 0),
+        peak_value: round(Number(alert.value || 0)),
         severity: alertSeverity(String(alert.metric || ""), Number(alert.value || 0), Number(alert.threshold || 0)),
-        reason: `超过告警阈值 ${alert.threshold}（实测 ${alert.value}）`
+        reason: alertReason(String(alert.metric || ""), Number(alert.value || 0), Number(alert.threshold || 0))
       });
     }
   }
@@ -84,6 +148,12 @@ function alertSeverity(metric: string, value: number, threshold: number): Suspic
   return "warning";
 }
 
+/** Explains an alert hit: what crossed which threshold, and how to read it. */
+function alertReason(metric: string, value: number, threshold: number): string {
+  const meta = metricMeta(metric);
+  return `${meta.label}（${metric}）超过告警阈值 ${formatMetricValue(metric, threshold)}（实测 ${formatMetricValue(metric, value)}）。判读：${meta.judgment}`;
+}
+
 function pointFromAlert(alert: MonitoringAlert): SuspiciousPoint {
   const value = Number(alert.value || 0);
   const threshold = Number(alert.threshold || 0);
@@ -94,9 +164,9 @@ function pointFromAlert(alert: MonitoringAlert): SuspiciousPoint {
     node_id: alert.node_id,
     start_at: at ? shiftSeconds(at, -pad) : "",
     end_at: at ? shiftSeconds(at, pad) : "",
-    peak_value: value,
+    peak_value: round(value),
     severity: alertSeverity(String(alert.metric || ""), value, threshold),
-    reason: `超过告警阈值 ${threshold}（实测 ${value}）`
+    reason: alertReason(String(alert.metric || ""), value, threshold)
   };
 }
 
@@ -142,17 +212,23 @@ function detectSeriesSpikes(series: MonitoringSeries): SuspiciousPoint[] {
       : peak >= Math.max(median * 10, 1)
         ? "warning"
         : "info";
+    const meta = metricMeta(String(series.metric || ""));
+    const peakText = formatMetricValue(String(series.metric || ""), peak);
+    const medianText = formatMetricValue(String(series.metric || ""), median);
+    const ratio = median > 0 ? Math.round((peak / median) * 10) / 10 : 0;
+    // 理由必须自带解释：检出规则（绝对阈值 vs 相对跳变）、倍数、基线、判读口径，
+    // 否则"3.3→118"这类跳变在界面上无从判断是否真的构成问题。
     const reason = isPct
       ? median > 0 && peak < 85
-        ? `${series.metric} 相对基线中位数 ${round(median)} 跳变至 ${round(peak)}`
-        : `${series.metric} 达到 ${round(peak)}，超过 85% 阈值（基线中位数 ${round(median)}）`
-      : `${series.metric} 相对基线中位数 ${round(median)} 跳变至 ${round(peak)}`;
+        ? `${meta.label}（${series.metric}）相对基线中位数 ${medianText} 跳变至 ${peakText}（${ratio}×）。判读：${meta.judgment}`
+        : `${meta.label}（${series.metric}）达到 ${peakText}，超过 85% 阈值（基线中位数 ${medianText}）。判读：${meta.judgment}`
+      : `${meta.label}（${series.metric}）自基线中位数 ${medianText} 跳变至 ${peakText}（${ratio}×）。判读：${meta.judgment}`;
     return {
       metric: String(series.metric || ""),
       node_id: series.node_id,
       start_at: new Date(window.start).toISOString(),
       end_at: new Date(window.end).toISOString(),
-      peak_value: peak,
+      peak_value: round(peak),
       severity,
       reason,
       related_log_lines: [] as string[]
