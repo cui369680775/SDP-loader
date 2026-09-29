@@ -688,3 +688,15 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 新增测试：mem_free 拆分断言，以及两设备四拍（含计数器重置）的端到端用例，断言重置那拍不发点、只记缺口
 
 ---
+
+## 2026-09-29 :: 1fdabf3 :: chore: 提交全部在途改动（版本 0.6.7、AI 评估诊断、WireGuard 风暴与 GUI）
+
+- 版本 0.6.6 -> 0.6.7：Agent/Manager/桌面壳/发布清单同步，打包与桌面环境脚本随之调整
+- Agent 更新策略复盘（0.6.6 事故）：同版本异构建必须提示更新并标记 bundle_mismatch，配套新增 bundle 状态与 Agent 更新态测试
+- WireGuard 风暴观测重构（wireguard_storm）并补充测试
+- AI 智能评估：Manager 侧分析与诊断接口（analysis/diag）、prompt 与脱敏、llmClient，GUI 评估页改版，新增 knowledge 知识库与设计文档；Agent 侧新增 /api/diag/collect 采集
+- GUI：验收页与数据助手、可疑点检测 suspiciousPoints 及其测试
+- CHANGELOG 追加 d841dc2 的提交备注
+- 提交前验证：go build + go test 563 通过、tsc -b、vitest 326 通过、vite build、git diff --check 全绿
+
+---

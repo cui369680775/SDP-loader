@@ -506,5 +506,3 @@ func TestBuildIperf3ClientArgs_UDPNeverPassesParallel(t *testing.T) {
 		t.Fatalf("-R must be present in TCP mode when Reverse=true: %v", tcpArgs)
 	}
 }
-
-

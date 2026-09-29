@@ -876,7 +876,8 @@ func (s *Server) runSelfUpdateJob(job *Job, managerURL string) {
 	installURL := managerURL + "/api/bundle/install.sh"
 	appendJobLog(job, "starting self update from "+installURL)
 	if runtime.GOOS == "linux" {
-		if err := scheduleLinuxSelfUpdate(job, installURL, outputDir); err != nil {
+		unit, err := scheduleLinuxSelfUpdate(job, installURL, outputDir)
+		if err != nil {
 			job.mu.Lock()
 			job.FinishedAt = time.Now()
 			job.Status = "failed"
@@ -890,6 +891,11 @@ func (s *Server) runSelfUpdateJob(job *Job, managerURL string) {
 		job.Status = "done"
 		job.ExitCode = 0
 		job.mu.Unlock()
+		// systemd 单元是异步执行的：schedule 成功只代表「已排队」，脚本有没有真的
+		// 跑起来完全无从得知。之前这里直接收工，单元静默失败时 GUI 只能空等 2 分钟
+		// 然后报一个没有原因的超时。这里等一下日志落盘，拿不到就把 systemd 的现场
+		// （status/journal）抓回来写进任务，让失败立刻可见、可诊断。
+		verifyDetachedSelfUpdateStart(job, unit, filepath.Join(outputDir, "self-update.log"), detachedSelfUpdateStartGrace)
 		return
 	}
 	shell := "sh"
@@ -922,9 +928,9 @@ func (s *Server) runSelfUpdateJob(job *Job, managerURL string) {
 	job.mu.Unlock()
 }
 
-func scheduleLinuxSelfUpdate(job *Job, installURL, outputDir string) error {
+func scheduleLinuxSelfUpdate(job *Job, installURL, outputDir string) (string, error) {
 	if _, err := exec.LookPath("systemd-run"); err != nil {
-		return fmt.Errorf("systemd-run not found; self update must run outside quic-remote-agent service, please run manually: curl -fsSL %s | sudo bash", installURL)
+		return "", fmt.Errorf("systemd-run not found; self update must run outside quic-remote-agent service, please run manually: curl -fsSL %s | sudo bash", installURL)
 	}
 	logPath := filepath.Join(outputDir, "self-update.log")
 	scriptPath := filepath.Join(outputDir, "self-update.sh")
@@ -938,7 +944,7 @@ set -euo pipefail
 } >> %s 2>&1
 `, installURL, shellQuote(installURL), shellQuote(logPath))
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		return err
+		return "", err
 	}
 	unit := strings.NewReplacer(":", "-", ".", "-", "_", "-").Replace(job.ID)
 	appendJobLog(job, "scheduling detached systemd update unit: "+unit)
@@ -952,11 +958,50 @@ set -euo pipefail
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("schedule systemd self update failed: %w", err)
+		return "", fmt.Errorf("schedule systemd self update failed: %w", err)
 	}
 	appendJobLog(job, "self update has been scheduled; quic-remote-agent may restart shortly")
 	appendJobLog(job, "detached update log: "+logPath)
-	return nil
+	return unit, nil
+}
+
+// detachedSelfUpdateStartGrace is how long we wait for the detached update unit
+// to actually start writing its log before declaring the update dead.
+const detachedSelfUpdateStartGrace = 20 * time.Second
+
+// verifyDetachedSelfUpdateStart closes the gap between "systemd-run accepted the
+// unit" and "the install script is actually running". When the script never
+// starts, the job used to stay "done" forever, so the GUI had nothing to report
+// but a two-minute timeout with no reason; here the unit's systemd state is
+// captured into the job instead, and the job is flipped to failed.
+//
+// On a successful update the Agent restarts and this goroutine dies with it --
+// which is exactly the outcome the GUI is polling for.
+func verifyDetachedSelfUpdateStart(job *Job, unit, logPath string, grace time.Duration) {
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) {
+		if info, err := os.Stat(logPath); err == nil && info.Size() > 0 {
+			appendJobLog(job, fmt.Sprintf("detached update started writing log (%d bytes)", info.Size()))
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	detail := fmt.Sprintf("detached update did not start within %s: no output at %s", grace, logPath)
+	if out, err := exec.Command("systemctl", "status", unit, "--no-pager", "-l", "-n", "20").CombinedOutput(); err != nil {
+		detail += fmt.Sprintf(" [systemctl status failed: %v]", err)
+	} else if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
+		detail += "\n" + trimmed
+	} else {
+		detail += " [systemctl status returned nothing; unit is gone or was never started]"
+	}
+	job.mu.Lock()
+	job.Status = "failed"
+	job.ExitCode = 1
+	job.Error = fmt.Sprintf("detached self update did not start within %s", grace)
+	job.mu.Unlock()
+	appendJobLog(job, "detached self update verification failed: "+detail)
+	log.Printf("[self-update] %s: %s", job.ID, detail)
 }
 
 func shellQuote(value string) string {

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { startTransition, type ReactNode } from "react";
 import type { Dayjs } from "dayjs";
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import type { JmxImportPreview } from "./jmx_import_v2";
@@ -1357,123 +1357,128 @@ export function AppShellJmxV5Layout() {
             ]}
             onClick={(e) => {
               const key = e.key as NavKey;
-              if (key === "loadEnv") {
-                setAssetMode("none");
-                setView("run");
-                setRunDomain("env");
-                return;
-              }
-              if (key === "assets") {
-                setAssetMode("controlInterfaces");
-                setView("run");
-                setRunDomain("control");
-                setControlWorkStep("interfaces");
-                return;
-              }
-              if (key === "assetControlInterfaces") {
-                setAssetMode("controlInterfaces");
-                setView("run");
-                setRunDomain("control");
-                setControlWorkStep("interfaces");
-                return;
-              }
-              if (key === "assetControlScenarios") {
-                setAssetMode("controlScenarios");
-                setView("run");
-                setRunDomain("control");
-                setControlWorkStep("scenarios");
-                return;
-              }
-              if (key === "assetBusinessInterfaces") {
-                setAssetMode("businessInterfaces");
-                setView("run");
-                setRunDomain("business");
-                setBusinessWorkStep("interfaces");
-                return;
-              }
-              if (key === "assetBusinessScenarios") {
-                setAssetMode("businessScenarios");
-                setView("run");
-                setRunDomain("business");
-                setBusinessWorkStep("scenarios");
-                return;
-              }
-              if (key === "runControl") {
-                setAssetMode("none");
-                setView("run");
-                setRunDomain("control");
-                // 跑测中不重置步骤：否则点菜单会把人从执行状态踢回配置页。
-                if (!running) setControlWorkStep("execution");
-                return;
-              }
-              if (key === "runBusiness") {
-                setAssetMode("none");
-                setView("run");
-                setRunDomain("business");
-                if (!businessRunning) setBusinessWorkStep("execution");
-                return;
-              }
-              if (key === "runWireguard") {
-                setAssetMode("none");
-                setView("run");
-                setRunDomain("wireguard");
-                return;
-              }
-              if (key === "runTunnel") {
-                setAssetMode("none");
-                setView("run");
-                setRunDomain("tunnel");
-                return;
-              }
-              if (key === "runComposite") {
-                setAssetMode("none");
-                setView("run");
-                setRunDomain("composite");
-                if (!compositeRunning) setCompositeWorkStep("scenario");
-                return;
-              }
-              if (key === "acceptance" || key === "acceptanceTunnel") {
-                setAssetMode("none");
-                setView("acceptance");
-                setAcceptanceSubMetric("tunnel");
-                return;
-              }
-              if (key === "acceptanceOnlineUsers") {
-                setAssetMode("none");
-                setView("acceptance");
-                setAcceptanceSubMetric("online_users");
-                return;
-              }
-              if (key === "acceptanceConcurrentConnections") {
-                setAssetMode("none");
-                setView("acceptance");
-                setAcceptanceSubMetric("concurrent_connections");
-                return;
-              }
-              if (key === "acceptanceNewConnections") {
-                setAssetMode("none");
-                setView("acceptance");
-                setAcceptanceSubMetric("new_connections");
-                return;
-              }
-              if (resultSubViewByNavKey[key]) {
-                const subView = resultSubViewByNavKey[key]!;
-                setAssetMode("none");
-                setView("result");
-                setResultSubView(subView);
-                setReportDomainSelection(reportDomainFromResultSubView(subView));
-                if (subView === "scenario") setRunDomain("composite");
-                if (subView === "control") setRunDomain("control");
-                if (subView === "business") setRunDomain("business");
-                if (subView === "wireguard") setRunDomain("wireguard");
-                if (subView === "tunnel") setRunDomain("tunnel");
-                return;
-              }
-              if (key === "run" && runDomain === "env") {
-                setRunDomain("control");
-              }
-              setAssetMode("none");
-              setView(key as ViewKey);
+              // 视图切换会首次挂载目标子树（编译并构建大量组件），同步渲染会把主线程
+              // 连续占住数秒，表现为“点了菜单卡几秒才切过去”。交给 React 的
+              // transition 分片执行，切换期间浏览器保持可响应。
+              startTransition(() => {
+                  if (key === "loadEnv") {
+                    setAssetMode("none");
+                    setView("run");
+                    setRunDomain("env");
+                    return;
+                  }
+                  if (key === "assets") {
+                    setAssetMode("controlInterfaces");
+                    setView("run");
+                    setRunDomain("control");
+                    setControlWorkStep("interfaces");
+                    return;
+                  }
+                  if (key === "assetControlInterfaces") {
+                    setAssetMode("controlInterfaces");
+                    setView("run");
+                    setRunDomain("control");
+                    setControlWorkStep("interfaces");
+                    return;
+                  }
+                  if (key === "assetControlScenarios") {
+                    setAssetMode("controlScenarios");
+                    setView("run");
+                    setRunDomain("control");
+                    setControlWorkStep("scenarios");
+                    return;
+                  }
+                  if (key === "assetBusinessInterfaces") {
+                    setAssetMode("businessInterfaces");
+                    setView("run");
+                    setRunDomain("business");
+                    setBusinessWorkStep("interfaces");
+                    return;
+                  }
+                  if (key === "assetBusinessScenarios") {
+                    setAssetMode("businessScenarios");
+                    setView("run");
+                    setRunDomain("business");
+                    setBusinessWorkStep("scenarios");
+                    return;
+                  }
+                  if (key === "runControl") {
+                    setAssetMode("none");
+                    setView("run");
+                    setRunDomain("control");
+                    // 跑测中不重置步骤：否则点菜单会把人从执行状态踢回配置页。
+                    if (!running) setControlWorkStep("execution");
+                    return;
+                  }
+                  if (key === "runBusiness") {
+                    setAssetMode("none");
+                    setView("run");
+                    setRunDomain("business");
+                    if (!businessRunning) setBusinessWorkStep("execution");
+                    return;
+                  }
+                  if (key === "runWireguard") {
+                    setAssetMode("none");
+                    setView("run");
+                    setRunDomain("wireguard");
+                    return;
+                  }
+                  if (key === "runTunnel") {
+                    setAssetMode("none");
+                    setView("run");
+                    setRunDomain("tunnel");
+                    return;
+                  }
+                  if (key === "runComposite") {
+                    setAssetMode("none");
+                    setView("run");
+                    setRunDomain("composite");
+                    if (!compositeRunning) setCompositeWorkStep("scenario");
+                    return;
+                  }
+                  if (key === "acceptance" || key === "acceptanceTunnel") {
+                    setAssetMode("none");
+                    setView("acceptance");
+                    setAcceptanceSubMetric("tunnel");
+                    return;
+                  }
+                  if (key === "acceptanceOnlineUsers") {
+                    setAssetMode("none");
+                    setView("acceptance");
+                    setAcceptanceSubMetric("online_users");
+                    return;
+                  }
+                  if (key === "acceptanceConcurrentConnections") {
+                    setAssetMode("none");
+                    setView("acceptance");
+                    setAcceptanceSubMetric("concurrent_connections");
+                    return;
+                  }
+                  if (key === "acceptanceNewConnections") {
+                    setAssetMode("none");
+                    setView("acceptance");
+                    setAcceptanceSubMetric("new_connections");
+                    return;
+                  }
+                  if (resultSubViewByNavKey[key]) {
+                    const subView = resultSubViewByNavKey[key]!;
+                    setAssetMode("none");
+                    setView("result");
+                    setResultSubView(subView);
+                    setReportDomainSelection(reportDomainFromResultSubView(subView));
+                    if (subView === "scenario") setRunDomain("composite");
+                    if (subView === "control") setRunDomain("control");
+                    if (subView === "business") setRunDomain("business");
+                    if (subView === "wireguard") setRunDomain("wireguard");
+                    if (subView === "tunnel") setRunDomain("tunnel");
+                    return;
+                  }
+                  if (key === "run" && runDomain === "env") {
+                    setRunDomain("control");
+                  }
+                  setAssetMode("none");
+                  setView(key as ViewKey);
+              });
             }}
           />
         </Sider>

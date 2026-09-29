@@ -1698,8 +1698,12 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       let latestStatus = agent.status || "unknown";
       let latestError = agent.last_error || "";
       let updateJobScheduled = false;
+      let lastJobDetail = "";
       let latestAgents: Agent[] = [];
-      for (let i = 0; i < 60; i += 1) {
+      // 3 分钟窗口：Agent 自更新现在可能要按需拉取离线包文件（数十 MB），比原先的
+      // 2 分钟留足时间；任务状态每轮都查，失败立刻抛出而不是等到超时才报。
+      const maxAttempts = 90;
+      for (let i = 0; i < maxAttempts; i += 1) {
         await new Promise((resolve) => window.setTimeout(resolve, 2000));
         try {
           latestAgents = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
@@ -1709,34 +1713,36 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
           latestBuild = updated?.bundle_revision || latestBuild;
           latestStatus = updated?.status || latestStatus;
           latestError = updated?.last_error || latestError;
-          if (resp.job_id && updated?.status === "online" && !updateJobScheduled) {
+          // 先看版本：版本到位就说明更新已生效，此时任务日志里的任何噪音都不该反判为失败。
+          const versionConfirmed = agentVersionAtLeast(updated?.version || "", expectedVersion);
+          if (updated && versionConfirmed) {
+            message.success({ content: `${agentDisplayName(updated)} 已更新完成：${agentBuildRevisionLabel(updated)}`, key: `agent-update-${agent.id}`, duration: 5 });
+            return;
+          }
+          if (resp.job_id && updated?.status === "online") {
             try {
-              const job = await proxyAgentRequest(managerBase, updated.base_url, `/api/run/${encodeURIComponent(resp.job_id)}/status`) as { status?: string; error?: string; logs?: string };
+              const job = await proxyAgentRequest(managerBase, updated.base_url, `/api/run/${encodeURIComponent(resp.job_id)}/status?log_tail=200`) as { status?: string; error?: string; logs?: string };
+              lastJobDetail = [job.error, job.logs].filter(Boolean).join("\n").trim() || lastJobDetail;
               if (job.status === "failed") {
                 const detail = job.error || job.logs || "安装任务执行失败";
                 throw new Error(`Agent 自更新任务失败：${detail}`);
               }
-              updateJobScheduled = job.status === "done";
+              updateJobScheduled = updateJobScheduled || job.status === "done";
             } catch (jobError) {
               const detail = (jobError as Error).message || String(jobError);
               if (detail.startsWith("Agent 自更新任务失败")) throw jobError;
               // Agent 进入重启窗口后任务接口会暂时不可达，继续等待版本确认。
             }
           }
-          const versionConfirmed = agentVersionAtLeast(updated?.version || "", expectedVersion);
-          if (updated && versionConfirmed) {
-            message.success({ content: `${agentDisplayName(updated)} 已更新完成：${agentBuildRevisionLabel(updated)}`, key: `agent-update-${agent.id}`, duration: 5 });
-            return;
-          }
           const phase = updateJobScheduled ? "安装任务已启动，等待重连" : "等待 Agent 接收安装任务并重连";
-          message.loading({ content: `${jobText}：${phase}（${i + 1}/60，最多 2 分钟）...`, key: `agent-update-${agent.id}` });
+          message.loading({ content: `${jobText}：${phase}（${i + 1}/${maxAttempts}，最多 3 分钟）...`, key: `agent-update-${agent.id}` });
         } catch (pollError) {
           const detail = (pollError as Error).message || String(pollError);
           if (detail.startsWith("Agent 自更新任务失败")) throw pollError;
           // Manager/Agent may be restarting. Keep polling until the bounded timeout.
         }
       }
-      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 2 分钟内完成版本确认。期望版本 ${expectedVersion}；当前状态 ${latestStatus}、版本 ${latestVersion || "未知"}${latestBuild ? `、构建 ${latestBuild.slice(0, 8)}` : ""}${latestError ? `；最近错误 ${latestError}` : ""}。请执行诊断或使用 SSH/安装命令更新。`);
+      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 3 分钟内完成版本确认。期望版本 ${expectedVersion}；当前状态 ${latestStatus}、版本 ${latestVersion || "未知"}${latestBuild ? `、构建 ${latestBuild.slice(0, 8)}` : ""}${latestError ? `；最近错误 ${latestError}` : ""}${lastJobDetail ? `；更新任务日志：${lastJobDetail.slice(-500)}` : ""}。请执行诊断或使用 SSH/安装命令更新。`);
     } catch (e) {
       message.error({ content: `更新 Agent 失败: ${(e as Error).message}`, key: `agent-update-${agent.id}` });
       await fetchAgents();

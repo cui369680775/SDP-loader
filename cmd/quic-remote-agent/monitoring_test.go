@@ -700,7 +700,7 @@ func TestMonitoringRemoteWriteSkipsPartialRateAggregate(t *testing.T) {
 			Samples: []prompb.Sample{
 				{Timestamp: ts(0), Value: 0},
 				{Timestamp: ts(10), Value: 1000},
-				{Timestamp: ts(20), Value: 500},   // 计数器重置
+				{Timestamp: ts(20), Value: 500}, // 计数器重置
 				{Timestamp: ts(30), Value: 1500},
 			},
 		},
