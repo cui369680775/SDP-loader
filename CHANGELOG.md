@@ -720,3 +720,15 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - CHANGELOG 追加 89d22db 的提交备注
 
 ---
+
+## 2026-09-29 :: 518a35c :: feat(license): 独立目录 license-tool 提供图形化授权签发与台账管理
+
+- 新增 license-tool/：Go 后端 + go:embed 内嵌 Web 前端，编译成单个 exe，双击即在 127.0.0.1:8790 打开浏览器界面；无 Node/Rust 依赖、不访问外网、签名私钥不出本机，复用 internal/license 与 licensectl 完全同源的签发与验签逻辑
+- 签发授权页：客户名称（必填）、授权 ID（留空自动生成）、生效日期、有效天数或指定到期日、备注；签完立即与程序内嵌公钥自校验，不匹配直接拒绝（可勾选自定义构建），成功展示报告并一键下载 license.dat
+- 授权台账页：data/license-ledger.json 持久化（0600 原子写），记录授权 ID、客户、生效/到期、剩余天数、状态（有效/已过期/未生效/已撤销/密钥不匹配）、签发时间、备注、密钥指纹与签发目录，状态与剩余天数按当前时间重算；支持搜索、刷新、CSV 导出（带 BOM）、下载、校验、撤销、移除
+- 校验报告页粘贴授权内容给出签名与有效期报告；密钥状态页展示私钥路径、公钥、创建时间与是否匹配内嵌公钥，生成密钥对需确认轮换并提示必须重建二进制
+- HTTP API：/api/status、/api/keygen、/api/issue、/api/records（列表与 CSV 导出）、/api/records/{id}（下载、删除、撤销）、/api/verify，默认仅监听回环地址
+- 新增 7 个单测（签发与台账落盘、下载、移除、密钥不匹配拒绝、keygen 覆写保护、撤销、CSV 导出）；.gitignore 屏蔽 license-tool/data 与 issued，根 README 增加入口说明
+- 验证：rtk go test ./... 575 通过、rtk npm test 326 通过、rtk npm run build 成功、rtk git diff --check 干净；浏览器实测四个页签全流程，生成的 license.dat 经 licensectl verify 复验通过
+
+---
