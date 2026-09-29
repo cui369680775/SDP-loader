@@ -2455,7 +2455,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
             ...createBusinessPayload(1, { durationSec: phase.durationSec, contextContent: "", contextPath: "", scenarioIds: phase.scenarioIds }),
             duration: `${phase.durationSec}s`,
             duration_sec: phase.durationSec,
-            pull_interval_sec: Math.max(1, Number(model.wireguardClientSim.businessIntervalSec || 20)),
+            // 采集摘要的落盘节奏就是实时图表的刷新节奏（状态接口读 live_summary.json）。
+            // 这里原先取 businessIntervalSec（默认 20，且本意是客户端验证轮次间隔），
+            // 会让「新建连接速率」验收在压测中每 20 秒才出一个点，短于 20 秒的验收
+            // 干脆一个点都拿不到、只能等跑完。与其它路径一样跟随日志拉取频率。
+            pull_interval_sec: Math.max(1, Number(model.run.remotePullSec || 5)),
             timeout: `${Number(mode === "validation" ? model.wireguardClientSim.probeTimeoutSec || 3 : wireGuardClientBusiness.timeoutSec || 10)}s`,
             insecure_tls: Boolean(wireGuardClientBusiness.insecureTLS),
 			keep_alive: capacity ? false : Boolean(wireGuardClientBusiness.keepAlive),
