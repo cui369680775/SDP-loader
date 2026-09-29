@@ -153,6 +153,38 @@ func TestBuildIperf3IntervalSummaryReportsReceiverWhenPresent(t *testing.T) {
 	}
 }
 
+// 区间边界是 GUI 把服务端 console 的接收侧行对到客户端区间上的唯一依据：压测
+// 过程中的接收速率、丢包率与 Jitter 都来自服务端逐秒行。
+func TestBuildIperf3IntervalSummaryCarriesIntervalBounds(t *testing.T) {
+	summary := buildIperf3IntervalSummary(map[string]any{
+		"sum": map[string]any{
+			"bits_per_second": float64(95510000),
+			"start":           float64(0),
+			"end":             float64(1.014099),
+		},
+	}, TunnelStartRequest{
+		Server:      "192.168.91.203",
+		Port:        5201,
+		Protocol:    "udp",
+		DurationSec: 30,
+	})
+
+	if summary["interval_start"] != float64(0) {
+		t.Fatalf("interval_start = %v", summary["interval_start"])
+	}
+	if summary["interval_end"] != float64(1.014099) {
+		t.Fatalf("interval_end = %v", summary["interval_end"])
+	}
+
+	// 边界缺失时不报字段，界面按“最新一条服务端区间行”兜底。
+	withoutBounds := buildIperf3IntervalSummary(map[string]any{
+		"sum": map[string]any{"bits_per_second": float64(95510000)},
+	}, TunnelStartRequest{Protocol: "udp", DurationSec: 30})
+	if _, ok := withoutBounds["interval_start"]; ok {
+		t.Fatalf("interval_start should be omitted when the sum has no bounds: %v", withoutBounds)
+	}
+}
+
 func TestBuildIperf3SummaryTCP(t *testing.T) {
 	raw := []byte(`{
 		"end": {

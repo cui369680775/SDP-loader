@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aggregateTunnelTransfer, buildTunnelSampleRows, normalizeTunnelSummary, parseIperf3ClientLogSamples, parseServerOutputIntervals, type TunnelSummary } from "./tunnelResult";
+import { aggregateTunnelTransfer, applyServerConsoleToSummary, buildTunnelSampleRows, matchServerInterval, normalizeTunnelSummary, parseIperf3ClientLogSamples, parseServerOutputIntervalList, parseServerOutputIntervals, type ServerIntervalStats, type TunnelSummary } from "./tunnelResult";
 
 const FINAL_SUMMARY: TunnelSummary = {
   kind: "tunnel_iperf3",
@@ -211,5 +211,143 @@ describe("buildTunnelSampleRows", () => {
 
     expect(rows).toHaveLength(1);
     expect(rows[0].final).toBe(false);
+  });
+});
+
+describe("parseServerOutputIntervalList", () => {
+  it("reads the Agent job log (prefixed) and only keeps the current test section", () => {
+    const console = [
+      "[OUT] -----------------------------------------------------------",
+      "[OUT] Server listening on 5201 (test #1)",
+      "[OUT] [  5]   0.00-1.00   sec  1.19 MBytes  9.99 Mbits/sec  0.010 ms  1/977 (0.1%)",
+      "[OUT] [  5]   0.00-1.00   sec  1.19 MBytes  9.99 Mbits/sec  0.010 ms  1/977 (0.1%)  receiver",
+      "[OUT] -----------------------------------------------------------",
+      "[OUT] Server listening on 5201 (test #2)",
+      "[OUT] [ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams",
+      "[OUT] [  5]   0.00-1.01   sec  1.16 MBytes  9.61 Mbits/sec  0.028 ms  0/948 (0%)",
+      "[OUT] [  5]   1.01-2.02   sec  1.18 MBytes  9.86 Mbits/sec  0.042 ms  0/970 (0%)"
+    ].join("\n");
+
+    const list = parseServerOutputIntervalList(console);
+
+    expect(list).toHaveLength(2);
+    expect(list[0]).toMatchObject({ startSec: 0, endSec: 1.01, receivedMbps: 9.61, jitterMs: 0.028, lostPackets: 0, packets: 948, lossPercent: 0 });
+    expect(list[1]).toMatchObject({ startSec: 1.01, endSec: 2.02, receivedMbps: 9.86, jitterMs: 0.042 });
+  });
+
+  it("takes TCP receiver lines as rate-only and ignores sender lines with Retr", () => {
+    const list = parseServerOutputIntervalList([
+      "[  5]   0.00-1.01   sec   826 MBytes  6.83 Gbits/sec",
+      "[  5]   1.01-2.01   sec   757 MBytes  6.37 Gbits/sec  123 Retr",
+      "[  5]   0.00-2.01   sec  1.56 GBytes  6.60 Gbits/sec  receiver"
+    ].join("\n"));
+
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ startSec: 0, endSec: 1.01, receivedMbps: 6830 });
+    expect(list[0].jitterMs).toBeUndefined();
+    expect(list[0].lossPercent).toBeUndefined();
+  });
+
+  it("keeps the [SUM] row when a multi-stream interval prints per-stream lines too", () => {
+    const list = parseServerOutputIntervalList([
+      "[  5]   0.00-1.00   sec  50.0 MBytes  400 Mbits/sec  0.010 ms  1/100 (1%)",
+      "[  6]   0.00-1.00   sec  50.0 MBytes  400 Mbits/sec  0.030 ms  3/100 (3%)",
+      "[SUM]   0.00-1.00   sec   100 MBytes  800 Mbits/sec  0.020 ms  4/200 (2%)"
+    ].join("\n"));
+
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ lossPercent: 2, packets: 200, lostPackets: 4, jitterMs: 0.02 });
+  });
+
+  it("returns an empty list for empty input", () => {
+    expect(parseServerOutputIntervalList("")).toEqual([]);
+  });
+});
+
+describe("matchServerInterval", () => {
+  const list: ServerIntervalStats[] = [
+    { startSec: 0, endSec: 1, receivedMbps: 9.6, jitterMs: 0.02, lossPercent: 0, packets: 948, lostPackets: 0 },
+    { startSec: 1, endSec: 2, receivedMbps: 9.8, jitterMs: 0.03, lossPercent: 0.1, packets: 970, lostPackets: 1 }
+  ];
+
+  it("matches the client interval by exact key", () => {
+    expect(matchServerInterval(list, 0, 1)?.receivedMbps).toBe(9.6);
+    expect(matchServerInterval(list, 1, 2)?.lossPercent).toBe(0.1);
+  });
+
+  it("tolerates the 0.01s rounding difference between send and receive timing", () => {
+    expect(matchServerInterval(list, 0.02, 1.02)?.receivedMbps).toBe(9.6);
+  });
+
+  it("returns the newest entry when the client reported no bounds", () => {
+    expect(matchServerInterval(list)?.receivedMbps).toBe(9.8);
+    expect(matchServerInterval(list, undefined, undefined)?.receivedMbps).toBe(9.8);
+  });
+
+  it("returns nothing when the interval is outside the console", () => {
+    expect(matchServerInterval(list, 10, 11)).toBeUndefined();
+    expect(matchServerInterval([], 0, 1)).toBeUndefined();
+  });
+});
+
+describe("applyServerConsoleToSummary", () => {
+  const console: ServerIntervalStats[] = [
+    { startSec: 0, endSec: 1.01, receivedMbps: 9.61, jitterMs: 0.028, lossPercent: 0, packets: 948, lostPackets: 0 }
+  ];
+  const partial = (): TunnelSummary => ({
+    kind: "tunnel_iperf3",
+    protocol: "udp",
+    agent: "243",
+    server: "10.0.0.1",
+    port: 5201,
+    durationSec: 30,
+    sentMbps: 9.86,
+    partial: true,
+    intervalStart: 0,
+    intervalEnd: 1.01
+  });
+
+  it("fills receive rate, loss and jitter the client interval cannot report", () => {
+    const summary = applyServerConsoleToSummary(partial(), console, 0, 1.01);
+
+    expect(summary.receivedMbps).toBe(9.61);
+    expect(summary.jitterMs).toBe(0.028);
+    expect(summary.lossPercent).toBe(0);
+    expect(summary.lostPackets).toBe(0);
+    expect(summary.packets).toBe(948);
+  });
+
+  it("never overwrites what the client already reported", () => {
+    const summary: TunnelSummary = {
+      ...partial(),
+      receivedMbps: 100,
+      jitterMs: 9,
+      lossPercent: 0.5,
+      lostPackets: 7,
+      packets: 10
+    };
+
+    expect(applyServerConsoleToSummary(summary, console, 0, 1.01)).toMatchObject({
+      receivedMbps: 100,
+      jitterMs: 9,
+      lossPercent: 0.5,
+      lostPackets: 7,
+      packets: 10
+    });
+  });
+
+  it("leaves the summary untouched when the console has no matching interval", () => {
+    const summary = applyServerConsoleToSummary(partial(), console, 10, 11);
+
+    expect(summary.receivedMbps).toBeUndefined();
+    expect(summary.lossPercent).toBeUndefined();
+    expect(summary.jitterMs).toBeUndefined();
+  });
+
+  it("stays a no-op without console data", () => {
+    const summary = applyServerConsoleToSummary(partial(), [], 0, 1.01);
+
+    expect(summary.receivedMbps).toBeUndefined();
+    expect(summary.sentMbps).toBe(9.86);
   });
 });
