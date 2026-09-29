@@ -710,3 +710,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 新增 selfupdate_test.go 覆盖「脚本没跑起来 -> 任务变 failed 并带 systemd 现场」与「日志出现 -> 保持 done」；顺带 gofmt 两个测试文件
 
 ---
+
+## 2026-09-29 :: 3dc8655 :: fix(license): 签发自校验与密钥轮换防护，启动失败显示真实授权原因
+
+- licensectl issue：签完立刻用程序内嵌公钥回验，密钥不匹配即删除产物并报错，-skip-verify 作为自定义构建的显式逃生口；keygen 新增 -force，拒绝静默轮换已编译进二进制的公钥（会让所有已签发授权失效）
+- 桌面壳 ensure_local_services：端口等待 5 次 -> 50 次，启动失败时附带 manager.log / local-agent.log 中本次尝试之后的最后一行（新增 startup_failure/last_log_line_after，license_failure_timestamp 泛化为 log_line_timestamp 供授权门复用）
+- GUI LicenseGate/LicenseView：重启本地服务失败时读取 manager.log 里的授权拒绝原因并展示，不再只报「18081 启动失败」；AppShellJmxV5Shared 对 license 类失败不再追加端口占用提示，避免误导排查方向
+- scripts/verify-release.ps1 新增 Assert-NoSigningKeyInDist，发布暂存区出现 license-*.key 即判定失败
+- CHANGELOG 追加 89d22db 的提交备注
+
+---

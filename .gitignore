@@ -56,6 +56,11 @@ enrollment-token.txt
 # Regenerate both halves with `licensectl keygen` if this key is lost or leaked.
 license-*.key
 
+# license-tool GUI local state: authorization ledger and issued license copies
+license-tool/data/
+license-tool/issued/
+license-ledger.json
+
 # Agent skills: canonical copy is .agents/skills; .claude/skills are junctions
 .claude/skills/
 .claude/settings.local.json

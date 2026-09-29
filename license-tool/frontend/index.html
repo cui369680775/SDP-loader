@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>License 授权管理工具</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">Lic</span>
+    <div class="brand-text">
+      <h1>License 授权管理工具</h1>
+      <p>离线授权签发 · 台账记录 · 校验报告</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <span id="keyBadge" class="badge badge-muted">密钥检测中…</span>
+    <span id="clock" class="clock"></span>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="issue">签发授权</button>
+  <button class="tab" data-tab="ledger">授权台账</button>
+  <button class="tab" data-tab="verify">校验报告</button>
+  <button class="tab" data-tab="key">密钥状态</button>
+</nav>
+
+<main>
+  <section id="tab-issue" class="panel active">
+    <div class="grid-2">
+      <div class="card">
+        <h2>签发新的授权文件</h2>
+        <form id="issueForm">
+          <label>客户名称 <em>*</em>
+            <input type="text" id="fCustomer" placeholder="例如：某省分公司" required>
+          </label>
+          <label>授权 ID
+            <input type="text" id="fLicenseId" placeholder="留空自动生成 lic-YYYYMMDD-XXXXXX">
+          </label>
+          <div class="row">
+            <label>生效日期
+              <input type="date" id="fNotBefore">
+            </label>
+            <label>登记日期
+              <input type="date" id="fIssuedAt">
+            </label>
+          </div>
+          <fieldset class="expiry">
+            <legend>有效期</legend>
+            <label class="radio"><input type="radio" name="expiryMode" value="days" checked> 按天数</label>
+            <label class="radio"><input type="radio" name="expiryMode" value="until"> 指定到期日</label>
+          </fieldset>
+          <div class="row">
+            <label id="wrapDays">有效天数
+              <input type="number" id="fDays" value="365" min="1">
+            </label>
+            <label id="wrapUntil" class="hidden">到期日期
+              <input type="date" id="fUntil">
+            </label>
+          </div>
+          <label>备注
+            <input type="text" id="fNote" placeholder="合同号、交付说明等（仅本地台账记录）">
+          </label>
+          <label class="check">
+            <input type="checkbox" id="fSkipVerify">
+            针对自定义构建签发（跳过与程序内编译公钥的自校验）
+          </label>
+          <div class="actions">
+            <button type="submit" class="btn primary" id="issueBtn">生成授权文件</button>
+            <span class="hint">签发结果会写入本地台账，可随时重新下载</span>
+          </div>
+        </form>
+      </div>
+
+      <div class="card hidden" id="issueResult">
+        <h2>签发结果</h2>
+        <div id="issueResultBody" class="empty">尚未签发任何授权</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-ledger" class="panel">
+    <div class="card">
+      <div class="toolbar">
+        <h2>授权台账 <span id="ledgerCount" class="count"></span></h2>
+        <div class="toolbar-actions">
+          <input type="search" id="ledgerSearch" placeholder="搜索授权 ID / 客户 / 备注">
+          <button class="btn ghost" id="refreshBtn">刷新</button>
+          <button class="btn ghost" id="exportBtn">导出 CSV</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table id="ledgerTable">
+          <thead>
+            <tr>
+              <th>授权 ID</th><th>客户</th><th>生效</th><th>到期</th>
+              <th>剩余天数</th><th>状态</th><th>签发时间</th><th>备注</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div id="ledgerEmpty" class="empty">台账为空，先在「签发授权」生成一条记录</div>
+    </div>
+  </section>
+
+  <section id="tab-verify" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2>校验授权文件</h2>
+        <p class="hint">粘贴 license.dat 的完整内容（或 base64），程序会核对签名并给出有效期报告。</p>
+        <textarea id="verifyInput" rows="14" placeholder='{"v":1,"payload":"...","signature":"..."}'></textarea>
+        <div class="actions">
+          <button class="btn primary" id="verifyBtn">开始校验</button>
+          <button class="btn ghost" id="verifyClearBtn">清空</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>校验报告</h2>
+        <div id="verifyResult" class="empty">尚未校验</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-key" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2>签名密钥</h2>
+        <dl id="keyInfo" class="kv"></dl>
+        <div class="actions">
+          <button class="btn danger" id="keygenBtn">生成新的密钥对</button>
+          <span class="hint">仅在没有私钥或强制轮换时使用；轮换会使已签发授权全部失效</span>
+        </div>
+      </div>
+      <div class="card">
+        <h2>运行信息</h2>
+        <dl id="runInfo" class="kv"></dl>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

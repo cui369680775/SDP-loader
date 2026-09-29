@@ -209,6 +209,17 @@ go run ./cmd/licensectl inspect -in license.dat
 
 GUI 右上角问号 → **License授权**：页面展示激活日期、生效日期、到期日期、剩余天数与授权记录，可导入 `license.dat` 并重启本地服务。许可证缺失或过期时，GUI 在启动阶段弹出授权提示，且不会启动 Manager/Agent。
 
+### 授权管理工具（GUI）
+
+签发与授权记录管理有独立目录 [`license-tool/`](license-tool/)，是一个带浏览器界面的单文件工具（Go 后端 + 内嵌前端，无 Node 依赖），与 `cmd/licensectl` 共用同一套 `internal/license` 签发/验签逻辑：
+
+```powershell
+go build -o dist\license-tool.exe ./license-tool
+.\dist\license-tool.exe            # 默认监听 127.0.0.1:8790 并自动打开浏览器
+```
+
+四个页面：**签发授权**（填客户名/生效日/有效期即生成 `license.dat`，签完自动与程序内嵌公钥自校验并可直接下载）、**授权台账**（本地 `data/license-ledger.json` 持久化记录授权 ID、客户、有效期、剩余天数、状态、密钥指纹与备注，支持搜索、导出 CSV、撤销、移除、重新下载）、**校验报告**（粘贴授权内容给出签名与有效期报告）、**密钥状态**（私钥路径、公钥、是否与内嵌公钥一致、生成密钥对）。详见 [license-tool/README.md](license-tool/README.md)。
+
 ## 版本管理
 
 当前 `v2.0.0-rc1` 是发布候选版本。验收通过后建议：
