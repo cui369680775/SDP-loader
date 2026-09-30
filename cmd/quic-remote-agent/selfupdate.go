@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"quic-loader/internal/agentconfig"
+	"quic-loader/internal/jobrunner"
 	"runtime"
 	"strconv"
 	"strings"
@@ -42,7 +43,7 @@ func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
 		managerURL = "http://" + managerURL
 	}
 	jobID := "self-update-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "running",
 		ExitCode:  -1,
@@ -143,31 +144,31 @@ func releaseVersionAtLeast(version, minimum string) bool {
 	return true
 }
 
-func (s *Server) runSelfUpdateJob(job *Job, managerURL string) {
+func (s *Server) runSelfUpdateJob(job *jobrunner.Job, managerURL string) {
 	jobDir := filepath.Join(s.workDir, job.ID)
 	outputDir := filepath.Join(jobDir, "output")
 	_ = os.MkdirAll(outputDir, 0o755)
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.OutputDir = outputDir
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	installURL := managerURL + "/api/bundle/install.sh"
-	appendJobLog(job, "starting self update from "+installURL)
+	jobrunner.AppendJobLog(job, "starting self update from "+installURL)
 	if runtime.GOOS == "linux" {
 		unit, err := scheduleLinuxSelfUpdate(job, installURL, outputDir)
 		if err != nil {
-			job.mu.Lock()
+			job.Mu.Lock()
 			job.FinishedAt = time.Now()
 			job.Status = "failed"
 			job.ExitCode = 1
 			job.Error = err.Error()
-			job.mu.Unlock()
+			job.Mu.Unlock()
 			return
 		}
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.FinishedAt = time.Now()
 		job.Status = "done"
 		job.ExitCode = 0
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		// systemd 单元是异步执行的：schedule 成功只代表「已排队」，脚本有没有真的
 		// 跑起来完全无从得知。之前这里直接收工，单元静默失败时 GUI 只能空等 2 分钟
 		// 然后报一个没有原因的超时。这里等一下日志落盘，拿不到就把 systemd 的现场
@@ -194,11 +195,11 @@ func (s *Server) runSelfUpdateJob(job *Job, managerURL string) {
 		_ = os.WriteFile(filepath.Join(outputDir, "self-update.log"), out, 0o644)
 		for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
 			if strings.TrimSpace(line) != "" {
-				appendJobLog(job, line)
+				jobrunner.AppendJobLog(job, line)
 			}
 		}
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.FinishedAt = time.Now()
 	if err != nil {
 		job.Status = "failed"
@@ -208,10 +209,10 @@ func (s *Server) runSelfUpdateJob(job *Job, managerURL string) {
 		job.Status = "done"
 		job.ExitCode = 0
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
-func scheduleLinuxSelfUpdate(job *Job, installURL, outputDir string) (string, error) {
+func scheduleLinuxSelfUpdate(job *jobrunner.Job, installURL, outputDir string) (string, error) {
 	if _, err := exec.LookPath("systemd-run"); err != nil {
 		return "", fmt.Errorf("systemd-run not found; self update must run outside quic-remote-agent service, please run manually: curl -fsSL %s | sudo bash", installURL)
 	}
@@ -236,21 +237,21 @@ exit "$rc"
 		return "", err
 	}
 	unit := strings.NewReplacer(":", "-", ".", "-", "_", "-").Replace(job.ID)
-	appendJobLog(job, "scheduling detached systemd update unit: "+unit)
+	jobrunner.AppendJobLog(job, "scheduling detached systemd update unit: "+unit)
 	cmd := exec.Command("systemd-run", "--unit", unit, "--collect", "/bin/bash", scriptPath)
 	out, err := cmd.CombinedOutput()
 	if len(out) > 0 {
 		for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
 			if strings.TrimSpace(line) != "" {
-				appendJobLog(job, line)
+				jobrunner.AppendJobLog(job, line)
 			}
 		}
 	}
 	if err != nil {
 		return "", fmt.Errorf("schedule systemd self update failed: %w", err)
 	}
-	appendJobLog(job, "self update has been scheduled; quic-remote-agent may restart shortly")
-	appendJobLog(job, "detached update log: "+logPath)
+	jobrunner.AppendJobLog(job, "self update has been scheduled; quic-remote-agent may restart shortly")
+	jobrunner.AppendJobLog(job, "detached update log: "+logPath)
 	return unit, nil
 }
 
@@ -282,11 +283,11 @@ const detachedSelfUpdateRestartGrace = 10 * time.Second
 //
 // It reports whether the unit started, because starting is only the beginning:
 // see watchDetachedSelfUpdateResult for what happens next.
-func verifyDetachedSelfUpdateStart(job *Job, unit, logPath string, grace time.Duration) bool {
+func verifyDetachedSelfUpdateStart(job *jobrunner.Job, unit, logPath string, grace time.Duration) bool {
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		if info, err := os.Stat(logPath); err == nil && info.Size() > 0 {
-			appendJobLog(job, fmt.Sprintf("detached update started writing log (%d bytes)", info.Size()))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("detached update started writing log (%d bytes)", info.Size()))
 			return true
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -300,12 +301,12 @@ func verifyDetachedSelfUpdateStart(job *Job, unit, logPath string, grace time.Du
 	} else {
 		detail += " [systemctl status returned nothing; unit is gone or was never started]"
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "failed"
 	job.ExitCode = 1
 	job.Error = fmt.Sprintf("detached self update did not start within %s", grace)
-	job.mu.Unlock()
-	appendJobLog(job, "detached self update verification failed: "+detail)
+	job.Mu.Unlock()
+	jobrunner.AppendJobLog(job, "detached self update verification failed: "+detail)
 	log.Printf("[self-update] %s: %s", job.ID, detail)
 	return false
 }
@@ -321,7 +322,7 @@ func verifyDetachedSelfUpdateStart(job *Job, unit, logPath string, grace time.Du
 // success path the Agent is restarted out from under us and this goroutine dies
 // with it -- which is exactly the outcome the GUI is polling for -- so only the
 // surviving (broken) cases reach the branches below.
-func watchDetachedSelfUpdateResult(job *Job, logPath string, timeout, restartGrace time.Duration) {
+func watchDetachedSelfUpdateResult(job *jobrunner.Job, logPath string, timeout, restartGrace time.Duration) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		outcome, ok := detachedUpdateOutcome(logPath)
@@ -331,13 +332,13 @@ func watchDetachedSelfUpdateResult(job *Job, logPath string, timeout, restartGra
 		}
 		time.Sleep(detachedSelfUpdatePollInterval)
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "failed"
 	job.ExitCode = 1
 	job.Error = fmt.Sprintf("detached self update produced no outcome within %s", timeout)
-	job.mu.Unlock()
-	appendJobLog(job, fmt.Sprintf("detached self update produced no outcome within %s; log: %s", timeout, logPath))
-	appendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
+	job.Mu.Unlock()
+	jobrunner.AppendJobLog(job, fmt.Sprintf("detached self update produced no outcome within %s; log: %s", timeout, logPath))
+	jobrunner.AppendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
 	log.Printf("[self-update] %s: detached self update produced no outcome within %s", job.ID, timeout)
 }
 
@@ -356,16 +357,16 @@ func detachedUpdateOutcome(logPath string) (string, bool) {
 }
 
 // finishDetachedSelfUpdate resolves a terminal marker into a job status.
-func finishDetachedSelfUpdate(job *Job, logPath, outcome string, restartGrace time.Duration) {
+func finishDetachedSelfUpdate(job *jobrunner.Job, logPath, outcome string, restartGrace time.Duration) {
 	if strings.HasPrefix(outcome, "failed: ") {
 		detail := strings.TrimPrefix(outcome, "failed: ")
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = detail
-		job.mu.Unlock()
-		appendJobLog(job, "detached self update reported failure: "+detail)
-		appendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
+		job.Mu.Unlock()
+		jobrunner.AppendJobLog(job, "detached self update reported failure: "+detail)
+		jobrunner.AppendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
 		log.Printf("[self-update] %s: %s", job.ID, detail)
 		return
 	}
@@ -376,13 +377,13 @@ func finishDetachedSelfUpdate(job *Job, logPath, outcome string, restartGrace ti
 	// reports the old version, which is precisely the state the GUI would wait
 	// out its full window for.
 	time.Sleep(restartGrace)
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "failed"
 	job.ExitCode = 1
 	job.Error = "detached self update completed but the running Agent process was not restarted"
-	job.mu.Unlock()
-	appendJobLog(job, "detached self update finished but this Agent process survived; the service was not restarted")
-	appendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
+	job.Mu.Unlock()
+	jobrunner.AppendJobLog(job, "detached self update finished but this Agent process survived; the service was not restarted")
+	jobrunner.AppendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
 	log.Printf("[self-update] %s: detached self update finished but the Agent process was not restarted", job.ID)
 }
 

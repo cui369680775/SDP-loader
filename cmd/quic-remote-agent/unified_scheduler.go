@@ -15,6 +15,7 @@ import (
 
 	"quic-loader/internal/agentcapacity"
 	"quic-loader/internal/assessment"
+	"quic-loader/internal/jobrunner"
 	"quic-loader/internal/loadplan"
 	"quic-loader/internal/vuscheduler"
 	"quic-loader/internal/workload"
@@ -337,7 +338,7 @@ func (m *unifiedMixedMetrics) snapshot() (int, int, int, []map[string]any, []map
 
 type unifiedMixedUser struct {
 	server                    *Server
-	job                       *Job
+	job                       *jobrunner.Job
 	request                   MixedStartRequest
 	assignment                vuscheduler.Assignment
 	state                     *mixedStepChainState
@@ -366,7 +367,7 @@ type unifiedMixedBusinessResult struct {
 
 type unifiedMixedBusinessExecution struct {
 	mu            sync.Mutex
-	job           *Job
+	job           *jobrunner.Job
 	done          chan unifiedMixedBusinessResult
 	step          map[string]any
 	index         int
@@ -375,7 +376,7 @@ type unifiedMixedBusinessExecution struct {
 	stopRequested bool
 }
 
-func (e *unifiedMixedBusinessExecution) attachJob(job *Job) {
+func (e *unifiedMixedBusinessExecution) attachJob(job *jobrunner.Job) {
 	e.mu.Lock()
 	e.job = job
 	stop := e.stopRequested
@@ -395,16 +396,16 @@ func (e *unifiedMixedBusinessExecution) requestStop() {
 	}
 }
 
-func stopUnifiedMixedBusinessJob(job *Job) {
+func stopUnifiedMixedBusinessJob(job *jobrunner.Job) {
 	if job == nil {
 		return
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	if job.Status == "running" {
 		job.Status = "stopping"
 		job.StopReason = "virtual user retired"
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
 func (u *unifiedMixedUser) Initialize(ctx context.Context) error {
@@ -587,9 +588,9 @@ func (u *unifiedMixedUser) startPersistentBusiness(ctx context.Context, step map
 	if u.state.virtualUser != nil {
 		u.state.virtualUser.transition("business_running", "business", stringFromAny(step["action"]), firstNonEmptyString(stringFromAny(step["name"]), "业务访问"), "")
 	}
-	appendJobLog(u.job, fmt.Sprintf("persistent business execution start user=%d duration=%s", u.assignment.UserID, remaining.Round(time.Second)))
+	jobrunner.AppendJobLog(u.job, fmt.Sprintf("persistent business execution start user=%d duration=%s", u.assignment.UserID, remaining.Round(time.Second)))
 	go func() {
-		summary, done, failed, err := u.server.runMixedBusinessStageWithStartHook(u.job, req, u.state.contextPath, u.state.tunnelOK, func(job *Job) {
+		summary, done, failed, err := u.server.runMixedBusinessStageWithStartHook(u.job, req, u.state.contextPath, u.state.tunnelOK, func(job *jobrunner.Job) {
 			execution.attachJob(job)
 		})
 		execution.done <- unifiedMixedBusinessResult{summary: summary, done: done, failed: failed, err: err}
@@ -679,7 +680,7 @@ func (u *unifiedMixedUser) runOneStep(ctx context.Context, step map[string]any, 
 	return nil
 }
 
-func (s *Server) newUnifiedMixedUser(parent *Job, req MixedStartRequest, runtimePlan *workload.RuntimePlan, assignment vuscheduler.Assignment, metrics *unifiedMixedMetrics, deadline time.Time) (*unifiedMixedUser, error) {
+func (s *Server) newUnifiedMixedUser(parent *jobrunner.Job, req MixedStartRequest, runtimePlan *workload.RuntimePlan, assignment vuscheduler.Assignment, metrics *unifiedMixedMetrics, deadline time.Time) (*unifiedMixedUser, error) {
 	userDir := filepath.Join(parent.OutputDir, "users", fmt.Sprintf("user-%06d", assignment.UserID))
 	if err := os.MkdirAll(userDir, 0o755); err != nil {
 		return nil, err
@@ -714,7 +715,7 @@ func (s *Server) newUnifiedMixedUser(parent *Job, req MixedStartRequest, runtime
 	if len(scenario) > 0 {
 		userReq.RealBusiness["scenarios"] = []any{scenario}
 	}
-	userJob := &Job{
+	userJob := &jobrunner.Job{
 		ID:        fmt.Sprintf("%s-user-%06d", parent.ID, assignment.UserID),
 		Status:    "running",
 		OutputDir: userDir,
@@ -791,7 +792,7 @@ func firstMixedScenarioID(req MixedStartRequest) string {
 	return firstNonEmptyString(stringFromAny(scenario["id"]), "default")
 }
 
-func (s *Server) runUnifiedMixedJob(job *Job, req MixedStartRequest) {
+func (s *Server) runUnifiedMixedJob(job *jobrunner.Job, req MixedStartRequest) {
 	plan, runtimePlan, err := resolveMixedRuntimePlan(req)
 	if err != nil {
 		s.finishUnifiedMixedJob(job, nil, err)
@@ -959,16 +960,16 @@ func (w *unifiedMixedErrorWorker) Initialize(context.Context) error { return w.e
 func (w *unifiedMixedErrorWorker) Iterate(context.Context) error    { return w.err }
 func (w *unifiedMixedErrorWorker) Cleanup(context.Context) error    { return nil }
 
-func (s *Server) writeUnifiedMixedSummary(job *Job, req MixedStartRequest, plan loadplan.Plan, runtimePlan *workload.RuntimePlan, agentValidity agentcapacity.Assessment, result vuscheduler.Result, metrics *unifiedMixedMetrics) {
+func (s *Server) writeUnifiedMixedSummary(job *jobrunner.Job, req MixedStartRequest, plan loadplan.Plan, runtimePlan *workload.RuntimePlan, agentValidity agentcapacity.Assessment, result vuscheduler.Result, metrics *unifiedMixedMetrics) {
 	last := map[string]any{}
 	elapsedSec := 0
 	if len(result.Snapshots) > 1 {
 		elapsedSec = maxInt(0, int(result.Snapshots[len(result.Snapshots)-1].At.Sub(result.Snapshots[0].At).Seconds()))
 	}
 	if elapsedSec == 0 && job != nil {
-		job.mu.Lock()
+		job.Mu.Lock()
 		startedAt := job.StartedAt
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		if !startedAt.IsZero() {
 			elapsedSec = maxInt(0, int(time.Since(startedAt).Seconds()))
 		}
@@ -1114,9 +1115,9 @@ func mixedRequestExpectsBusiness(req MixedStartRequest) bool {
 	return false
 }
 
-func (s *Server) finishUnifiedMixedJob(job *Job, result *vuscheduler.Result, err error) {
-	job.mu.Lock()
-	defer job.mu.Unlock()
+func (s *Server) finishUnifiedMixedJob(job *jobrunner.Job, result *vuscheduler.Result, err error) {
+	job.Mu.Lock()
+	defer job.Mu.Unlock()
 	job.FinishedAt = time.Now()
 	if err != nil {
 		job.Status = "failed"

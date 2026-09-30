@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +31,7 @@ func TestContinuousBusinessActionUsesRequestDurationWhenUnset(t *testing.T) {
 }
 
 func TestMixedStepChainReleaseHonorsDisabledLogout(t *testing.T) {
-	job := &Job{ID: "release-disabled-logout", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
+	job := &jobrunner.Job{ID: "release-disabled-logout", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
 	state := &mixedStepChainState{controlReady: true, controlOK: 1, contextPath: filepath.Join(job.OutputDir, "user_contexts.jsonl")}
 	ensureMixedStepChainRelease(job, MixedStartRequest{Journey: map[string]any{"logout": false}}, state)
 	if state.logoutOK != 0 || state.logoutFailed != 0 {
@@ -39,7 +40,7 @@ func TestMixedStepChainReleaseHonorsDisabledLogout(t *testing.T) {
 }
 
 func TestRealBusinessFlowScenarioIsParsedBeforeExecution(t *testing.T) {
-	job := &Job{ID: "flow", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
+	job := &jobrunner.Job{ID: "flow", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
 	req := MixedStartRequest{
 		Concurrency: 1,
 		Journey:     map[string]any{},
@@ -506,13 +507,13 @@ func TestMixedUserStatesDoNotUseCumulativeJourneysAsConcurrentUsers(t *testing.T
 }
 
 func TestCompactLogModeFiltersVerboseRealBusinessLines(t *testing.T) {
-	if shouldKeepJobLogLine("compact", "step 1 start: 客户端登录 action=login") {
+	if jobrunner.ShouldKeepJobLogLine("compact", "step 1 start: 客户端登录 action=login") {
 		t.Fatalf("compact log mode should filter per-step verbose lines")
 	}
-	if !shouldKeepJobLogLine("compact", "[WARN] wireguard handshake timeout: configured=5 expected=5 handshake=0 timeout=10s") {
+	if !jobrunner.ShouldKeepJobLogLine("compact", "[WARN] wireguard handshake timeout: configured=5 expected=5 handshake=0 timeout=10s") {
 		t.Fatalf("compact log mode should keep actionable warnings")
 	}
-	if !shouldKeepJobLogLine("debug", "step 1 start: 客户端登录 action=login") {
+	if !jobrunner.ShouldKeepJobLogLine("debug", "step 1 start: 客户端登录 action=login") {
 		t.Fatalf("debug log mode should keep verbose lines")
 	}
 }
@@ -843,7 +844,7 @@ func TestRealBusinessStagedSummaryKeepsLoadStages(t *testing.T) {
 }
 
 func TestRealBusinessBusinessStepRequiresTunnelReady(t *testing.T) {
-	job := &Job{ID: "test-step", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
+	job := &jobrunner.Job{ID: "test-step", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
 	req := MixedStartRequest{Concurrency: 1, Journey: map[string]any{}, Business: map[string]any{"enabled": true}, Thresholds: map[string]any{}, RealBusiness: map[string]any{"enabled": true, "__single_execution": true}}
 	state := &mixedStepChainState{
 		started:      time.Now(),
@@ -943,7 +944,7 @@ func TestFirstBusinessProbeURLFromScenarioContentUsesSelectedBusinessInterface(t
 }
 
 func TestRealBusinessStepBlocksOnMissingInputVars(t *testing.T) {
-	job := &Job{ID: "test-missing-var", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
+	job := &jobrunner.Job{ID: "test-missing-var", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
 	req := MixedStartRequest{Concurrency: 1, Journey: map[string]any{}, Business: map[string]any{}, Thresholds: map[string]any{}, RealBusiness: map[string]any{"enabled": true, "__single_execution": true}}
 	state := &mixedStepChainState{started: time.Now(), vars: initialRealBusinessVars(), contextPath: filepath.Join(job.OutputDir, "user_contexts.jsonl")}
 	step := map[string]any{
@@ -967,7 +968,7 @@ func TestRealBusinessStepBlocksOnMissingInputVars(t *testing.T) {
 }
 
 func TestRealBusinessMissingVarsAfterUpstreamFailureAreSkipped(t *testing.T) {
-	job := &Job{ID: "test-upstream-skip", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
+	job := &jobrunner.Job{ID: "test-upstream-skip", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
 	req := MixedStartRequest{Concurrency: 1, Journey: map[string]any{}, Business: map[string]any{}, Thresholds: map[string]any{}, RealBusiness: map[string]any{"enabled": true, "__single_execution": true}}
 	state := &mixedStepChainState{started: time.Now(), vars: initialRealBusinessVars(), failedUser: true, contextPath: filepath.Join(job.OutputDir, "user_contexts.jsonl")}
 	step := map[string]any{
@@ -989,7 +990,7 @@ func TestRealBusinessMissingVarsAfterUpstreamFailureAreSkipped(t *testing.T) {
 }
 
 func TestRealBusinessCleanupWithoutClientsIsSkipped(t *testing.T) {
-	job := &Job{ID: "test-cleanup-skip", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
+	job := &jobrunner.Job{ID: "test-cleanup-skip", Status: "running", OutputDir: t.TempDir(), StartedAt: time.Now()}
 	req := MixedStartRequest{Concurrency: 1, Journey: map[string]any{}, Business: map[string]any{}, Thresholds: map[string]any{}, RealBusiness: map[string]any{"enabled": true, "__single_execution": true}}
 	state := &mixedStepChainState{started: time.Now(), vars: initialRealBusinessVars(), failedUser: true, contextPath: filepath.Join(job.OutputDir, "user_contexts.jsonl")}
 	step := map[string]any{

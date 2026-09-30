@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"strings"
 	"time"
 )
@@ -59,7 +60,7 @@ func validateStart(req *StartRequest) error {
 	return nil
 }
 
-func validateTunnelStart(req *TunnelStartRequest) error {
+func validateTunnelStart(req *jobrunner.TunnelStartRequest) error {
 	req.Server = strings.TrimSpace(req.Server)
 	if req.Server == "" {
 		return errors.New("server is required")
@@ -206,26 +207,6 @@ func cleanName(name, fallback string) string {
 		return fallback
 	}
 	return n
-}
-
-func buildCommandLine(bin string, args []string) string {
-	var b bytes.Buffer
-	b.WriteString(quote(bin))
-	for _, a := range args {
-		b.WriteByte(' ')
-		b.WriteString(quote(a))
-	}
-	return b.String()
-}
-
-func quote(s string) string {
-	if s == "" {
-		return `""`
-	}
-	if strings.ContainsAny(s, " \t\"") {
-		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
-	}
-	return s
 }
 
 func decodeJSON(r io.Reader, out any) error {

@@ -1,11 +1,8 @@
 package main
 
 import (
-	"os"
-	"os/exec"
 	"quic-loader/internal/loadplan"
 	"quic-loader/internal/workload"
-	"sync"
 	"time"
 )
 
@@ -38,18 +35,6 @@ type StartRequest struct {
 	ScenarioContent   string `json:"scenario_content"`
 	ScenarioName      string `json:"scenario_name"`
 	UserContextOutput string `json:"user_context_output"`
-}
-
-type TunnelStartRequest struct {
-	Server      string `json:"server"`
-	Port        int    `json:"port"`
-	Protocol    string `json:"protocol"`
-	DurationSec int    `json:"duration_sec"`
-	Parallel    int    `json:"parallel"`
-	Bandwidth   string `json:"bandwidth"`
-	Reverse     bool   `json:"reverse"`
-	Namespace   string `json:"namespace,omitempty"`
-	CustomArgs  string `json:"custom_args,omitempty"`
 }
 
 type TunnelServerStartRequest struct {
@@ -178,34 +163,3 @@ type JobFileResponse struct {
 }
 
 var processStartedAt = time.Now()
-
-type JobInfo struct {
-	JobID      string    `json:"job_id"`
-	Status     string    `json:"status"`
-	ExitCode   int       `json:"exit_code"`
-	StartedAt  time.Time `json:"started_at"`
-	FinishedAt time.Time `json:"finished_at,omitempty"`
-	OutputDir  string    `json:"output_dir"`
-}
-
-type Job struct {
-	ID           string
-	Status       string
-	ExitCode     int
-	Error        string
-	OutputDir    string
-	StartedAt    time.Time
-	FinishedAt   time.Time
-	Command      string
-	LogLines     []string
-	Process      *os.Process
-	StopReason   string
-	Kind         string
-	LogMode      string
-	TunnelReq    TunnelStartRequest
-	Children     []*exec.Cmd
-	ParentJobID  string
-	ParentJob    *Job
-	LastPolledAt time.Time
-	mu           sync.Mutex
-}

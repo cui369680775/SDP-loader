@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"runtime"
 	"sort"
 	"strconv"
@@ -269,13 +270,13 @@ func (s *Server) handleWGLoadStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "starting",
 		ExitCode:  -1,
 		OutputDir: outputDir,
 		StartedAt: time.Now(),
-		Command:   buildCommandLine(s.wgLoaderBin, args),
+		Command:   jobrunner.BuildCommandLine(s.wgLoaderBin, args),
 		LogLines:  make([]string, 0, 128),
 		Kind:      "wg",
 	}
@@ -286,22 +287,22 @@ func (s *Server) handleWGLoadStart(w http.ResponseWriter, r *http.Request) {
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.Error = err.Error()
 		job.ExitCode = 1
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "running"
 	job.Process = cmd.Process
-	job.mu.Unlock()
-	go s.streamLogs(job, stdout, "")
-	go s.streamLogs(job, stderr, "[ERR] ")
-	go s.waitCommand(job, cmd)
+	job.Mu.Unlock()
+	go jobrunner.StreamLogs(job, stdout, "")
+	go jobrunner.StreamLogs(job, stderr, "[ERR] ")
+	go jobrunner.WaitCommand(job, cmd)
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
 }
 
@@ -362,7 +363,7 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 	}
 	if mode == "streaming" {
 		command := fmt.Sprintf("stream create %d wireguard namespace clients from scenario prefix=%s", req.ClientCount, req.NamespacePrefix)
-		job := &Job{
+		job := &jobrunner.Job{
 			ID:        jobID,
 			Status:    "running",
 			ExitCode:  -1,
@@ -403,7 +404,7 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	command := fmt.Sprintf("create %d wireguard namespace clients prefix=%s interface=%s cleanup=%s", len(instances), req.NamespacePrefix, req.WireGuardInterfacePrefix, req.CleanupPolicy)
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "running",
 		ExitCode:  -1,
@@ -473,14 +474,14 @@ func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
 		}
-		job.mu.Lock()
+		job.Mu.Lock()
 		if job.Status == "running" || job.Status == "starting" {
 			job.Status = "stopping"
 			job.StopReason = "stopped by user"
 			job.LogLines = append(job.LogLines, "stop requested by user")
 		}
 		status := job.Status
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
 	case "cleanup":
 		if r.Method != http.MethodPost {
@@ -499,7 +500,7 @@ func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		cleanup := cleanupWireGuardClientInstances(job, instances)
-		job.mu.Lock()
+		job.Mu.Lock()
 		if cleanup.Failed > 0 {
 			job.Status = "failed"
 			job.ExitCode = 1
@@ -510,7 +511,7 @@ func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Reques
 			job.Error = ""
 		}
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, nil, nil, "", "manual")
 		response := map[string]any{
 			"ok":             cleanup.Failed == 0,
@@ -589,7 +590,7 @@ func (s *Server) listWireGuardClientPools() []map[string]any {
 func countWireGuardNamespaceAlive(instances []WireGuardClientInstance) int {
 	alive := 0
 	for _, inst := range instances {
-		if commandOK("ip", "netns", "exec", inst.Namespace, "true") == nil {
+		if jobrunner.CommandOK("ip", "netns", "exec", inst.Namespace, "true") == nil {
 			alive++
 		}
 	}
@@ -658,7 +659,7 @@ func (s *Server) handleWireGuardPoolRun(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func (s *Server) resolveWireGuardStatusJob(id string) (*Job, error) {
+func (s *Server) resolveWireGuardStatusJob(id string) (*jobrunner.Job, error) {
 	id = strings.TrimSpace(id)
 	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "\\") || strings.Contains(id, "..") {
 		return nil, errors.New("invalid wireguard job id")
@@ -686,7 +687,7 @@ func (s *Server) resolveWireGuardStatusJob(id string) (*Job, error) {
 // business/observe tasks keep their scheduler state in memory, so reporting a
 // clear interruption is safer than trying to resume against a different Agent
 // process (and must never be mistaken for a clients job).
-func (s *Server) recoverWireGuardRuntimeJob(id, kind string) (*Job, error) {
+func (s *Server) recoverWireGuardRuntimeJob(id, kind string) (*jobrunner.Job, error) {
 	outputDir := filepath.Join(s.workDir, id, "output")
 	summaryPath := filepath.Join(outputDir, "summary.json")
 	summary := readSummaryMap(summaryPath)
@@ -713,7 +714,7 @@ func (s *Server) recoverWireGuardRuntimeJob(id, kind string) (*Job, error) {
 	} else if _, err := os.Stat(outputDir); err != nil {
 		return nil, fmt.Errorf("wireguard runtime job not found: %v", err)
 	}
-	recovered := &Job{
+	recovered := &jobrunner.Job{
 		ID: id, Status: status, ExitCode: exitCode, Error: errText, OutputDir: outputDir,
 		StartedAt: finishedAt, FinishedAt: finishedAt, Command: command, LogLines: logLines, Kind: kind,
 	}
@@ -728,7 +729,7 @@ func (s *Server) recoverWireGuardRuntimeJob(id, kind string) (*Job, error) {
 	return recovered, nil
 }
 
-func (s *Server) resolveWireGuardClientsJob(id string) (*Job, error) {
+func (s *Server) resolveWireGuardClientsJob(id string) (*jobrunner.Job, error) {
 	id = strings.TrimSpace(id)
 	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "\\") || strings.Contains(id, "..") {
 		return nil, errors.New("invalid wireguard clients job id")
@@ -746,7 +747,7 @@ func (s *Server) resolveWireGuardClientsJob(id string) (*Job, error) {
 	if _, err := readWireGuardClientInstances(outputDir); err != nil {
 		return nil, fmt.Errorf("wireguard clients job not found: %v", err)
 	}
-	recovered := &Job{
+	recovered := &jobrunner.Job{
 		ID:         id,
 		Status:     "done",
 		ExitCode:   0,
@@ -768,7 +769,7 @@ func (s *Server) resolveWireGuardClientsJob(id string) (*Job, error) {
 	return recovered, nil
 }
 
-func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *http.Request, parent *Job) {
+func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *http.Request, parent *jobrunner.Job) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -821,7 +822,7 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scenario input failed: " + err.Error()})
 		return
 	}
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "running",
 		ExitCode:  -1,
@@ -846,24 +847,6 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command, StartedAt: job.StartedAt.Format(time.RFC3339Nano)})
 }
 
-func (j *Job) recordPoll() {
-	if j == nil {
-		return
-	}
-	j.mu.Lock()
-	j.LastPolledAt = time.Now()
-	j.mu.Unlock()
-}
-
-func (j *Job) lastPollTime() time.Time {
-	if j == nil {
-		return time.Time{}
-	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.LastPolledAt
-}
-
 func (s *Server) stopActiveWireGuardObserveJobs(exceptID string) int {
 	s.mu.Lock()
 	stopped := 0
@@ -871,20 +854,20 @@ func (s *Server) stopActiveWireGuardObserveJobs(exceptID string) int {
 		if job == nil || job.Kind != "wireguard_observe" || job.ID == exceptID {
 			continue
 		}
-		job.mu.Lock()
+		job.Mu.Lock()
 		if job.Status == "running" || job.Status == "starting" {
 			job.Status = "stopping"
 			job.StopReason = "superseded by new observe or client pool task"
 			job.LogLines = append(job.LogLines, "observation stopped automatically: superseded by newer task")
 			stopped++
 		}
-		job.mu.Unlock()
+		job.Mu.Unlock()
 	}
 	s.mu.Unlock()
 	return stopped
 }
 
-func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *http.Request, parent *Job) {
+func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *http.Request, parent *jobrunner.Job) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -936,7 +919,7 @@ func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *ht
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:           jobID,
 		Status:       "running",
 		ExitCode:     -1,
@@ -1007,21 +990,21 @@ func (s *Server) handleRunWithPrefix(w http.ResponseWriter, r *http.Request, pre
 	writeJobStatus(w, r, job)
 }
 
-func stopJob(w http.ResponseWriter, job *Job) {
-	job.mu.Lock()
+func stopJob(w http.ResponseWriter, job *jobrunner.Job) {
+	job.Mu.Lock()
 	p := job.Process
 	status := job.Status
 	children := append([]*exec.Cmd(nil), job.Children...)
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if status != "running" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
 		return
 	}
 	if p == nil && len(children) == 0 {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "stopping"
 		job.StopReason = "stopped by user"
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "stopping"})
 		return
 	}
@@ -1036,10 +1019,10 @@ func stopJob(w http.ResponseWriter, job *Job) {
 			_ = child.Process.Kill()
 		}
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "stopping"
 	job.StopReason = "stopped by user"
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "stopping"})
 }
 
@@ -1290,31 +1273,31 @@ func readLinesFromOffset(path string, skipLines int) []string {
 	return out
 }
 
-func (s *Server) runStreamingWireGuardClientsPipeline(job *Job, req WireGuardClientsStartRequest) {
+func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req WireGuardClientsStartRequest) {
 	outputDir := job.OutputDir
 	jobDir := filepath.Dir(outputDir)
 
 	scenarioPath := filepath.Join(jobDir, "streaming-scenario.json")
 	if err := os.WriteFile(scenarioPath, []byte(req.ScenarioContent), 0o644); err != nil {
-		appendJobLog(job, fmt.Sprintf("[ERR] failed to write scenario: %v", err))
-		job.mu.Lock()
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] failed to write scenario: %v", err))
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = err.Error()
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		return
 	}
 
 	csvPath := filepath.Join(jobDir, "users.csv")
 	if err := os.WriteFile(csvPath, []byte(req.CSVContent), 0o644); err != nil {
-		appendJobLog(job, fmt.Sprintf("[ERR] failed to write csv: %v", err))
-		job.mu.Lock()
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] failed to write csv: %v", err))
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = err.Error()
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		return
 	}
 
@@ -1345,7 +1328,7 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *Job, req WireGuardCli
 		"-output", filepath.Join(outputDir, "control"),
 	}
 
-	appendJobLog(job, fmt.Sprintf("starting streaming user authentication pipeline for %d clients (concurrency=%d ramp_up=%s)...", req.ClientCount, concurrency, controlDuration))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("starting streaming user authentication pipeline for %d clients (concurrency=%d ramp_up=%s)...", req.ClientCount, concurrency, controlDuration))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1353,22 +1336,22 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *Job, req WireGuardCli
 	cmd := exec.CommandContext(ctx, s.loaderBin, args...)
 	cmd.Dir = jobDir
 	applyHiddenProcess(cmd)
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Children = append(job.Children, cmd)
-	job.mu.Unlock()
+	job.Mu.Unlock()
 
 	var loaderBuf bytes.Buffer
 	cmd.Stdout = &loaderBuf
 	cmd.Stderr = &loaderBuf
 
 	if err := cmd.Start(); err != nil {
-		appendJobLog(job, fmt.Sprintf("[ERR] failed to start quic-loader: %v", err))
-		job.mu.Lock()
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] failed to start quic-loader: %v", err))
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = err.Error()
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		return
 	}
 
@@ -1437,7 +1420,7 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *Job, req WireGuardCli
 			case err := <-loaderDone:
 				streamError = err
 				if err != nil {
-					appendJobLog(job, fmt.Sprintf("[WARN] authentication pipeline loader exited: %v", err))
+					jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] authentication pipeline loader exited: %v", err))
 				}
 				goto pipelineFinished
 			default:
@@ -1500,7 +1483,7 @@ pipelineFinished:
 		}
 	}(); loaderErr != nil {
 		streamError = loaderErr
-		appendJobLog(job, fmt.Sprintf("[WARN] authentication pipeline loader exited: %v", loaderErr))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] authentication pipeline loader exited: %v", loaderErr))
 	}
 	writeWireGuardClientProgress(outputDir, req.ClientCount, created, failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
 	// Terminal health verification covers every client: status polls are
@@ -1509,7 +1492,7 @@ pipelineFinished:
 	// undermine the ready-count acceptance evidence, so never inherit the
 	// creation-time baseline as "checked" health here.
 	health := collectWireGuardClientHealth(job, created)
-	appendJobLog(job, fmt.Sprintf("terminal health sampling mode=full sample=%d total=%d", len(health), len(created)))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("terminal health sampling mode=full sample=%d total=%d", len(health), len(created)))
 	finalError := strings.Join(failureMessages, "; ")
 	if finalError == "" && streamError != nil && len(created) < req.ClientCount {
 		finalError = fmt.Sprintf("authentication pipeline loader exited before producing %d contexts: %v", req.ClientCount, streamError)
@@ -1517,7 +1500,7 @@ pipelineFinished:
 	writeWireGuardClientSummaryWithHealth(outputDir, created, created, health, finalError, req.CleanupPolicy)
 	_ = os.Remove(filepath.Join(outputDir, "live_summary.json"))
 
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.FinishedAt = time.Now()
 	if finalError != "" {
 		job.Status = "failed"
@@ -1527,10 +1510,10 @@ pipelineFinished:
 		job.Status = "done"
 		job.ExitCode = 0
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
-func createWireGuardClientBatch(job *Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest, onProgress func([]WireGuardClientInstance, int, []string)) ([]WireGuardClientInstance, int, []string) {
+func createWireGuardClientBatch(job *jobrunner.Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest, onProgress func([]WireGuardClientInstance, int, []string)) ([]WireGuardClientInstance, int, []string) {
 	type result struct {
 		instance WireGuardClientInstance
 		err      error
@@ -1570,7 +1553,7 @@ func createWireGuardClientBatch(job *Job, instances []WireGuardClientInstance, r
 			if len(messages) < 5 {
 				messages = append(messages, fmt.Sprintf("client %d: %v", item.instance.Index, item.err))
 			}
-			appendJobLog(job, fmt.Sprintf("[ERR] client %d: %v", item.instance.Index, item.err))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] client %d: %v", item.instance.Index, item.err))
 		}
 		if onProgress != nil {
 			onProgress(created, failed, messages)
@@ -1580,7 +1563,7 @@ func createWireGuardClientBatch(job *Job, instances []WireGuardClientInstance, r
 	return created, failed, messages
 }
 
-func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
+func (s *Server) runWireGuardClientsJob(job *jobrunner.Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
 	writeWireGuardClientInstances(job.OutputDir, instances)
 	writeWireGuardClientProgress(job.OutputDir, len(instances), nil, 0, "", req.CleanupPolicy, nil)
 	var keepaliveStop chan struct{}
@@ -1655,7 +1638,7 @@ func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientIns
 			capacitySteps = append(capacitySteps, step)
 			writeJSONFile(filepath.Join(job.OutputDir, "capacity_steps.json"), map[string]any{"steps": capacitySteps})
 			writeWireGuardClientProgress(job.OutputDir, len(instances), created, failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, capacitySteps)
-			appendJobLog(job, fmt.Sprintf("capacity step planned=%d created=%d ready=%d ready_rate=%.2f%% failure_rate=%.2f%%", planned, len(created), ready, readyRate*100, failureRate*100))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("capacity step planned=%d created=%d ready=%d ready_rate=%.2f%% failure_rate=%.2f%%", planned, len(created), ready, readyRate*100, failureRate*100))
 			if failureRate > req.CapacityMaxFailureRate || readyRate < req.CapacityMinReadyRate {
 				step["stopped"] = true
 				step["stop_reason"] = fmt.Sprintf("threshold reached: ready_rate=%.4f min=%.4f failure_rate=%.4f max=%.4f", readyRate, req.CapacityMinReadyRate, failureRate, req.CapacityMaxFailureRate)
@@ -1698,7 +1681,7 @@ func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientIns
 		if req.CleanupPolicy == "always" {
 			cleanupWireGuardClientInstances(job, created)
 		}
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.FinishedAt = time.Now()
 		if job.StopReason != "" {
 			job.Status = "stopped"
@@ -1709,13 +1692,13 @@ func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientIns
 			job.ExitCode = 1
 			job.Error = failed
 		}
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, created, health, failed, req.CleanupPolicy)
 		_ = os.Remove(filepath.Join(job.OutputDir, "live_summary.json"))
 		return
 	}
 	ready := countReadyWireGuardClients(health)
-	appendJobLog(job, fmt.Sprintf("created %d wireguard namespace clients, ready=%d", len(created), ready))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("created %d wireguard namespace clients, ready=%d", len(created), ready))
 	writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, created, health, "", req.CleanupPolicy)
 	_ = os.Remove(filepath.Join(job.OutputDir, "live_summary.json"))
 	now := time.Now()
@@ -1737,23 +1720,23 @@ func (s *Server) runWireGuardClientsJob(job *Job, instances []WireGuardClientIns
 	if req.CleanupPolicy == "on_success" || req.CleanupPolicy == "always" {
 		cleanupWireGuardClientInstances(job, created)
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.FinishedAt = time.Now()
 	job.Status = "done"
 	job.ExitCode = 0
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if req.CleanupPolicy == "on_success" || req.CleanupPolicy == "always" {
 		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, created, health, "", req.CleanupPolicy)
 	}
 }
 
-func createWireGuardClientInstance(job *Job, inst WireGuardClientInstance, cleanupExisting bool) error {
+func createWireGuardClientInstance(job *jobrunner.Job, inst WireGuardClientInstance, cleanupExisting bool) error {
 	if inst.Index <= 3 || inst.Index%100 == 0 {
-		appendJobLog(job, fmt.Sprintf("creating client %d namespace=%s interface=%s address=%s endpoint=%s", inst.Index, inst.Namespace, inst.Interface, inst.Address, inst.Endpoint))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("creating client %d namespace=%s interface=%s address=%s endpoint=%s", inst.Index, inst.Namespace, inst.Interface, inst.Address, inst.Endpoint))
 	}
 	if cleanupExisting {
-		_ = runJobCommand(job, "ip", "netns", "delete", inst.Namespace)
-		_ = runJobCommand(job, "ip", "link", "delete", inst.Interface)
+		_ = jobrunner.RunJobCommand(job, "ip", "netns", "delete", inst.Namespace)
+		_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", inst.Interface)
 		_ = removeWireGuardNamespaceResolver(inst.Namespace)
 	}
 	if err := writeWireGuardNamespaceResolver(inst); err != nil {
@@ -1771,29 +1754,29 @@ func createWireGuardClientInstance(job *Job, inst WireGuardClientInstance, clean
 		commands = append(commands[:len(commands)-1], []string{"ip", "netns", "exec", inst.Namespace, "ip", "link", "set", "mtu", mtu, "dev", inst.Interface}, commands[len(commands)-1])
 	}
 	for _, cmd := range commands {
-		if err := runJobCommand(job, cmd[0], cmd[1:]...); err != nil {
+		if err := jobrunner.RunJobCommand(job, cmd[0], cmd[1:]...); err != nil {
 			if cleanupExisting {
-				_ = runJobCommand(job, "ip", "netns", "delete", inst.Namespace)
-				_ = runJobCommand(job, "ip", "link", "delete", inst.Interface)
+				_ = jobrunner.RunJobCommand(job, "ip", "netns", "delete", inst.Namespace)
+				_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", inst.Interface)
 				_ = removeWireGuardNamespaceResolver(inst.Namespace)
 			}
 			return err
 		}
 	}
 	for _, route := range splitAllowedIPs(inst.AllowedIPs) {
-		if err := runJobCommand(job, "ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", route, "dev", inst.Interface); err != nil {
+		if err := jobrunner.RunJobCommand(job, "ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", route, "dev", inst.Interface); err != nil {
 			return err
 		}
 	}
 	if inst.WeakNetwork != nil && inst.WeakNetwork.Enabled {
 		tcCmd := buildNetemTcCommand(inst.Namespace, inst.Interface, inst.WeakNetwork)
 		if len(tcCmd) > 0 {
-			if err := runJobCommand(job, tcCmd[0], tcCmd[1:]...); err != nil {
+			if err := jobrunner.RunJobCommand(job, tcCmd[0], tcCmd[1:]...); err != nil {
 				log.Printf("warning: failed to apply tc netem on namespace %s dev %s: %v", inst.Namespace, inst.Interface, err)
 			}
 		}
 	}
-	if err := runJobCommand(job, "ip", "netns", "exec", inst.Namespace, "wg", "show", inst.Interface); err != nil {
+	if err := jobrunner.RunJobCommand(job, "ip", "netns", "exec", inst.Namespace, "wg", "show", inst.Interface); err != nil {
 		return err
 	}
 	return nil
@@ -1941,7 +1924,7 @@ func (s *Server) sweepExpiredWireGuardPools() int {
 		}
 		job, _ := s.resolveWireGuardClientsJob(entry.Name())
 		if job == nil {
-			job = &Job{ID: entry.Name(), OutputDir: outputDir, LogMode: "quiet"}
+			job = &jobrunner.Job{ID: entry.Name(), OutputDir: outputDir, LogMode: "quiet"}
 		}
 		cleanupWireGuardClientInstances(job, instances)
 		_ = os.Remove(wireGuardPoolMetaPath(outputDir))
@@ -1960,7 +1943,7 @@ func (s *Server) startWireGuardPoolSweeper() {
 	}()
 }
 
-func cleanupWireGuardClientInstances(job *Job, instances []WireGuardClientInstance) wireGuardCleanupResult {
+func cleanupWireGuardClientInstances(job *jobrunner.Job, instances []WireGuardClientInstance) wireGuardCleanupResult {
 	result := wireGuardCleanupResult{}
 	for i := len(instances) - 1; i >= 0; i-- {
 		inst := instances[i]
@@ -1986,29 +1969,29 @@ func cleanupWireGuardClientInstances(job *Job, instances []WireGuardClientInstan
 	return result
 }
 
-func deleteWireGuardNamespace(job *Job, namespace string) (deleted, alreadyAbsent bool, cleanupErr error) {
+func deleteWireGuardNamespace(job *jobrunner.Job, namespace string) (deleted, alreadyAbsent bool, cleanupErr error) {
 	namespace = strings.TrimSpace(namespace)
 	if namespace == "" {
 		return false, false, fmt.Errorf("namespace is empty")
 	}
-	appendJobLog(job, fmt.Sprintf("cleanup namespace=%s", namespace))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("cleanup namespace=%s", namespace))
 	exists, err := wireGuardNamespaceExists(namespace)
 	if err == nil && !exists {
-		appendJobLog(job, fmt.Sprintf("namespace %s already absent, cleanup skipped", namespace))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("namespace %s already absent, cleanup skipped", namespace))
 		if removeErr := removeWireGuardNamespaceResolver(namespace); removeErr != nil {
 			return false, false, removeErr
 		}
 		return false, true, nil
 	}
-	if err := runJobCommand(job, "ip", "netns", "delete", namespace); err != nil {
+	if err := jobrunner.RunJobCommand(job, "ip", "netns", "delete", namespace); err != nil {
 		if isMissingWireGuardNamespaceError(err) {
-			appendJobLog(job, fmt.Sprintf("namespace %s already absent, cleanup skipped", namespace))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("namespace %s already absent, cleanup skipped", namespace))
 			if removeErr := removeWireGuardNamespaceResolver(namespace); removeErr != nil {
 				return false, false, removeErr
 			}
 			return false, true, nil
 		}
-		appendJobLog(job, fmt.Sprintf("[WARN] cleanup namespace=%s failed: %v", namespace, err))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] cleanup namespace=%s failed: %v", namespace, err))
 		return false, false, fmt.Errorf("namespace %s: %w", namespace, err)
 	}
 	if err := removeWireGuardNamespaceResolver(namespace); err != nil {
@@ -2018,7 +2001,7 @@ func deleteWireGuardNamespace(job *Job, namespace string) (deleted, alreadyAbsen
 }
 
 func wireGuardNamespaceExists(namespace string) (bool, error) {
-	out, err := commandOutput("ip", "netns", "list")
+	out, err := jobrunner.CommandOutput("ip", "netns", "list")
 	if err != nil {
 		return false, err
 	}
@@ -2064,7 +2047,7 @@ func wireGuardHealthWorkers(total int) int {
 	return workers
 }
 
-func collectWireGuardClientHealth(job *Job, instances []WireGuardClientInstance) []WireGuardClientHealth {
+func collectWireGuardClientHealth(job *jobrunner.Job, instances []WireGuardClientInstance) []WireGuardClientHealth {
 	out := make([]WireGuardClientHealth, len(instances))
 	workers := wireGuardHealthWorkers(len(instances))
 	if workers > 0 {
@@ -2086,7 +2069,7 @@ func collectWireGuardClientHealth(job *Job, instances []WireGuardClientInstance)
 		wg.Wait()
 	}
 	if job != nil && len(out) > 0 {
-		appendJobLog(job, fmt.Sprintf("wireguard client health checked: ready=%d total=%d", countReadyWireGuardClients(out), len(out)))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard client health checked: ready=%d total=%d", countReadyWireGuardClients(out), len(out)))
 	}
 	return out
 }
@@ -2104,21 +2087,21 @@ func inspectWireGuardClientHealth(inst WireGuardClientInstance) WireGuardClientH
 		WeakNetwork:           inst.WeakNetwork,
 		Warnings:              []string{},
 	}
-	if err := commandOK("ip", "netns", "exec", inst.Namespace, "true"); err == nil {
+	if err := jobrunner.CommandOK("ip", "netns", "exec", inst.Namespace, "true"); err == nil {
 		health.NamespaceExists = true
 	} else {
 		health.Error = err.Error()
 		health.Warnings = append(health.Warnings, "namespace 不存在或不可进入")
 		return finalizeWireGuardClientHealth(health)
 	}
-	if err := commandOK("ip", "netns", "exec", inst.Namespace, "ip", "link", "show", "dev", inst.Interface); err == nil {
+	if err := jobrunner.CommandOK("ip", "netns", "exec", inst.Namespace, "ip", "link", "show", "dev", inst.Interface); err == nil {
 		health.InterfaceExists = true
 	} else {
 		health.Error = err.Error()
 		health.Warnings = append(health.Warnings, "wg interface 不存在")
 		return finalizeWireGuardClientHealth(health)
 	}
-	if out, err := commandOutput("ip", "netns", "exec", inst.Namespace, "ip", "-o", "addr", "show", "dev", inst.Interface); err == nil {
+	if out, err := jobrunner.CommandOutput("ip", "netns", "exec", inst.Namespace, "ip", "-o", "addr", "show", "dev", inst.Interface); err == nil {
 		health.AddressConfigured = strings.Contains(out, inst.Address)
 		if !health.AddressConfigured {
 			health.Warnings = append(health.Warnings, "隧道地址未匹配")
@@ -2126,7 +2109,7 @@ func inspectWireGuardClientHealth(inst WireGuardClientInstance) WireGuardClientH
 	} else {
 		health.Warnings = append(health.Warnings, "读取接口地址失败: "+err.Error())
 	}
-	if out, err := commandOutput("ip", "netns", "exec", inst.Namespace, "ip", "route", "show", "dev", inst.Interface); err == nil {
+	if out, err := jobrunner.CommandOutput("ip", "netns", "exec", inst.Namespace, "ip", "route", "show", "dev", inst.Interface); err == nil {
 		health.RoutesConfigured = countNonEmptyLines(out)
 		health.ObservedRoutes = splitNonEmptyLines(out)
 		if health.RoutesConfigured == 0 {
@@ -2135,7 +2118,7 @@ func inspectWireGuardClientHealth(inst WireGuardClientInstance) WireGuardClientH
 	} else {
 		health.Warnings = append(health.Warnings, "读取路由失败: "+err.Error())
 	}
-	if out, err := commandOutput("ip", "netns", "exec", inst.Namespace, "wg", "show", inst.Interface, "dump"); err == nil {
+	if out, err := jobrunner.CommandOutput("ip", "netns", "exec", inst.Namespace, "wg", "show", inst.Interface, "dump"); err == nil {
 		applyWireGuardDumpHealth(&health, out, inst.PeerPublicKey)
 	} else {
 		health.Warnings = append(health.Warnings, "读取 wg peer 状态失败: "+err.Error())
@@ -2444,7 +2427,7 @@ func (s *wireGuardTokenKeepaliveStats) hasTask(index int, namespace string) bool
 // contexts produced so far, preserving already-activated tasks. It returns the
 // (possibly new) stop channel, wait group and stats so late-created clients
 // join token refresh during creation instead of waiting for steady state.
-func restartStreamingKeepalive(job *Job, req WireGuardClientsStartRequest, contextOut, outputDir string, created []WireGuardClientInstance, stop chan struct{}, wg *sync.WaitGroup, old *wireGuardTokenKeepaliveStats) (chan struct{}, *wireGuardTokenKeepaliveStats) {
+func restartStreamingKeepalive(job *jobrunner.Job, req WireGuardClientsStartRequest, contextOut, outputDir string, created []WireGuardClientInstance, stop chan struct{}, wg *sync.WaitGroup, old *wireGuardTokenKeepaliveStats) (chan struct{}, *wireGuardTokenKeepaliveStats) {
 	rawContexts, err := loadWireGuardClientRawContexts(contextOut)
 	if err != nil || len(rawContexts) == 0 {
 		return stop, old
@@ -2512,11 +2495,11 @@ func restartStreamingKeepalive(job *Job, req WireGuardClientsStartRequest, conte
 	return freshStop, fresh
 }
 
-func startWireGuardTokenKeepalive(job *Job, instances []WireGuardClientInstance, contexts []json.RawMessage, intervalSec int, insecureTLS bool, stop <-chan struct{}, wg *sync.WaitGroup, onTokenUpdate func(index int, token string)) *wireGuardTokenKeepaliveStats {
+func startWireGuardTokenKeepalive(job *jobrunner.Job, instances []WireGuardClientInstance, contexts []json.RawMessage, intervalSec int, insecureTLS bool, stop <-chan struct{}, wg *sync.WaitGroup, onTokenUpdate func(index int, token string)) *wireGuardTokenKeepaliveStats {
 	return startWireGuardTokenKeepaliveDeferred(job, instances, contexts, intervalSec, insecureTLS, false, stop, wg, onTokenUpdate)
 }
 
-func startWireGuardTokenKeepaliveDeferred(job *Job, instances []WireGuardClientInstance, contexts []json.RawMessage, intervalSec int, insecureTLS bool, deferred bool, stop <-chan struct{}, wg *sync.WaitGroup, onTokenUpdate func(index int, token string)) *wireGuardTokenKeepaliveStats {
+func startWireGuardTokenKeepaliveDeferred(job *jobrunner.Job, instances []WireGuardClientInstance, contexts []json.RawMessage, intervalSec int, insecureTLS bool, deferred bool, stop <-chan struct{}, wg *sync.WaitGroup, onTokenUpdate func(index int, token string)) *wireGuardTokenKeepaliveStats {
 	interval := time.Duration(intervalSec) * time.Second
 	if interval <= 0 {
 		return nil
@@ -2528,7 +2511,7 @@ func startWireGuardTokenKeepaliveDeferred(job *Job, instances []WireGuardClientI
 		}
 		ctx, err := parseWireGuardTokenContext(contexts[i])
 		if err != nil {
-			appendJobLog(job, fmt.Sprintf("[WARN] %s token keepalive disabled: %v", inst.Namespace, err))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s token keepalive disabled: %v", inst.Namespace, err))
 			continue
 		}
 		tasks = append(tasks, &wireGuardTokenRefreshTask{index: inst.Index, instance: inst, context: ctx})
@@ -2619,11 +2602,11 @@ func startWireGuardTokenKeepaliveDeferred(job *Job, instances []WireGuardClientI
 					stats.record(result.task.instance.Namespace, result.completed, result.err, result.recovered)
 					if result.recovered {
 						atomic.AddInt64(&stats.Recoveries, 1)
-						appendJobLog(job, fmt.Sprintf("[WARN] %s login expired; re-login restored a fresh token", result.task.instance.Namespace))
+						jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s login expired; re-login restored a fresh token", result.task.instance.Namespace))
 					}
 					if result.err != nil {
 						atomic.AddInt64(&stats.Failed, 1)
-						appendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken failed: %v", result.task.instance.Namespace, result.err))
+						jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken failed: %v", result.task.instance.Namespace, result.err))
 						if isExpiredTokenRefreshError(result.err) {
 							result.task.terminal = true
 							stats.mu.Lock()
@@ -2631,7 +2614,7 @@ func startWireGuardTokenKeepaliveDeferred(job *Job, instances []WireGuardClientI
 								item.Terminal = true
 							}
 							stats.mu.Unlock()
-							appendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken stopped: login session expired; regenerate user_contexts.jsonl", result.task.instance.Namespace))
+							jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken stopped: login session expired; regenerate user_contexts.jsonl", result.task.instance.Namespace))
 						}
 					} else {
 						atomic.AddInt64(&stats.Succeeded, 1)
@@ -3030,7 +3013,7 @@ func findStringDeep(raw any, keys ...string) string {
 	return ""
 }
 
-func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, instances []WireGuardClientInstance, contexts []json.RawMessage, req WireGuardClientsBusinessStartRequest) {
+func (s *Server) runWireGuardClientsBusinessJob(job *jobrunner.Job, scenarioPath string, instances []WireGuardClientInstance, contexts []json.RawMessage, req WireGuardClientsBusinessStartRequest) {
 	started := time.Now()
 	businessReq := req.BusinessStartRequest
 	interval := businessReq.PullIntervalSec
@@ -3043,7 +3026,7 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 	if req.TokenRefreshSec > 0 {
 		keepaliveStats = startWireGuardTokenKeepalive(job, instances, contexts, req.TokenRefreshSec, businessReq.InsecureTLS, keepaliveStop, &keepaliveWG, nil)
 		if keepaliveStats != nil {
-			appendJobLog(job, fmt.Sprintf("wireguard token keepalive enabled interval=%ds clients=%d workers=%d", req.TokenRefreshSec, keepaliveStats.Clients, keepaliveStats.Workers))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard token keepalive enabled interval=%ds clients=%d workers=%d", req.TokenRefreshSec, keepaliveStats.Clients, keepaliveStats.Workers))
 		}
 	}
 	// Stop monitor: watches for external stop signal and kills child business-loader processes.
@@ -3057,12 +3040,12 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 			default:
 			}
 			if mixedJobStopping(job) {
-				job.mu.Lock()
+				job.Mu.Lock()
 				children := append([]*exec.Cmd(nil), job.Children...)
-				job.mu.Unlock()
+				job.Mu.Unlock()
 				for _, cmd := range children {
 					if cmd != nil && cmd.Process != nil {
-						appendJobLog(job, fmt.Sprintf("[stop] killing business-loader pid=%d", cmd.Process.Pid))
+						jobrunner.AppendJobLog(job, fmt.Sprintf("[stop] killing business-loader pid=%d", cmd.Process.Pid))
 						_ = cmd.Process.Kill()
 					}
 				}
@@ -3095,9 +3078,9 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 	if capacityRun {
 		duration, _ := time.ParseDuration(businessReq.Duration)
 		plannedDurationSec = maxInt(1, int(duration.Seconds()))
-		appendJobLog(job, fmt.Sprintf("wireguard namespace capacity run scheduled clients=%d workers=%d connections_per_client=%d", len(instances), workers, maxInt(1, req.ConnectionsPerClient)))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard namespace capacity run scheduled clients=%d workers=%d connections_per_client=%d", len(instances), workers, maxInt(1, req.ConnectionsPerClient)))
 	} else {
-		appendJobLog(job, fmt.Sprintf("wireguard namespace business scheduled clients=%d workers=%d; full coverage runs in safe batches", len(instances), workers))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard namespace business scheduled clients=%d workers=%d; full coverage runs in safe batches", len(instances), workers))
 	}
 	work := make(chan int)
 	runClient := func(i int) {
@@ -3142,9 +3125,9 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 		}
 		cmd := exec.Command("ip", args...)
 		applyHiddenProcess(cmd)
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Children = append(job.Children, cmd)
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		output, err := cmd.CombinedOutput()
 		if len(output) > 0 {
 			_ = os.WriteFile(filepath.Join(clientDir, "business-loader.log"), output, 0o644)
@@ -3161,9 +3144,9 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 			if ee, ok := err.(*exec.ExitError); ok {
 				exitCode = ee.ExitCode()
 			}
-			appendJobLog(job, fmt.Sprintf("[ERR] %s business failed: %s", inst.Namespace, errText))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] %s business failed: %s", inst.Namespace, errText))
 		} else {
-			appendJobLog(job, fmt.Sprintf("%s business done", inst.Namespace))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("%s business done", inst.Namespace))
 		}
 		results[i] = result{Index: inst.Index, Namespace: inst.Namespace, User: inst.Username, OutputDir: clientDir, ExitCode: exitCode, Error: errText, Summary: childSummary}
 	}
@@ -3295,7 +3278,7 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 	} else {
 		writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.FinishedAt = time.Now()
 	if failed > 0 {
 		job.Status = "failed"
@@ -3309,7 +3292,7 @@ func (s *Server) runWireGuardClientsBusinessJob(job *Job, scenarioPath string, i
 		job.Status = "done"
 		job.ExitCode = 0
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
 func wireGuardObserveHealthSampleSize(total, requested int) int {
@@ -3400,14 +3383,14 @@ func wireGuardObserveSummary(started time.Time, instances []WireGuardClientInsta
 	return summary
 }
 
-func (s *Server) runWireGuardClientsObserveJob(job *Job, instances []WireGuardClientInstance, contexts []json.RawMessage, baselineHealth []WireGuardClientHealth, req WireGuardClientsObserveStartRequest) {
+func (s *Server) runWireGuardClientsObserveJob(job *jobrunner.Job, instances []WireGuardClientInstance, contexts []json.RawMessage, baselineHealth []WireGuardClientHealth, req WireGuardClientsObserveStartRequest) {
 	started := time.Now()
 	stop := make(chan struct{})
 	var keepaliveWG sync.WaitGroup
 	refreshInterval := req.RefreshIntervalSec
 	keepalive := startWireGuardTokenKeepalive(job, instances, contexts, refreshInterval, req.InsecureTLS, stop, &keepaliveWG, nil)
 	if keepalive != nil {
-		appendJobLog(job, fmt.Sprintf("wireguard online refresh enabled interval=%ds clients=%d workers=%d", refreshInterval, keepalive.Clients, keepalive.Workers))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard online refresh enabled interval=%ds clients=%d workers=%d", refreshInterval, keepalive.Clients, keepalive.Workers))
 	}
 	var deadline time.Time
 	if req.DurationSec > 0 {
@@ -3433,28 +3416,28 @@ func (s *Server) runWireGuardClientsObserveJob(job *Job, instances []WireGuardCl
 		writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), lastSummary)
 		lastLiveWrite = time.Now()
 	}
-	appendJobLog(job, fmt.Sprintf("wireguard health observation mode=%s sample=%d total=%d", healthMode, healthSampleSize, len(instances)))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard health observation mode=%s sample=%d total=%d", healthMode, healthSampleSize, len(instances)))
 	for {
 		if mixedJobStopping(job) || (!deadline.IsZero() && !time.Now().Before(deadline)) {
 			break
 		}
 		if job.ParentJob != nil {
-			job.ParentJob.mu.Lock()
+			job.ParentJob.Mu.Lock()
 			parentDead := job.ParentJob.Status == "stopping" || job.ParentJob.Status == "stopped" || job.ParentJob.Status == "failed"
-			job.ParentJob.mu.Unlock()
+			job.ParentJob.Mu.Unlock()
 			if parentDead {
-				appendJobLog(job, "parent wireguard client pool is no longer active; stopping observation automatically")
+				jobrunner.AppendJobLog(job, "parent wireguard client pool is no longer active; stopping observation automatically")
 				break
 			}
 		}
 		if req.DurationSec == 0 {
 			const observeInactivityTimeout = 5 * time.Minute
-			lastPoll := job.lastPollTime()
+			lastPoll := job.LastPollTime()
 			if !lastPoll.IsZero() && time.Since(lastPoll) > observeInactivityTimeout {
-				appendJobLog(job, "observation stopped automatically: no status poll received for 5 minutes (controller inactive)")
+				jobrunner.AppendJobLog(job, "observation stopped automatically: no status poll received for 5 minutes (controller inactive)")
 				break
 			} else if lastPoll.IsZero() && time.Since(started) > observeInactivityTimeout {
-				appendJobLog(job, "observation stopped automatically: no initial status poll received for 5 minutes")
+				jobrunner.AppendJobLog(job, "observation stopped automatically: no initial status poll received for 5 minutes")
 				break
 			}
 		}
@@ -3467,7 +3450,7 @@ func (s *Server) runWireGuardClientsObserveJob(job *Job, instances []WireGuardCl
 		}
 		lastHealth = wireGuardObserveHealthSnapshot(instances, healthByIndex)
 		writeLiveSummary()
-		appendJobLog(job, fmt.Sprintf("wireguard online observation: ready=%d total=%d sample_ready=%d sample=%d coverage=%d", countReadyWireGuardClients(lastHealth), len(lastHealth), countReadyWireGuardClients(lastSample), len(lastSample), len(observed)))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard online observation: ready=%d total=%d sample_ready=%d sample=%d coverage=%d", countReadyWireGuardClients(lastHealth), len(lastHealth), countReadyWireGuardClients(lastSample), len(lastSample), len(observed)))
 		nextHealth := time.Now().Add(time.Duration(req.HealthIntervalSec) * time.Second)
 		for time.Now().Before(nextHealth) && !mixedJobStopping(job) {
 			if time.Since(lastLiveWrite) >= time.Second {
@@ -3492,7 +3475,7 @@ func (s *Server) runWireGuardClientsObserveJob(job *Job, instances []WireGuardCl
 	}
 	writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), lastSummary)
 	writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), lastSummary)
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.FinishedAt = time.Now()
 	if job.Status == "stopping" || job.StopReason != "" {
 		job.Status = "stopped"
@@ -3502,7 +3485,7 @@ func (s *Server) runWireGuardClientsObserveJob(job *Job, instances []WireGuardCl
 		job.Status = "done"
 		job.ExitCode = 0
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
 func mixedBusinessFailureSamples(summary map[string]any) []any {

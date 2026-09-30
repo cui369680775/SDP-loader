@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"quic-loader/internal/agentcapacity"
 	"quic-loader/internal/agentconfig"
+	"quic-loader/internal/jobrunner"
 	"runtime"
 	"sort"
 	"strings"
@@ -32,11 +33,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	totalJobs := len(s.jobs)
 	runningJobs := 0
 	for _, job := range s.jobs {
-		job.mu.Lock()
+		job.Mu.Lock()
 		if job.Status == "running" || job.Status == "starting" || job.Status == "stopping" {
 			runningJobs++
 		}
-		job.mu.Unlock()
+		job.Mu.Unlock()
 	}
 	s.mu.Unlock()
 	host := agentcapacity.CollectHost(namespaceSupported)
@@ -186,11 +187,11 @@ func (s *Server) assessAgentCapacity(req agentcapacity.Request) agentcapacity.As
 	s.mu.Lock()
 	runningJobs := 0
 	for _, job := range s.jobs {
-		job.mu.Lock()
+		job.Mu.Lock()
 		if job.Status == "running" || job.Status == "starting" || job.Status == "stopping" {
 			runningJobs++
 		}
-		job.mu.Unlock()
+		job.Mu.Unlock()
 	}
 	s.mu.Unlock()
 	host := agentcapacity.CollectHost(namespaceSupported)
@@ -345,13 +346,13 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "starting",
 		ExitCode:  -1,
 		OutputDir: outputDir,
 		StartedAt: time.Now(),
-		Command:   buildCommandLine(s.loaderBin, args),
+		Command:   jobrunner.BuildCommandLine(s.loaderBin, args),
 		LogLines:  make([]string, 0, 256),
 	}
 
@@ -365,24 +366,24 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if err := cmd.Start(); err != nil {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.Error = err.Error()
 		job.ExitCode = 1
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "running"
 	job.Process = cmd.Process
-	job.mu.Unlock()
+	job.Mu.Unlock()
 
-	go s.streamLogs(job, stdout, "")
-	go s.streamLogs(job, stderr, "[ERR] ")
-	go s.waitCommand(job, cmd)
+	go jobrunner.StreamLogs(job, stdout, "")
+	go jobrunner.StreamLogs(job, stderr, "[ERR] ")
+	go jobrunner.WaitCommand(job, cmd)
 
 	writeJSON(w, http.StatusOK, StartResponse{
 		JobID:   jobID,
@@ -566,13 +567,13 @@ func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "starting",
 		ExitCode:  -1,
 		OutputDir: outputDir,
 		StartedAt: time.Now(),
-		Command:   buildCommandLine(s.seedLoaderBin, args),
+		Command:   jobrunner.BuildCommandLine(s.seedLoaderBin, args),
 		LogLines:  make([]string, 0, 256),
 		Kind:      "seed",
 	}
@@ -583,22 +584,22 @@ func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.Error = err.Error()
 		job.ExitCode = 1
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "running"
 	job.Process = cmd.Process
-	job.mu.Unlock()
-	go s.streamLogs(job, stdout, "")
-	go s.streamLogs(job, stderr, "[ERR] ")
-	go s.waitCommand(job, cmd)
+	job.Mu.Unlock()
+	go jobrunner.StreamLogs(job, stdout, "")
+	go jobrunner.StreamLogs(job, stderr, "[ERR] ")
+	go jobrunner.WaitCommand(job, cmd)
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
 }
 
@@ -716,13 +717,13 @@ func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "starting",
 		ExitCode:  -1,
 		OutputDir: outputDir,
 		StartedAt: time.Now(),
-		Command:   buildCommandLine(s.businessLoaderBin, args),
+		Command:   jobrunner.BuildCommandLine(s.businessLoaderBin, args),
 		LogLines:  make([]string, 0, 256),
 		Kind:      "business",
 	}
@@ -734,23 +735,23 @@ func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if err := cmd.Start(); err != nil {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.Error = err.Error()
 		job.ExitCode = 1
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "running"
 	job.Process = cmd.Process
-	job.mu.Unlock()
+	job.Mu.Unlock()
 
-	go s.streamLogs(job, stdout, "")
-	go s.streamLogs(job, stderr, "[ERR] ")
-	go s.waitCommand(job, cmd)
+	go jobrunner.StreamLogs(job, stdout, "")
+	go jobrunner.StreamLogs(job, stderr, "[ERR] ")
+	go jobrunner.WaitCommand(job, cmd)
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
 }
 
@@ -791,7 +792,7 @@ func (s *Server) handleMixedStart(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSONFile(filepath.Join(outputDir, "mixed_request.json"), req)
 	command := fmt.Sprintf("mixed scenario %s concurrency=%d duration=%s ramp_up=%s", stringFromAny(req.Journey["type"]), req.Concurrency, req.Duration, req.RampUp)
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "running",
 		OutputDir: outputDir,
@@ -799,7 +800,7 @@ func (s *Server) handleMixedStart(w http.ResponseWriter, r *http.Request) {
 		Command:   command,
 		LogLines:  []string{fmt.Sprintf("mixed scenario job started: %s", jobID), command},
 		Kind:      "mixed_journey",
-		LogMode:   normalizeJobLogMode(req.LogMode),
+		LogMode:   jobrunner.NormalizeJobLogMode(req.LogMode),
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job
@@ -825,7 +826,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	order := append([]string(nil), s.order...)
-	jobs := make([]*Job, 0, len(order))
+	jobs := make([]*jobrunner.Job, 0, len(order))
 	for i := len(order) - 1; i >= 0; i-- {
 		if j := s.jobs[order[i]]; j != nil {
 			jobs = append(jobs, j)
@@ -833,10 +834,10 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	out := make([]JobInfo, 0, len(jobs))
+	out := make([]jobrunner.JobInfo, 0, len(jobs))
 	for _, j := range jobs {
-		j.mu.Lock()
-		out = append(out, JobInfo{
+		j.Mu.Lock()
+		out = append(out, jobrunner.JobInfo{
 			JobID:      j.ID,
 			Status:     j.Status,
 			ExitCode:   j.ExitCode,
@@ -844,7 +845,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			FinishedAt: j.FinishedAt,
 			OutputDir:  j.OutputDir,
 		})
-		j.mu.Unlock()
+		j.Mu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
 }

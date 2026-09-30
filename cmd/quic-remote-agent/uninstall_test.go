@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"runtime"
 	"strings"
 	"testing"
@@ -148,7 +149,7 @@ func TestStopSelfUninstallCommandStopsServiceAfterDelay(t *testing.T) {
 }
 
 func TestHandleSelfUninstallRequiresExplicitConfirmation(t *testing.T) {
-	server := &Server{categrafJobs: map[string]*managedCategraf{}, jobs: map[string]*Job{}}
+	server := &Server{categrafJobs: map[string]*managedCategraf{}, jobs: map[string]*jobrunner.Job{}}
 
 	recorder := httptest.NewRecorder()
 	server.handleSelfUninstall(recorder, httptest.NewRequest(http.MethodPost, "/api/self/uninstall", strings.NewReader(`{}`)))

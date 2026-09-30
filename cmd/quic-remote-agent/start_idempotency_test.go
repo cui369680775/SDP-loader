@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"strings"
 	"testing"
 	"time"
@@ -45,9 +46,9 @@ func postStart(t *testing.T, server *Server, requestID string, body []byte) *htt
 // A retried start must resolve to the job that already exists instead of
 // launching a second loader against the same target.
 func TestHandleStartAnswersDuplicateWithExistingJob(t *testing.T) {
-	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+	server := &Server{jobs: map[string]*jobrunner.Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
 	jobID := requestScopedJobID("", "run-1-s0-i0")
-	server.jobs[jobID] = &Job{ID: jobID, Status: "running", Command: "loader -concurrency 1"}
+	server.jobs[jobID] = &jobrunner.Job{ID: jobID, Status: "running", Command: "loader -concurrency 1"}
 
 	res := postStart(t, server, "run-1-s0-i0", startRequestBody(t, nil))
 	if res.Code != http.StatusOK {
@@ -75,7 +76,7 @@ func TestHandleStartAnswersDuplicateWithExistingJob(t *testing.T) {
 }
 
 func TestHandleStartRejectsSecondInFlightStartForSameRequestID(t *testing.T) {
-	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+	server := &Server{jobs: map[string]*jobrunner.Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
 	server.startReservations[requestScopedJobID("", "run-2-s0-i0")] = time.Now()
 
 	res := postStart(t, server, "run-2-s0-i0", startRequestBody(t, nil))
@@ -89,7 +90,7 @@ func TestHandleStartRejectsSecondInFlightStartForSameRequestID(t *testing.T) {
 
 // A start that fails after reserving must not block the caller's retry.
 func TestHandleStartReleasesReservationWhenRequestFails(t *testing.T) {
-	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+	server := &Server{jobs: map[string]*jobrunner.Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
 	body := startRequestBody(t, func(req *StartRequest) {
 		req.CSVContent = ""
 		req.CSVPath = filepath.Join(t.TempDir(), "missing.csv")
@@ -141,9 +142,9 @@ func TestRequestScopedJobIDKeepsFamilyPrefix(t *testing.T) {
 func TestBeginRequestScopedStartDeduplicatesAcrossFamilies(t *testing.T) {
 	families := []string{"", "business-", "mixed-", "seed-", "wg-", "wg-clients-", "tunnel-", "tunnel-server-"}
 	for _, prefix := range families {
-		server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+		server := &Server{jobs: map[string]*jobrunner.Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
 		jobID := requestScopedJobID(prefix, "run-10-s0-i0")
-		server.jobs[jobID] = &Job{ID: jobID, Status: "running", Command: "loader"}
+		server.jobs[jobID] = &jobrunner.Job{ID: jobID, Status: "running", Command: "loader"}
 
 		request := httptest.NewRequest(http.MethodPost, "/api/anything/start", nil)
 		request.Header.Set(requestIDHeader, "run-10-s0-i0")
@@ -166,7 +167,7 @@ func TestBeginRequestScopedStartDeduplicatesAcrossFamilies(t *testing.T) {
 }
 
 func TestBeginRequestScopedStartReservesAndConflicts(t *testing.T) {
-	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+	server := &Server{jobs: map[string]*jobrunner.Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
 	newRequest := func() *http.Request {
 		request := httptest.NewRequest(http.MethodPost, "/api/run/start", nil)
 		request.Header.Set(requestIDHeader, "run-11-s0-i0")
@@ -202,7 +203,7 @@ func TestBeginRequestScopedStartReservesAndConflicts(t *testing.T) {
 }
 
 func TestBeginRequestScopedStartPassesThroughWithoutRequestID(t *testing.T) {
-	server := &Server{jobs: map[string]*Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
+	server := &Server{jobs: map[string]*jobrunner.Job{}, startReservations: map[string]time.Time{}, workDir: t.TempDir()}
 	request := httptest.NewRequest(http.MethodPost, "/api/run/start", nil)
 	jobID, handled := server.beginRequestScopedStart(httptest.NewRecorder(), request, "business-", "business-generated")
 	if handled {

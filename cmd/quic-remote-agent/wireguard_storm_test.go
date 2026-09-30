@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func TestWireGuardClientsStormEndpoint(t *testing.T) {
 
 	server := &Server{
 		workDir: tempDir,
-		jobs: map[string]*Job{
+		jobs: map[string]*jobrunner.Job{
 			"wg-clients-test": {
 				ID:        "wg-clients-test",
 				Kind:      "wireguard_clients",
@@ -62,9 +63,9 @@ func TestWireGuardClientsStormEndpoint(t *testing.T) {
 // 恢复统计端到端：空请求体时 probe_sync 必须默认开启（历史缺陷：默认 false 导致
 // 旧 GUI 永远拿不到恢复数）；恢复判定以每实例触发时刻为基线；RTO 字段必须产出。
 func TestWireGuardStormRecoveryMetrics(t *testing.T) {
-	oldFn := commandOutputWithTimeoutFn
-	defer func() { commandOutputWithTimeoutFn = oldFn }()
-	commandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
 		if strings.Contains(strings.Join(args, " "), "latest-handshakes") {
 			// 握手时间戳不早于触发时刻 → 视为已恢复
 			return fmt.Sprintf("peerkey\t%d\n", time.Now().Unix()), nil
@@ -84,7 +85,7 @@ func TestWireGuardStormRecoveryMetrics(t *testing.T) {
 
 	server := &Server{
 		workDir: tempDir,
-		jobs: map[string]*Job{
+		jobs: map[string]*jobrunner.Job{
 			"wg-storm-metrics": {ID: "wg-storm-metrics", Kind: "wireguard_clients", OutputDir: outDir},
 		},
 	}

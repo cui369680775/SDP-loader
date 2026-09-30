@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"strings"
 	"sync"
 	"testing"
@@ -19,7 +20,7 @@ func TestNamespaceBusinessWorkerPoolRunsForFullDurationInLoadMode(t *testing.T) 
 
 	server := &Server{
 		workDir: tempDir,
-		jobs: map[string]*Job{
+		jobs: map[string]*jobrunner.Job{
 			"job-load": {
 				ID:        "job-load",
 				Kind:      "wireguard_clients_business",
@@ -67,9 +68,9 @@ func TestNamespaceBusinessWorkerPoolRunsForFullDurationInLoadMode(t *testing.T) 
 		})
 	}()
 	time.Sleep(100 * time.Millisecond)
-	server.jobs["job-load"].mu.Lock()
+	server.jobs["job-load"].Mu.Lock()
 	statusDuringRun := server.jobs["job-load"].Status
-	server.jobs["job-load"].mu.Unlock()
+	server.jobs["job-load"].Mu.Unlock()
 	if statusDuringRun != "running" {
 		t.Fatalf("expected job to remain running during configured duration, got %s", statusDuringRun)
 	}
@@ -145,7 +146,7 @@ func TestNamespaceBusinessStepRendersCookiesAndContentType(t *testing.T) {
 
 func TestNamespaceBusinessScenarioRejectsMissingInterface(t *testing.T) {
 	server := &Server{}
-	job := &Job{ID: "missing-interface", Status: "running"}
+	job := &jobrunner.Job{ID: "missing-interface", Status: "running"}
 	metrics := make(chan namespaceBusinessMetric, 1)
 	flow := namespaceBusinessFlow{
 		ID: "flow", Name: "业务流程",
@@ -165,7 +166,7 @@ func TestWireGuardTokenKeepalivePublishesRefreshedToken(t *testing.T) {
 		return "refreshed-token", nil
 	}
 
-	job := &Job{ID: "token-refresh-test", Status: "running", OutputDir: t.TempDir()}
+	job := &jobrunner.Job{ID: "token-refresh-test", Status: "running", OutputDir: t.TempDir()}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var published string
@@ -242,7 +243,7 @@ func TestNamespaceBusinessScenarioFlowExecutesNestedInterfaceActions(t *testing.
 	}
 
 	server := &Server{}
-	job := &Job{ID: "flow-test", Status: "running"}
+	job := &jobrunner.Job{ID: "flow-test", Status: "running"}
 	metrics := make(chan namespaceBusinessMetric, 2)
 	businessFlow := namespaceBusinessFlow{
 		ID:   "flow-1",

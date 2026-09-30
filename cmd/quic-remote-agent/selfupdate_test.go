@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 func TestVerifyDetachedSelfUpdateStartFailsWhenScriptNeverRuns(t *testing.T) {
 	outputDir := t.TempDir()
 	logPath := filepath.Join(outputDir, "self-update.log")
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:       "self-update-missing",
 		Status:   "done",
 		ExitCode: 0,
@@ -23,9 +24,9 @@ func TestVerifyDetachedSelfUpdateStartFailsWhenScriptNeverRuns(t *testing.T) {
 
 	verifyDetachedSelfUpdateStart(job, "self-update-unit-that-does-not-exist", logPath, 200*time.Millisecond)
 
-	job.mu.Lock()
+	job.Mu.Lock()
 	status, exitCode, jobErr := job.Status, job.ExitCode, job.Error
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if status != "failed" || exitCode != 1 {
 		t.Fatalf("status=%q exit=%d, want failed/1", status, exitCode)
 	}
@@ -44,13 +45,13 @@ func TestVerifyDetachedSelfUpdateStartKeepsDoneWhenLogAppears(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte("self update started at 2026-09-29T14:02:16+08:00\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	job := &Job{ID: "self-update-ok", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
+	job := &jobrunner.Job{ID: "self-update-ok", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
 
 	verifyDetachedSelfUpdateStart(job, "self-update-ok", logPath, 200*time.Millisecond)
 
-	job.mu.Lock()
+	job.Mu.Lock()
 	status, jobErr := job.Status, job.Error
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if status != "done" || jobErr != "" {
 		t.Fatalf("status=%q err=%q, want done with empty error", status, jobErr)
 	}
@@ -90,13 +91,13 @@ func TestDetachedUpdateOutcomeParsesTerminalMarkers(t *testing.T) {
 func TestWatchDetachedSelfUpdateResultFailsJobOnInstallFailure(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "self-update.log")
 	_ = os.WriteFile(logPath, []byte("self update started at 2026-09-29T18:44:22+08:00\ncurl: (22) The requested URL returned error: 404\nself update FAILED with exit code 22\n"), 0o644)
-	job := &Job{ID: "self-update-fail", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
+	job := &jobrunner.Job{ID: "self-update-fail", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
 
 	watchDetachedSelfUpdateResult(job, logPath, 5*time.Second, time.Millisecond)
 
-	job.mu.Lock()
+	job.Mu.Lock()
 	status, exitCode, jobErr := job.Status, job.ExitCode, job.Error
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if status != "failed" || exitCode != 1 {
 		t.Fatalf("status=%q exit=%d, want failed/1", status, exitCode)
 	}
@@ -113,13 +114,13 @@ func TestWatchDetachedSelfUpdateResultFailsJobOnInstallFailure(t *testing.T) {
 func TestWatchDetachedSelfUpdateResultFailsJobWhenProcessSurvives(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "self-update.log")
 	_ = os.WriteFile(logPath, []byte("self update started at 2026-09-29T18:44:22+08:00\nAgent installed and healthy.\nself update finished at 2026-09-29T18:45:02+08:00\n"), 0o644)
-	job := &Job{ID: "self-update-survive", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
+	job := &jobrunner.Job{ID: "self-update-survive", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
 
 	watchDetachedSelfUpdateResult(job, logPath, 5*time.Second, time.Millisecond)
 
-	job.mu.Lock()
+	job.Mu.Lock()
 	status, jobErr := job.Status, job.Error
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if status != "failed" {
 		t.Fatalf("status=%q, want failed when the Agent process survived the install", status)
 	}
@@ -131,13 +132,13 @@ func TestWatchDetachedSelfUpdateResultFailsJobWhenProcessSurvives(t *testing.T) 
 func TestWatchDetachedSelfUpdateResultTimesOutWithLogTail(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "self-update.log")
 	_ = os.WriteFile(logPath, []byte("self update started at 2026-09-29T18:44:22+08:00\nstill pulling the bundle\n"), 0o644)
-	job := &Job{ID: "self-update-stuck", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
+	job := &jobrunner.Job{ID: "self-update-stuck", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
 
 	watchDetachedSelfUpdateResult(job, logPath, 10*time.Millisecond, time.Millisecond)
 
-	job.mu.Lock()
+	job.Mu.Lock()
 	status, jobErr := job.Status, job.Error
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if status != "failed" {
 		t.Fatalf("status=%q, want failed after the watch window closed", status)
 	}

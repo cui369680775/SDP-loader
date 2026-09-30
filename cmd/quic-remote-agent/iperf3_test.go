@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"strings"
 	"testing"
 )
@@ -25,7 +26,7 @@ func TestBuildIperf3SummaryUDP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	summary := buildIperf3Summary(parsed, TunnelStartRequest{
+	summary := buildIperf3Summary(parsed, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.202",
 		Port:        5201,
 		Protocol:    "udp",
@@ -76,7 +77,7 @@ func TestBuildIperf3SummaryUDPUsesReceivedStats(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	summary := buildIperf3Summary(parsed, TunnelStartRequest{
+	summary := buildIperf3Summary(parsed, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.203",
 		Port:        5201,
 		Protocol:    "udp",
@@ -109,7 +110,7 @@ func TestBuildIperf3IntervalSummaryUDPKeepsMissingReceiverStatsEmpty(t *testing.
 			"bits_per_second": float64(95510000),
 			"packets":         float64(8440),
 		},
-	}, TunnelStartRequest{
+	}, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.203",
 		Port:        5201,
 		Protocol:    "udp",
@@ -138,7 +139,7 @@ func TestBuildIperf3IntervalSummaryReportsReceiverWhenPresent(t *testing.T) {
 	summary := buildIperf3IntervalSummary(map[string]any{
 		"sum":          map[string]any{"bits_per_second": float64(95510000)},
 		"sum_received": map[string]any{"bits_per_second": float64(90030000)},
-	}, TunnelStartRequest{
+	}, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.203",
 		Port:        5201,
 		Protocol:    "udp",
@@ -162,7 +163,7 @@ func TestBuildIperf3IntervalSummaryCarriesIntervalBounds(t *testing.T) {
 			"start":           float64(0),
 			"end":             float64(1.014099),
 		},
-	}, TunnelStartRequest{
+	}, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.203",
 		Port:        5201,
 		Protocol:    "udp",
@@ -179,7 +180,7 @@ func TestBuildIperf3IntervalSummaryCarriesIntervalBounds(t *testing.T) {
 	// 边界缺失时不报字段，界面按“最新一条服务端区间行”兜底。
 	withoutBounds := buildIperf3IntervalSummary(map[string]any{
 		"sum": map[string]any{"bits_per_second": float64(95510000)},
-	}, TunnelStartRequest{Protocol: "udp", DurationSec: 30})
+	}, jobrunner.TunnelStartRequest{Protocol: "udp", DurationSec: 30})
 	if _, ok := withoutBounds["interval_start"]; ok {
 		t.Fatalf("interval_start should be omitted when the sum has no bounds: %v", withoutBounds)
 	}
@@ -202,7 +203,7 @@ func TestBuildIperf3SummaryTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	summary := buildIperf3Summary(parsed, TunnelStartRequest{
+	summary := buildIperf3Summary(parsed, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.202",
 		Port:        5201,
 		Protocol:    "tcp",
@@ -228,7 +229,7 @@ func TestParseIperf3StreamSummaryUsesLatestIntervalBeforeEnd(t *testing.T) {
 {"event":"interval","data":{"sum":{"bits_per_second":100000000}}}
 {"event":"interval","data":{"sum":{"bits_per_second":250000000}}}`)
 
-	summary := parseIperf3SummaryBytes(raw, TunnelStartRequest{
+	summary := parseIperf3SummaryBytes(raw, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.202",
 		Port:        5201,
 		Protocol:    "tcp",
@@ -251,7 +252,7 @@ func TestParseIperf3StreamSummaryUsesEndWhenPresent(t *testing.T) {
 	raw := []byte(`{"event":"interval","data":{"sum":{"bits_per_second":100000000}}}
 {"event":"end","data":{"sum_sent":{"bits_per_second":104000000,"retransmits":7},"sum_received":{"bits_per_second":101500000}}}`)
 
-	summary := parseIperf3SummaryBytes(raw, TunnelStartRequest{
+	summary := parseIperf3SummaryBytes(raw, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.202",
 		Port:        5201,
 		Protocol:    "tcp",
@@ -273,7 +274,7 @@ func TestParseIperf3StreamSummaryReturnsErrorEvent(t *testing.T) {
 	raw := []byte(`{"event":"error","data":"unable to connect to server: Connection refused"}
 {"event":"end","data":{}}`)
 
-	summary := parseIperf3SummaryBytes(raw, TunnelStartRequest{
+	summary := parseIperf3SummaryBytes(raw, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.202",
 		Port:        5201,
 		Protocol:    "tcp",
@@ -292,11 +293,11 @@ func TestEnrichTunnelFailurePreservesValidCompletion(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "iperf3.json"), []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	job := &Job{
+	job := &jobrunner.Job{
 		Status:    "done",
 		ExitCode:  0,
 		OutputDir: dir,
-		TunnelReq: TunnelStartRequest{Server: "192.168.91.202", Port: 5201, Protocol: "tcp", DurationSec: 30},
+		TunnelReq: jobrunner.TunnelStartRequest{Server: "192.168.91.202", Port: 5201, Protocol: "tcp", DurationSec: 30},
 	}
 
 	(&Server{}).enrichTunnelFailure(job)
@@ -328,11 +329,11 @@ func TestEnrichTunnelFailureRejectsIncompleteCompletion(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			job := &Job{
+			job := &jobrunner.Job{
 				Status:    "done",
 				ExitCode:  0,
 				OutputDir: dir,
-				TunnelReq: TunnelStartRequest{Server: "192.168.91.202", Port: 5201, Protocol: "tcp", DurationSec: 30},
+				TunnelReq: jobrunner.TunnelStartRequest{Server: "192.168.91.202", Port: 5201, Protocol: "tcp", DurationSec: 30},
 			}
 
 			(&Server{}).enrichTunnelFailure(job)
@@ -351,7 +352,7 @@ func TestBuildIperf3SummaryError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	summary := buildIperf3Summary(parsed, TunnelStartRequest{
+	summary := buildIperf3Summary(parsed, jobrunner.TunnelStartRequest{
 		Server:      "192.168.91.202",
 		Port:        20022,
 		Protocol:    "udp",
@@ -433,7 +434,7 @@ func TestReadSummaryPreferLiveTerminalPrefersSummary(t *testing.T) {
 }
 
 func TestBuildIperf3ClientArgs_UDPNeverPassesParallel(t *testing.T) {
-	req := TunnelStartRequest{
+	req := jobrunner.TunnelStartRequest{
 		Server:      "192.168.1.100",
 		Port:        5201,
 		Protocol:    "udp",
@@ -477,7 +478,7 @@ func TestBuildIperf3ClientArgs_UDPNeverPassesParallel(t *testing.T) {
 	}
 
 	// In TCP mode, -P 4 and -R must be preserved
-	tcpReq := TunnelStartRequest{
+	tcpReq := jobrunner.TunnelStartRequest{
 		Server:      "192.168.1.100",
 		Port:        5201,
 		Protocol:    "tcp",

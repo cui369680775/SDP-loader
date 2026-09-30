@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +42,7 @@ type WireGuardStormResponse struct {
 }
 
 // handleWireGuardClientsStorm triggers a thundering herd reconnect storm across netns instances.
-func (s *Server) handleWireGuardClientsStorm(w http.ResponseWriter, r *http.Request, parent *Job) {
+func (s *Server) handleWireGuardClientsStorm(w http.ResponseWriter, r *http.Request, parent *jobrunner.Job) {
 	var req WireGuardStormRequest
 	if r.Body != nil {
 		_ = decodeJSON(r.Body, &req)
@@ -83,7 +84,7 @@ func stormInstanceKey(inst WireGuardClientInstance) string {
 //     也会把风暴前就存在的新握手误计为恢复；
 //  3. 逐个串行探测 500 个 namespace 一轮就要数秒到数十秒，远超轮询节奏。
 //     现在：并发探测 + 每实例触发时刻基线 + 恢复耗时（RTO）统计。
-func executeWireGuardStorm(job *Job, instances []WireGuardClientInstance, req WireGuardStormRequest) WireGuardStormResponse {
+func executeWireGuardStorm(job *jobrunner.Job, instances []WireGuardClientInstance, req WireGuardStormRequest) WireGuardStormResponse {
 	startTime := time.Now()
 	total := len(instances)
 
@@ -246,7 +247,7 @@ func latestHandshakeSeconds(namespace, iface string) int64 {
 	if namespace == "" || iface == "" {
 		return 0
 	}
-	out, err := commandOutputWithTimeout(3*time.Second, "ip", "netns", "exec", namespace, "wg", "show", iface, "latest-handshakes")
+	out, err := jobrunner.CommandOutputWithTimeout(3*time.Second, "ip", "netns", "exec", namespace, "wg", "show", iface, "latest-handshakes")
 	if err != nil {
 		return 0
 	}
@@ -278,7 +279,7 @@ func triggerSingleClientReconnect(inst WireGuardClientInstance) error {
 	var wgErr error
 	wgOK := false
 	if inst.PeerPublicKey != "" && inst.Endpoint != "" {
-		if _, err := commandOutputWithTimeout(5*time.Second, "ip", "netns", "exec", inst.Namespace, "wg", "set", inst.Interface, "peer", inst.PeerPublicKey, "endpoint", inst.Endpoint); err != nil {
+		if _, err := jobrunner.CommandOutputWithTimeout(5*time.Second, "ip", "netns", "exec", inst.Namespace, "wg", "set", inst.Interface, "peer", inst.PeerPublicKey, "endpoint", inst.Endpoint); err != nil {
 			wgErr = err
 		} else {
 			wgOK = true
@@ -289,7 +290,7 @@ func triggerSingleClientReconnect(inst WireGuardClientInstance) error {
 	if target == "" {
 		target = "1.1.1.1"
 	}
-	_, pingErr := commandOutputWithTimeout(3*time.Second, "ip", "netns", "exec", inst.Namespace, "ping", "-c", "1", "-W", "1", target)
+	_, pingErr := jobrunner.CommandOutputWithTimeout(3*time.Second, "ip", "netns", "exec", inst.Namespace, "ping", "-c", "1", "-W", "1", target)
 
 	if wgOK || pingErr == nil {
 		return nil

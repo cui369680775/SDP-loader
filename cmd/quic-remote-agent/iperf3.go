@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"runtime"
 	"strconv"
 	"strings"
@@ -27,7 +28,7 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var req TunnelStartRequest
+	var req jobrunner.TunnelStartRequest
 	if err := decodeJSON(r.Body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
@@ -63,10 +64,10 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 	if ns != "" && runtime.GOOS == "linux" {
 		fullArgs := append([]string{"netns", "exec", ns, iperf3.Path}, args...)
 		cmd = exec.Command("ip", fullArgs...)
-		displayCmd = buildCommandLine("ip", fullArgs)
+		displayCmd = jobrunner.BuildCommandLine("ip", fullArgs)
 	} else {
 		cmd = exec.Command(iperf3.Path, args...)
-		displayCmd = buildCommandLine(iperf3.Path, args)
+		displayCmd = jobrunner.BuildCommandLine(iperf3.Path, args)
 	}
 	cmd.Dir = jobDir
 	applyHiddenProcess(cmd)
@@ -85,7 +86,7 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "starting",
 		ExitCode:  -1,
@@ -106,24 +107,24 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 
 	if err := cmd.Start(); err != nil {
 		_ = stdoutFile.Close()
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.Error = err.Error()
 		job.ExitCode = 1
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 start failed: " + err.Error()})
 		return
 	}
 
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "running"
 	job.Process = cmd.Process
-	job.mu.Unlock()
+	job.Mu.Unlock()
 
-	go s.streamLogs(job, stderr, "[ERR] ")
+	go jobrunner.StreamLogs(job, stderr, "[ERR] ")
 	go func() {
-		s.waitCommand(job, cmd)
+		jobrunner.WaitCommand(job, cmd)
 		_ = stdoutFile.Close()
 		if job.Kind == "tunnel_iperf3" {
 			s.enrichTunnelFailure(job)
@@ -137,7 +138,7 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func buildIperf3ClientArgs(req TunnelStartRequest) []string {
+func buildIperf3ClientArgs(req jobrunner.TunnelStartRequest) []string {
 	args := []string{
 		"--json-stream",
 		"--forceflush",
@@ -223,13 +224,13 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job := &Job{
+	job := &jobrunner.Job{
 		ID:        jobID,
 		Status:    "starting",
 		ExitCode:  -1,
 		OutputDir: outputDir,
 		StartedAt: time.Now(),
-		Command:   buildCommandLine(iperf3.Path, args),
+		Command:   jobrunner.BuildCommandLine(iperf3.Path, args),
 		LogLines:  make([]string, 0, 128),
 		Kind:      "tunnel_iperf3_server",
 	}
@@ -240,35 +241,35 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.Error = err.Error()
 		job.ExitCode = 1
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 server start failed: " + err.Error()})
 		return
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Status = "running"
 	job.Process = cmd.Process
-	job.mu.Unlock()
-	go s.streamLogs(job, stdout, "[OUT] ")
-	go s.streamLogs(job, stderr, "[ERR] ")
+	job.Mu.Unlock()
+	go jobrunner.StreamLogs(job, stdout, "[OUT] ")
+	go jobrunner.StreamLogs(job, stderr, "[ERR] ")
 	if err := waitForTCPListener(req.Port, 3*time.Second); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		errorDetail := "iperf3 server did not become ready: " + err.Error()
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.Error = errorDetail
 		job.ExitCode = 1
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": errorDetail})
 		return
 	}
-	go s.waitCommand(job, cmd)
+	go jobrunner.WaitCommand(job, cmd)
 	writeJSON(w, http.StatusOK, StartResponse{
 		JobID:   jobID,
 		Status:  "running",
@@ -318,10 +319,10 @@ func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		job.mu.Lock()
+		job.Mu.Lock()
 		p := job.Process
 		status := job.Status
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		if status != "running" || p == nil {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
 			return
@@ -330,10 +331,10 @@ func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "stopping"
 		job.StopReason = "stopped by user"
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "stopping"})
 		return
 	}
@@ -356,7 +357,7 @@ func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := TunnelStatusResponse{}
-	job.mu.Lock()
+	job.Mu.Lock()
 	resp.JobID = job.ID
 	resp.Status = job.Status
 	resp.ExitCode = job.ExitCode
@@ -365,20 +366,20 @@ func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
 	resp.StartedAt = job.StartedAt
 	resp.FinishedAt = job.FinishedAt
 	resp.Command = job.Command
-	logs, totalLogLines, logTail, logTrimmed := jobLogTail(job.LogLines, r)
+	logs, totalLogLines, logTail, logTrimmed := jobrunner.JobLogTail(job.LogLines, r)
 	resp.Logs = logs
 	resp.LogLines = totalLogLines
 	resp.LogTail = logTail
 	resp.LogTrimmed = logTrimmed
 	req := job.TunnelReq
-	job.mu.Unlock()
+	job.Mu.Unlock()
 
 	if job.Kind == "tunnel_iperf3" {
 		resp.Summary = readIperf3Summary(job.OutputDir, req)
 		if resp.Summary != nil {
 			resp.SummarySource = "iperf3.json"
 		}
-		if isTerminalStatus(resp.Status) {
+		if jobrunner.IsTerminalStatus(resp.Status) {
 			clientLog, clientLogPath, truncated := readIperf3ClientLog(job.OutputDir, 32*1024*1024)
 			resp.Iperf3ClientLog = clientLog
 			resp.Iperf3ClientLogPath = clientLogPath
@@ -459,10 +460,10 @@ func iperf3Version(path string) string {
 	return line
 }
 
-func (s *Server) enrichTunnelFailure(job *Job) {
+func (s *Server) enrichTunnelFailure(job *jobrunner.Job) {
 	summary := readIperf3Summary(job.OutputDir, job.TunnelReq)
-	job.mu.Lock()
-	defer job.mu.Unlock()
+	job.Mu.Lock()
+	defer job.Mu.Unlock()
 	completionError := ""
 	if summary != nil {
 		rawErr := strings.TrimSpace(fmt.Sprintf("%v", summary["error"]))
@@ -509,9 +510,9 @@ func lastTunnelLogDetail(lines []string) string {
 	return ""
 }
 
-func readIperf3Summary(outputDir string, req TunnelStartRequest) map[string]any {
+func readIperf3Summary(outputDir string, req jobrunner.TunnelStartRequest) map[string]any {
 	path := filepath.Join(outputDir, "iperf3.json")
-	b, err := readTailFile(path, 4*1024*1024)
+	b, err := jobrunner.ReadTailFile(path, 4*1024*1024)
 	if err != nil || len(bytes.TrimSpace(b)) == 0 {
 		return nil
 	}
@@ -555,7 +556,7 @@ func readIperf3ClientLog(outputDir string, maxBytes int64) (string, string, bool
 	return string(b), path, true
 }
 
-func parseIperf3SummaryBytes(b []byte, req TunnelStartRequest) map[string]any {
+func parseIperf3SummaryBytes(b []byte, req jobrunner.TunnelStartRequest) map[string]any {
 	var raw map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(b), &raw); err == nil {
 		return buildIperf3Summary(raw, req)
@@ -563,7 +564,7 @@ func parseIperf3SummaryBytes(b []byte, req TunnelStartRequest) map[string]any {
 	return buildIperf3StreamSummary(b, req)
 }
 
-func buildIperf3StreamSummary(b []byte, req TunnelStartRequest) map[string]any {
+func buildIperf3StreamSummary(b []byte, req jobrunner.TunnelStartRequest) map[string]any {
 	var latest map[string]any
 	scanner := bufio.NewScanner(bytes.NewReader(b))
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -597,7 +598,7 @@ func buildIperf3StreamSummary(b []byte, req TunnelStartRequest) map[string]any {
 	return latest
 }
 
-func buildIperf3IntervalSummary(data map[string]any, req TunnelStartRequest) map[string]any {
+func buildIperf3IntervalSummary(data map[string]any, req jobrunner.TunnelStartRequest) map[string]any {
 	out := baseIperf3Summary(req)
 	out["partial"] = true
 	sum := mapValue(data, "sum")
@@ -625,7 +626,7 @@ func buildIperf3IntervalSummary(data map[string]any, req TunnelStartRequest) map
 	return out
 }
 
-func buildIperf3Summary(raw map[string]any, req TunnelStartRequest) map[string]any {
+func buildIperf3Summary(raw map[string]any, req jobrunner.TunnelStartRequest) map[string]any {
 	out := baseIperf3Summary(req)
 	if rawErr := strings.TrimSpace(fmt.Sprintf("%v", raw["error"])); rawErr != "" && rawErr != "<nil>" {
 		out["error"] = rawErr
@@ -665,7 +666,7 @@ func buildIperf3Summary(raw map[string]any, req TunnelStartRequest) map[string]a
 	return out
 }
 
-func baseIperf3Summary(req TunnelStartRequest) map[string]any {
+func baseIperf3Summary(req jobrunner.TunnelStartRequest) map[string]any {
 	protocol := strings.ToLower(strings.TrimSpace(req.Protocol))
 	if protocol != "udp" {
 		protocol = "tcp"

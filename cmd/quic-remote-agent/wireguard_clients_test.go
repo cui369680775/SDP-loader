@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"quic-loader/internal/clientruntime"
+	"quic-loader/internal/jobrunner"
 )
 
 func TestClassifyWireGuardClientsStartInput(t *testing.T) {
@@ -287,7 +288,7 @@ func TestWriteJobOutputFileReadsOnlyJobOutput(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(nestedDir, "summary.json"), []byte(`{"kind":"business"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	job := &Job{ID: "job-1", OutputDir: dir}
+	job := &jobrunner.Job{ID: "job-1", OutputDir: dir}
 	req := httptest.NewRequest(http.MethodGet, "/api/run/job-1/file?name=user_contexts.jsonl", nil)
 	rec := httptest.NewRecorder()
 	writeJobOutputFile(rec, req, job)
@@ -448,7 +449,7 @@ func TestNamespaceBusinessWorkerPoolHonorsConfiguredParallelism(t *testing.T) {
 }
 
 func TestFinishNamespaceBusinessJobDoesNotDeadlockOnCompletion(t *testing.T) {
-	job := &Job{ID: "business-finish", Status: "running", ExitCode: -1, OutputDir: t.TempDir()}
+	job := &jobrunner.Job{ID: "business-finish", Status: "running", ExitCode: -1, OutputDir: t.TempDir()}
 	done := make(chan struct{})
 	go func() {
 		(&Server{}).finishNamespaceBusinessJob(job, time.Now().Add(-time.Second), clientruntime.Snapshot{}, clientruntime.Snapshot{}, nil, 0, 0, 0, 0, nil, nil)
@@ -555,8 +556,8 @@ func TestWireGuardTokenKeepaliveLagUsesAverageAndPreservesEvidence(t *testing.T)
 
 func TestWireGuardClientsRunAcceptsNestedBusinessStartPath(t *testing.T) {
 	dir := t.TempDir()
-	job := &Job{ID: "wg-clients-1", Kind: "wireguard_clients", OutputDir: dir, Status: "done"}
-	server := &Server{jobs: map[string]*Job{job.ID: job}}
+	job := &jobrunner.Job{ID: "wg-clients-1", Kind: "wireguard_clients", OutputDir: dir, Status: "done"}
+	server := &Server{jobs: map[string]*jobrunner.Job{job.ID: job}}
 	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-1/business/start", strings.NewReader(`{}`))
 	rec := httptest.NewRecorder()
 
@@ -569,8 +570,8 @@ func TestWireGuardClientsRunAcceptsNestedBusinessStartPath(t *testing.T) {
 
 func TestWireGuardClientsRunStatusAcceptsBusinessJob(t *testing.T) {
 	dir := t.TempDir()
-	job := &Job{ID: "wg-business-1", Kind: "wireguard_business", OutputDir: dir, Status: "done", ExitCode: 0}
-	server := &Server{jobs: map[string]*Job{job.ID: job}}
+	job := &jobrunner.Job{ID: "wg-business-1", Kind: "wireguard_business", OutputDir: dir, Status: "done", ExitCode: 0}
+	server := &Server{jobs: map[string]*jobrunner.Job{job.ID: job}}
 	req := httptest.NewRequest(http.MethodGet, "/api/wireguard/clients/wg-business-1/status", nil)
 	rec := httptest.NewRecorder()
 
@@ -597,7 +598,7 @@ func TestResolveWireGuardClientsJobRecoversFromDisk(t *testing.T) {
 		Address:    "10.11.112.136/32",
 		AllowedIPs: "10.255.255.1/32",
 	}})
-	server := &Server{workDir: workDir, jobs: map[string]*Job{}}
+	server := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
 
 	job, err := server.resolveWireGuardClientsJob("wg-clients-recover")
 	if err != nil {
@@ -630,7 +631,7 @@ func TestWireGuardClientsCleanupRecoversJobFromDisk(t *testing.T) {
 		Address:    "10.11.112.136/32",
 		AllowedIPs: "10.255.255.1/32",
 	}})
-	server := &Server{workDir: workDir, jobs: map[string]*Job{}}
+	server := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
 	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-cleanup/cleanup", nil)
 	rec := httptest.NewRecorder()
 
@@ -675,7 +676,7 @@ func TestWireGuardClientsBusinessStartRecoversJobFromDisk(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(outputDir, "user_contexts.jsonl"), []byte(`{"username":"alice","control":{"token":"token","ipController":"127.0.0.1:1"}}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	server := &Server{workDir: workDir, jobs: map[string]*Job{}}
+	server := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
 	body := `{"scenario_content":"{\"interfaces\":[],\"scenarios\":[]}","duration":"1s","concurrency":1,"timeout":"1s"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-business/business/start", strings.NewReader(body))
 	rec := httptest.NewRecorder()
@@ -925,7 +926,7 @@ func TestResolveWireGuardStatusJobReportsRestartInsteadOfLookingForClients(t *te
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{workDir: dir, jobs: map[string]*Job{}}
+	s := &Server{workDir: dir, jobs: map[string]*jobrunner.Job{}}
 	job, err := s.resolveWireGuardStatusJob(jobID)
 	if err != nil {
 		t.Fatal(err)
@@ -948,7 +949,7 @@ func TestResolveWireGuardStatusJobRecoversCompletedBusinessSummary(t *testing.T)
 	if err := os.WriteFile(filepath.Join(outputDir, "summary.json"), []byte(`{"wireguard_clients_business":{"failed":0}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{workDir: dir, jobs: map[string]*Job{}}
+	s := &Server{workDir: dir, jobs: map[string]*jobrunner.Job{}}
 	job, err := s.resolveWireGuardStatusJob(jobID)
 	if err != nil {
 		t.Fatal(err)
@@ -1099,11 +1100,11 @@ func TestBuildNetemTcCommand(t *testing.T) {
 }
 
 func TestCreateWireGuardClientInstanceAppliesTcNetem(t *testing.T) {
-	oldFn := commandOutputWithTimeoutFn
-	defer func() { commandOutputWithTimeoutFn = oldFn }()
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
 
 	var executedCommands []string
-	commandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
 		executedCommands = append(executedCommands, cmdStr)
 		return "", nil
@@ -1129,7 +1130,7 @@ func TestCreateWireGuardClientInstanceAppliesTcNetem(t *testing.T) {
 		},
 	}
 
-	job := &Job{ID: "test-job", OutputDir: dir}
+	job := &jobrunner.Job{ID: "test-job", OutputDir: dir}
 	err := createWireGuardClientInstance(job, inst, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1177,7 +1178,7 @@ func TestNamespaceBusinessAuditRecordIncludesComplianceFields(t *testing.T) {
 
 func TestStopActiveWireGuardObserveJobs(t *testing.T) {
 	s := &Server{
-		jobs: map[string]*Job{
+		jobs: map[string]*jobrunner.Job{
 			"obs-1": {ID: "obs-1", Status: "running", Kind: "wireguard_observe"},
 			"obs-2": {ID: "obs-2", Status: "running", Kind: "wireguard_observe"},
 			"cli-1": {ID: "cli-1", Status: "running", Kind: "wireguard_clients"},
@@ -1239,7 +1240,7 @@ func TestWireGuardPoolMetaRoundTrip(t *testing.T) {
 }
 
 func TestKeepaliveTaskIndexUsesInstanceIndex(t *testing.T) {
-	job := &Job{ID: "keepalive-index", LogMode: "quiet"}
+	job := &jobrunner.Job{ID: "keepalive-index", LogMode: "quiet"}
 	instances := []WireGuardClientInstance{
 		{Index: 5, Namespace: "sdp-client-005"},
 		{Index: 9, Namespace: "sdp-client-009"},
@@ -1279,7 +1280,7 @@ func TestCreationKeepaliveForwardsInsecureTLS(t *testing.T) {
 		return "", nil
 	}
 
-	job := &Job{ID: "keepalive-insecure", LogMode: "quiet", OutputDir: t.TempDir()}
+	job := &jobrunner.Job{ID: "keepalive-insecure", LogMode: "quiet", OutputDir: t.TempDir()}
 	instances := []WireGuardClientInstance{{Index: 1, Namespace: "sdp-client-001"}}
 	contexts := []json.RawMessage{
 		json.RawMessage(`{"username":"alice","token":"t1","controller":"10.0.0.1:443"}`),
@@ -1313,7 +1314,7 @@ func TestCreationKeepaliveForwardsInsecureTLS(t *testing.T) {
 }
 
 func TestDeferredKeepaliveActivatesIndependentOfProgressThrottle(t *testing.T) {
-	job := &Job{ID: "keepalive-throttle", LogMode: "quiet", OutputDir: t.TempDir()}
+	job := &jobrunner.Job{ID: "keepalive-throttle", LogMode: "quiet", OutputDir: t.TempDir()}
 	instances := []WireGuardClientInstance{
 		{Index: 1, Namespace: "sdp-client-001"},
 		{Index: 2, Namespace: "sdp-client-002"},
@@ -1373,7 +1374,7 @@ func TestSweepExpiredWireGuardPools(t *testing.T) {
 	}
 	mkPool("wg-clients-fresh", 30*time.Minute)
 	mkPool("wg-clients-stale", 3*time.Hour)
-	s := &Server{workDir: workDir, jobs: map[string]*Job{}}
+	s := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
 	if got := s.sweepExpiredWireGuardPools(); got != 1 {
 		t.Fatalf("swept = %d, want 1", got)
 	}
@@ -1510,7 +1511,7 @@ func TestKeepaliveRebuildsExpiredSessionWithLogin(t *testing.T) {
 		return "recovered-token", nil
 	}
 
-	job := &Job{ID: "token-login-recovery", Status: "running", OutputDir: t.TempDir()}
+	job := &jobrunner.Job{ID: "token-login-recovery", Status: "running", OutputDir: t.TempDir()}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var published string
@@ -1572,7 +1573,7 @@ func TestKeepaliveGivesUpWhenReLoginFails(t *testing.T) {
 		return "", errors.New("business code=1121B3044-1112B0103 msg=登录过期，请重新登录")
 	}
 
-	job := &Job{ID: "token-login-recovery-fail", Status: "running", OutputDir: t.TempDir()}
+	job := &jobrunner.Job{ID: "token-login-recovery-fail", Status: "running", OutputDir: t.TempDir()}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	stats := startWireGuardTokenKeepalive(job, []WireGuardClientInstance{{Namespace: "ns1"}}, []json.RawMessage{
@@ -1612,9 +1613,9 @@ func TestKeepaliveGivesUpWhenReLoginFails(t *testing.T) {
 	}
 }
 
-func jobLogContains(job *Job, needle string) bool {
-	job.mu.Lock()
-	defer job.mu.Unlock()
+func jobLogContains(job *jobrunner.Job, needle string) bool {
+	job.Mu.Lock()
+	defer job.Mu.Unlock()
 	for _, line := range job.LogLines {
 		if strings.Contains(line, needle) {
 			return true

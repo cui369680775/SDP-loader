@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"quic-loader/internal/jobrunner"
 	"runtime"
 	"strings"
 )
@@ -101,13 +102,13 @@ func (s *Server) stopTrackedJobsForUninstall() ([]string, []string) {
 	killed := 0
 
 	s.mu.Lock()
-	jobs := make([]*Job, 0, len(s.jobs))
+	jobs := make([]*jobrunner.Job, 0, len(s.jobs))
 	for _, job := range s.jobs {
 		jobs = append(jobs, job)
 	}
 	s.mu.Unlock()
 	for _, job := range jobs {
-		job.mu.Lock()
+		job.Mu.Lock()
 		processes := make([]*os.Process, 0, 2)
 		if job.Process != nil {
 			processes = append(processes, job.Process)
@@ -117,7 +118,7 @@ func (s *Server) stopTrackedJobsForUninstall() ([]string, []string) {
 				processes = append(processes, child.Process)
 			}
 		}
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		for _, process := range processes {
 			if err := process.Kill(); err == nil {
 				killed++

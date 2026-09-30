@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"quic-loader/internal/agentconfig"
+	"quic-loader/internal/jobrunner"
 	"quic-loader/internal/license"
 	"strings"
 	"sync"
@@ -55,7 +56,7 @@ type Server struct {
 	reverseCommands           map[string]*reverseCommandExecution
 
 	mu          sync.Mutex
-	jobs        map[string]*Job
+	jobs        map[string]*jobrunner.Job
 	order       []string
 	runtimeJobs map[string]agentRuntimeSnapshot
 	mockServer  *managedMockServer
@@ -137,7 +138,7 @@ func main() {
 		labels:            cloneStringMap(cfg.Labels),
 		monitoring:        newMonitoringManager(cfg.WorkDir),
 		authToken:         effectiveAuthToken,
-		jobs:              map[string]*Job{},
+		jobs:              map[string]*jobrunner.Job{},
 		startReservations: map[string]time.Time{},
 		runtimeJobs:       map[string]agentRuntimeSnapshot{},
 		categrafJobs:      map[string]*managedCategraf{},

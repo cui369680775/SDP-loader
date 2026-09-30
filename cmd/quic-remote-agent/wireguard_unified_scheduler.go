@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"quic-loader/internal/jobrunner"
 	"quic-loader/internal/vuscheduler"
 )
 
@@ -31,7 +32,7 @@ func (s *wireGuardBusinessAssignmentSource) Retire(vuscheduler.Assignment) {}
 
 type unifiedWireGuardBusinessWorker struct {
 	server       *Server
-	parent       *Job
+	parent       *jobrunner.Job
 	scenarioPath string
 	instance     WireGuardClientInstance
 	context      json.RawMessage
@@ -95,9 +96,9 @@ func (w *unifiedWireGuardBusinessWorker) Initialize(ctx context.Context) error {
 		return err
 	}
 	w.started = true
-	w.parent.mu.Lock()
+	w.parent.Mu.Lock()
 	w.parent.Children = append(w.parent.Children, w.cmd)
-	w.parent.mu.Unlock()
+	w.parent.Mu.Unlock()
 	go func() {
 		err := w.cmd.Wait()
 		_ = output.Close()
@@ -152,50 +153,50 @@ func (w *unifiedWireGuardBusinessWorker) Cleanup(ctx context.Context) error {
 	}
 }
 
-func (s *Server) runUnifiedWireGuardClientsBusinessJob(job *Job, scenarioPath string, instances []WireGuardClientInstance, contexts []json.RawMessage, req WireGuardClientsBusinessStartRequest) {
+func (s *Server) runUnifiedWireGuardClientsBusinessJob(job *jobrunner.Job, scenarioPath string, instances []WireGuardClientInstance, contexts []json.RawMessage, req WireGuardClientsBusinessStartRequest) {
 	plan, err := req.LoadPlan.Validated()
 	if err != nil {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = fmt.Sprintf("invalid unified client load plan: %v", err)
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		return
 	}
 	peak := plan.PeakConcurrency()
 	if peak > len(instances) || peak > len(contexts) {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = fmt.Sprintf("unified client peak %d exceeds namespace/context capacity %d/%d", peak, len(instances), len(contexts))
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		return
 	}
 	if peak <= 0 {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = "unified client load plan peak must be greater than zero"
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		return
 	}
 	if err := os.MkdirAll(filepath.Join(job.OutputDir, "business"), 0o755); err != nil {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = err.Error()
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		return
 	}
 	planJSON, _ := json.MarshalIndent(plan, "", "  ")
 	_ = os.WriteFile(filepath.Join(job.OutputDir, "load-plan.json"), planJSON, 0o644)
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Command = fmt.Sprintf("unified namespace business model=%s peak=%d duration=%ds", plan.Model, peak, int(plan.PlannedDuration()/time.Second))
-	job.mu.Unlock()
+	job.Mu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -288,7 +289,7 @@ func (s *Server) runUnifiedWireGuardClientsBusinessJob(job *Job, scenarioPath st
 	} else {
 		writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), map[string]any{"wireguard_clients_business": summary, "load_plan": plan, "runtime": result.Snapshots})
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.FinishedAt = time.Now()
 	if job.Status == "stopping" || job.StopReason != "" {
 		job.Status = "stopped"
@@ -303,7 +304,7 @@ func (s *Server) runUnifiedWireGuardClientsBusinessJob(job *Job, scenarioPath st
 		job.Status = "done"
 		job.ExitCode = 0
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
 func closedErrorChan(err error) chan error {

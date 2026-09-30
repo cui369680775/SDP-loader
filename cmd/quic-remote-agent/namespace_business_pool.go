@@ -20,6 +20,7 @@ import (
 
 	"quic-loader/internal/clientruntime"
 	businessflow "quic-loader/internal/flow"
+	"quic-loader/internal/jobrunner"
 )
 
 // namespaceBusinessScenario mirrors the portable business scenario JSON. It is
@@ -198,7 +199,7 @@ func (l *namespaceBusinessRateLimiter) waitUntil(deadline time.Time, shouldStop 
 
 var namespaceTemplateRE = regexp.MustCompile(`\$\{([A-Za-z0-9_.-]+)\}`)
 
-func (s *Server) runNamespaceWorkerPoolBusinessJob(job *Job, scenarioPath string, instances []WireGuardClientInstance, rawContexts []json.RawMessage, req WireGuardClientsBusinessStartRequest) {
+func (s *Server) runNamespaceWorkerPoolBusinessJob(job *jobrunner.Job, scenarioPath string, instances []WireGuardClientInstance, rawContexts []json.RawMessage, req WireGuardClientsBusinessStartRequest) {
 	started := time.Now()
 	duration, err := time.ParseDuration(req.Duration)
 	if err != nil {
@@ -273,17 +274,17 @@ func (s *Server) runNamespaceWorkerPoolBusinessJob(job *Job, scenarioPath string
 	}
 	interfaceMetrics := clientruntime.NewAggregator(50)
 	scenarioMetrics := clientruntime.NewAggregator(0)
-	job.mu.Lock()
+	job.Mu.Lock()
 	if isLoadMode {
 		job.Command = fmt.Sprintf("namespace QUIC business load-test clients=%d workers=%d duration=%s interval=%s", len(instances), workers, duration, time.Duration(req.PullIntervalSec)*time.Second)
 	} else {
 		job.Command = fmt.Sprintf("namespace QUIC business worker-pool clients=%d workers=%d iterations=%d interval=%s", len(instances), workers, iterations, time.Duration(req.PullIntervalSec)*time.Second)
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if isLoadMode {
-		appendJobLog(job, fmt.Sprintf("namespace QUIC load test started: clients=%d workers=%d duration=%s", len(instances), workers, duration))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("namespace QUIC load test started: clients=%d workers=%d duration=%s", len(instances), workers, duration))
 	} else {
-		appendJobLog(job, fmt.Sprintf("namespace QUIC worker pool started: clients=%d workers=%d iterations=%d", len(instances), workers, iterations))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("namespace QUIC worker pool started: clients=%d workers=%d iterations=%d", len(instances), workers, iterations))
 	}
 	// stop is closed at line ~297 to signal the token-keepalive goroutines before
 	// refreshWG.Wait(), and again via defer to cover the early-return paths above.
@@ -618,7 +619,7 @@ func sleepNamespaceBusinessThink(ctx context.Context, duration time.Duration) er
 }
 
 func (s *Server) runNamespaceBusinessScenario(
-	job *Job,
+	job *jobrunner.Job,
 	instance WireGuardClientInstance,
 	ctx *namespaceBusinessContext,
 	flow namespaceBusinessFlow,
@@ -670,7 +671,7 @@ func (s *Server) runNamespaceBusinessScenario(
 		root, hasFlow, flowErr := businessflow.FromScenario(map[string]any{"flow": flow.Flow})
 		if hasFlow {
 			if flowErr != nil {
-				appendJobLog(job, fmt.Sprintf("[ERR] %s business flow validation failed: %v", instance.Namespace, flowErr))
+				jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] %s business flow validation failed: %v", instance.Namespace, flowErr))
 				return false
 			}
 			flowCtx := context.Background()
@@ -709,7 +710,7 @@ func (s *Server) runNamespaceBusinessScenario(
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return false
 				}
-				appendJobLog(job, fmt.Sprintf("[ERR] %s business flow failed: %v", instance.Namespace, err))
+				jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] %s business flow failed: %v", instance.Namespace, err))
 				return false
 			}
 			return true
@@ -986,7 +987,7 @@ func applyNamespaceBusinessExtractors(ctx *namespaceBusinessContext, extractors 
 		}
 	}
 }
-func (s *Server) finishNamespaceBusinessJob(job *Job, started time.Time, interfacesSnapshot, scenariosSnapshot clientruntime.Snapshot, refresh *wireGuardTokenKeepaliveStats, queueTotal, queueCount, activePeak, missedTasks int64, auditRecords []map[string]any, runErr error, progress ...namespaceBusinessProgress) {
+func (s *Server) finishNamespaceBusinessJob(job *jobrunner.Job, started time.Time, interfacesSnapshot, scenariosSnapshot clientruntime.Snapshot, refresh *wireGuardTokenKeepaliveStats, queueTotal, queueCount, activePeak, missedTasks int64, auditRecords []map[string]any, runErr error, progress ...namespaceBusinessProgress) {
 	ended := time.Now()
 	clientProgress := namespaceBusinessProgress{}
 	if len(progress) > 0 {
@@ -1028,8 +1029,8 @@ func (s *Server) finishNamespaceBusinessJob(job *Job, started time.Time, interfa
 	}
 	writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
 	writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), summary)
-	job.mu.Lock()
-	defer job.mu.Unlock()
+	job.Mu.Lock()
+	defer job.Mu.Unlock()
 	job.FinishedAt = ended
 	if job.Status == "stopping" || job.StopReason != "" {
 		job.Status = "stopped"

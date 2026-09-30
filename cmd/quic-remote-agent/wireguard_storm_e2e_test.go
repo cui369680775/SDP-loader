@@ -9,14 +9,15 @@ import (
 	"os"
 	"testing"
 	"time"
+	"quic-loader/internal/jobrunner"
 )
 
 func TestWireGuardClientsStormEndToEndVerification(t *testing.T) {
-	oldFn := commandOutputWithTimeoutFn
-	defer func() { commandOutputWithTimeoutFn = oldFn }()
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
 
 	var executedCommands []string
-	commandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
 		executedCommands = append(executedCommands, cmdStr)
 		if name == "ip" && len(args) > 2 && args[2] == "exec" {
@@ -39,7 +40,7 @@ func TestWireGuardClientsStormEndToEndVerification(t *testing.T) {
 
 	server := &Server{
 		workDir: tempDir,
-		jobs: map[string]*Job{
+		jobs: map[string]*jobrunner.Job{
 			"wg-clients-e2e": {
 				ID:        "wg-clients-e2e",
 				Kind:      "wireguard_clients",

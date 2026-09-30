@@ -80,9 +80,9 @@ func (s *Server) beginRequestScopedStart(w http.ResponseWriter, r *http.Request,
 		return jobID, true
 	}
 	if existing != nil {
-		existing.mu.Lock()
+		existing.Mu.Lock()
 		status, command := existing.Status, existing.Command
-		existing.mu.Unlock()
+		existing.Mu.Unlock()
 		writeJSON(w, http.StatusOK, StartResponse{
 			JobID:     jobID,
 			Status:    status,

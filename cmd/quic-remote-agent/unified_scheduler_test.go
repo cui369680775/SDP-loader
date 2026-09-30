@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"quic-loader/internal/agentcapacity"
+	"quic-loader/internal/jobrunner"
 	"quic-loader/internal/loadplan"
 	"quic-loader/internal/vuscheduler"
 	"quic-loader/internal/workload"
@@ -158,7 +159,7 @@ func TestUnifiedMixedSchedulerDoesNotRecreateReadyTunnelEachLoop(t *testing.T) {
 }
 
 func TestFinishUnifiedMixedJobDoesNotDeadlockOnRunningJob(t *testing.T) {
-	job := &Job{ID: "finish-test", Status: "running"}
+	job := &jobrunner.Job{ID: "finish-test", Status: "running"}
 	done := make(chan struct{})
 	go func() {
 		(&Server{}).finishUnifiedMixedJob(job, &vuscheduler.Result{}, nil)
@@ -169,9 +170,9 @@ func TestFinishUnifiedMixedJobDoesNotDeadlockOnRunningJob(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("finishUnifiedMixedJob deadlocked while checking stop state")
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	status := job.Status
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	if status != "done" {
 		t.Fatalf("status=%q want done", status)
 	}
@@ -264,7 +265,7 @@ func TestUnifiedMixedSummaryReportsUsersPendingStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	job := &Job{OutputDir: dir}
+	job := &jobrunner.Job{OutputDir: dir}
 	result := vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{{
 		At: time.Now(), StageID: "fixed", Target: 10, Started: 6, Initializing: 2, Ready: 4,
 	}}}
@@ -291,7 +292,7 @@ func TestUnifiedMixedLiveSummaryUsesJobStartTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	job := &Job{ID: "live-summary", OutputDir: dir, StartedAt: time.Now().Add(-3 * time.Second)}
+	job := &jobrunner.Job{ID: "live-summary", OutputDir: dir, StartedAt: time.Now().Add(-3 * time.Second)}
 	result := vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{{
 		At: time.Now(), StageID: "fixed", Target: 1, Started: 1, Ready: 1, Online: 1,
 	}}}
@@ -336,10 +337,10 @@ func TestLongLivedContinuousBusinessUsesPersistentExecution(t *testing.T) {
 func TestPersistentBusinessStopRequestSurvivesLateJobAttach(t *testing.T) {
 	execution := &unifiedMixedBusinessExecution{}
 	execution.requestStop()
-	job := &Job{Status: "running"}
+	job := &jobrunner.Job{Status: "running"}
 	execution.attachJob(job)
-	job.mu.Lock()
-	defer job.mu.Unlock()
+	job.Mu.Lock()
+	defer job.Mu.Unlock()
 	if job.Status != "stopping" || job.StopReason != "virtual user retired" {
 		t.Fatalf("late attached business job was not stopped: %+v", job)
 	}

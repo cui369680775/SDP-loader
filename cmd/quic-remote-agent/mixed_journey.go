@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"quic-loader/internal/flow"
+	"quic-loader/internal/jobrunner"
 	"runtime"
 	"sort"
 	"strconv"
@@ -59,7 +60,7 @@ type SeedStartRequest struct {
 	PullIntervalSec int    `json:"pull_interval_sec"`
 }
 
-func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
+func (s *Server) runMixedJourneySkeleton(job *jobrunner.Job, req MixedStartRequest) {
 	if req.WorkloadPlan != nil || req.LoadPlan != nil {
 		s.runUnifiedMixedJob(job, req)
 		return
@@ -120,13 +121,13 @@ func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
 		return summary
 	}
 	if err := s.runMixedControlStage(job, req); err != nil {
-		appendJobLog(job, "[ERR] control stage failed: "+err.Error())
-		job.mu.Lock()
+		jobrunner.AppendJobLog(job, "[ERR] control stage failed: "+err.Error())
+		job.Mu.Lock()
 		job.Status = "failed"
 		job.ExitCode = 1
 		job.Error = err.Error()
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		summary := buildMixedSkeletonSummary(req)
 		summary["completed_users"] = 0
 		summary["failed_users"] = maxInt(1, req.Concurrency)
@@ -139,9 +140,9 @@ func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
 		controlOK = len(contexts)
 		policyOK = len(contexts)
 	} else {
-		appendJobLog(job, "[WARN] read control user contexts failed: "+err.Error())
+		jobrunner.AppendJobLog(job, "[WARN] read control user contexts failed: "+err.Error())
 		if reason := extractMixedControlFailure(filepath.Join(job.OutputDir, "control-loader.log")); reason != "" {
-			appendJobLog(job, "[ERR] control failure detail: "+reason)
+			jobrunner.AppendJobLog(job, "[ERR] control failure detail: "+reason)
 		}
 	}
 	writeLiveSummary()
@@ -150,14 +151,14 @@ func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
 		if created, err := runMixedWireGuardStage(job, req, contextPath, controlOK, readyDiag); err != nil {
 			stage, reason := classifyReadyError(err)
 			readyDiag.RecordFailure(stage, reason, ReadyFailureSample{Error: err.Error()})
-			appendJobLog(job, "[ERR] wireguard stage failed: "+err.Error())
+			jobrunner.AppendJobLog(job, "[ERR] wireguard stage failed: "+err.Error())
 		} else {
 			tunnelOK = created
 		}
 	} else if runtime.GOOS != "linux" {
 		readyDiag = newReadyDiagnostics(mixedObservationMode(req), mixedReadySampleLimit(req))
 		readyDiag.RecordFailure(ReadyStageAgent, ReadyReasonIPCommandMissing, ReadyFailureSample{Error: "non-linux agent"})
-		appendJobLog(job, "[WARN] skip wireguard namespace stage on non-linux agent")
+		jobrunner.AppendJobLog(job, "[WARN] skip wireguard namespace stage on non-linux agent")
 	}
 	writeLiveSummary()
 	if boolFromAny(req.Business["enabled"]) && tunnelOK > 0 {
@@ -166,20 +167,20 @@ func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
 			businessOK = done
 			businessFailed = maxInt(1, failed)
 			if detail := mixedBusinessFailureSampleDetail(summary); detail != "" {
-				appendJobLog(job, "[ERR] business failure sample: "+detail)
+				jobrunner.AppendJobLog(job, "[ERR] business failure sample: "+detail)
 			}
-			appendJobLog(job, "[ERR] business stage failed: "+err.Error())
+			jobrunner.AppendJobLog(job, "[ERR] business stage failed: "+err.Error())
 		} else {
 			businessSummary = summary
 			businessOK = done
 			businessFailed = failed
 		}
 	} else if boolFromAny(req.Business["enabled"]) {
-		appendJobLog(job, "[WARN] skip business stage because no ready wireguard clients")
+		jobrunner.AppendJobLog(job, "[WARN] skip business stage because no ready wireguard clients")
 	}
 	writeLiveSummary()
 	if mixedJobStopping(job) {
-		appendJobLog(job, "[stop] stopping after business stage")
+		jobrunner.AppendJobLog(job, "[stop] stopping after business stage")
 		goto finishStages
 	}
 	if boolFromAny(req.Journey["app_list_poll"]) && tunnelOK > 0 {
@@ -187,7 +188,7 @@ func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
 	}
 	writeLiveSummary()
 	if mixedJobStopping(job) {
-		appendJobLog(job, "[stop] stopping after app_list stage")
+		jobrunner.AppendJobLog(job, "[stop] stopping after app_list stage")
 		goto finishStages
 	}
 	if boolFromAny(req.Journey["refresh_token"]) && tunnelOK > 0 {
@@ -195,7 +196,7 @@ func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
 	}
 	writeLiveSummary()
 	if mixedJobStopping(job) {
-		appendJobLog(job, "[stop] stopping after refresh stage")
+		jobrunner.AppendJobLog(job, "[stop] stopping after refresh stage")
 		goto finishStages
 	}
 	if boolFromAny(req.Journey["logout"]) && tunnelOK > 0 {
@@ -203,7 +204,7 @@ func (s *Server) runMixedJourneySkeleton(job *Job, req MixedStartRequest) {
 	}
 	writeLiveSummary()
 	if mixedJobStopping(job) {
-		appendJobLog(job, "[stop] stopping after logout stage")
+		jobrunner.AppendJobLog(job, "[stop] stopping after logout stage")
 		goto finishStages
 	}
 	cleanupOK, cleanupFailed = runMixedCleanupStage(job, req, tunnelOK, businessFailed+refreshFailed+logoutFailed)
@@ -224,27 +225,27 @@ finishStages:
 	}
 	stages = append(stages, "cleanup")
 	for _, stage := range stages {
-		appendJobLog(job, fmt.Sprintf("stage %s completed", stage))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("stage %s completed", stage))
 	}
 	plannedDuration := secondsFromAny(req.Duration) + secondsFromAny(req.RampUp)
 	if plannedDuration > 0 && !boolFromAny(mapFromAny(req.RealBusiness)["__single_execution"]) {
 		remaining := time.Duration(plannedDuration)*time.Second - time.Since(started)
 		if remaining > 0 {
-			appendJobLog(job, fmt.Sprintf("hold mixed scenario until planned duration: remaining=%s", remaining.Round(time.Second)))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("hold mixed scenario until planned duration: remaining=%s", remaining.Round(time.Second)))
 			sleepMixedStage(job, remaining)
 		}
 	}
 	if mixedJobStopping(job) {
-		job.mu.Lock()
+		job.Mu.Lock()
 		job.Status = "stopped"
 		job.FinishedAt = time.Now()
-		job.mu.Unlock()
+		job.Mu.Unlock()
 		return
 	}
 	summary := writeLiveSummary()
 	stageFailures := intFromAny(summary["failed_users"])
 	writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
-	job.mu.Lock()
+	job.Mu.Lock()
 	thresholdFailed := mapFromAny(summary["thresholds"])["pass"] == false
 	if stageFailures > 0 {
 		job.Status = "failed"
@@ -260,7 +261,7 @@ finishStages:
 	}
 	job.FinishedAt = time.Now()
 	job.LogLines = append(job.LogLines, "mixed scenario completed")
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
 type mixedScenarioPart struct {
@@ -545,9 +546,9 @@ func buildMixedScenarioStages(req MixedStartRequest) []mixedScenarioStage {
 	return out
 }
 
-func (s *Server) runMixedScenarioStages(job *Job, req MixedStartRequest, stages []mixedScenarioStage) {
+func (s *Server) runMixedScenarioStages(job *jobrunner.Job, req MixedStartRequest, stages []mixedScenarioStage) {
 	started := time.Now()
-	appendJobLog(job, fmt.Sprintf("real business staged scheduler started: stages=%d", len(stages)))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("real business staged scheduler started: stages=%d", len(stages)))
 	stageSummaries := []map[string]any{}
 	writeMergedSummary := func(final bool) map[string]any {
 		summary := mergeMixedScenarioStageSummaries(req, started, stageSummaries)
@@ -566,8 +567,8 @@ func (s *Server) runMixedScenarioStages(job *Job, req MixedStartRequest, stages 
 		if mixedJobStopping(job) {
 			break
 		}
-		appendJobLog(job, fmt.Sprintf("stage %d/%d started: %s concurrency=%d duration=%ds", index+1, len(stages), stage.Name, stage.Concurrency, stage.DurationSec))
-		stageJob := &Job{
+		jobrunner.AppendJobLog(job, fmt.Sprintf("stage %d/%d started: %s concurrency=%d duration=%ds", index+1, len(stages), stage.Name, stage.Concurrency, stage.DurationSec))
+		stageJob := &jobrunner.Job{
 			ID:        fmt.Sprintf("%s-stage-%02d-%s", job.ID, index+1, safeNameFragment(stage.ID)),
 			Status:    "running",
 			OutputDir: filepath.Join(job.OutputDir, fmt.Sprintf("stage-%02d-%s", index+1, safeNameFragment(stage.ID))),
@@ -590,16 +591,16 @@ func (s *Server) runMixedScenarioStages(job *Job, req MixedStartRequest, stages 
 		summary["load_stage_duration_sec"] = stage.DurationSec
 		summary["load_stage_concurrency"] = stage.Concurrency
 		stageSummaries = append(stageSummaries, summary)
-		appendJobLog(job, fmt.Sprintf("stage %d/%d completed: %s status=%s", index+1, len(stages), stage.Name, stageJob.Status))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("stage %d/%d completed: %s status=%s", index+1, len(stages), stage.Name, stageJob.Status))
 		for _, line := range importantMixedChildLogTail(stageJob, 8) {
-			appendJobLog(job, fmt.Sprintf("[stage %s] %s", stage.Name, line))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[stage %s] %s", stage.Name, line))
 		}
 		writeMergedSummary(false)
 	}
 	summary := writeMergedSummary(true)
 	failed := intFromAny(summary["failed_users"])
 	stopping := mixedJobStopping(job)
-	job.mu.Lock()
+	job.Mu.Lock()
 	if stopping {
 		job.Status = "stopped"
 		job.FinishedAt = time.Now()
@@ -618,7 +619,7 @@ func (s *Server) runMixedScenarioStages(job *Job, req MixedStartRequest, stages 
 		job.ExitCode = 0
 		job.FinishedAt = time.Now()
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
 func mergeMixedScenarioStageSummaries(req MixedStartRequest, started time.Time, summaries []map[string]any) map[string]any {
@@ -666,7 +667,7 @@ func mergeMixedScenarioStageSummaries(req MixedStartRequest, started time.Time, 
 	return merged
 }
 
-func (s *Server) runMixedScenarioParts(job *Job, req MixedStartRequest, parts []mixedScenarioPart) {
+func (s *Server) runMixedScenarioParts(job *jobrunner.Job, req MixedStartRequest, parts []mixedScenarioPart) {
 	started := time.Now()
 	plannedDuration := secondsFromAny(req.Duration) + secondsFromAny(req.RampUp)
 	if plannedDuration <= 0 {
@@ -677,7 +678,7 @@ func (s *Server) runMixedScenarioParts(job *Job, req MixedStartRequest, parts []
 		deadline = started.Add(time.Duration(plannedDuration) * time.Second)
 	}
 	workers := buildMixedScenarioWorkers(req, parts)
-	appendJobLog(job, fmt.Sprintf("real business scenario scheduler started: scenarios=%d workers=%d planned_duration=%ds", len(parts), len(workers), plannedDuration))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("real business scenario scheduler started: scenarios=%d workers=%d planned_duration=%ds", len(parts), len(workers), plannedDuration))
 	summaries := []map[string]any{}
 	var summariesMu sync.Mutex
 	var summaryWriteMu sync.Mutex
@@ -779,9 +780,9 @@ func (s *Server) runMixedScenarioParts(job *Job, req MixedStartRequest, parts []
 				}
 				summariesMu.Unlock()
 				writeMergedSummary(false)
-				appendJobLog(job, fmt.Sprintf("worker %03d scenario completed: %s iteration=%d status=%s", worker.WorkerIndex, worker.Part.Name, iteration, partJob.Status))
+				jobrunner.AppendJobLog(job, fmt.Sprintf("worker %03d scenario completed: %s iteration=%d status=%s", worker.WorkerIndex, worker.Part.Name, iteration, partJob.Status))
 				for _, line := range importantMixedChildLogTail(partJob, 6) {
-					appendJobLog(job, fmt.Sprintf("[worker %03d][%s] %s", worker.WorkerIndex, worker.Part.Name, line))
+					jobrunner.AppendJobLog(job, fmt.Sprintf("[worker %03d][%s] %s", worker.WorkerIndex, worker.Part.Name, line))
 				}
 				if mixedScenarioPartLongLived(worker.Part) {
 					return
@@ -796,7 +797,7 @@ func (s *Server) runMixedScenarioParts(job *Job, req MixedStartRequest, parts []
 	summary := writeMergedSummary(true)
 	failed := intFromAny(summary["failed_users"])
 	stopping := mixedJobStopping(job)
-	job.mu.Lock()
+	job.Mu.Lock()
 	if stopping {
 		job.Status = "stopped"
 		job.FinishedAt = time.Now()
@@ -810,7 +811,7 @@ func (s *Server) runMixedScenarioParts(job *Job, req MixedStartRequest, parts []
 		job.ExitCode = 0
 		job.FinishedAt = time.Now()
 	}
-	job.mu.Unlock()
+	job.Mu.Unlock()
 }
 
 func mixedScenarioPartLongLived(part mixedScenarioPart) bool {
@@ -818,7 +819,7 @@ func mixedScenarioPartLongLived(part mixedScenarioPart) bool {
 	return mode == "long_lived" || mode == "hybrid"
 }
 
-func shouldStartMixedWorkerIteration(job *Job, worker mixedScenarioWorker, completedIterations int, deadline time.Time, lastDuration time.Duration) bool {
+func shouldStartMixedWorkerIteration(job *jobrunner.Job, worker mixedScenarioWorker, completedIterations int, deadline time.Time, lastDuration time.Duration) bool {
 	if deadline.IsZero() {
 		return true
 	}
@@ -834,7 +835,7 @@ func shouldStartMixedWorkerIteration(job *Job, worker mixedScenarioWorker, compl
 		budget = 5 * time.Second
 	}
 	if remaining < budget {
-		appendJobLog(job, fmt.Sprintf("[INFO] worker %03d stop starting new scenario: remaining=%s estimated_next=%s", worker.WorkerIndex, remaining.Round(time.Second), budget.Round(time.Second)))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[INFO] worker %03d stop starting new scenario: remaining=%s estimated_next=%s", worker.WorkerIndex, remaining.Round(time.Second), budget.Round(time.Second)))
 		return false
 	}
 	return true
@@ -976,7 +977,7 @@ func buildMixedScenarioWorkers(req MixedStartRequest, parts []mixedScenarioPart)
 	return workers
 }
 
-func (s *Server) runMixedScenarioWorkerIteration(parent *Job, worker mixedScenarioWorker, iteration int, deadline time.Time) (*Job, map[string]any) {
+func (s *Server) runMixedScenarioWorkerIteration(parent *jobrunner.Job, worker mixedScenarioWorker, iteration int, deadline time.Time) (*jobrunner.Job, map[string]any) {
 	part := worker.Part
 	part.Request.CSVContent = mixedWorkerIterationCSVContent(part.Request.CSVContent, worker.CSVOffset, worker.WorkerCount, iteration)
 	part.Request = mixedIterationWireGuardRequest(part.Request, worker.WorkerIndex, iteration)
@@ -989,7 +990,7 @@ func (s *Server) runMixedScenarioWorkerIteration(parent *Job, worker mixedScenar
 		part.Request.RealBusiness["__deadline_unix"] = deadline.Unix()
 	}
 	outputDir := filepath.Join(parent.OutputDir, fmt.Sprintf("worker-%03d", worker.WorkerIndex), fmt.Sprintf("iteration-%03d", iteration))
-	partJob := &Job{
+	partJob := &jobrunner.Job{
 		ID:        fmt.Sprintf("%s-w%03d-i%03d-%s", parent.ID, worker.WorkerIndex, iteration, safeNameFragment(part.ID)),
 		Status:    "running",
 		OutputDir: outputDir,
@@ -1000,7 +1001,7 @@ func (s *Server) runMixedScenarioWorkerIteration(parent *Job, worker mixedScenar
 		LogMode:   parent.LogMode,
 	}
 	_ = os.MkdirAll(partJob.OutputDir, 0o755)
-	appendJobLog(parent, fmt.Sprintf("worker %03d scenario started: scenario=%s iteration=%d", worker.WorkerIndex, part.Name, iteration))
+	jobrunner.AppendJobLog(parent, fmt.Sprintf("worker %03d scenario started: scenario=%s iteration=%d", worker.WorkerIndex, part.Name, iteration))
 	stopPropagated := make(chan struct{})
 	go propagateMixedStop(parent, partJob, stopPropagated)
 	done := make(chan struct{})
@@ -1017,35 +1018,35 @@ func (s *Server) runMixedScenarioWorkerIteration(parent *Job, worker mixedScenar
 			select {
 			case <-done:
 			case <-time.After(grace):
-				stopJobProcessTree(partJob, "real business planned duration grace elapsed")
+				jobrunner.StopJobProcessTree(partJob, "real business planned duration grace elapsed")
 			}
 		} else {
 			select {
 			case <-done:
 			case <-time.After(remaining):
-				appendJobLog(parent, fmt.Sprintf("[INFO] worker %03d reached planned duration; waiting up to %s for current scenario to finish", worker.WorkerIndex, grace.Round(time.Second)))
+				jobrunner.AppendJobLog(parent, fmt.Sprintf("[INFO] worker %03d reached planned duration; waiting up to %s for current scenario to finish", worker.WorkerIndex, grace.Round(time.Second)))
 				select {
 				case <-done:
 				case <-time.After(grace):
-					stopJobProcessTree(partJob, "real business planned duration grace elapsed")
+					jobrunner.StopJobProcessTree(partJob, "real business planned duration grace elapsed")
 					select {
 					case <-done:
 					case <-time.After(15 * time.Second):
-						appendJobLog(parent, fmt.Sprintf("[WARN] worker %03d did not stop within 15s after grace elapsed", worker.WorkerIndex))
+						jobrunner.AppendJobLog(parent, fmt.Sprintf("[WARN] worker %03d did not stop within 15s after grace elapsed", worker.WorkerIndex))
 					}
 				}
 			}
 		}
 	}
 	close(stopPropagated)
-	partJob.mu.Lock()
+	partJob.Mu.Lock()
 	partChildren := append([]*exec.Cmd(nil), partJob.Children...)
 	partStatus := partJob.Status
-	partJob.mu.Unlock()
+	partJob.Mu.Unlock()
 	if len(partChildren) > 0 {
-		parent.mu.Lock()
+		parent.Mu.Lock()
 		parent.Children = append(parent.Children, partChildren...)
-		parent.mu.Unlock()
+		parent.Mu.Unlock()
 	}
 	summary := readSummaryMap(filepath.Join(partJob.OutputDir, "summary.json"))
 	if len(summary) == 0 {
@@ -1067,7 +1068,7 @@ func (s *Server) runMixedScenarioWorkerIteration(parent *Job, worker mixedScenar
 	return partJob, summary
 }
 
-func sleepMixedWorkerPacing(job *Job, req MixedStartRequest, started time.Time, deadline time.Time) bool {
+func sleepMixedWorkerPacing(job *jobrunner.Job, req MixedStartRequest, started time.Time, deadline time.Time) bool {
 	_ = req
 	// 事务型场景允许补充用户，但每个虚拟用户至少间隔一秒启动下一轮，避免空转把场景次数冲到数亿。
 	const minScenarioInterval = time.Second
@@ -1084,13 +1085,13 @@ func sleepMixedWorkerPacing(job *Job, req MixedStartRequest, started time.Time, 
 	return !mixedJobStopping(job) && (deadline.IsZero() || time.Now().Before(deadline))
 }
 
-func importantMixedChildLogTail(job *Job, limit int) []string {
+func importantMixedChildLogTail(job *jobrunner.Job, limit int) []string {
 	if limit <= 0 {
 		return nil
 	}
-	job.mu.Lock()
+	job.Mu.Lock()
 	lines := append([]string(nil), job.LogLines...)
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	out := []string{}
 	for i := len(lines) - 1; i >= 0 && len(out) < limit; i-- {
 		line := strings.TrimSpace(lines[i])
@@ -1282,7 +1283,7 @@ func enabledRealBusinessSteps(req MixedStartRequest) []map[string]any {
 	return steps
 }
 
-func (s *Server) runMixedJourneyStepChain(job *Job, req MixedStartRequest) {
+func (s *Server) runMixedJourneyStepChain(job *jobrunner.Job, req MixedStartRequest) {
 	state := &mixedStepChainState{
 		started:     time.Now(),
 		deadline:    realBusinessSingleJourneyDeadline(req),
@@ -1294,10 +1295,10 @@ func (s *Server) runMixedJourneyStepChain(job *Job, req MixedStartRequest) {
 	scenario := firstScenarioFromRealBusiness(mapFromAny(req.RealBusiness))
 	root, hasFlow, flowErr := flow.FromScenario(scenario)
 	if hasFlow {
-		appendJobLog(job, fmt.Sprintf("real business flow start root=%s", root.ID))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("real business flow start root=%s", root.ID))
 		if flowErr != nil {
 			state.failedUser = true
-			appendJobLog(job, fmt.Sprintf("[ERR] real business flow validation failed: %v", flowErr))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] real business flow validation failed: %v", flowErr))
 		} else {
 			flowCtx := context.Background()
 			cancel := func() {}
@@ -1336,12 +1337,12 @@ func (s *Server) runMixedJourneyStepChain(job *Job, req MixedStartRequest) {
 			}
 			if err := executor.Execute(flowCtx, root); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				state.failedUser = true
-				appendJobLog(job, fmt.Sprintf("[ERR] real business flow failed: %v", err))
+				jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] real business flow failed: %v", err))
 			}
 		}
 	} else {
 		steps := enabledRealBusinessSteps(req)
-		appendJobLog(job, fmt.Sprintf("real business step chain start steps=%d", len(steps)))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("real business step chain start steps=%d", len(steps)))
 		journeyMode := firstNonEmptyString(stringFromAny(mapFromAny(req.RealBusiness)["__journey_mode"]), stringFromAny(scenario["mode"]), "transactional")
 		longLived := journeyMode == "long_lived" || journeyMode == "hybrid"
 		executionSteps := steps
@@ -1405,7 +1406,7 @@ func (s *Server) runMixedJourneyStepChain(job *Job, req MixedStartRequest) {
 	writeMixedJourneyDebug(job.OutputDir, req, state)
 	thresholdFailed := mapFromAny(summary["thresholds"])["pass"] == false
 	stopping := mixedJobStopping(job)
-	job.mu.Lock()
+	job.Mu.Lock()
 	if stopping {
 		job.Status = "stopped"
 	} else if intFromAny(summary["failed_users"]) > 0 {
@@ -1421,8 +1422,8 @@ func (s *Server) runMixedJourneyStepChain(job *Job, req MixedStartRequest) {
 		job.ExitCode = 0
 	}
 	job.FinishedAt = time.Now()
-	job.mu.Unlock()
-	appendJobLog(job, "real business step chain completed")
+	job.Mu.Unlock()
+	jobrunner.AppendJobLog(job, "real business step chain completed")
 }
 
 func evaluateRealBusinessFlowCondition(vars map[string]bool, expression string) (bool, error) {
@@ -1447,7 +1448,7 @@ func evaluateRealBusinessFlowCondition(vars map[string]bool, expression string) 
 	return vars[expression], nil
 }
 
-func ensureMixedStepChainRelease(job *Job, req MixedStartRequest, state *mixedStepChainState) {
+func ensureMixedStepChainRelease(job *jobrunner.Job, req MixedStartRequest, state *mixedStepChainState) {
 	if state == nil {
 		return
 	}
@@ -1460,7 +1461,7 @@ func ensureMixedStepChainRelease(job *Job, req MixedStartRequest, state *mixedSt
 		if state.tunnelOK > 0 {
 			limit = state.tunnelOK
 		}
-		appendJobLog(job, fmt.Sprintf("release guard: best-effort logout clients=%d", limit))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("release guard: best-effort logout clients=%d", limit))
 		ok, failed := runMixedLogoutStage(job, req, state.contextPath, limit)
 		state.logoutOK += ok
 		state.logoutFailed += failed
@@ -1530,7 +1531,7 @@ func realBusinessVirtualUserStateAfterAction(action, phase string) string {
 	return "initializing"
 }
 
-func (s *Server) runMixedLongLivedOnlineWindow(job *Job, req MixedStartRequest, state *mixedStepChainState, steps []map[string]any) {
+func (s *Server) runMixedLongLivedOnlineWindow(job *jobrunner.Job, req MixedStartRequest, state *mixedStepChainState, steps []map[string]any) {
 	if state == nil || state.deadline.IsZero() || !time.Now().Before(state.deadline) {
 		return
 	}
@@ -1550,7 +1551,7 @@ func (s *Server) runMixedLongLivedOnlineWindow(job *Job, req MixedStartRequest, 
 	if remaining <= 0 || (len(onlineSteps) == 0 && len(businessSteps) == 0) {
 		return
 	}
-	appendJobLog(job, fmt.Sprintf("long-lived online window start remaining=%s online_actions=%d business_actions=%d", remaining.Round(time.Second), len(onlineSteps), len(businessSteps)))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("long-lived online window start remaining=%s online_actions=%d business_actions=%d", remaining.Round(time.Second), len(onlineSteps), len(businessSteps)))
 	if len(businessSteps) > 0 && state.tunnelReady {
 		req.Business = cloneAnyMap(req.Business)
 		req.Duration = fmt.Sprintf("%ds", maxInt(1, int(remaining.Seconds())))
@@ -1578,10 +1579,10 @@ func (s *Server) runMixedLongLivedOnlineWindow(job *Job, req MixedStartRequest, 
 	if time.Now().Before(state.deadline) {
 		sleepMixedStage(job, time.Until(state.deadline))
 	}
-	appendJobLog(job, "long-lived online window completed")
+	jobrunner.AppendJobLog(job, "long-lived online window completed")
 }
 
-func (s *Server) runMixedJourneyStep(job *Job, req MixedStartRequest, state *mixedStepChainState, step map[string]any, index int) bool {
+func (s *Server) runMixedJourneyStep(job *jobrunner.Job, req MixedStartRequest, state *mixedStepChainState, step map[string]any, index int) bool {
 	action := stringFromAny(step["action"])
 	stageName := realBusinessActionStage(action)
 	if stageName == "" {
@@ -1613,7 +1614,7 @@ func (s *Server) runMixedJourneyStep(job *Job, req MixedStartRequest, state *mix
 			level = "[WARN]"
 			verb = "skipped"
 		}
-		appendJobLog(job, fmt.Sprintf("%s step %s %s: %s", level, firstNonEmptyString(stringFromAny(step["name"]), action), verb, reason))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("%s step %s %s: %s", level, firstNonEmptyString(stringFromAny(step["name"]), action), verb, reason))
 		return false
 	}
 	if skip, reason := shouldSkipMixedJourneyStep(state, action); skip {
@@ -1621,10 +1622,10 @@ func (s *Server) runMixedJourneyStep(job *Job, req MixedStartRequest, state *mix
 			state.virtualUser.transition("failed", phaseName, action, actionName, reason)
 		}
 		state.stepResults = append(state.stepResults, buildMixedStepExecutionResult(step, index, stageName, phaseName, "skipped", reason, nil))
-		appendJobLog(job, fmt.Sprintf("[WARN] step %s skipped: %s", firstNonEmptyString(stringFromAny(step["name"]), action), reason))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] step %s skipped: %s", firstNonEmptyString(stringFromAny(step["name"]), action), reason))
 		return false
 	}
-	appendJobLog(job, fmt.Sprintf("step %d start: %s action=%s", index+1, firstNonEmptyString(stringFromAny(step["name"]), action), action))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("step %d start: %s action=%s", index+1, firstNonEmptyString(stringFromAny(step["name"]), action), action))
 	success := true
 	reason := ""
 	switch action {
@@ -1755,11 +1756,11 @@ func (s *Server) runMixedJourneyStep(job *Job, req MixedStartRequest, state *mix
 	if success {
 		sleepMixedStepAfterAction(job, step, action)
 	}
-	appendJobLog(job, fmt.Sprintf("step %d done: %s status=%s", index+1, firstNonEmptyString(stringFromAny(step["name"]), action), status))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("step %d done: %s status=%s", index+1, firstNonEmptyString(stringFromAny(step["name"]), action), status))
 	return success
 }
 
-func sleepMixedStepAfterAction(job *Job, step map[string]any, action string) {
+func sleepMixedStepAfterAction(job *jobrunner.Job, step map[string]any, action string) {
 	if action == "wait" {
 		return
 	}
@@ -1772,7 +1773,7 @@ func sleepMixedStepAfterAction(job *Job, step map[string]any, action string) {
 		seconds = intFromAny(config["durationSec"])
 	}
 	if seconds > 0 {
-		appendJobLog(job, fmt.Sprintf("step %s wait %ds", firstNonEmptyString(stringFromAny(step["name"]), action), seconds))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("step %s wait %ds", firstNonEmptyString(stringFromAny(step["name"]), action), seconds))
 		sleepMixedStage(job, time.Duration(seconds)*time.Second)
 	}
 }
@@ -1799,7 +1800,7 @@ func shouldSkipMixedJourneyStep(state *mixedStepChainState, action string) (bool
 	return false, ""
 }
 
-func (s *Server) ensureMixedControlContext(job *Job, req MixedStartRequest, state *mixedStepChainState) (bool, string) {
+func (s *Server) ensureMixedControlContext(job *jobrunner.Job, req MixedStartRequest, state *mixedStepChainState) (bool, string) {
 	if state.controlReady {
 		// 同一虚拟用户的控制上下文只生成一次，后续节点明确标记为复用，避免结果页误认为重复发送了控制请求。
 		return true, "复用本虚拟用户已生成的登录/访问策略上下文，未重复发送控制层请求"
@@ -1829,7 +1830,7 @@ func (s *Server) ensureMixedControlContext(job *Job, req MixedStartRequest, stat
 	return true, ""
 }
 
-func ensureMixedTunnelReady(job *Job, req MixedStartRequest, state *mixedStepChainState, step map[string]any) (bool, string) {
+func ensureMixedTunnelReady(job *jobrunner.Job, req MixedStartRequest, state *mixedStepChainState, step map[string]any) (bool, string) {
 	if state.readyDiagnostics == nil {
 		state.readyDiagnostics = newReadyDiagnostics(mixedObservationMode(req), mixedReadySampleLimit(req))
 	}
@@ -2010,13 +2011,13 @@ func normalizeFlowAction(raw map[string]any) map[string]any {
 	return step
 }
 
-func (s *Server) runMixedJourneySingle(job *Job, req MixedStartRequest) {
+func (s *Server) runMixedJourneySingle(job *jobrunner.Job, req MixedStartRequest) {
 	req.RealBusiness = cloneAnyMap(req.RealBusiness)
 	req.RealBusiness["__single_execution"] = true
 	s.runMixedJourneySkeleton(job, req)
 }
 
-func (s *Server) runMixedControlStage(job *Job, req MixedStartRequest) error {
+func (s *Server) runMixedControlStage(job *jobrunner.Job, req MixedStartRequest) error {
 	control := req.Control
 	host := stringFromAny(control["host"])
 	port := intFromAny(control["port"])
@@ -2063,12 +2064,12 @@ func (s *Server) runMixedControlStage(job *Job, req MixedStartRequest) error {
 		"-user-context-output", contextOut,
 		"-output", filepath.Join(job.OutputDir, "control"),
 	}
-	appendJobLog(job, "stage login/policy start")
+	jobrunner.AppendJobLog(job, "stage login/policy start")
 	out, err := runCommandCombinedForJob(job, s.loaderBin, args, jobDir, mixedControlCommandTimeout(req))
 	_ = os.WriteFile(filepath.Join(job.OutputDir, "control-loader.log"), out, 0o644)
 	for _, line := range strings.Split(string(out), "\n") {
 		if strings.TrimSpace(line) != "" {
-			appendJobLog(job, "[control] "+strings.TrimSpace(line))
+			jobrunner.AppendJobLog(job, "[control] "+strings.TrimSpace(line))
 		}
 	}
 	if err != nil {
@@ -2077,7 +2078,7 @@ func (s *Server) runMixedControlStage(job *Job, req MixedStartRequest) error {
 	if _, err := os.Stat(contextOut); err != nil {
 		return fmt.Errorf("user_contexts.jsonl not generated: %w", err)
 	}
-	appendJobLog(job, "stage login/policy done")
+	jobrunner.AppendJobLog(job, "stage login/policy done")
 	return nil
 }
 
@@ -2130,7 +2131,7 @@ func defaultWireGuardEndpointForScenario(body map[string]any) string {
 	return net.JoinHostPort(host, "60002")
 }
 
-func runMixedWireGuardStage(job *Job, req MixedStartRequest, contextPath string, limit int, diag *readyDiagnostics) (int, error) {
+func runMixedWireGuardStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, diag *readyDiagnostics) (int, error) {
 	if _, err := exec.LookPath("ip"); err != nil {
 		return 0, fmt.Errorf("ip command unavailable: %w", err)
 	}
@@ -2156,8 +2157,8 @@ func runMixedWireGuardStage(job *Job, req MixedStartRequest, contextPath string,
 	if err != nil {
 		return 0, err
 	}
-	appendJobLog(job, fmt.Sprintf("stage wireguard start clients=%d", len(instances)))
-	createJob := &Job{
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage wireguard start clients=%d", len(instances)))
+	createJob := &jobrunner.Job{
 		ID:        job.ID + "-wireguard",
 		Status:    "running",
 		OutputDir: job.OutputDir,
@@ -2168,7 +2169,7 @@ func runMixedWireGuardStage(job *Job, req MixedStartRequest, contextPath string,
 	}
 	runWireGuardClientsJobInline(createJob, instances, wgReq)
 	for _, line := range createJob.LogLines {
-		appendJobLog(job, "[wireguard] "+line)
+		jobrunner.AppendJobLog(job, "[wireguard] "+line)
 	}
 	if createJob.Status != "done" {
 		return 0, errors.New(createJob.Error)
@@ -2180,13 +2181,13 @@ func runMixedWireGuardStage(job *Job, req MixedStartRequest, contextPath string,
 			stringFromAny(req.WireGuard["business_probe_url"]),
 		)
 		if probeURL == "" {
-			appendJobLog(job, "[WARN] wireguard business probe skipped: no business_probe_url or business interface URL")
+			jobrunner.AppendJobLog(job, "[WARN] wireguard business probe skipped: no business_probe_url or business interface URL")
 		}
 	}
 	return waitMixedWireGuardHandshakeReady(job, req, instances, len(instances), probeURL, boolFromAny(req.Business["insecure_tls"]), diag), nil
 }
 
-func waitMixedWireGuardHandshakeReady(job *Job, req MixedStartRequest, instances []WireGuardClientInstance, expected int, probeURL string, insecureTLS bool, diag *readyDiagnostics) int {
+func waitMixedWireGuardHandshakeReady(job *jobrunner.Job, req MixedStartRequest, instances []WireGuardClientInstance, expected int, probeURL string, insecureTLS bool, diag *readyDiagnostics) int {
 	if expected <= 0 || len(instances) == 0 {
 		return 0
 	}
@@ -2207,7 +2208,7 @@ func waitMixedWireGuardHandshakeReady(job *Job, req MixedStartRequest, instances
 		lastReady = countConfiguredReadyWireGuardClients(health)
 		lastHandshakeReady = countHandshakeReadyWireGuardClients(health)
 		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, instances, health, "", "manual")
-		appendJobLog(job, fmt.Sprintf("wireguard configured ready=%d/%d handshake=%d/%d", lastReady, expected, lastHandshakeReady, expected))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard configured ready=%d/%d handshake=%d/%d", lastReady, expected, lastHandshakeReady, expected))
 		if lastHandshakeReady >= expected || mixedJobStopping(job) || time.Now().After(deadline) {
 			break
 		}
@@ -2220,7 +2221,7 @@ func waitMixedWireGuardHandshakeReady(job *Job, req MixedStartRequest, instances
 				lastReady = countConfiguredReadyWireGuardClients(health)
 				lastHandshakeReady = countHandshakeReadyWireGuardClients(health)
 				writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, instances, health, "", "manual")
-				appendJobLog(job, fmt.Sprintf("wireguard after business probe ready=%d/%d handshake=%d/%d", lastReady, expected, lastHandshakeReady, expected))
+				jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard after business probe ready=%d/%d handshake=%d/%d", lastReady, expected, lastHandshakeReady, expected))
 				if lastHandshakeReady >= expected || mixedJobStopping(job) || time.Now().After(deadline) {
 					break
 				}
@@ -2229,10 +2230,10 @@ func waitMixedWireGuardHandshakeReady(job *Job, req MixedStartRequest, instances
 		sleepMixedStage(job, time.Second)
 	}
 	if lastReady >= expected && lastHandshakeReady < expected {
-		appendJobLog(job, fmt.Sprintf("[WARN] wireguard configured ready but handshake not observed for all clients: handshake=%d expected=%d timeout=%ds", lastHandshakeReady, expected, timeoutSec))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] wireguard configured ready but handshake not observed for all clients: handshake=%d expected=%d timeout=%ds", lastHandshakeReady, expected, timeoutSec))
 	}
 	if lastHandshakeReady < expected {
-		appendJobLog(job, fmt.Sprintf("[WARN] wireguard handshake timeout: configured=%d expected=%d handshake=%d timeout=%ds", lastReady, expected, lastHandshakeReady, timeoutSec))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] wireguard handshake timeout: configured=%d expected=%d handshake=%d timeout=%ds", lastReady, expected, lastHandshakeReady, timeoutSec))
 		writeMixedWireGuardReadyDiagnostics(job, instances, lastHealth, expected, lastReady, lastHandshakeReady, timeoutSec)
 		for _, item := range lastHealth {
 			if item.Ready && item.LatestHandshakeUnix > 0 {
@@ -2242,7 +2243,7 @@ func waitMixedWireGuardHandshakeReady(job *Job, req MixedStartRequest, instances
 			if warnings == "" {
 				warnings = "no warnings"
 			}
-			appendJobLog(job, fmt.Sprintf("[WARN] wireguard health detail namespace=%s interface=%s ready=%t namespace_exists=%t interface_exists=%t address=%t routes=%d peer=%t handshake=%d age=%d warnings=%s",
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] wireguard health detail namespace=%s interface=%s ready=%t namespace_exists=%t interface_exists=%t address=%t routes=%d peer=%t handshake=%d age=%d warnings=%s",
 				item.Namespace, item.Interface, item.Ready, item.NamespaceExists, item.InterfaceExists, item.AddressConfigured, item.RoutesConfigured, item.PeerConfigured, item.LatestHandshakeUnix, item.LatestHandshakeAgeSec, warnings))
 		}
 	}
@@ -2296,7 +2297,7 @@ func wireGuardInstancesWithoutHandshake(instances []WireGuardClientInstance, hea
 	return out
 }
 
-func writeMixedWireGuardReadyDiagnostics(job *Job, instances []WireGuardClientInstance, health []WireGuardClientHealth, expected, configuredReady, handshakeReady, timeoutSec int) {
+func writeMixedWireGuardReadyDiagnostics(job *jobrunner.Job, instances []WireGuardClientInstance, health []WireGuardClientHealth, expected, configuredReady, handshakeReady, timeoutSec int) {
 	if job == nil || strings.TrimSpace(job.OutputDir) == "" {
 		return
 	}
@@ -2347,7 +2348,7 @@ func writeMixedWireGuardReadyDiagnostics(job *Job, instances []WireGuardClientIn
 	})
 }
 
-func triggerWireGuardBusinessProbe(job *Job, instances []WireGuardClientInstance, probeURL string, insecureTLS bool, maxTimeSec int) {
+func triggerWireGuardBusinessProbe(job *jobrunner.Job, instances []WireGuardClientInstance, probeURL string, insecureTLS bool, maxTimeSec int) {
 	if len(instances) == 0 {
 		return
 	}
@@ -2355,7 +2356,7 @@ func triggerWireGuardBusinessProbe(job *Job, instances []WireGuardClientInstance
 	if probeURL == "" {
 		return
 	}
-	appendJobLog(job, fmt.Sprintf("wireguard business probe start url=%s clients=%d", probeURL, len(instances)))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard business probe start url=%s clients=%d", probeURL, len(instances)))
 	if maxTimeSec <= 0 {
 		maxTimeSec = 8
 	}
@@ -2367,7 +2368,7 @@ func triggerWireGuardBusinessProbe(job *Job, instances []WireGuardClientInstance
 		if insecureTLS {
 			args = append([]string{"netns", "exec", inst.Namespace, "curl", "-k", "-sS", "-o", "/dev/null", "-w", "http_code=%{http_code} remote_ip=%{remote_ip} time_total=%{time_total}", "--max-time", maxTime}, probeURL)
 		}
-		out, err := commandOutput("ip", args...)
+		out, err := jobrunner.CommandOutput("ip", args...)
 		after := inspectWireGuardClientHealth(inst)
 		result := map[string]any{
 			"namespace":           inst.Namespace,
@@ -2390,18 +2391,18 @@ func triggerWireGuardBusinessProbe(job *Job, instances []WireGuardClientInstance
 		}
 		results = append(results, result)
 		if err != nil {
-			appendJobLog(job, fmt.Sprintf("[WARN] wireguard business probe namespace=%s user=%s url=%s failed: %v output=%s allowed_ips=%s routes=%s",
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] wireguard business probe namespace=%s user=%s url=%s failed: %v output=%s allowed_ips=%s routes=%s",
 				inst.Namespace, inst.Username, probeURL, err, strings.TrimSpace(out), inst.AllowedIPs, strings.Join(after.ObservedRoutes, ",")))
 			continue
 		}
-		appendJobLog(job, fmt.Sprintf("wireguard business probe namespace=%s user=%s url=%s output=%s handshake_before=%d handshake_after=%d allowed_ips=%s",
+		jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard business probe namespace=%s user=%s url=%s output=%s handshake_before=%d handshake_after=%d allowed_ips=%s",
 			inst.Namespace, inst.Username, probeURL, strings.TrimSpace(out), before.LatestHandshakeUnix, after.LatestHandshakeUnix, inst.AllowedIPs))
 	}
 	writeJSONFile(filepath.Join(job.OutputDir, "wireguard_probe_diagnostics.json"), map[string]any{
 		"probe_url": probeURL,
 		"clients":   results,
 	})
-	appendJobLog(job, "wireguard business probe completed")
+	jobrunner.AppendJobLog(job, "wireguard business probe completed")
 }
 
 func firstBusinessProbeURLFromScenarioContent(raw string) string {
@@ -2461,16 +2462,16 @@ func countHandshakeReadyWireGuardClients(items []WireGuardClientHealth) int {
 	return count
 }
 
-func runWireGuardClientsJobInline(job *Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
+func runWireGuardClientsJobInline(job *jobrunner.Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
 	server := &Server{}
 	server.runWireGuardClientsJob(job, instances, req)
 }
 
-func (s *Server) runMixedBusinessStage(job *Job, req MixedStartRequest, contextPath string, limit int) (map[string]any, int, int, error) {
+func (s *Server) runMixedBusinessStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int) (map[string]any, int, int, error) {
 	return s.runMixedBusinessStageWithStartHook(job, req, contextPath, limit, nil)
 }
 
-func (s *Server) runMixedBusinessStageWithStartHook(job *Job, req MixedStartRequest, contextPath string, limit int, onStart func(*Job)) (map[string]any, int, int, error) {
+func (s *Server) runMixedBusinessStageWithStartHook(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, onStart func(*jobrunner.Job)) (map[string]any, int, int, error) {
 	if strings.TrimSpace(s.businessLoaderBin) == "" {
 		return nil, 0, limit, errors.New("business-loader unavailable")
 	}
@@ -2529,8 +2530,8 @@ func (s *Server) runMixedBusinessStageWithStartHook(job *Job, req MixedStartRequ
 	if err := validateWireGuardClientsBusinessStart(&businessReq.BusinessStartRequest); err != nil {
 		return nil, 0, limit, err
 	}
-	appendJobLog(job, fmt.Sprintf("stage business start clients=%d duration=%s rps=%.2f", limit, businessReq.Duration, businessReq.RPS))
-	businessJob := &Job{
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage business start clients=%d duration=%s rps=%.2f", limit, businessReq.Duration, businessReq.RPS))
+	businessJob := &jobrunner.Job{
 		ID:        job.ID + "-business",
 		Status:    "running",
 		OutputDir: filepath.Join(job.OutputDir, "mixed_business"),
@@ -2551,7 +2552,7 @@ func (s *Server) runMixedBusinessStageWithStartHook(job *Job, req MixedStartRequ
 		go s.runNamespaceWorkerPoolBusinessJob(businessJob, scenarioPath, instances[:limit], contexts[:limit], businessReq)
 	}
 	for _, line := range businessJob.LogLines {
-		appendJobLog(job, "[business] "+line)
+		jobrunner.AppendJobLog(job, "[business] "+line)
 	}
 	summary, _ := readSummaryPreferLive(businessJob.OutputDir, false)
 	if len(summary) == 0 {
@@ -2574,22 +2575,22 @@ func (s *Server) runMixedBusinessStageWithStartHook(job *Job, req MixedStartRequ
 		return summary, done, failed, errors.New(firstNonEmptyString(businessJob.Error, "business stage failed"))
 	}
 	if businessJob.Status == "stopped" {
-		appendJobLog(job, fmt.Sprintf("stage business stopped success=%d failed=%d", done, failed))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("stage business stopped success=%d failed=%d", done, failed))
 	} else {
-		appendJobLog(job, fmt.Sprintf("stage business done success=%d failed=%d", done, failed))
+		jobrunner.AppendJobLog(job, fmt.Sprintf("stage business done success=%d failed=%d", done, failed))
 	}
 	return summary, done, failed, nil
 }
 
-func runMixedAppListStage(job *Job, req MixedStartRequest, contextPath string, limit int, step map[string]any) (int, int) {
+func runMixedAppListStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, step map[string]any) (int, int) {
 	instances, err := readWireGuardClientInstances(job.OutputDir)
 	if err != nil {
-		appendJobLog(job, "[WARN] app_list stage skipped: "+err.Error())
+		jobrunner.AppendJobLog(job, "[WARN] app_list stage skipped: "+err.Error())
 		return 0, maxInt(1, limit)
 	}
 	contexts, err := loadWireGuardClientRawContexts(contextPath)
 	if err != nil {
-		appendJobLog(job, "[WARN] app_list stage skipped: "+err.Error())
+		jobrunner.AppendJobLog(job, "[WARN] app_list stage skipped: "+err.Error())
 		return 0, maxInt(1, limit)
 	}
 	limit = minInt(limit, len(instances))
@@ -2600,7 +2601,7 @@ func runMixedAppListStage(job *Job, req MixedStartRequest, contextPath string, l
 	}
 	plan := buildRealBusinessActionSchedulePlan(step, req, firstPositiveInt(secondsFromAny(req.Business["duration"]), secondsFromAny(req.Duration)))
 	rounds := realBusinessScheduleRounds(plan)
-	appendJobLog(job, fmt.Sprintf("stage app_list schedule start clients=%d interval=%ds rounds=%d", limit, plan.IntervalSec, rounds))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage app_list schedule start clients=%d interval=%ds rounds=%d", limit, plan.IntervalSec, rounds))
 	for round := 0; round < rounds; round++ {
 		if round > 0 {
 			sleepMixedStage(job, time.Duration(plan.IntervalSec)*time.Second)
@@ -2612,28 +2613,28 @@ func runMixedAppListStage(job *Job, req MixedStartRequest, contextPath string, l
 			ctx, err := parseWireGuardTokenContext(contexts[i])
 			if err != nil {
 				failed++
-				appendJobLog(job, fmt.Sprintf("[WARN] %s appList context invalid: %v", instances[i].Namespace, err))
+				jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s appList context invalid: %v", instances[i].Namespace, err))
 				continue
 			}
 			if err := requestWireGuardAppListInNamespace(instances[i].Namespace, ctx, boolFromAny(req.Business["insecure_tls"])); err != nil {
 				failed++
-				appendJobLog(job, fmt.Sprintf("[WARN] %s appList user=%s round=%d failed: %v", instances[i].Namespace, ctx.Username, round+1, err))
+				jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s appList user=%s round=%d failed: %v", instances[i].Namespace, ctx.Username, round+1, err))
 				continue
 			}
 			success++
 		}
 	}
-	appendJobLog(job, fmt.Sprintf("stage app_list schedule done success=%d failed=%d", success, failed))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage app_list schedule done success=%d failed=%d", success, failed))
 	return success, failed
 }
 
-func mixedJobStopping(job *Job) bool {
-	job.mu.Lock()
-	defer job.mu.Unlock()
+func mixedJobStopping(job *jobrunner.Job) bool {
+	job.Mu.Lock()
+	defer job.Mu.Unlock()
 	return job.Status == "stopping" || job.StopReason != ""
 }
 
-func sleepMixedStage(job *Job, duration time.Duration) {
+func sleepMixedStage(job *jobrunner.Job, duration time.Duration) {
 	if duration <= 0 {
 		return
 	}
@@ -2648,15 +2649,15 @@ func sleepMixedStage(job *Job, duration time.Duration) {
 	}
 }
 
-func runMixedTokenRefreshOnce(job *Job, req MixedStartRequest, contextPath string, limit int) (int, int) {
+func runMixedTokenRefreshOnce(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int) (int, int) {
 	return runMixedTokenRefreshRound(job, req, contextPath, limit, 1)
 }
 
-func runMixedTokenRefreshStage(job *Job, req MixedStartRequest, contextPath string, limit int, step map[string]any) (int, int) {
+func runMixedTokenRefreshStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, step map[string]any) (int, int) {
 	plan := buildRealBusinessActionSchedulePlan(step, req, firstPositiveInt(secondsFromAny(req.Business["duration"]), secondsFromAny(req.Duration)))
 	rounds := realBusinessScheduleRounds(plan)
 	success, failed := 0, 0
-	appendJobLog(job, fmt.Sprintf("stage refresh schedule start clients=%d interval=%ds rounds=%d", limit, plan.IntervalSec, rounds))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage refresh schedule start clients=%d interval=%ds rounds=%d", limit, plan.IntervalSec, rounds))
 	for round := 0; round < rounds; round++ {
 		if mixedJobStopping(job) {
 			break
@@ -2668,7 +2669,7 @@ func runMixedTokenRefreshStage(job *Job, req MixedStartRequest, contextPath stri
 		success += ok
 		failed += fail
 	}
-	appendJobLog(job, fmt.Sprintf("stage refresh schedule done success=%d failed=%d", success, failed))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage refresh schedule done success=%d failed=%d", success, failed))
 	return success, failed
 }
 
@@ -2682,32 +2683,32 @@ func realBusinessScheduleRounds(plan realBusinessActionSchedulePlan) int {
 	return rounds
 }
 
-func runMixedTokenRefreshRound(job *Job, req MixedStartRequest, contextPath string, limit int, round int) (int, int) {
+func runMixedTokenRefreshRound(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, round int) (int, int) {
 	instances, err := readWireGuardClientInstances(job.OutputDir)
 	if err != nil {
-		appendJobLog(job, "[WARN] refresh stage skipped: "+err.Error())
+		jobrunner.AppendJobLog(job, "[WARN] refresh stage skipped: "+err.Error())
 		return 0, maxInt(1, limit)
 	}
 	contexts, err := loadWireGuardClientRawContexts(contextPath)
 	if err != nil {
-		appendJobLog(job, "[WARN] refresh stage skipped: "+err.Error())
+		jobrunner.AppendJobLog(job, "[WARN] refresh stage skipped: "+err.Error())
 		return 0, maxInt(1, limit)
 	}
 	limit = minInt(limit, len(instances))
 	limit = minInt(limit, len(contexts))
 	success, failed := 0, 0
-	appendJobLog(job, fmt.Sprintf("stage refresh round=%d start clients=%d", round, limit))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage refresh round=%d start clients=%d", round, limit))
 	for i := 0; i < limit; i++ {
 		ctx, err := parseWireGuardTokenContext(contexts[i])
 		if err != nil {
 			failed++
-			appendJobLog(job, fmt.Sprintf("[WARN] %s refresh context invalid: %v", instances[i].Namespace, err))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s refresh context invalid: %v", instances[i].Namespace, err))
 			continue
 		}
 		nextToken, err := refreshWireGuardTokenInNamespace(instances[i].Namespace, ctx, boolFromAny(req.Business["insecure_tls"]))
 		if err != nil {
 			failed++
-			appendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken user=%s round=%d failed: %v", instances[i].Namespace, ctx.Username, round, err))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s refreshToken user=%s round=%d failed: %v", instances[i].Namespace, ctx.Username, round, err))
 			continue
 		}
 		if nextToken != "" {
@@ -2715,26 +2716,26 @@ func runMixedTokenRefreshRound(job *Job, req MixedStartRequest, contextPath stri
 		}
 		success++
 	}
-	appendJobLog(job, fmt.Sprintf("stage refresh round=%d done success=%d failed=%d", round, success, failed))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage refresh round=%d done success=%d failed=%d", round, success, failed))
 	return success, failed
 }
 
-func runMixedLogoutStage(job *Job, req MixedStartRequest, contextPath string, limit int) (int, int) {
+func runMixedLogoutStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int) (int, int) {
 	contexts, err := loadWireGuardClientRawContexts(contextPath)
 	if err != nil {
-		appendJobLog(job, "[WARN] logout stage skipped: "+err.Error())
+		jobrunner.AppendJobLog(job, "[WARN] logout stage skipped: "+err.Error())
 		return 0, maxInt(1, limit)
 	}
 	instances, instErr := readWireGuardClientInstances(job.OutputDir)
 	if instErr != nil {
-		appendJobLog(job, "[WARN] logout stage has no client namespace list, continue with control contexts: "+instErr.Error())
+		jobrunner.AppendJobLog(job, "[WARN] logout stage has no client namespace list, continue with control contexts: "+instErr.Error())
 	}
 	limit = minInt(limit, len(contexts))
 	if limit <= 0 {
 		return 0, 0
 	}
 	success, failed := 0, 0
-	appendJobLog(job, fmt.Sprintf("stage logout start clients=%d", limit))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage logout start clients=%d", limit))
 	for i := 0; i < limit; i++ {
 		label := fmt.Sprintf("context-%03d", i+1)
 		if i < len(instances) && strings.TrimSpace(instances[i].Namespace) != "" {
@@ -2743,38 +2744,38 @@ func runMixedLogoutStage(job *Job, req MixedStartRequest, contextPath string, li
 		ctx, err := parseWireGuardTokenContext(contexts[i])
 		if err != nil {
 			failed++
-			appendJobLog(job, fmt.Sprintf("[WARN] %s logout context invalid: %v", label, err))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s logout context invalid: %v", label, err))
 			continue
 		}
 		if err := logoutWireGuardClient(ctx, boolFromAny(req.Business["insecure_tls"])); err != nil {
 			failed++
-			appendJobLog(job, fmt.Sprintf("[WARN] %s logout user=%s failed: %v", label, ctx.Username, err))
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] %s logout user=%s failed: %v", label, ctx.Username, err))
 			continue
 		}
 		success++
 	}
-	appendJobLog(job, fmt.Sprintf("stage logout done success=%d failed=%d", success, failed))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage logout done success=%d failed=%d", success, failed))
 	return success, failed
 }
 
-func runMixedCleanupStage(job *Job, req MixedStartRequest, created int, stageFailures int) (int, int) {
+func runMixedCleanupStage(job *jobrunner.Job, req MixedStartRequest, created int, stageFailures int) (int, int) {
 	policy := firstNonEmptyString(stringFromAny(req.Journey["cleanup_policy"]), "always")
 	instances, err := readWireGuardClientInstances(job.OutputDir)
 	if err != nil {
-		appendJobLog(job, "[WARN] cleanup stage skipped: "+err.Error())
+		jobrunner.AppendJobLog(job, "[WARN] cleanup stage skipped: "+err.Error())
 		return 0, maxInt(0, created)
 	}
 	if policy == "manual" {
-		appendJobLog(job, "stage cleanup skipped by manual policy")
+		jobrunner.AppendJobLog(job, "stage cleanup skipped by manual policy")
 		return 0, 0
 	}
 	if policy == "on_success" && stageFailures > 0 {
-		appendJobLog(job, "stage cleanup skipped by on_success policy")
+		jobrunner.AppendJobLog(job, "stage cleanup skipped by on_success policy")
 		return 0, 0
 	}
 	cleanupWireGuardClientInstances(job, instances)
 	writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, instances, nil, "", policy)
-	appendJobLog(job, fmt.Sprintf("stage cleanup done clients=%d policy=%s", len(instances), policy))
+	jobrunner.AppendJobLog(job, fmt.Sprintf("stage cleanup done clients=%d policy=%s", len(instances), policy))
 	return len(instances), 0
 }
 
@@ -2786,7 +2787,7 @@ func mixedControlCommandTimeout(req MixedStartRequest) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-func runCommandCombinedForJob(job *Job, bin string, args []string, dir string, timeout time.Duration) ([]byte, error) {
+func runCommandCombinedForJob(job *jobrunner.Job, bin string, args []string, dir string, timeout time.Duration) ([]byte, error) {
 	ctx := context.Background()
 	cancel := func() {}
 	if timeout > 0 {
@@ -2798,9 +2799,9 @@ func runCommandCombinedForJob(job *Job, bin string, args []string, dir string, t
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	applyHiddenProcess(cmd)
-	job.mu.Lock()
+	job.Mu.Lock()
 	job.Children = append(job.Children, cmd)
-	job.mu.Unlock()
+	job.Mu.Unlock()
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
 		return out, fmt.Errorf("command timed out after %s", timeout.Round(time.Second))
@@ -2808,28 +2809,7 @@ func runCommandCombinedForJob(job *Job, bin string, args []string, dir string, t
 	return out, err
 }
 
-func stopJobProcessTree(job *Job, reason string) {
-	job.mu.Lock()
-	if job.Status == "running" || job.Status == "starting" {
-		job.Status = "stopping"
-	}
-	if job.StopReason == "" {
-		job.StopReason = reason
-	}
-	p := job.Process
-	children := append([]*exec.Cmd(nil), job.Children...)
-	job.mu.Unlock()
-	if p != nil {
-		_ = p.Kill()
-	}
-	for _, cmd := range children {
-		if cmd != nil && cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-	}
-}
-
-func propagateMixedStop(parent, child *Job, done <-chan struct{}) {
+func propagateMixedStop(parent, child *jobrunner.Job, done <-chan struct{}) {
 	for {
 		select {
 		case <-done:
@@ -2840,7 +2820,7 @@ func propagateMixedStop(parent, child *Job, done <-chan struct{}) {
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
-		stopJobProcessTree(child, "stopped by parent mixed scenario")
+		jobrunner.StopJobProcessTree(child, "stopped by parent mixed scenario")
 		return
 	}
 }
@@ -2859,7 +2839,7 @@ func logoutWireGuardClient(ctx wireGuardTokenContext, insecureTLS bool) error {
 	if insecureTLS {
 		args = append([]string{"-k"}, args...)
 	}
-	out, err := commandOutput("curl", args...)
+	out, err := jobrunner.CommandOutput("curl", args...)
 	if err != nil {
 		return err
 	}
@@ -2895,7 +2875,7 @@ func requestWireGuardAppListInNamespace(namespace string, ctx wireGuardTokenCont
 	if insecureTLS {
 		args = append([]string{"netns", "exec", namespace, "curl", "-k"}, args[4:]...)
 	}
-	out, err := commandOutput("ip", args...)
+	out, err := jobrunner.CommandOutput("ip", args...)
 	if err != nil {
 		return err
 	}
