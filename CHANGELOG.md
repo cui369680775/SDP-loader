@@ -769,3 +769,25 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 搬家脚本带行数不变量校验（保留行 + 被切走行 == 原始行多重集），编译器与 579 项 Go 测试验证纯搬家
 
 ---
+
+## 2026-09-30 :: a18dce8 :: refactor(agent): iperf3 纯逻辑抽出为 internal/iperf3
+
+- 迁出 12 个客户端参数与摘要族函数、Iperf3Info 类型与 12 项单测，落在 client.go / summary.go / util.go / iperf3_test.go
+- 同搬 bpsToMbps、numberValue（anyutil）与 splitCommandLineArgs（selfupdate），摘要代码对它们的依赖一并出包
+- 摘要代码还依赖 mapValue / optionalNumberValue / setOptionalNumber 三个纯工具，只有 iperf3 在用，随包搬走
+- 本地变量 iperf3 与包名同名会遮蔽包选择器，handlers.go / iperf3.go 里改名 iperf3Info
+- 留在 main：handleTunnelIperfStart / ServerStart / Run 三个 handler、enrichTunnelFailure、resolveIperf3（读 s.iperf3Bin 并复用 applyHiddenProcess）、validateTunnelStart（只有 handler 调）
+- 顶层 func 843 = 814 + 29，type 94 = 93 + 1，纯搬家
+- 验证：go build、go vet（剩 3 项与本仓重构无关的历史项）、rtk go test 579/26、rtk npm test 330/41、rtk npm run build、rtk git diff --check 全绿
+
+---
+
+## 2026-09-30 :: 2b3c8a8 :: refactor(agent): 自更新与 Manager 注册核心抽出为 internal/agentupdate
+
+- runSelfUpdateJob 的 *Server receiver 无状态引用，去掉后把 workDir 作为参数传入
+- 纯逻辑（版本比较、detached 自更新校验/观察、文本工具、端点推导）迁入 internal/agentupdate
+- Manager 注册的 HTTP 侧 postRegistration/agentPublicEndpoint 等随迁，注册主循环 startManagerRegistrationLoop 依赖 firstNonEmptyString/cloneStringMap/agentconfig 等 main 专属符号，留在 package main
+- applyHiddenProcess 与 maxInt 各包自持一份（沿用 quic-agent-manager 与 quic-remote-agent 已有的重复先例）
+- 6 项自更新测试随代码迁入；函数 814 = 792 + 22，类型 93 不变，var/const 33 = 29 + 4
+
+---
