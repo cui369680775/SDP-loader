@@ -1,20 +1,15 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"quic-loader/internal/iperf3"
 	"quic-loader/internal/jobrunner"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -50,11 +45,11 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	args := buildIperf3ClientArgs(req)
+	args := iperf3.BuildIperf3ClientArgs(req)
 
-	iperf3 := s.resolveIperf3()
-	if !iperf3.Available {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 unavailable: " + iperf3.Error})
+	iperf3Info := s.resolveIperf3()
+	if !iperf3Info.Available {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 unavailable: " + iperf3Info.Error})
 		return
 	}
 
@@ -62,12 +57,12 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 	var cmd *exec.Cmd
 	var displayCmd string
 	if ns != "" && runtime.GOOS == "linux" {
-		fullArgs := append([]string{"netns", "exec", ns, iperf3.Path}, args...)
+		fullArgs := append([]string{"netns", "exec", ns, iperf3Info.Path}, args...)
 		cmd = exec.Command("ip", fullArgs...)
 		displayCmd = jobrunner.BuildCommandLine("ip", fullArgs)
 	} else {
-		cmd = exec.Command(iperf3.Path, args...)
-		displayCmd = jobrunner.BuildCommandLine(iperf3.Path, args)
+		cmd = exec.Command(iperf3Info.Path, args...)
+		displayCmd = jobrunner.BuildCommandLine(iperf3Info.Path, args)
 	}
 	cmd.Dir = jobDir
 	applyHiddenProcess(cmd)
@@ -138,44 +133,6 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func buildIperf3ClientArgs(req jobrunner.TunnelStartRequest) []string {
-	args := []string{
-		"--json-stream",
-		"--forceflush",
-		"-i", "1",
-		"-c", req.Server,
-		"-p", fmt.Sprintf("%d", req.Port),
-		"-t", fmt.Sprintf("%d", req.DurationSec),
-	}
-	if req.Protocol == "udp" {
-		bw := req.Bandwidth
-		if strings.TrimSpace(bw) == "" {
-			bw = "100M"
-		}
-		args = append(args, "-u", "-b", bw)
-		custom := req.CustomArgs
-		if !strings.Contains(custom, "-l") && !strings.Contains(custom, "--length") {
-			args = append(args, "-l", "1280")
-		}
-		// 客户端 interval 只有发送侧数据；每秒接收侧丢包/Jitter 只在服务端控制台。
-		// --get-server-output 让 iperf3 在 end 前追加 server_output_text 事件，
-		// 界面据此还原丢包率与 Jitter 的秒级时序曲线。
-		if !strings.Contains(custom, "get-server-output") {
-			args = append(args, "--get-server-output")
-		}
-	}
-	if req.Parallel > 1 && req.Protocol != "udp" {
-		args = append(args, "-P", fmt.Sprintf("%d", req.Parallel))
-	}
-	if req.Reverse && req.Protocol != "udp" {
-		args = append(args, "-R")
-	}
-	if strings.TrimSpace(req.CustomArgs) != "" {
-		args = append(args, splitCommandLineArgs(req.CustomArgs)...)
-	}
-	return args
-}
-
 func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Request) {
 	if handleOptions(w, r) {
 		return
@@ -193,9 +150,9 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 	if req.Port <= 0 {
 		req.Port = 5201
 	}
-	iperf3 := s.resolveIperf3()
-	if !iperf3.Available {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 unavailable: " + iperf3.Error})
+	iperf3Info := s.resolveIperf3()
+	if !iperf3Info.Available {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 unavailable: " + iperf3Info.Error})
 		return
 	}
 
@@ -211,7 +168,7 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		return
 	}
 	args := []string{"-s", "-p", fmt.Sprintf("%d", req.Port), "--forceflush"}
-	cmd := exec.Command(iperf3.Path, args...)
+	cmd := exec.Command(iperf3Info.Path, args...)
 	cmd.Dir = jobDir
 	applyHiddenProcess(cmd)
 	stderr, err := cmd.StderrPipe()
@@ -230,7 +187,7 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		ExitCode:  -1,
 		OutputDir: outputDir,
 		StartedAt: time.Now(),
-		Command:   jobrunner.BuildCommandLine(iperf3.Path, args),
+		Command:   jobrunner.BuildCommandLine(iperf3Info.Path, args),
 		LogLines:  make([]string, 0, 128),
 		Kind:      "tunnel_iperf3_server",
 	}
@@ -256,7 +213,7 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 	job.Mu.Unlock()
 	go jobrunner.StreamLogs(job, stdout, "[OUT] ")
 	go jobrunner.StreamLogs(job, stderr, "[ERR] ")
-	if err := waitForTCPListener(req.Port, 3*time.Second); err != nil {
+	if err := iperf3.WaitForTCPListener(req.Port, 3*time.Second); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		errorDetail := "iperf3 server did not become ready: " + err.Error()
@@ -275,22 +232,6 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		Status:  "running",
 		Command: job.Command,
 	})
-}
-
-func waitForTCPListener(port int, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	var lastErr error
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", address, 150*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		lastErr = err
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("listener %s unavailable: %w", address, lastErr)
 }
 
 func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
@@ -375,12 +316,12 @@ func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
 	job.Mu.Unlock()
 
 	if job.Kind == "tunnel_iperf3" {
-		resp.Summary = readIperf3Summary(job.OutputDir, req)
+		resp.Summary = iperf3.ReadIperf3Summary(job.OutputDir, req)
 		if resp.Summary != nil {
 			resp.SummarySource = "iperf3.json"
 		}
 		if jobrunner.IsTerminalStatus(resp.Status) {
-			clientLog, clientLogPath, truncated := readIperf3ClientLog(job.OutputDir, 32*1024*1024)
+			clientLog, clientLogPath, truncated := iperf3.ReadIperf3ClientLog(job.OutputDir, 32*1024*1024)
 			resp.Iperf3ClientLog = clientLog
 			resp.Iperf3ClientLogPath = clientLogPath
 			resp.Iperf3ClientLogTruncated = truncated
@@ -389,15 +330,7 @@ func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-type Iperf3Info struct {
-	Available bool
-	Path      string
-	Source    string
-	Version   string
-	Error     string
-}
-
-func (s *Server) resolveIperf3() Iperf3Info {
+func (s *Server) resolveIperf3() iperf3.Iperf3Info {
 	candidates := []struct {
 		path   string
 		source string
@@ -414,11 +347,11 @@ func (s *Server) resolveIperf3() Iperf3Info {
 			struct {
 				path   string
 				source string
-			}{filepath.Join(dir, executableName("iperf3")), "bundled"},
+			}{filepath.Join(dir, iperf3.ExecutableName("iperf3")), "bundled"},
 			struct {
 				path   string
 				source string
-			}{filepath.Join(dir, "bin", executableName("iperf3")), "bundled-bin"},
+			}{filepath.Join(dir, "bin", iperf3.ExecutableName("iperf3")), "bundled-bin"},
 		)
 	}
 	for _, c := range candidates {
@@ -427,24 +360,17 @@ func (s *Server) resolveIperf3() Iperf3Info {
 		}
 		if st, err := os.Stat(c.path); err == nil && !st.IsDir() {
 			version := iperf3Version(c.path)
-			return Iperf3Info{Available: true, Path: c.path, Source: c.source, Version: version}
+			return iperf3.Iperf3Info{Available: true, Path: c.path, Source: c.source, Version: version}
 		}
 	}
-	if p, err := exec.LookPath(executableName("iperf3")); err == nil {
+	if p, err := exec.LookPath(iperf3.ExecutableName("iperf3")); err == nil {
 		version := iperf3Version(p)
-		return Iperf3Info{Available: true, Path: p, Source: "path", Version: version}
+		return iperf3.Iperf3Info{Available: true, Path: p, Source: "path", Version: version}
 	}
-	return Iperf3Info{
+	return iperf3.Iperf3Info{
 		Available: false,
 		Error:     "iperf3 not found. Put iperf3 next to quic-remote-agent, or install iperf3 and add it to PATH.",
 	}
-}
-
-func executableName(base string) string {
-	if runtime.GOOS == "windows" {
-		return base + ".exe"
-	}
-	return base
 }
 
 func iperf3Version(path string) string {
@@ -461,7 +387,7 @@ func iperf3Version(path string) string {
 }
 
 func (s *Server) enrichTunnelFailure(job *jobrunner.Job) {
-	summary := readIperf3Summary(job.OutputDir, job.TunnelReq)
+	summary := iperf3.ReadIperf3Summary(job.OutputDir, job.TunnelReq)
 	job.Mu.Lock()
 	defer job.Mu.Unlock()
 	completionError := ""
@@ -508,197 +434,4 @@ func lastTunnelLogDetail(lines []string) string {
 		return line
 	}
 	return ""
-}
-
-func readIperf3Summary(outputDir string, req jobrunner.TunnelStartRequest) map[string]any {
-	path := filepath.Join(outputDir, "iperf3.json")
-	b, err := jobrunner.ReadTailFile(path, 4*1024*1024)
-	if err != nil || len(bytes.TrimSpace(b)) == 0 {
-		return nil
-	}
-	summary := parseIperf3SummaryBytes(b, req)
-	if summary == nil {
-		return nil
-	}
-	summary["raw_json_path"] = path
-	return summary
-}
-
-func readIperf3ClientLog(outputDir string, maxBytes int64) (string, string, bool) {
-	path := filepath.Join(outputDir, "iperf3.json")
-	f, err := os.Open(path)
-	if err != nil {
-		return "", path, false
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return "", path, false
-	}
-	if st.Size() <= maxBytes {
-		b, err := io.ReadAll(f)
-		if err != nil {
-			return "", path, false
-		}
-		return string(b), path, false
-	}
-	start := st.Size() - maxBytes
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return "", path, true
-	}
-	b, err := io.ReadAll(f)
-	if err != nil {
-		return "", path, true
-	}
-	if idx := bytes.IndexByte(b, '\n'); idx >= 0 && idx+1 < len(b) {
-		b = b[idx+1:]
-	}
-	return string(b), path, true
-}
-
-func parseIperf3SummaryBytes(b []byte, req jobrunner.TunnelStartRequest) map[string]any {
-	var raw map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(b), &raw); err == nil {
-		return buildIperf3Summary(raw, req)
-	}
-	return buildIperf3StreamSummary(b, req)
-}
-
-func buildIperf3StreamSummary(b []byte, req jobrunner.TunnelStartRequest) map[string]any {
-	var latest map[string]any
-	scanner := bufio.NewScanner(bytes.NewReader(b))
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var event map[string]any
-		if err := json.Unmarshal(line, &event); err != nil {
-			continue
-		}
-		name := strings.TrimSpace(fmt.Sprintf("%v", event["event"]))
-		switch name {
-		case "error":
-			detail := strings.TrimSpace(fmt.Sprintf("%v", event["data"]))
-			if detail != "" && detail != "<nil>" {
-				out := baseIperf3Summary(req)
-				out["error"] = detail
-				out["raw_error"] = detail
-				return out
-			}
-		case "end":
-			data := mapValue(event, "data")
-			return buildIperf3Summary(map[string]any{"end": data}, req)
-		case "interval":
-			data := mapValue(event, "data")
-			latest = buildIperf3IntervalSummary(data, req)
-		}
-	}
-	return latest
-}
-
-func buildIperf3IntervalSummary(data map[string]any, req jobrunner.TunnelStartRequest) map[string]any {
-	out := baseIperf3Summary(req)
-	out["partial"] = true
-	sum := mapValue(data, "sum")
-	// 区间边界用于把服务端 console 的接收侧行按区间对上：压测过程中接收速率、
-	// 丢包率与 Jitter 只有服务端逐秒行才有，客户端 interval 只有发送侧数据。
-	if start, ok := optionalNumberValue(sum["start"]); ok {
-		out["interval_start"] = start
-	}
-	if end, ok := optionalNumberValue(sum["end"]); ok {
-		out["interval_end"] = end
-	}
-	// iperf3 客户端的 interval 只有本端发送侧的 sum，接收速率要等 end 块里服务端
-	// 回报的 sum_received。把发送值复制成 received_mbps 会让界面得出
-	// 「平均接收 == 平均发送」这种伪结论，所以未测得时不要上报该字段。
-	out["sent_mbps"] = bpsToMbps(numberValue(sum["bits_per_second"]))
-	if received := mapValue(data, "sum_received"); len(received) > 0 {
-		out["received_mbps"] = bpsToMbps(numberValue(received["bits_per_second"]))
-	}
-	if strings.EqualFold(strings.TrimSpace(req.Protocol), "udp") {
-		setOptionalNumber(out, "jitter_ms", sum["jitter_ms"])
-		setOptionalNumber(out, "lost_packets", sum["lost_packets"])
-		setOptionalNumber(out, "packets", sum["packets"])
-		setOptionalNumber(out, "loss_percent", sum["lost_percent"])
-	}
-	return out
-}
-
-func buildIperf3Summary(raw map[string]any, req jobrunner.TunnelStartRequest) map[string]any {
-	out := baseIperf3Summary(req)
-	if rawErr := strings.TrimSpace(fmt.Sprintf("%v", raw["error"])); rawErr != "" && rawErr != "<nil>" {
-		out["error"] = rawErr
-		out["raw_error"] = rawErr
-		return out
-	}
-	end := mapValue(raw, "end")
-	if len(end) == 0 {
-		return out
-	}
-	if strings.EqualFold(fmt.Sprintf("%v", out["protocol"]), "udp") {
-		sum := mapValue(end, "sum")
-		sumSent := mapValue(end, "sum_sent")
-		sumReceived := mapValue(end, "sum_received")
-		sent := sumSent
-		if len(sent) == 0 {
-			sent = sum
-		}
-		received := sumReceived
-		if len(received) == 0 {
-			received = sum
-		}
-		stats := udpStatsMap(sumReceived, sum)
-		out["sent_mbps"] = bpsToMbps(numberValue(sent["bits_per_second"]))
-		out["received_mbps"] = bpsToMbps(numberValue(received["bits_per_second"]))
-		setOptionalNumber(out, "jitter_ms", stats["jitter_ms"])
-		setOptionalNumber(out, "lost_packets", stats["lost_packets"])
-		setOptionalNumber(out, "packets", stats["packets"])
-		setOptionalNumber(out, "loss_percent", stats["lost_percent"])
-		return out
-	}
-	sumSent := mapValue(end, "sum_sent")
-	sumReceived := mapValue(end, "sum_received")
-	out["sent_mbps"] = bpsToMbps(numberValue(sumSent["bits_per_second"]))
-	out["received_mbps"] = bpsToMbps(numberValue(sumReceived["bits_per_second"]))
-	out["retransmits"] = numberValue(sumSent["retransmits"])
-	return out
-}
-
-func baseIperf3Summary(req jobrunner.TunnelStartRequest) map[string]any {
-	protocol := strings.ToLower(strings.TrimSpace(req.Protocol))
-	if protocol != "udp" {
-		protocol = "tcp"
-	}
-	return map[string]any{
-		"kind":         "tunnel_iperf3",
-		"protocol":     protocol,
-		"server":       req.Server,
-		"port":         req.Port,
-		"duration_sec": req.DurationSec,
-	}
-}
-
-func udpStatsMap(candidates ...map[string]any) map[string]any {
-	for _, candidate := range candidates {
-		if len(candidate) == 0 {
-			continue
-		}
-		if _, ok := optionalNumberValue(candidate["jitter_ms"]); ok {
-			return candidate
-		}
-		if _, ok := optionalNumberValue(candidate["lost_packets"]); ok {
-			return candidate
-		}
-		if _, ok := optionalNumberValue(candidate["lost_percent"]); ok {
-			return candidate
-		}
-	}
-	for _, candidate := range candidates {
-		if len(candidate) > 0 {
-			return candidate
-		}
-	}
-	return map[string]any{}
 }

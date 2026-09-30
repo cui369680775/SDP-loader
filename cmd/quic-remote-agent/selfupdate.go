@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 )
 
 func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
@@ -629,33 +628,4 @@ func resolveOptionalBin(configured string) (string, error) {
 		}
 	}
 	return "", err
-}
-
-func splitCommandLineArgs(s string) []string {
-	var args []string
-	var current strings.Builder
-	inQuote := rune(0)
-	for _, r := range s {
-		switch {
-		case r == '"' || r == '\'':
-			if inQuote == r {
-				inQuote = 0
-			} else if inQuote == 0 {
-				inQuote = r
-			} else {
-				current.WriteRune(r)
-			}
-		case unicode.IsSpace(r) && inQuote == 0:
-			if current.Len() > 0 {
-				args = append(args, current.String())
-				current.Reset()
-			}
-		default:
-			current.WriteRune(r)
-		}
-	}
-	if current.Len() > 0 {
-		args = append(args, current.String())
-	}
-	return args
 }

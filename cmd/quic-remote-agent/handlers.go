@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"quic-loader/internal/agentcapacity"
 	"quic-loader/internal/agentconfig"
+	"quic-loader/internal/iperf3"
 	"quic-loader/internal/jobrunner"
 	"runtime"
 	"sort"
@@ -22,7 +23,7 @@ import (
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	applyCORS(w)
 	bundleRevision, bundleBuiltAt := installedBundleMetadata()
-	iperf3 := s.resolveIperf3()
+	iperf3Info := s.resolveIperf3()
 	ipPath, ipErr := exec.LookPath("ip")
 	wgPath, wgErr := exec.LookPath("wg")
 	curlPath, curlErr := exec.LookPath("curl")
@@ -43,7 +44,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	host := agentcapacity.CollectHost(namespaceSupported)
 	runtimeState := s.currentAgentRuntime(host.CPUCount, runningJobs)
 	capacity := agentcapacity.Evaluate(host, runtimeState, agentcapacity.Request{})
-	capabilities, capabilityStatus := s.detectedCapabilities(namespaceSupported, iperf3)
+	capabilities, capabilityStatus := s.detectedCapabilities(namespaceSupported, iperf3Info)
 	categrafPath, categrafErr := s.resolveCategraf()
 	_, categrafFingerprint := s.managedCategrafFingerprint()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -95,16 +96,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"categraf_path":           categrafPath,
 		"categraf_error":          errorText(categrafErr),
 		"categraf_fingerprint":    categrafFingerprint,
-		"iperf3_available":        iperf3.Available,
-		"iperf3_path":             iperf3.Path,
-		"iperf3_source":           iperf3.Source,
-		"iperf3_version":          iperf3.Version,
-		"iperf3_error":            iperf3.Error,
+		"iperf3_available":        iperf3Info.Available,
+		"iperf3_path":             iperf3Info.Path,
+		"iperf3_source":           iperf3Info.Source,
+		"iperf3_version":          iperf3Info.Version,
+		"iperf3_error":            iperf3Info.Error,
 		"time":                    time.Now().Format(time.RFC3339),
 	})
 }
 
-func (s *Server) detectedCapabilities(namespaceSupported bool, iperf3 Iperf3Info) ([]string, map[string]map[string]any) {
+func (s *Server) detectedCapabilities(namespaceSupported bool, iperf3Info iperf3.Iperf3Info) ([]string, map[string]map[string]any) {
 	status := map[string]map[string]any{}
 	set := func(name string, available bool, detail map[string]any) {
 		if detail == nil {
@@ -120,8 +121,8 @@ func (s *Server) detectedCapabilities(namespaceSupported bool, iperf3 Iperf3Info
 	set("resource_prometheus", s.monitoring != nil, nil)
 	categrafPath, categrafErr := s.resolveCategraf()
 	set("resource_categraf_managed", categrafPath != "", map[string]any{"path": categrafPath, "error": errorText(categrafErr)})
-	set("iperf3_client", iperf3.Available, map[string]any{"version": iperf3.Version, "path": iperf3.Path})
-	set("iperf3_server", iperf3.Available, map[string]any{"version": iperf3.Version, "path": iperf3.Path})
+	set("iperf3_client", iperf3Info.Available, map[string]any{"version": iperf3Info.Version, "path": iperf3Info.Path})
+	set("iperf3_server", iperf3Info.Available, map[string]any{"version": iperf3Info.Version, "path": iperf3Info.Path})
 	set("reverse_channel", s.transport == agentconfig.TransportReverse, nil)
 	set("self_update", strings.TrimSpace(s.managerURL) != "", nil)
 	capabilities := make([]string, 0, len(status))

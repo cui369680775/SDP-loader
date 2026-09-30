@@ -442,19 +442,6 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
-func mapValue(m map[string]any, key string) map[string]any {
-	if v, ok := m[key].(map[string]any); ok {
-		return v
-	}
-	return map[string]any{}
-}
-
-func setOptionalNumber(out map[string]any, key string, value any) {
-	if n, ok := optionalNumberValue(value); ok {
-		out[key] = n
-	}
-}
-
 func writeJSONFile(path string, value any) {
 	b, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
@@ -522,34 +509,4 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
-}
-
-func numberValue(v any) float64 {
-	n, ok := optionalNumberValue(v)
-	if !ok {
-		return 0
-	}
-	return n
-}
-
-func optionalNumberValue(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
-	case float32:
-		return float64(n), true
-	case int:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case json.Number:
-		f, err := n.Float64()
-		return f, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func bpsToMbps(v float64) float64 {
-	return v / 1000 / 1000
 }
