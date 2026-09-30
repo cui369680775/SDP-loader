@@ -895,7 +895,13 @@ func (s *Server) runSelfUpdateJob(job *Job, managerURL string) {
 		// 跑起来完全无从得知。之前这里直接收工，单元静默失败时 GUI 只能空等 2 分钟
 		// 然后报一个没有原因的超时。这里等一下日志落盘，拿不到就把 systemd 的现场
 		// （status/journal）抓回来写进任务，让失败立刻可见、可诊断。
-		verifyDetachedSelfUpdateStart(job, unit, filepath.Join(outputDir, "self-update.log"), detachedSelfUpdateStartGrace)
+		if !verifyDetachedSelfUpdateStart(job, unit, filepath.Join(outputDir, "self-update.log"), detachedSelfUpdateStartGrace) {
+			return
+		}
+		// 脚本跑起来之后还要继续盯到它收尾：日志一旦开始写，任何后续失败
+		// （curl 失败、脚本退出码非 0、服务没被重启）都不会再被 systemd-run 反馈
+		// 回来，任务会永久停在 done，GUI 只能等满窗口报一个没有原因的超时。
+		watchDetachedSelfUpdateResult(job, filepath.Join(outputDir, "self-update.log"), detachedSelfUpdateWatchTimeout, detachedSelfUpdateRestartGrace)
 		return
 	}
 	shell := "sh"
@@ -936,12 +942,18 @@ func scheduleLinuxSelfUpdate(job *Job, installURL, outputDir string) (string, er
 	scriptPath := filepath.Join(outputDir, "self-update.sh")
 	script := fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
+rc=0
 {
   echo "self update started at $(date -Is)"
   echo "install url: %s"
-  curl -fsSL %s | bash
-  echo "self update finished at $(date -Is)"
+  curl -fsSL %s | bash || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "self update finished at $(date -Is)"
+  else
+    echo "self update FAILED with exit code $rc"
+  fi
 } >> %s 2>&1
+exit "$rc"
 `, installURL, shellQuote(installURL), shellQuote(logPath))
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		return "", err
@@ -969,20 +981,36 @@ set -euo pipefail
 // to actually start writing its log before declaring the update dead.
 const detachedSelfUpdateStartGrace = 20 * time.Second
 
+// detachedSelfUpdateWatchTimeout bounds how long we keep watching the detached
+// unit for a terminal marker. On a healthy update this goroutine dies long
+// before it with the Agent process, so the budget only ever costs anything when
+// the install is genuinely still running or genuinely stuck.
+const detachedSelfUpdateWatchTimeout = 10 * time.Minute
+
+// detachedSelfUpdatePollInterval is how often the detached log is re-read.
+const detachedSelfUpdatePollInterval = 2 * time.Second
+
+// detachedSelfUpdateRestartGrace is the quiet period between seeing the install
+// script finish and concluding this process was not restarted. `systemctl
+// restart` blocks until the service has stopped, and the script only prints its
+// finishing line after the restart, so a surviving process is not a race -- the
+// grace is belt and braces for a slow supervisor.
+const detachedSelfUpdateRestartGrace = 10 * time.Second
+
 // verifyDetachedSelfUpdateStart closes the gap between "systemd-run accepted the
 // unit" and "the install script is actually running". When the script never
 // starts, the job used to stay "done" forever, so the GUI had nothing to report
 // but a two-minute timeout with no reason; here the unit's systemd state is
 // captured into the job instead, and the job is flipped to failed.
 //
-// On a successful update the Agent restarts and this goroutine dies with it --
-// which is exactly the outcome the GUI is polling for.
-func verifyDetachedSelfUpdateStart(job *Job, unit, logPath string, grace time.Duration) {
+// It reports whether the unit started, because starting is only the beginning:
+// see watchDetachedSelfUpdateResult for what happens next.
+func verifyDetachedSelfUpdateStart(job *Job, unit, logPath string, grace time.Duration) bool {
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		if info, err := os.Stat(logPath); err == nil && info.Size() > 0 {
 			appendJobLog(job, fmt.Sprintf("detached update started writing log (%d bytes)", info.Size()))
-			return
+			return true
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
@@ -1002,6 +1030,109 @@ func verifyDetachedSelfUpdateStart(job *Job, unit, logPath string, grace time.Du
 	job.mu.Unlock()
 	appendJobLog(job, "detached self update verification failed: "+detail)
 	log.Printf("[self-update] %s: %s", job.ID, detail)
+	return false
+}
+
+// watchDetachedSelfUpdateResult keeps tracking the detached install once it has
+// started. systemd-run --collect tells us nothing after the hand-off, so the job
+// used to stay "done" forever: an install that failed, or that completed without
+// ever restarting the Agent, was indistinguishable from one still in flight, and
+// the GUI could only burn its whole polling window and report a bare timeout.
+//
+// The script now writes a terminal marker, and this turns it into a job status
+// the GUI can act on while the Agent process is still alive to report it. On the
+// success path the Agent is restarted out from under us and this goroutine dies
+// with it -- which is exactly the outcome the GUI is polling for -- so only the
+// surviving (broken) cases reach the branches below.
+func watchDetachedSelfUpdateResult(job *Job, logPath string, timeout, restartGrace time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		outcome, ok := detachedUpdateOutcome(logPath)
+		if ok {
+			finishDetachedSelfUpdate(job, logPath, outcome, restartGrace)
+			return
+		}
+		time.Sleep(detachedSelfUpdatePollInterval)
+	}
+	job.mu.Lock()
+	job.Status = "failed"
+	job.ExitCode = 1
+	job.Error = fmt.Sprintf("detached self update produced no outcome within %s", timeout)
+	job.mu.Unlock()
+	appendJobLog(job, fmt.Sprintf("detached self update produced no outcome within %s; log: %s", timeout, logPath))
+	appendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
+	log.Printf("[self-update] %s: detached self update produced no outcome within %s", job.ID, timeout)
+}
+
+// detachedUpdateOutcome reads the terminal marker the generated script writes.
+// A failure marker is authoritative; a finishing marker only means the script
+// ran to completion, which still has to be checked against this process.
+func detachedUpdateOutcome(logPath string) (string, bool) {
+	content := readTextFile(logPath)
+	if line := lastMatchingLine(content, "self update FAILED with exit code"); line != "" {
+		return "failed: " + line, true
+	}
+	if line := lastMatchingLine(content, "self update finished at"); line != "" {
+		return "finished: " + line, true
+	}
+	return "", false
+}
+
+// finishDetachedSelfUpdate resolves a terminal marker into a job status.
+func finishDetachedSelfUpdate(job *Job, logPath, outcome string, restartGrace time.Duration) {
+	if strings.HasPrefix(outcome, "failed: ") {
+		detail := strings.TrimPrefix(outcome, "failed: ")
+		job.mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = detail
+		job.mu.Unlock()
+		appendJobLog(job, "detached self update reported failure: "+detail)
+		appendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
+		log.Printf("[self-update] %s: %s", job.ID, detail)
+		return
+	}
+
+	// The script prints its finishing line after `systemctl restart`, which has
+	// already stopped this process by then. Surviving it means the running Agent
+	// was never replaced: the binary on disk may be new but this process still
+	// reports the old version, which is precisely the state the GUI would wait
+	// out its full window for.
+	time.Sleep(restartGrace)
+	job.mu.Lock()
+	job.Status = "failed"
+	job.ExitCode = 1
+	job.Error = "detached self update completed but the running Agent process was not restarted"
+	job.mu.Unlock()
+	appendJobLog(job, "detached self update finished but this Agent process survived; the service was not restarted")
+	appendJobLog(job, "detached update log tail: "+tailLines(readTextFile(logPath), 40))
+	log.Printf("[self-update] %s: detached self update finished but the Agent process was not restarted", job.ID)
+}
+
+func readTextFile(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func lastMatchingLine(content, marker string) string {
+	result := ""
+	for _, line := range strings.Split(content, "\n") {
+		if strings.Contains(line, marker) {
+			result = strings.TrimSpace(line)
+		}
+	}
+	return result
+}
+
+func tailLines(content string, count int) string {
+	lines := strings.Split(strings.TrimRight(content, "\r\n"), "\n")
+	if len(lines) > count {
+		lines = lines[len(lines)-count:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func shellQuote(value string) string {

@@ -44,6 +44,7 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { semanticVersionAtLeast } from "./version";
 import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
+import { resolveTrackedAgent } from "./appShellDataHelpers";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
 
 import {
@@ -1700,6 +1701,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       let updateJobScheduled = false;
       let lastJobDetail = "";
       let latestAgents: Agent[] = [];
+      let trackedId = agent.id;
       // 3 分钟窗口：Agent 自更新现在可能要按需拉取离线包文件（数十 MB），比原先的
       // 2 分钟留足时间；任务状态每轮都查，失败立刻抛出而不是等到超时才报。
       const maxAttempts = 90;
@@ -1708,7 +1710,8 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
         try {
           latestAgents = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
           setAgents(latestAgents);
-          const updated = latestAgents.find((item) => item.id === agent.id || item.base_url === agent.base_url);
+          const updated = resolveTrackedAgent(agent, latestAgents);
+          if (updated) trackedId = updated.id;
           latestVersion = updated?.version || latestVersion;
           latestBuild = updated?.bundle_revision || latestBuild;
           latestStatus = updated?.status || latestStatus;
@@ -1735,14 +1738,24 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
             }
           }
           const phase = updateJobScheduled ? "安装任务已启动，等待重连" : "等待 Agent 接收安装任务并重连";
-          message.loading({ content: `${jobText}：${phase}（${i + 1}/${maxAttempts}，最多 3 分钟）...`, key: `agent-update-${agent.id}` });
+          // 更新窗口里 Agent 大部分时间是离线的（脚本正在替换二进制并重启服务）。
+          // 只报「等待重连」看不出它到底是没收到任务还是正在重启，把在线状态和最近
+          // 错误一起带上，卡住时一眼就知道该去看哪一头。
+          let offlineHint = "";
+          if (!updated) {
+            offlineHint = "；列表里已找不到该记录，正在等它重新注册";
+          } else if (latestStatus !== "online") {
+            offlineHint = `；Agent 当前离线：${latestError || "安装进行中"}`;
+          }
+          message.loading({ content: `${jobText}：${phase}（${i + 1}/${maxAttempts}，最多 3 分钟）${offlineHint}...`, key: `agent-update-${agent.id}` });
         } catch (pollError) {
           const detail = (pollError as Error).message || String(pollError);
           if (detail.startsWith("Agent 自更新任务失败")) throw pollError;
           // Manager/Agent may be restarting. Keep polling until the bounded timeout.
         }
       }
-      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 3 分钟内完成版本确认。期望版本 ${expectedVersion}；当前状态 ${latestStatus}、版本 ${latestVersion || "未知"}${latestBuild ? `、构建 ${latestBuild.slice(0, 8)}` : ""}${latestError ? `；最近错误 ${latestError}` : ""}${lastJobDetail ? `；更新任务日志：${lastJobDetail.slice(-500)}` : ""}。请执行诊断或使用 SSH/安装命令更新。`);
+      const identityNote = trackedId === agent.id ? "" : `；Agent 身份已变更，本次跟踪的是重装后的新记录（${trackedId}）`;
+      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 3 分钟内完成版本确认。期望版本 ${expectedVersion}；当前状态 ${latestStatus}、版本 ${latestVersion || "未知"}${latestBuild ? `、构建 ${latestBuild.slice(0, 8)}` : ""}${latestError ? `；最近错误 ${latestError}` : ""}${identityNote}${lastJobDetail ? `；更新任务日志：${lastJobDetail.slice(-500)}` : ""}。请执行诊断或使用 SSH/安装命令更新。`);
     } catch (e) {
       message.error({ content: `更新 Agent 失败: ${(e as Error).message}`, key: `agent-update-${agent.id}` });
       await fetchAgents();

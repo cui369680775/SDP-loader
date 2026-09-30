@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolveWireGuardPoolStartMode, resolveWireGuardStartMode } from "./appShellDataHelpers";
+import { isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode } from "./appShellDataHelpers";
+import type { Agent } from "./managerClient";
 import type { ScenarioModel, ScenarioStep } from "./types";
 
 const MAX_AGE_MS = 20 * 60 * 1000;
@@ -106,5 +107,49 @@ describe("pickWireGuardStreamingScenarioId", () => {
 	it("returns empty when no scenario offers accessPolicy", () => {
 		expect(pickWireGuardStreamingScenarioId({ scenarios: [] })).toBe("");
 		expect(pickWireGuardStreamingScenarioId({ scenarios: [scenario("s1", "login"), scenario("s2")] })).toBe("");
+	});
+});
+
+// 更新轮询跟不住换了身份的 Agent 时，版本确认永远不成立，GUI 必然报满 3 分钟超时。
+describe("resolveTrackedAgent", () => {
+	const agent = (overrides: Partial<Agent>): Agent => ({
+		id: "agt-1",
+		agent_port: 18080,
+		base_url: "reverse://agt-1",
+		status: "online",
+		last_seen: "2026-09-29T18:44:22+08:00",
+		host: "10.0.0.7",
+		display_name: "load-201",
+		version: "0.6.6",
+		...overrides
+	});
+
+	it("prefers the exact id or base_url match", () => {
+		const target = agent({});
+		expect(resolveTrackedAgent(target, [agent({ version: "0.6.7" })])).toMatchObject({ id: "agt-1", version: "0.6.7" });
+		// id 与 base_url 同时换了身份时，落到同机同名的唯一候选上。
+		expect(resolveTrackedAgent(target, [agent({ id: "agt-2", base_url: "http://10.0.0.7:18080" })])).toMatchObject({ id: "agt-2" });
+	});
+
+	it("tracks the reinstalled identity when the old record is gone", () => {
+		const target = agent({});
+		const reinstalled = agent({ id: "agt-2", base_url: "reverse://agt-2", version: "0.6.7" });
+		expect(resolveTrackedAgent(target, [reinstalled])).toMatchObject({ id: "agt-2" });
+	});
+
+	it("prefers the online sibling when the stale record is still listed", () => {
+		const target = agent({});
+		const stale = agent({ status: "offline", version: "0.6.6" });
+		const reinstalled = agent({ id: "agt-2", base_url: "reverse://agt-2", version: "0.6.7" });
+		expect(resolveTrackedAgent(target, [stale, reinstalled])).toMatchObject({ id: "agt-2" });
+		// 两个在线候选同机同名时无法区分，回到精确匹配，避免把别的节点当成本次更新。
+		expect(resolveTrackedAgent(target, [stale, reinstalled, agent({ id: "agt-3", base_url: "reverse://agt-3", status: "online" })])).toMatchObject({ id: "agt-1" });
+	});
+
+	// 反向 Agent 的 base_url 是 reverse://<id>，换 id 必然换 base_url；两个字段不同步
+	// 的记录在 Manager 里不会存在，留着旧 base_url 会被精确匹配直接命中，测不出猜错的路径。
+	it("refuses to guess without a unique host and name", () => {
+		expect(resolveTrackedAgent(agent({}), [agent({ id: "agt-2", base_url: "reverse://agt-2", display_name: "load-202" })])).toBeUndefined();
+		expect(resolveTrackedAgent(agent({ host: "" }), [agent({ id: "agt-2", base_url: "reverse://agt-2" })])).toBeUndefined();
 	});
 });

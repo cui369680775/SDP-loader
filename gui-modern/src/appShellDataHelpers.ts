@@ -41,6 +41,24 @@ export function agentBuildRevisionLabel(agent: Pick<Agent, "bundle_revision" | "
   return `构建 ${revision.slice(0, 8)}${builtAt ? ` | ${builtAt}` : ""}`;
 }
 
+// 更新轮询要跟住「同一个」Agent，但它在重装过程中可能换掉身份：Manager 的
+// reconcileReverseIdentity 会把旧记录迁到新 id，base_url 随之变成 reverse://<新 id>。
+// 只按 id/base_url 匹配时，新 Agent 明明已经在线且已是最新版本，这里却一条都找不到，
+// 轮询只会一路走到超时。回退只在同一台机器 + 同一显示名的唯一候选上生效。
+export function resolveTrackedAgent(original: Agent, list: Agent[]): Agent | undefined {
+  const exact = list.find((item) => item.id === original.id || item.base_url === original.base_url);
+  const host = String(original.host || "").trim();
+  const displayName = String(original.display_name || "").trim();
+  const siblings = host
+    ? list.filter((item) => String(item.host || "").trim() === host && String(item.display_name || "").trim() === displayName)
+    : [];
+  if (!exact) return siblings.length === 1 ? siblings[0] : undefined;
+  if (!list.some((item) => item.id === original.id) || exact.status === "online") return exact;
+  // 旧记录还在但已离线，而同机同名的新身份在线：那才是更新后真正回来的那一个。
+  const online = siblings.filter((item) => item.status === "online");
+  return online.length === 1 ? online[0] : exact;
+}
+
 export function hasRealBusinessAgentCapability(agent: Pick<Agent, "version" | "mixed_journey" | "real_business">) {
   return agent.version === EXPECTED_AGENT_VERSION && agent.mixed_journey === true && agent.real_business === true;
 }
