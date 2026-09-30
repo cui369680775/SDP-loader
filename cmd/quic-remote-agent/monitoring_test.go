@@ -21,6 +21,7 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/prometheus/prometheus/prompb"
+	"quic-loader/internal/agentupdate"
 )
 
 func TestInstallManagedCategrafArchive(t *testing.T) {
@@ -279,13 +280,13 @@ func TestSelfUpdatePreflightVerifiesManagerBundleReachability(t *testing.T) {
 }
 
 func TestReleaseVersionAtLeastAllowsUpgradeAndRejectsDowngrade(t *testing.T) {
-	if !releaseVersionAtLeast("0.5.46", "0.5.45") {
+	if !agentupdate.ReleaseVersionAtLeast("0.5.46", "0.5.45") {
 		t.Fatal("newer manager bundle should be accepted for self update")
 	}
-	if !releaseVersionAtLeast("v0.5.45", "0.5.45") {
+	if !agentupdate.ReleaseVersionAtLeast("v0.5.45", "0.5.45") {
 		t.Fatal("matching release with v prefix should be accepted")
 	}
-	if releaseVersionAtLeast("0.5.44", "0.5.45") {
+	if agentupdate.ReleaseVersionAtLeast("0.5.44", "0.5.45") {
 		t.Fatal("older manager bundle must be rejected")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"quic-loader/internal/agentgateway"
+	"quic-loader/internal/agentupdate"
 )
 
 const reverseMaxResponseBytes = 32 * 1024 * 1024
@@ -165,7 +166,7 @@ func (s *Server) registrationSnapshot() map[string]any {
 	snapshot["display_name"] = s.displayName
 	snapshot["base_url"] = "reverse://" + s.agentID
 	snapshot["transport"] = "reverse"
-	if host := firstNonLoopbackIPv4(); host != "" {
+	if host := agentupdate.FirstNonLoopbackIPv4(); host != "" {
 		snapshot["host"] = host
 	}
 	snapshot["version"] = agentVersion
