@@ -1,0 +1,850 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"quic-loader/internal/agentcapacity"
+	"quic-loader/internal/agentconfig"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+)
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	applyCORS(w)
+	bundleRevision, bundleBuiltAt := installedBundleMetadata()
+	iperf3 := s.resolveIperf3()
+	ipPath, ipErr := exec.LookPath("ip")
+	wgPath, wgErr := exec.LookPath("wg")
+	curlPath, curlErr := exec.LookPath("curl")
+	namespaceSupported := runtime.GOOS == "linux" && ipErr == nil && wgErr == nil
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	s.mu.Lock()
+	totalJobs := len(s.jobs)
+	runningJobs := 0
+	for _, job := range s.jobs {
+		job.mu.Lock()
+		if job.Status == "running" || job.Status == "starting" || job.Status == "stopping" {
+			runningJobs++
+		}
+		job.mu.Unlock()
+	}
+	s.mu.Unlock()
+	host := agentcapacity.CollectHost(namespaceSupported)
+	runtimeState := s.currentAgentRuntime(host.CPUCount, runningJobs)
+	capacity := agentcapacity.Evaluate(host, runtimeState, agentcapacity.Request{})
+	capabilities, capabilityStatus := s.detectedCapabilities(namespaceSupported, iperf3)
+	categrafPath, categrafErr := s.resolveCategraf()
+	_, categrafFingerprint := s.managedCategrafFingerprint()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                      true,
+		"service":                 "quic-remote-agent",
+		"agent_id":                s.agentID,
+		"display_name":            s.displayName,
+		"transport":               s.transport,
+		"manager_urls":            append([]string(nil), s.managerURLs...),
+		"capabilities":            capabilities,
+		"capability_status":       capabilityStatus,
+		"allowed_roles":           append([]string(nil), s.allowedRoles...),
+		"labels":                  cloneStringMap(s.labels),
+		"version":                 agentVersion,
+		"bundle_revision":         bundleRevision,
+		"bundle_built_at":         bundleBuiltAt,
+		"pid":                     os.Getpid(),
+		"os":                      runtime.GOOS,
+		"arch":                    runtime.GOARCH,
+		"cpu_num":                 runtime.NumCPU(),
+		"goroutines":              runtime.NumGoroutine(),
+		"uptime_sec":              int64(time.Since(processStartedAt).Seconds()),
+		"started_at":              processStartedAt.Format(time.RFC3339),
+		"mem_alloc_mb":            float64(mem.Alloc) / 1024 / 1024,
+		"mem_sys_mb":              float64(mem.Sys) / 1024 / 1024,
+		"jobs_total":              totalJobs,
+		"jobs_running":            runningJobs,
+		"host_metrics":            host,
+		"capacity":                capacity,
+		"agent_validity":          capacity,
+		"business_loader":         strings.TrimSpace(s.businessLoaderBin) != "",
+		"business_loader_path":    s.businessLoaderBin,
+		"namespace_business_pool": true,
+		"client_runtime":          "namespace_quic_worker_pool_v2",
+		"seed_loader":             strings.TrimSpace(s.seedLoaderBin) != "",
+		"seed_loader_path":        s.seedLoaderBin,
+		"wg_loader":               strings.TrimSpace(s.wgLoaderBin) != "",
+		"wg_loader_path":          s.wgLoaderBin,
+		"mixed_journey":           true,
+		"real_business":           true,
+		"namespace_mode":          namespaceSupported,
+		"ip_cmd_path":             ipPath,
+		"ip_cmd_error":            errorText(ipErr),
+		"wg_cmd_path":             wgPath,
+		"wg_cmd_error":            errorText(wgErr),
+		"curl_cmd_path":           curlPath,
+		"curl_cmd_error":          errorText(curlErr),
+		"categraf_available":      categrafPath != "",
+		"categraf_path":           categrafPath,
+		"categraf_error":          errorText(categrafErr),
+		"categraf_fingerprint":    categrafFingerprint,
+		"iperf3_available":        iperf3.Available,
+		"iperf3_path":             iperf3.Path,
+		"iperf3_source":           iperf3.Source,
+		"iperf3_version":          iperf3.Version,
+		"iperf3_error":            iperf3.Error,
+		"time":                    time.Now().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) detectedCapabilities(namespaceSupported bool, iperf3 Iperf3Info) ([]string, map[string]map[string]any) {
+	status := map[string]map[string]any{}
+	set := func(name string, available bool, detail map[string]any) {
+		if detail == nil {
+			detail = map[string]any{}
+		}
+		detail["available"] = available
+		status[name] = detail
+	}
+	set("control_load", strings.TrimSpace(s.loaderBin) != "", map[string]any{"path": s.loaderBin})
+	set("business_load", strings.TrimSpace(s.businessLoaderBin) != "", map[string]any{"path": s.businessLoaderBin})
+	set("client_runtime", true, map[string]any{"runtime": "namespace_quic_worker_pool_v2"})
+	set("wireguard_namespace", namespaceSupported, nil)
+	set("resource_prometheus", s.monitoring != nil, nil)
+	categrafPath, categrafErr := s.resolveCategraf()
+	set("resource_categraf_managed", categrafPath != "", map[string]any{"path": categrafPath, "error": errorText(categrafErr)})
+	set("iperf3_client", iperf3.Available, map[string]any{"version": iperf3.Version, "path": iperf3.Path})
+	set("iperf3_server", iperf3.Available, map[string]any{"version": iperf3.Version, "path": iperf3.Path})
+	set("reverse_channel", s.transport == agentconfig.TransportReverse, nil)
+	set("self_update", strings.TrimSpace(s.managerURL) != "", nil)
+	capabilities := make([]string, 0, len(status))
+	for name, item := range status {
+		if available, _ := item["available"].(bool); available {
+			capabilities = append(capabilities, name)
+		}
+	}
+	sort.Strings(capabilities)
+	return capabilities, status
+}
+
+func (s *Server) resolveCategraf() (string, error) {
+	if configured := strings.TrimSpace(s.categrafBin); configured != "" {
+		if _, err := os.Stat(configured); err == nil {
+			return configured, nil
+		} else {
+			return configured, err
+		}
+	}
+	// A previously deployed managed release survives an Agent restart, but
+	// categrafBin only holds an install performed by this process. Rediscover it
+	// so the manager is not forced to resend the whole archive.
+	if managed, _ := s.managedCategrafFingerprint(); managed != "" {
+		return managed, nil
+	}
+	path, err := exec.LookPath("categraf")
+	if err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req agentcapacity.Request
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	assessment := s.assessAgentCapacity(req)
+	status := http.StatusOK
+	if assessment.Status == agentcapacity.StatusInvalid {
+		status = http.StatusUnprocessableEntity
+	}
+	writeJSON(w, status, assessment)
+}
+
+func (s *Server) assessAgentCapacity(req agentcapacity.Request) agentcapacity.Assessment {
+	namespaceSupported := false
+	if runtime.GOOS == "linux" {
+		_, ipErr := exec.LookPath("ip")
+		_, wgErr := exec.LookPath("wg")
+		namespaceSupported = ipErr == nil && wgErr == nil
+	}
+	s.mu.Lock()
+	runningJobs := 0
+	for _, job := range s.jobs {
+		job.mu.Lock()
+		if job.Status == "running" || job.Status == "starting" || job.Status == "stopping" {
+			runningJobs++
+		}
+		job.mu.Unlock()
+	}
+	s.mu.Unlock()
+	host := agentcapacity.CollectHost(namespaceSupported)
+	runtimeState := s.currentAgentRuntime(host.CPUCount, runningJobs)
+	return agentcapacity.Evaluate(host, runtimeState, req)
+}
+
+func installedBundleMetadata() (string, string) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", ""
+	}
+	return bundleMetadataFromFile(filepath.Join(filepath.Dir(executable), "manifest.json"))
+}
+
+func bundleMetadataFromFile(path string) (string, string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", ""
+	}
+	var manifest struct {
+		BundleRevision string `json:"bundle_revision"`
+		BuiltAt        string `json:"built_at"`
+	}
+	if err := json.Unmarshal(bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF}), &manifest); err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(manifest.BundleRevision), strings.TrimSpace(manifest.BuiltAt)
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	var req StartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := validateStart(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	generatedID := time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
+	jobID, handled := s.beginRequestScopedStart(w, r, "", generatedID)
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
+	jobDir := filepath.Join(s.workDir, jobID)
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	csvPath := filepath.Join(jobDir, cleanName(req.CSVName, "users.csv"))
+	csvBytes := []byte(req.CSVContent)
+	if strings.TrimSpace(req.CSVContent) == "" && strings.TrimSpace(req.CSVPath) != "" {
+		b, _, err := readCSVPathForJob(req.CSVPath, s.workDir)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "csv_path read failed: " + err.Error()})
+			return
+		}
+		csvBytes = b
+	}
+	if len(bytes.TrimSpace(csvBytes)) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "csv content is empty"})
+		return
+	}
+	if err := os.WriteFile(csvPath, csvBytes, 0o644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	scenarioPath := ""
+	if strings.TrimSpace(req.ScenarioContent) != "" {
+		scenarioPath = filepath.Join(jobDir, cleanName(req.ScenarioName, "scenario.json"))
+		if err := os.WriteFile(scenarioPath, []byte(req.ScenarioContent), 0o644); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if req.LoadPlan != nil {
+			if err := injectLoadPlanIntoScenarioFile(scenarioPath, req.LoadPlan); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "load plan input failed: " + err.Error()})
+				return
+			}
+		}
+	}
+
+	outputDir := filepath.Join(jobDir, "output")
+	interval := req.PullIntervalSec
+	if interval <= 0 {
+		interval = 5
+	}
+	args := []string{
+		"-host", req.Host,
+		"-port", fmt.Sprintf("%d", req.Port),
+		"-csv", csvPath,
+		"-public-key", req.PublicKey,
+		"-duration", req.Duration,
+		"-iterations", fmt.Sprintf("%d", req.Iterations),
+		"-concurrency", fmt.Sprintf("%d", req.Concurrency),
+		"-timeout", req.Timeout,
+		"-mode", req.Mode,
+		"-scenario", req.Scenario,
+		fmt.Sprintf("-insecure=%t", req.Insecure),
+		fmt.Sprintf("-precheck=%t", req.Precheck),
+		"-precheck-target", fmt.Sprintf("%d", req.PrecheckTarget),
+		"-precheck-concurrency", fmt.Sprintf("%d", req.PrecheckConcurrency),
+		"-access-policy-rps", fmt.Sprintf("%d", req.AccessPolicyRPS),
+		"-wireguard-key-strategy", strings.TrimSpace(req.WireGuardKeyStrategy),
+		"-wireguard-peer-public-key", strings.TrimSpace(req.WireGuardPeerPublicKey),
+		"-wireguard-endpoint", strings.TrimSpace(req.WireGuardEndpoint),
+		"-live-summary-interval", fmt.Sprintf("%ds", interval),
+		"-output", outputDir,
+	}
+	if strings.TrimSpace(req.Username) != "" {
+		args = append(args, "-username", req.Username)
+	}
+	if scenarioPath != "" {
+		args = append(args, "-scenario-file", scenarioPath)
+	}
+	if strings.TrimSpace(req.UserContextOutput) != "" {
+		args = append(args, "-user-context-output", strings.TrimSpace(req.UserContextOutput))
+	}
+
+	cmd := exec.Command(s.loaderBin, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(s.loaderBin, args),
+		LogLines:  make([]string, 0, 256),
+	}
+
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
+	s.order = append(s.order, jobID)
+	// The registered job now owns the id, so the in-flight reservation is done.
+	delete(s.startReservations, jobID)
+	s.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+
+	go s.streamLogs(job, stdout, "")
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go s.waitCommand(job, cmd)
+
+	writeJSON(w, http.StatusOK, StartResponse{
+		JobID:   jobID,
+		Status:  "running",
+		Command: job.Command,
+	})
+}
+
+func readCSVPathForJob(csvPath string, workDir string) ([]byte, string, error) {
+	csvPath = normalizeIncomingCSVPath(csvPath)
+	if csvPath == "" {
+		return nil, "", errors.New("csv_path is empty")
+	}
+	if b, err := os.ReadFile(csvPath); err == nil {
+		return b, csvPath, nil
+	} else if filepath.IsAbs(csvPath) {
+		return nil, csvPath, err
+	}
+
+	var firstErr error
+	seen := map[string]struct{}{}
+	tryPath := func(path string) ([]byte, string, bool) {
+		if strings.TrimSpace(path) == "" {
+			return nil, "", false
+		}
+		cleaned := filepath.Clean(path)
+		if _, ok := seen[cleaned]; ok {
+			return nil, "", false
+		}
+		seen[cleaned] = struct{}{}
+		b, err := os.ReadFile(cleaned)
+		if err == nil {
+			return b, cleaned, true
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		return nil, "", false
+	}
+	addAncestors := func(base string, out *[]string) {
+		base = strings.TrimSpace(base)
+		if base == "" {
+			return
+		}
+		cur := filepath.Clean(base)
+		for i := 0; i < 5; i++ {
+			*out = append(*out, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur || parent == "." {
+				break
+			}
+			cur = parent
+		}
+	}
+
+	bases := []string{}
+	addAncestors(workDir, &bases)
+	if cwd, err := os.Getwd(); err == nil {
+		addAncestors(cwd, &bases)
+	}
+	if exe, err := os.Executable(); err == nil {
+		addAncestors(filepath.Dir(exe), &bases)
+	}
+	for _, base := range bases {
+		if b, resolved, ok := tryPath(filepath.Join(base, csvPath)); ok {
+			return b, resolved, nil
+		}
+	}
+	if firstErr != nil {
+		return nil, csvPath, firstErr
+	}
+	return nil, csvPath, os.ErrNotExist
+}
+
+func normalizeIncomingCSVPath(csvPath string) string {
+	csvPath = strings.TrimSpace(csvPath)
+	if csvPath == "" {
+		return ""
+	}
+	csvPath = strings.ReplaceAll(csvPath, "\\", "/")
+	csvPath = path.Clean(csvPath)
+	if csvPath == "." {
+		return ""
+	}
+	return filepath.FromSlash(csvPath)
+}
+
+func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/run/")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 2 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	id := parts[0]
+	action := parts[1]
+
+	s.mu.Lock()
+	job := s.jobs[id]
+	s.mu.Unlock()
+	if job == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
+		return
+	}
+
+	if action == "stop" {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		stopJob(w, job)
+		return
+	}
+	if action == "file" {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		writeJobOutputFile(w, r, job)
+		return
+	}
+	if action != "status" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	writeJobStatus(w, r, job)
+}
+
+func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if strings.TrimSpace(s.seedLoaderBin) == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "seed-loader unavailable"})
+		return
+	}
+	var req SeedStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	jobID, handled := s.beginRequestScopedStart(w, r, "seed-", "seed-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
+	jobDir := filepath.Join(s.workDir, jobID)
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	configPath, err := materializeJobInput(jobDir, req.ConfigName, "seed-config.json", req.ConfigContent, req.ConfigPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "config input failed: " + err.Error()})
+		return
+	}
+	outputDir := filepath.Join(jobDir, "output")
+	args := []string{"-config", configPath, "-output", outputDir}
+	cmd := exec.Command(s.seedLoaderBin, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(s.seedLoaderBin, args),
+		LogLines:  make([]string, 0, 256),
+		Kind:      "seed",
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+	if err := cmd.Start(); err != nil {
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+	go s.streamLogs(job, stdout, "")
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go s.waitCommand(job, cmd)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
+}
+
+func (s *Server) handleSeedRun(w http.ResponseWriter, r *http.Request) {
+	s.handleRunWithPrefix(w, r, "/api/seed/")
+}
+
+func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if strings.TrimSpace(s.businessLoaderBin) == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "business-loader unavailable"})
+		return
+	}
+
+	var req BusinessStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := validateBusinessStart(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	jobID, handled := s.beginRequestScopedStart(w, r, "business-", "business-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
+	jobDir := filepath.Join(s.workDir, jobID)
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	scenarioPath, err := materializeJobInput(jobDir, req.ScenarioName, "business-scenario.json", req.ScenarioContent, req.ScenarioPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scenario input failed: " + err.Error()})
+		return
+	}
+	contextPath := ""
+	if strings.TrimSpace(req.ContextContent) != "" || strings.TrimSpace(req.ContextPath) != "" {
+		var err error
+		contextPath, err = materializeJobInput(jobDir, req.ContextName, "user_contexts.jsonl", req.ContextContent, req.ContextPath)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "context input failed: " + err.Error()})
+			return
+		}
+	}
+	loadPlanPath := ""
+	if req.LoadPlan != nil {
+		loadPlanPath = filepath.Join(jobDir, "load-plan.json")
+		body, marshalErr := json.Marshal(req.LoadPlan)
+		if marshalErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "load plan encode failed: " + marshalErr.Error()})
+			return
+		}
+		if writeErr := os.WriteFile(loadPlanPath, body, 0o644); writeErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "load plan write failed: " + writeErr.Error()})
+			return
+		}
+	}
+
+	outputDir := filepath.Join(jobDir, "output")
+	interval := req.PullIntervalSec
+	if interval <= 0 {
+		interval = 5
+	}
+	args := []string{
+		"-scenario-file", scenarioPath,
+		"-duration", req.Duration,
+		"-iterations", fmt.Sprintf("%d", req.Iterations),
+		"-concurrency", fmt.Sprintf("%d", req.Concurrency),
+		"-rps", fmt.Sprintf("%.4f", req.RPS),
+		"-timeout", req.Timeout,
+		fmt.Sprintf("-insecure-tls=%t", req.InsecureTLS),
+		fmt.Sprintf("-keep-alive=%t", req.KeepAlive),
+		"-failure-sample-limit", fmt.Sprintf("%d", req.FailureSampleLimit),
+		"-collect-interval-sec", fmt.Sprintf("%d", interval),
+		"-output", outputDir,
+	}
+	if contextPath != "" {
+		args = append(args, "-context-file", contextPath)
+	}
+	if strings.TrimSpace(req.WireGuardInterface) != "" {
+		args = append(args, "-wireguard-interface", strings.TrimSpace(req.WireGuardInterface))
+	}
+	if strings.TrimSpace(req.DebugInterfaceID) != "" {
+		args = append(args, "-debug-interface-id", strings.TrimSpace(req.DebugInterfaceID))
+	}
+	if strings.TrimSpace(req.DebugScenarioID) != "" {
+		args = append(args, "-debug-scenario-id", strings.TrimSpace(req.DebugScenarioID))
+	}
+	if loadPlanPath != "" {
+		args = append(args, "-load-plan-file", loadPlanPath)
+	}
+
+	cmd := exec.Command(s.businessLoaderBin, args...)
+	cmd.Dir = jobDir
+	applyHiddenProcess(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	job := &Job{
+		ID:        jobID,
+		Status:    "starting",
+		ExitCode:  -1,
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   buildCommandLine(s.businessLoaderBin, args),
+		LogLines:  make([]string, 0, 256),
+		Kind:      "business",
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		job.mu.Lock()
+		job.Status = "failed"
+		job.Error = err.Error()
+		job.ExitCode = 1
+		job.FinishedAt = time.Now()
+		job.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	job.mu.Lock()
+	job.Status = "running"
+	job.Process = cmd.Process
+	job.mu.Unlock()
+
+	go s.streamLogs(job, stdout, "")
+	go s.streamLogs(job, stderr, "[ERR] ")
+	go s.waitCommand(job, cmd)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command})
+}
+
+func (s *Server) handleBusinessRun(w http.ResponseWriter, r *http.Request) {
+	s.handleRunWithPrefix(w, r, "/api/business/")
+}
+
+func (s *Server) handleMixedStart(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req MixedStartRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Concurrency <= 0 {
+		req.Concurrency = 1
+	}
+	jobID, handled := s.beginRequestScopedStart(w, r, "mixed-", "mixed-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
+	if handled {
+		return
+	}
+	defer s.releaseStartReservation(jobID)
+	jobDir := filepath.Join(s.workDir, jobID)
+	outputDir := filepath.Join(jobDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.CSVContent) != "" {
+		name := safeFileName(firstNonEmptyString(req.CSVName, "users.csv"), "users.csv")
+		_ = os.WriteFile(filepath.Join(jobDir, name), []byte(req.CSVContent), 0o644)
+	}
+	writeJSONFile(filepath.Join(outputDir, "mixed_request.json"), req)
+	command := fmt.Sprintf("mixed scenario %s concurrency=%d duration=%s ramp_up=%s", stringFromAny(req.Journey["type"]), req.Concurrency, req.Duration, req.RampUp)
+	job := &Job{
+		ID:        jobID,
+		Status:    "running",
+		OutputDir: outputDir,
+		StartedAt: time.Now(),
+		Command:   command,
+		LogLines:  []string{fmt.Sprintf("mixed scenario job started: %s", jobID), command},
+		Kind:      "mixed_journey",
+		LogMode:   normalizeJobLogMode(req.LogMode),
+	}
+	s.mu.Lock()
+	s.jobs[jobID] = job
+	// The job owns the id now, so any in-flight start reservation is done.
+	delete(s.startReservations, jobID)
+	s.order = append(s.order, jobID)
+	s.mu.Unlock()
+	go s.runMixedJourneySkeleton(job, req)
+	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: command})
+}
+
+func (s *Server) handleMixedRun(w http.ResponseWriter, r *http.Request) {
+	s.handleRunWithPrefix(w, r, "/api/mixed/")
+}
+
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	s.mu.Lock()
+	order := append([]string(nil), s.order...)
+	jobs := make([]*Job, 0, len(order))
+	for i := len(order) - 1; i >= 0; i-- {
+		if j := s.jobs[order[i]]; j != nil {
+			jobs = append(jobs, j)
+		}
+	}
+	s.mu.Unlock()
+
+	out := make([]JobInfo, 0, len(jobs))
+	for _, j := range jobs {
+		j.mu.Lock()
+		out = append(out, JobInfo{
+			JobID:      j.ID,
+			Status:     j.Status,
+			ExitCode:   j.ExitCode,
+			StartedAt:  j.StartedAt,
+			FinishedAt: j.FinishedAt,
+			OutputDir:  j.OutputDir,
+		})
+		j.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
+}
