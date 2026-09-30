@@ -738,3 +738,34 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 把 518a35c 的完整提交备注追加到根 CHANGELOG 末尾，按约定保持时间顺序
 
 ---
+
+## 2026-09-30 :: 11484bd :: fix(agent,gui): 自更新结果当场落账，GUI 跟住重装后换了身份的 Agent
+
+- Agent: systemd-run 不回传结果，日志开始写后继续盯到收尾，终态解析写回任务日志
+- Agent: 安装脚本捕获 curl 退出码并回传，失败行显式打印，任务不再永远停在 done
+- Agent: verifyDetachedSelfUpdateStart 改为返回是否启动，启动失败当场收工
+- GUI: resolveTrackedAgent 按同机同名的唯一候选回退，跟住 id/base_url 都换掉的记录
+- GUI: 轮询提示带上离线原因与身份变更，3 分钟超时信息能直接看出卡在哪一头
+
+---
+
+## 2026-09-30 :: 13909f0 :: refactor(agent): main.go 按领域切分为 11 个文件，全部留在 package main
+
+- 纯机械搬家：428 个顶层声明逐行原样搬迁，声明行多重集与源文件完全一致，零导出、零签名改动、零测试改动
+- 切分按符号归类而非行号硬切：iperf3 尾部与 jobutil/anyutil 的交错区按符号边界归属
+- 新增 types/server/routes/selfupdate/iperf3/handlers/mixed_journey/wireguard_pool/jobutil/anyutil/validate
+- 每个新文件带独立 import 块，按编译器反馈去掉未用项，11 个文件 gofmt-clean
+- 抽 internal/ 包留给下一阶段，本轮只解决导航性问题
+- 验证：go build、go vet ./cmd/quic-remote-agent、rtk go test 579/24、rtk npm test 330/41、rtk npm run build、rtk git diff --check 全绿；顶层 func 总数 864 与拆分前一致
+
+---
+
+## 2026-09-30 :: 955bc78 :: refactor(agent): Job 生命周期核心抽出为 internal/jobrunner
+
+- Job / JobInfo / TunnelStartRequest 及 21 个日志、命令、状态函数迁出 package main，落在 jobrunner 的 job.go / log.go / command.go
+- Job.mu 导出为 Job.Mu，160 处调用点跨包改写；只改 Job 接收者，Server / run / stats 等同名 mutex 不动
+- waitCommand / streamLogs 去掉一次都不引用的 *Server receiver，变成包函数
+- main 侧 209 处调用点、387 处类型引用机械改写，23 个文件补 import；buildCommandLine / quote 等跨文件同名引用一并导出
+- 搬家脚本带行数不变量校验（保留行 + 被切走行 == 原始行多重集），编译器与 579 项 Go 测试验证纯搬家
+
+---
