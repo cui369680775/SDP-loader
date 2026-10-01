@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps } from "./acceptanceTask";
+import { agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps } from "./acceptanceTask";
 
 describe("capacityBannerVerdict", () => {
 	it("prefers fail over pass when the stage and the evaluator disagree", () => {
@@ -251,5 +251,123 @@ describe("tunnel acceptance task", () => {
     expect(udpOfferMbps(100)).toBe(125);
     expect(udpOfferMbps(0)).toBe(2);
   });
+});
+
+describe("agent resource gate", () => {
+	it("stays open without an Agent snapshot so unsupplied evaluations behave exactly as before", () => {
+		expect(agentResourceGate(undefined)).toEqual({ exhausted: false, reasons: [], explanation: "" });
+		expect(agentResourceGate(null)).toMatchObject({ exhausted: false });
+	});
+
+	it("stays open while the Agent reports headroom", () => {
+		const gate = agentResourceGate({ status: "valid", suggested_max_online_users: 2000, headroom_users: 500 }, 1500);
+		expect(gate.exhausted).toBe(false);
+		expect(gate.suggested).toBe(2000);
+		expect(gate.headroom).toBe(500);
+		expect(gate.explanation).toBe("");
+	});
+
+	it("closes when the Agent reports itself invalid and keeps the binding capacity", () => {
+		const gate = agentResourceGate([
+			{ status: "invalid", suggested_max_online_users: 2000, headroom_users: -500, reasons: ["计划 2500 用户超过 Agent 建议容量 2000"] },
+			{ status: "valid", suggested_max_online_users: 3200, headroom_users: 700, reasons: [] }
+		], 2500);
+		expect(gate.exhausted).toBe(true);
+		expect(gate.suggested).toBe(2000);
+		expect(gate.explanation).toContain("Agent 建议容量 2000");
+		expect(gate.explanation).toContain("不能归因于被测节点");
+		expect(gate.reasons).toContain("计划 2500 用户超过 Agent 建议容量 2000");
+	});
+
+	it("closes when the plan sits exactly at the suggested capacity with zero headroom", () => {
+		expect(agentResourceGate({ status: "valid", suggested_max_online_users: 2000, headroom_users: 0 }, 2000).exhausted).toBe(true);
+	});
+});
+
+describe("capacity acceptance with the agent resource gate", () => {
+	const online = (target: number, readyClients: number, agentValidity?: any) =>
+		evaluateCapacityAcceptance({ metric: "online_users", target, phase: "done", readyClients, healthRows: readyClients, agentValidity });
+
+	it("turns an agent-exhausted shortfall into inconclusive instead of blaming the node", () => {
+		const result = online(2500, 1800, { status: "invalid", suggested_max_online_users: 2000, headroom_users: -500, reasons: ["计划 2500 用户超过 Agent 建议容量 2000"] });
+		expect(result.state).toBe("inconclusive");
+		expect(result.actual).toBe(1800);
+		expect(result.explanation).toContain("已就绪的 WireGuard 隧道客户端低于任务目标");
+		expect(result.explanation).toContain("Agent 侧已到资源上限");
+	});
+
+	it("keeps a real fail when the Agent had headroom to run the target", () => {
+		expect(online(1000, 960, { status: "valid", suggested_max_online_users: 2000, headroom_users: 1000 }).state).toBe("fail");
+	});
+
+	it("keeps a real fail when no Agent snapshot was collected", () => {
+		expect(online(1000, 960).state).toBe("fail");
+	});
+
+	it("never rewrites a pass into an inconclusive verdict", () => {
+		expect(online(2500, 2500, { status: "invalid", suggested_max_online_users: 2000, headroom_users: -500 }).state).toBe("pass");
+	});
+
+	it("gates a held-connection failure the same way as online users", () => {
+		const evidence = {
+			connection_mode: "hold_open",
+			connection_peak_basis: "overlapping_hold_open_windows",
+			hold_open_connection_windows: [{ started_at_unix_ms: 1, ended_at_unix_ms: 1000, connections: 40000 }],
+			max_business_tcp_tls_connections: 40000
+		};
+		expect(evaluateCapacityAcceptance({ metric: "concurrent_connections", target: 50000, phase: "done", capacity: evidence }).state).toBe("fail");
+		expect(evaluateCapacityAcceptance({
+			metric: "concurrent_connections",
+			target: 50000,
+			phase: "done",
+			capacity: evidence,
+			agentValidity: { status: "invalid", suggested_max_online_users: 30000, headroom_users: -20000, reasons: ["Agent 可用文件描述符少于 128"] }
+		}).state).toBe("inconclusive");
+	});
+});
+
+describe("capacity peak probe", () => {
+	it("climbs after a clean pass when no upper bound is known yet", () => {
+		expect(nextCapacityPeakProbe({ currentTarget: 1000, currentState: "pass", ceiling: 8000, resolution: 100 })).toMatchObject({
+			state: "continue",
+			nextTarget: 1300,
+			verifiedPeak: 1000
+		});
+	});
+
+	it("bisects between the last pass and the first failure", () => {
+		expect(nextCapacityPeakProbe({ currentTarget: 3000, currentState: "fail", previousPassed: 2000, ceiling: 8000, resolution: 100 })).toMatchObject({
+			state: "continue",
+			nextTarget: 2500,
+			verifiedPeak: 2000
+		});
+	});
+
+	it("stops at the resolution boundary and reports the verified peak", () => {
+		expect(nextCapacityPeakProbe({ currentTarget: 2050, currentState: "fail", previousPassed: 2000, ceiling: 8000, resolution: 100 })).toMatchObject({
+			state: "complete",
+			verifiedPeak: 2000
+		});
+	});
+
+	it("stops on an exhausted Agent instead of treating the step as an ordinary failure", () => {
+		const decision = nextCapacityPeakProbe({
+			currentTarget: 3000,
+			currentState: "inconclusive",
+			agentLimited: true,
+			agentExplanation: "Agent 侧已到资源上限（Agent 建议容量 2000，余量 -1000）",
+			previousPassed: 2000,
+			ceiling: 8000,
+			resolution: 100
+		});
+		expect(decision.state).toBe("agent_limited");
+		expect(decision.verifiedPeak).toBe(2000);
+		expect(decision.nextTarget).toBeUndefined();
+		expect(decision.explanation).toContain("Agent 侧已到资源上限");
+	});
+
+	it("reports inconclusive when a step never reached a terminal verdict", () => {
+		expect(nextCapacityPeakProbe({ currentTarget: 3000, currentState: "running", ceiling: 8000, resolution: 100 })).toMatchObject({ state: "inconclusive" });
+	});
 });
 

@@ -126,6 +126,69 @@ function terminalCapacityState(input: { target: number; actual?: number; phase: 
     : { state: "fail", target, actual: input.actual, unit: input.unit, explanation: input.failExplanation };
 }
 
+// ---- Agent 资源闸门 ----
+// 隧道吞吐的"旋钮"（发送侧报价 Mbps）与"答案"（接收侧交付 Mbps）是分离的，
+// 所以能安全地二分逼近峰值。其余三项验收的旋钮本身就是 Agent 的资源预算：
+// 目标值一旦逼近 Agent 自己的容量上限，失败就无法归因给被测节点（AGENTS.md：
+// Agent 资源耗尽不得算到 SDP 节点头上）。这里只把 Agent 自己报告的两个事实
+// 当作证据——status=invalid，或 headroom_users<=0（计划量已达建议容量）。
+//
+// 闸门是"收紧"而非"放宽"：没有 Agent 快照时行为完全不变，已有测试里无快照的
+// fail 仍然是 fail；也绝不把 pass 改写成别的状态。只有在 Agent 自证触顶时，
+// 才把 fail 降级为 inconclusive。
+export type AgentValiditySnapshot = {
+  status?: string;
+  suggested_max_online_users?: number;
+  headroom_users?: number;
+  requested_online_users?: number;
+  reasons?: string[];
+};
+
+export type AgentResourceGate = {
+  exhausted: boolean;
+  suggested?: number;
+  headroom?: number;
+  reasons: string[];
+  explanation: string;
+};
+
+export function agentResourceGate(
+  snapshot?: AgentValiditySnapshot | AgentValiditySnapshot[] | null,
+  target?: number
+): AgentResourceGate {
+  const snapshots = (Array.isArray(snapshot) ? snapshot : snapshot ? [snapshot] : [])
+    .filter((item): item is AgentValiditySnapshot => Boolean(item));
+  if (!snapshots.length) {
+    return { exhausted: false, reasons: [], explanation: "" };
+  }
+  const suggestedValues = snapshots
+    .map((item) => finiteNumber(item.suggested_max_online_users))
+    .filter((value): value is number => value !== undefined);
+  const headroomValues = snapshots
+    .map((item) => finiteNumber(item.headroom_users))
+    .filter((value): value is number => value !== undefined);
+  const reasons = [...new Set(snapshots.flatMap((item) => (item.reasons || []).filter((line) => String(line).trim())))];
+  const suggested = suggestedValues.length ? Math.min(...suggestedValues) : undefined;
+  const headroom = headroomValues.length ? Math.min(...headroomValues) : undefined;
+  const invalid = snapshots.some((item) => item.status === "invalid");
+  const atCeiling = headroom !== undefined && headroom <= 0;
+  if (!invalid && !atCeiling) {
+    return { exhausted: false, suggested, headroom, reasons, explanation: "" };
+  }
+  const facts: string[] = [];
+  if (suggested !== undefined) facts.push(`Agent 建议容量 ${suggested}`);
+  if (headroom !== undefined) facts.push(`余量 ${headroom}`);
+  if (target !== undefined) facts.push(`本档目标 ${target}`);
+  const detail = facts.length ? `（${facts.join("，")}）` : "";
+  return {
+    exhausted: true,
+    suggested,
+    headroom,
+    reasons,
+    explanation: `Agent 侧已到资源上限${detail}，失败不能归因于被测节点${reasons.length ? `：${reasons.join("；")}` : "。"}`
+  };
+}
+
 export function evaluateCapacityAcceptance(input: {
   metric: CapacityAcceptanceMetric;
   target: number;
@@ -133,10 +196,21 @@ export function evaluateCapacityAcceptance(input: {
   readyClients?: number;
   healthRows?: number;
   capacity?: any;
+  agentValidity?: AgentValiditySnapshot | AgentValiditySnapshot[] | null;
 }): CapacityAcceptanceResult {
+  const gate = agentResourceGate(input.agentValidity, input.target);
+  const withGate = (result: CapacityAcceptanceResult): CapacityAcceptanceResult => {
+    if (result.state !== "fail" || !gate.exhausted) return result;
+    return {
+      ...result,
+      state: "inconclusive",
+      explanation: `${result.explanation}。${gate.explanation}`
+    };
+  };
+
   const capacity = input.capacity || {};
   if (input.metric === "online_users") {
-    return terminalCapacityState({
+    return withGate(terminalCapacityState({
       target: input.target,
       actual: finiteNumber(input.readyClients),
       phase: input.phase,
@@ -146,7 +220,7 @@ export function evaluateCapacityAcceptance(input: {
       validExplanation: "客户端池任务结束，但没有取得 WireGuard 客户端就绪明细，无法判断。",
       passExplanation: "已就绪的 WireGuard 隧道客户端达到任务目标。",
       failExplanation: "已就绪的 WireGuard 隧道客户端低于任务目标。"
-    });
+    }));
   }
 
   const isConnectionPeak = input.metric === "concurrent_connections";
@@ -165,7 +239,7 @@ export function evaluateCapacityAcceptance(input: {
     : capacity.connection_mode === "request"
       && capacity.connection_rate_basis === "successful_dials_one_second_bucket"
       && dialEvidence.rate !== undefined;
-  return terminalCapacityState({
+  return withGate(terminalCapacityState({
     target: input.target,
     actual,
     phase: input.phase,
@@ -177,7 +251,7 @@ export function evaluateCapacityAcceptance(input: {
       : dialEvidence.rejection || "任务没有声明按真实一秒桶汇总成功建连，无法判断。",
     passExplanation: isConnectionPeak ? "隧道内实际保持的 TCP/TLS 连接峰值达到任务目标。" : "稳态期间同一秒成功新建连接数达到任务目标，不以启动尖峰判定。",
     failExplanation: isConnectionPeak ? "隧道内实际保持的 TCP/TLS 连接峰值低于任务目标。" : "稳态期间同一秒成功新建连接数低于任务目标。启动瞬间的更高峰值不计入达标。"
-  });
+  }));
 }
 
 export type CapacityBannerVerdict = "pass" | "fail" | "none";
@@ -294,6 +368,71 @@ function roundToResolution(value: number, resolutionMbps: number): number {
   return Math.max(resolution, Math.round(value / resolution) * resolution);
 }
 
+// 吞吐与容量两项峰值探测共用同一个二分数值核心，避免两份实现各自漂移。
+// 差别只在单位文案，以及容量侧多出的"Agent 触顶"出口：Agent 资源耗尽时探测
+// 必须停机，而不是把这次档位当普通 fail 继续收敛。
+type PeakProbeCoreInput = {
+  current: number;
+  currentState: TunnelAcceptanceResult["state"] | CapacityAcceptanceResult["state"];
+  previousPassed?: number;
+  upperFailed?: number;
+  ceiling: number;
+  resolution: number;
+  unit: string;
+  growthHint: string;
+};
+
+type PeakProbeCoreDecision = {
+  state: "continue" | "complete" | "inconclusive";
+  next?: number;
+  verified?: number;
+  explanation: string;
+};
+
+function nextNumericPeakProbe(input: PeakProbeCoreInput): PeakProbeCoreDecision {
+  const current = Math.max(1, Number(input.current));
+  const ceiling = Math.max(current, Number(input.ceiling));
+  const resolution = Math.max(1, Math.floor(Number(input.resolution)));
+  const converged = `已收敛至 ${resolution} ${input.unit} 分辨率。`;
+
+  if (input.currentState === "inconclusive" || input.currentState === "not_measured") {
+    return { state: "inconclusive", verified: input.previousPassed, explanation: "本档任务没有形成可靠结果，峰值探测已停止。" };
+  }
+  if (input.currentState !== "pass" && input.currentState !== "fail") {
+    return { state: "inconclusive", verified: input.previousPassed, explanation: "当前档任务尚未形成终态结果。" };
+  }
+  if (input.currentState === "pass") {
+    const upperFailed = input.upperFailed;
+    if (upperFailed !== undefined) {
+      if (upperFailed - current <= resolution) {
+        return { state: "complete", verified: current, explanation: converged };
+      }
+      const next = Math.min(
+        upperFailed - resolution,
+        Math.max(current + resolution, roundToResolution((current + upperFailed) / 2, resolution))
+      );
+      return { state: "continue", next, verified: current, explanation: "本档达标，继续在已知边界内收敛。" };
+    }
+    if (current >= ceiling) {
+      return { state: "complete", verified: current, explanation: "已达到设置的探测上限；实际峰值可能更高。" };
+    }
+    const increment = Math.max(resolution, current * 0.25);
+    const next = Math.min(ceiling, Math.max(current + resolution, roundToResolution(current + increment, resolution)));
+    return { state: "continue", next, verified: current, explanation: `本档达标，${input.growthHint}。` };
+  }
+
+  const previousPassed = input.previousPassed;
+  if (previousPassed === undefined) {
+    return { state: "complete", explanation: "起始档未达到目标，未取得可验证的峰值。" };
+  }
+  const upperFailed = Math.min(current, input.upperFailed ?? current);
+  if (upperFailed - previousPassed <= resolution) {
+    return { state: "complete", verified: previousPassed, explanation: converged };
+  }
+  const next = Math.min(upperFailed - resolution, Math.max(previousPassed + resolution, roundToResolution((previousPassed + upperFailed) / 2, resolution)));
+  return { state: "continue", next, verified: previousPassed, explanation: "本档未达标，缩小范围继续收敛。" };
+}
+
 export function nextTunnelPeakProbe(input: {
   currentTargetMbps: number;
   currentState: TunnelAcceptanceResult["state"];
@@ -302,44 +441,65 @@ export function nextTunnelPeakProbe(input: {
   ceilingMbps: number;
   resolutionMbps: number;
 }): TunnelPeakProbeDecision {
-  const current = Math.max(1, Number(input.currentTargetMbps));
-  const ceiling = Math.max(current, Number(input.ceilingMbps));
-  const resolution = Math.max(1, Math.floor(Number(input.resolutionMbps)));
+  const decision = nextNumericPeakProbe({
+    current: input.currentTargetMbps,
+    currentState: input.currentState,
+    previousPassed: input.previousPassedMbps,
+    upperFailed: input.upperFailedMbps,
+    ceiling: input.ceilingMbps,
+    resolution: input.resolutionMbps,
+    unit: "Mbps",
+    growthHint: "继续提升目标吞吐"
+  });
+  return {
+    state: decision.state,
+    nextTargetMbps: decision.next,
+    verifiedMbps: decision.verified,
+    explanation: decision.explanation
+  };
+}
 
-  if (input.currentState === "inconclusive" || input.currentState === "not_measured") {
-    return { state: "inconclusive", verifiedMbps: input.previousPassedMbps, explanation: "本档任务没有形成可靠结果，峰值探测已停止。" };
-  }
-  if (input.currentState !== "pass" && input.currentState !== "fail") {
-    return { state: "inconclusive", verifiedMbps: input.previousPassedMbps, explanation: "当前档任务尚未形成终态结果。" };
-  }
-  if (input.currentState === "pass") {
-    const upperFailed = input.upperFailedMbps;
-    if (upperFailed !== undefined) {
-      if (upperFailed - current <= resolution) {
-        return { state: "complete", verifiedMbps: current, explanation: `已收敛至 ${resolution} Mbps 分辨率。` };
-      }
-      const nextTargetMbps = Math.min(
-        upperFailed - resolution,
-        Math.max(current + resolution, roundToResolution((current + upperFailed) / 2, resolution))
-      );
-      return { state: "continue", nextTargetMbps, verifiedMbps: current, explanation: "本档达标，继续在已知边界内收敛。" };
-    }
-    if (current >= ceiling) {
-      return { state: "complete", verifiedMbps: current, explanation: "已达到设置的探测上限；实际峰值可能更高。" };
-    }
-    const increment = Math.max(resolution, current * 0.25);
-    const nextTargetMbps = Math.min(ceiling, Math.max(current + resolution, roundToResolution(current + increment, resolution)));
-    return { state: "continue", nextTargetMbps, verifiedMbps: current, explanation: "本档达标，继续提升目标吞吐。" };
-  }
+export type CapacityPeakProbeDecision = {
+  state: "continue" | "complete" | "inconclusive" | "agent_limited";
+  nextTarget?: number;
+  verifiedPeak?: number;
+  explanation: string;
+};
 
-  const previousPassed = input.previousPassedMbps;
-  if (previousPassed === undefined) {
-    return { state: "complete", explanation: "起始档未达到目标，未取得可验证的峰值。" };
+// 在线/最大连接/新建速率的峰值探测：与隧道同源的二分，但每一步的容量数据必须
+// 各自独立结算，绝不能跨步合并 hold-open 窗口或建连桶——那样得到的是 AGENTS.md
+// 禁止的"非重叠局部峰值"。Agent 触顶时停在已验证峰值上并报 agent_limited。
+export function nextCapacityPeakProbe(input: {
+  currentTarget: number;
+  currentState: CapacityAcceptanceResult["state"];
+  agentLimited?: boolean;
+  agentExplanation?: string;
+  previousPassed?: number;
+  upperFailed?: number;
+  ceiling: number;
+  resolution: number;
+}): CapacityPeakProbeDecision {
+  if (input.agentLimited) {
+    return {
+      state: "agent_limited",
+      verifiedPeak: input.previousPassed,
+      explanation: `峰值探测已停止：${input.agentExplanation || "Agent 侧已达资源上限。"}`
+    };
   }
-  const upperFailed = Math.min(current, input.upperFailedMbps ?? current);
-  if (upperFailed - previousPassed <= resolution) {
-    return { state: "complete", verifiedMbps: previousPassed, explanation: `已收敛至 ${resolution} Mbps 分辨率。` };
-  }
-  const nextTargetMbps = Math.min(upperFailed - resolution, Math.max(previousPassed + resolution, roundToResolution((previousPassed + upperFailed) / 2, resolution)));
-  return { state: "continue", nextTargetMbps, verifiedMbps: previousPassed, explanation: "本档未达标，缩小范围继续收敛。" };
+  const decision = nextNumericPeakProbe({
+    current: input.currentTarget,
+    currentState: input.currentState,
+    previousPassed: input.previousPassed,
+    upperFailed: input.upperFailed,
+    ceiling: input.ceiling,
+    resolution: input.resolution,
+    unit: "个",
+    growthHint: "继续提升目标值"
+  });
+  return {
+    state: decision.state,
+    nextTarget: decision.next,
+    verifiedPeak: decision.verified,
+    explanation: decision.explanation
+  };
 }
