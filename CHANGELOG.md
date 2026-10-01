@@ -791,3 +791,26 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 6 项自更新测试随代码迁入；函数 814 = 792 + 22，类型 93 不变，var/const 33 = 29 + 4
 
 ---
+
+## 2026-10-01 :: f752346 :: feat(acceptance): 容量验收接入 Agent 资源闸门与共用峰值探测核心
+
+- 新增 agentResourceGate：只采信 Agent 自报的 status=invalid 或 headroom_users<=0 两个事实，触顶时把 fail 降级为 inconclusive，Agent 资源耗尽不再归因给被测节点
+- 闸门是收紧而非放宽：没有 Agent 快照时行为与原先完全一致，pass 从不被改写，既有无快照的 fail 判定保持不变
+- evaluateCapacityAcceptance 增加可选 agentValidity，在 online_users / concurrent_connections / new_connections 三条路径统一过闸
+- 抽出 nextNumericPeakProbe 作为隧道与容量共用的二分收敛核心，避免两份实现各自漂移
+- 新增 nextCapacityPeakProbe：比隧道侧多一个 agent_limited 出口，Agent 触顶即停在已验证峰值，不当作普通 fail 继续收敛
+- 测试基线 330 → 344（闸门 4 项、闸门判定 5 项、容量峰值探测 5 项），41 个文件全绿
+
+---
+
+## 2026-10-01 :: d145031 :: feat(acceptance): 目标验收接入 Agent 资源闸门并修正无法判定时的横幅裁决
+
+- 闸门改为按参与压测的客户端 Agent 相加求和建议容量，再拿本档目标去比：多台各报 2000 时取最小值会让任何 ≥2000 的目标都被闸住，真正的 fail 反而拿不到
+- /health 的容量用空请求计算，headroom 恒等于 suggested，因此必须自行比较目标与建议容量之和，不能指望现成 headroom
+- AcceptanceTaskView 收集参与客户端 Agent 的 capacity/agent_validity 快照并传入 evaluateCapacityAcceptance
+- capacityBannerVerdict：stage=complete 不再无条件报 pass，结论为 inconclusive 时横幅停在"无法判定"——任务跑完只代表跑完，不代表证据充分
+- 三个容量指标的横幅各自补上无法判定分支，避免证据不足时显示"准备就绪"或达标
+- 最大在线用户数新增"Agent 建议容量"指标，与"实测就绪在线"分开呈现，不把发压端资源上限混进被测侧结论
+- 测试 344 → 347，41 个前端文件全绿；rtk go test 579/27、npm run build、git diff --check 均通过
+
+---
