@@ -392,6 +392,23 @@ describe("capacity peak probe", () => {
 		expect(decision.explanation).toContain("Agent 侧已到资源上限");
 	});
 
+	it("stops on an exhausted Agent even when the current step passed, keeping that step as the peak", () => {
+		// 触顶这一档自己通过了也要停：再往上加压只会撞发压端的墙，
+		// 而已验证峰值必须含这一档，否则会报出一个低于实际达到的数字。
+		const decision = nextCapacityPeakProbe({
+			currentTarget: 3000,
+			currentState: "pass",
+			agentLimited: true,
+			agentExplanation: "Agent 侧已到资源上限（参与 Agent 建议容量合计 3000，余量 0）",
+			previousPassed: 3000,
+			ceiling: 8000,
+			resolution: 100
+		});
+		expect(decision.state).toBe("agent_limited");
+		expect(decision.verifiedPeak).toBe(3000);
+		expect(decision.nextTarget).toBeUndefined();
+	});
+
 	it("reports inconclusive when a step never reached a terminal verdict", () => {
 		expect(nextCapacityPeakProbe({ currentTarget: 3000, currentState: "running", ceiling: 8000, resolution: 100 })).toMatchObject({ state: "inconclusive" });
 	});

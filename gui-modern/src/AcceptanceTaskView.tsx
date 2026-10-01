@@ -28,7 +28,7 @@ import type { Agent } from "./managerClient";
 import type { ScenarioModel, TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
-import { agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
+import { agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { isWireGuardContextUsable, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
@@ -85,6 +85,22 @@ function stateLabel(state: string): string {
 
 function peakProbeLabel(state: PeakProbeState["status"]): string {
   return ({ launching: "准备下一档", awaiting: "探测中", complete: "已收敛", inconclusive: "无法判断" } as Record<PeakProbeState["status"], string>)[state];
+}
+
+// 容量三项的峰值探测状态：比隧道多一档 agent_limited —— 发压端自己的资源先到顶，
+// 结论只能停在已验证峰值，不能继续加压，也不能算被测节点不达标。
+type CapacityPeakProbeRecord = { target: number; actual?: number; state: "pass" | "fail" | "inconclusive"; explanation: string };
+type CapacityPeakProbeState = {
+  status: "launching" | "awaiting" | "complete" | "inconclusive" | "agent_limited";
+  currentTarget: number;
+  ceiling: number;
+  resolution: number;
+  records: CapacityPeakProbeRecord[];
+  explanation: string;
+};
+
+function capacityPeakProbeLabel(state: CapacityPeakProbeState["status"]): string {
+  return ({ launching: "准备下一档", awaiting: "探测中", complete: "已收敛", inconclusive: "无法判断", agent_limited: "发压端触顶" } as Record<CapacityPeakProbeState["status"], string>)[state];
 }
 
 function capacityMetricLabel(metric: CapacityAcceptanceMetric): string {
@@ -236,6 +252,16 @@ export function AcceptanceTaskView() {
   const [peakCeilingMbps, setPeakCeilingMbps] = useState(() => Math.max(profile.encryptedTrafficPressureMbps || 0, targetMbps * 2));
   const [peakResolutionMbps, setPeakResolutionMbps] = useState(50);
   const [peakProbe, setPeakProbe] = useState<PeakProbeState | null>(null);
+  const [capacityPeakProbe, setCapacityPeakProbe] = useState<CapacityPeakProbeState | null>(null);
+  const [capacityPeakMode, setCapacityPeakMode] = useState<"guarantee" | "peak">("guarantee");
+  const [capacityPeakCeiling, setCapacityPeakCeiling] = useState<number | null>(null);
+  const [capacityPeakResolution, setCapacityPeakResolution] = useState<number | null>(null);
+  // startCapacityAcceptance 可能因为前置条件未就绪直接返回，探测档必须知道这一档
+  // 到底有没有真的拉起，否则状态会永远停在 launching。
+  const capacityTaskStartedRef = useRef(false);
+  // 每一档的终态结果只消费一次：capacityResult 因快照数组每帧重建而频繁变身份，
+  // 没有这把锁会把同一档的结果重复记进 records。
+  const capacityProbeHandledRef = useRef("");
   const remote = Boolean(model.run.remoteEnabled);
   const configuredClientIds = [...new Set((model.tunnel.clientAgentIds?.length
     ? model.tunnel.clientAgentIds
@@ -372,7 +398,7 @@ export function AcceptanceTaskView() {
 		}, 0);
 		return Math.max(wireGuardClientHealthRows.length, fromJobs);
 	}, [wireGuardClientHealthRows.length, wireGuardClientsJobs]);
-	const resetCapacityTask = () => setCapacityTask(null);
+	const resetCapacityTask = () => { setCapacityTask(null); setCapacityPeakProbe(null); };
 	const selectedBusinessScenarioIds = model.wireguardClientSim.clientBusiness?.selectedScenarioIds || model.wireguardClientSim.businessScenarioIds || [];
 
   const effectiveUsername = useMemo(() => {
@@ -1204,6 +1230,8 @@ export function AcceptanceTaskView() {
   ];
   const peakProbeActive = acceptanceMode === "peak" && (peakProbe?.status === "launching" || peakProbe?.status === "awaiting");
   const canStart = !tunnelRunning && !pipelineRunning && !peakProbeActive && readiness.every((item) => item.ok);
+  const capacityPeakProbeActive = capacityPeakMode === "peak"
+    && (capacityPeakProbe?.status === "launching" || capacityPeakProbe?.status === "awaiting");
 
   const patchTunnel = (next: Partial<TunnelTestConfig>) => {
     const tunnel = { ...model.tunnel, ...next };
@@ -1563,7 +1591,7 @@ export function AcceptanceTaskView() {
     await launchPeakStep(initial.currentTargetMbps, prep.namespace, peakHistoryId);
   };
 
-	const startCapacityAcceptance = async () => {
+	const startCapacityAcceptance = async (override?: { target?: number; probe?: boolean }) => {
 		if (!selectedCapacityMetric) {
 			message.warning("请选择要验收的容量指标");
 			return;
@@ -1684,7 +1712,8 @@ export function AcceptanceTaskView() {
 			}
 		}
 
-		const target = Math.max(1, Number(capacityInputTarget) || 1);
+		// 峰值探测每一档用自己的目标值，其余情况仍取输入框的保证线。
+		const target = Math.max(1, Number(override?.target ?? capacityInputTarget) || 1);
 		const clientCount = selectedCapacityMetric === "online_users"
 			? target
 			: Math.max(1, Number(capacityClientCount) || 1);
@@ -1750,6 +1779,7 @@ export function AcceptanceTaskView() {
 		}
 		const capacityHistoryId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
 		activeHistoryIdRef.current = capacityHistoryId;
+		capacityTaskStartedRef.current = true;
 		setCapacityTask({
 			metric: selectedCapacityMetric,
 			target,
@@ -1768,6 +1798,110 @@ export function AcceptanceTaskView() {
 			}
 		})();
 	};
+
+	// 拉起一个容量探测档：与单档验收共用同一条流水，区别只在目标值取探测档自己的。
+	const launchCapacityPeakStep = async (nextTarget: number) => {
+		capacityTaskStartedRef.current = false;
+		await startCapacityAcceptance({ target: nextTarget, probe: true });
+		setCapacityPeakProbe((previous) => {
+			if (!previous || previous.currentTarget !== nextTarget || previous.status !== "launching") return previous;
+			return capacityTaskStartedRef.current
+				? { ...previous, status: "awaiting", explanation: `正在以 ${nextTarget} 为目标值跑一档容量验收。` }
+				: { ...previous, status: "inconclusive", explanation: `无法启动 ${nextTarget} 档的容量探测。` };
+		});
+	};
+
+	const startCapacityProbe = async () => {
+		if (!selectedCapacityMetric) {
+			message.warning("请选择要验收的容量指标");
+			return;
+		}
+		const unready = capacityReadiness.find((item) => !item.ok);
+		if (unready) {
+			message.warning(`前置条件未就绪: 【${unready.label}】${unready.detail}`);
+			return;
+		}
+		// 发压端自己已经到顶时继续加压没有意义：只会在发压侧资源上反复碰壁，
+		// 探测启动前就直接拦下，避免产出一串 Agent 资源不足的 inconclusive。
+		if (agentGate.exhausted) {
+			message.warning(`发压端已到资源上限，无法继续加压探测：${agentGate.explanation}`);
+			return;
+		}
+		const starting = Math.max(1, Number(capacityInputTarget) || 1);
+		const resolution = Math.max(1, Math.floor(Number(capacityPeakResolution) || Math.round(starting / 50)));
+		const ceiling = Math.max(starting, Number(capacityPeakCeiling) || starting * 4);
+		capacityProbeHandledRef.current = "";
+		setCapacityPeakProbe({
+			status: "launching",
+			currentTarget: starting,
+			ceiling,
+			resolution,
+			records: [],
+			explanation: `以 ${starting} 为起始档逐级加压，收敛分辨率 ${resolution} ${capacityMetricUnit(selectedCapacityMetric)}，上限 ${ceiling}。`
+		});
+		await launchCapacityPeakStep(starting);
+	};
+
+	// 容量峰值探测循环：与隧道共用同一套二分数值核心，但每一档的容量证据必须各自
+	// 独立结算——跨档合并 hold-open 窗口或建连桶会得到 AGENTS.md 禁止的非重叠局部
+	// 峰值。发压端触顶时停在已验证峰值上，绝不把这一档当普通 fail 继续收敛。
+	useEffect(() => {
+		if (!capacityPeakProbe || capacityPeakProbe.status !== "awaiting") return;
+		if (!capacityTask || capacityTaskBusy || !capacityResult) return;
+		const stepKey = `${capacityPeakProbe.currentTarget}:${capacityTask.historyId || ""}`;
+		if (capacityProbeHandledRef.current === stepKey) return;
+		capacityProbeHandledRef.current = stepKey;
+
+		// 在线用户这一档的成败由建池观察自己算出（期内最低就绪数 vs 目标，无 95% 容忍），
+		// 与 phase 无关：观察结束时客户端池仍在跑，wireGuardClientsPhase 可能还停在
+		// running，直接采信它会把真实的 fail 误读成"尚未终态"，二分永远收敛不了。
+		// 客户端就绪明细缺失时（healthRows 为 0）仍按证据不足处理，不凭 stage 下结论。
+		const onlineObservationConcluded = capacityTaskMetric === "online_users"
+			&& capacityTask.finalReadyCount !== undefined
+			&& wireGuardClientHealthRows.length > 0;
+		const state: CapacityPeakProbeRecord["state"] = onlineObservationConcluded
+			? (capacityTask.stage === "complete" ? "pass" : "fail")
+			: capacityResult.state === "pass" || capacityResult.state === "fail"
+				? capacityResult.state
+				: "inconclusive";
+		const actual = onlineObservationConcluded ? capacityTask.finalReadyCount : capacityResult.actual;
+		const records: CapacityPeakProbeRecord[] = [...capacityPeakProbe.records, {
+			target: capacityPeakProbe.currentTarget,
+			actual,
+			state,
+			explanation: onlineObservationConcluded
+				? state === "pass"
+					? `稳态保持期内最低就绪 ${capacityTask.finalReadyCount}/${capacityTask.target} 个客户端在线，达到本档目标。`
+					: `稳态保持期内最低就绪 ${capacityTask.finalReadyCount}/${capacityTask.target} 个客户端，低于本档目标 ${capacityTask.target}。`
+				: capacityResult.explanation
+		}];
+		const passedTargets = records.filter((record) => record.state === "pass").map((record) => record.target);
+		const failedTargets = records.filter((record) => record.state === "fail").map((record) => record.target);
+		const previousPassed = passedTargets.length ? Math.max(...passedTargets) : undefined;
+		const upperFailed = failedTargets.length ? Math.min(...failedTargets) : undefined;
+		const gate = agentResourceGate(capacityAgentSnapshots, capacityPeakProbe.currentTarget);
+		const decision = nextCapacityPeakProbe({
+			currentTarget: capacityPeakProbe.currentTarget,
+			currentState: state,
+			agentLimited: gate.exhausted,
+			agentExplanation: gate.explanation,
+			previousPassed,
+			upperFailed,
+			ceiling: capacityPeakProbe.ceiling,
+			resolution: capacityPeakProbe.resolution
+		});
+		if (decision.state === "continue" && decision.nextTarget) {
+			setCapacityPeakProbe({ ...capacityPeakProbe, status: "launching", currentTarget: decision.nextTarget, records, explanation: decision.explanation });
+			void launchCapacityPeakStep(decision.nextTarget);
+			return;
+		}
+		setCapacityPeakProbe({
+			...capacityPeakProbe,
+			status: decision.state === "complete" ? "complete" : decision.state === "agent_limited" ? "agent_limited" : "inconclusive",
+			records,
+			explanation: decision.explanation
+		});
+	}, [capacityAgentSnapshots, capacityPeakProbe, capacityResult, capacityTask, capacityTaskBusy, launchCapacityPeakStep]);
 
   useEffect(() => {
     if (!peakProbe || peakProbe.status !== "awaiting" || tunnelRunning || !["done", "failed", "stopped"].includes(tunnelPhase)) return;
@@ -2123,6 +2257,51 @@ export function AcceptanceTaskView() {
                   </Field>
                 </>
               )}
+              {acceptanceMetric !== "tunnel" ? (
+                <>
+                  <Field label="验收模式" span={2}>
+                    <Segmented
+                      block
+                      value={capacityPeakMode}
+                      options={[
+                        { label: "单档验收 (达标判定)", value: "guarantee" },
+                        { label: "峰值探测 (逐级加压收敛)", value: "peak" }
+                      ]}
+                      disabled={capacityTaskBusy || capacityPeakProbeActive}
+                      onChange={(value) => {
+                        setCapacityPeakMode(value as "guarantee" | "peak");
+                        setCapacityPeakProbe(null);
+                      }}
+                    />
+                  </Field>
+                  {capacityPeakMode === "peak" ? (
+                    <>
+                      <Field label="峰值探测上限" hint="达到上限停止向上探测；发压端到顶则提前停止">
+                        <InputNumber
+                          min={1}
+                          max={100000000}
+                          addonAfter={capacityMetricUnit(selectedCapacityMetric || "online_users")}
+                          disabled={capacityTaskBusy || capacityPeakProbeActive}
+                          style={{ width: "100%" }}
+                          value={capacityPeakCeiling ?? capacityInputTarget * 4}
+                          onChange={(value) => setCapacityPeakCeiling(Math.max(1, Number(value) || capacityInputTarget * 4))}
+                        />
+                      </Field>
+                      <Field label="收敛分辨率" hint="未达标后的精细探测步长">
+                        <InputNumber
+                          min={1}
+                          max={1000000}
+                          addonAfter={capacityMetricUnit(selectedCapacityMetric || "online_users")}
+                          disabled={capacityTaskBusy || capacityPeakProbeActive}
+                          style={{ width: "100%" }}
+                          value={capacityPeakResolution ?? Math.max(1, Math.round(capacityInputTarget / 50))}
+                          onChange={(value) => setCapacityPeakResolution(Math.max(1, Number(value) || 1))}
+                        />
+                      </Field>
+                    </>
+                  ) : null}
+                </>
+              ) : null}
             </FieldGrid>
           </Section>
 
@@ -2990,7 +3169,9 @@ export function AcceptanceTaskView() {
               <div style={{ display: "flex", gap: 10, width: "100%" }}>
                 {(() => {
                   const isTunnel = acceptanceMetric === "tunnel";
-                  const isRunning = isTunnel ? (tunnelRunning || pipelineRunning || peakProbeActive) : capacityTaskBusy;
+                  const isRunning = isTunnel
+                    ? (tunnelRunning || pipelineRunning || peakProbeActive)
+                    : (capacityTaskBusy || capacityPeakProbeActive);
                   const allReady = (isTunnel ? readiness : capacityReadiness).every((i) => i.ok);
                   const unreadyItems = (isTunnel ? readiness : capacityReadiness).filter((i) => !i.ok).map((i) => i.label);
 
@@ -3001,17 +3182,27 @@ export function AcceptanceTaskView() {
                       className="acceptance-cta-btn"
                       style={{ flex: 1 }}
                       icon={<CheckCircleOutlined />}
-                      loading={isTunnel ? (tunnelPhase === "starting" || peakProbe?.status === "launching" || pipelineRunning) : capacityTaskBusy}
+                      loading={isTunnel
+                        ? (tunnelPhase === "starting" || peakProbe?.status === "launching" || pipelineRunning)
+                        : (capacityTaskBusy || capacityPeakProbeActive)}
                       disabled={!isRunning && !allReady}
-                      onClick={isTunnel ? (acceptanceMode === "peak" ? startPeakProbe : startAcceptance) : () => { void startCapacityAcceptance(); }}
+                      onClick={isTunnel
+                        ? (acceptanceMode === "peak" ? startPeakProbe : startAcceptance)
+                        : capacityPeakMode === "peak"
+                          ? () => { void startCapacityProbe(); }
+                          : () => { setCapacityPeakProbe(null); void startCapacityAcceptance(); }}
                     >
                       {isRunning
                         ? (isTunnel
                             ? (pipelineRunning ? "准备全链路环境..." : "打流采样中...")
-                            : (capacityTask?.stage === "generating_context" ? `生成上下文中 (${contextGenElapsedSec}s)...` : "任务执行中..."))
+                            : capacityPeakMode === "peak"
+                              ? (capacityPeakProbe?.status === "launching" ? "准备下一档..." : "容量峰值探测中...")
+                              : (capacityTask?.stage === "generating_context" ? `生成上下文中 (${contextGenElapsedSec}s)...` : "任务执行中..."))
                         : (isTunnel
                             ? (acceptanceMode === "peak" ? "开始峰值探测" : "开始隧道吞吐验收")
-                            : `开始${capacityMetricLabel(acceptanceMetric)}验收`)}
+                            : capacityPeakMode === "peak"
+                              ? `开始${capacityMetricLabel(acceptanceMetric)}峰值探测`
+                              : `开始${capacityMetricLabel(acceptanceMetric)}验收`)}
                     </Button>
                   );
 
@@ -3118,6 +3309,26 @@ export function AcceptanceTaskView() {
                 rateText = "基准线";
               }
               descText = acceptanceMode === "peak" && peakProbe ? peakProbe.explanation : taskResult.explanation;
+            } else if (capacityPeakMode === "peak" && capacityPeakProbe
+              && ["complete", "inconclusive", "agent_limited"].includes(capacityPeakProbe.status)) {
+              // 探测收尾后不再用"最后一档达标/未达标"冒充结论：最后一档是二分上界，
+              // 天然不达标。这里报的是已经过验证的最高档，以及为什么会停在这里。
+              const unit = capacityMetricUnit(selectedCapacityMetric || "online_users");
+              const verifiedPeak = Math.max(0, ...capacityPeakProbe.records.filter((record) => record.state === "pass").map((record) => record.target));
+              const agentLimited = capacityPeakProbe.status === "agent_limited";
+              bannerClass = capacityPeakProbe.status === "complete" ? "pass" : "idle";
+              verdictTag = agentLimited
+                ? <Tag color="warning" icon={<InfoCircleOutlined />}>发压端触顶</Tag>
+                : capacityPeakProbe.status === "inconclusive"
+                  ? <Tag color="warning" icon={<InfoCircleOutlined />}>无法判定</Tag>
+                  : <Tag color="success" icon={<CheckCircleOutlined />}>峰值已收敛</Tag>;
+              titleText = agentLimited
+                ? `发压端资源先到顶，已验证峰值 ${verifiedPeak} ${unit}`
+                : capacityPeakProbe.status === "inconclusive"
+                  ? `峰值探测未取得结论 (已验证 ${verifiedPeak} ${unit})`
+                  : `峰值已收敛：${verifiedPeak} ${unit} (共 ${capacityPeakProbe.records.length} 档)`;
+              rateText = agentLimited ? `发压端建议上限 ${agentGate.suggested ?? "-"} 用户` : `已完成 ${capacityPeakProbe.records.length} 档`;
+              descText = capacityPeakProbe.explanation;
             } else if (acceptanceMetric === "online_users") {
               const target = capacityTask?.target || onlineUsersTarget;
               const verdict = capacityBannerVerdict({ stage: capacityTask?.stage, busy: capacityTaskBusy, resultState: capacityResult?.state });
@@ -3767,6 +3978,46 @@ export function AcceptanceTaskView() {
                   { title: "说明", dataIndex: "explanation" }
                 ]}
               />
+            </Section>
+          ) : null}
+
+          {acceptanceMetric !== "tunnel" && capacityPeakMode === "peak" && capacityPeakProbe ? (
+            <Section
+              title="容量峰值探测记录"
+              description="结论取最高通过档；每一档的容量证据各自独立结算，发压端先到顶则停在已验证峰值并标记为发压端触顶。"
+            >
+              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
+                <MetricTile label="探测状态" value={capacityPeakProbeLabel(capacityPeakProbe.status)} />
+                <MetricTile
+                  label="最高通过档"
+                  value={Math.max(0, ...capacityPeakProbe.records.filter((record) => record.state === "pass").map((record) => record.target)) || "-"}
+                  suffix={capacityMetricUnit(selectedCapacityMetric || "online_users")}
+                />
+                <MetricTile label="已完成档数" value={capacityPeakProbe.records.length} suffix="档" />
+                <MetricTile label="收敛分辨率" value={capacityPeakProbe.resolution} suffix={capacityMetricUnit(selectedCapacityMetric || "online_users")} />
+                <MetricTile
+                  label="发压端建议上限"
+                  value={agentGate.suggested ?? "-"}
+                  suffix="用户"
+                  tone={agentGate.exhausted ? "warning" : "default"}
+                  footnote={agentGate.exhausted ? "发压端资源不足，已停止加压" : agentGate.suggested !== undefined ? "发压端仍有余量" : "未取得 Agent 资源快照"}
+                />
+              </MetricGrid>
+              <Table
+                size="small"
+                pagination={false}
+                dataSource={capacityPeakProbe.records.map((record, index) => ({ ...record, key: `${index}-${record.target}` }))}
+                style={{ marginTop: 10 }}
+                columns={[
+                  { title: "目标档", dataIndex: "target", render: (value: number) => `${value} ${capacityMetricUnit(selectedCapacityMetric || "online_users")}` },
+                  { title: "实测值", dataIndex: "actual", render: (value?: number) => value === undefined ? "-" : `${value} ${capacityMetricUnit(selectedCapacityMetric || "online_users")}` },
+                  { title: "结论", dataIndex: "state", render: (value: string) => <Tag color={value === "pass" ? "green" : value === "fail" ? "orange" : "red"}>{stateLabel(value)}</Tag> },
+                  { title: "说明", dataIndex: "explanation" }
+                ]}
+              />
+              <Typography.Paragraph type="secondary" style={{ margin: "8px 0 0 0", fontSize: 13 }}>
+                {capacityPeakProbe.explanation}
+              </Typography.Paragraph>
             </Section>
           ) : null}
 
