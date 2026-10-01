@@ -28,7 +28,7 @@ import type { Agent } from "./managerClient";
 import type { ScenarioModel, TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
-import { capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
+import { agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { isWireGuardContextUsable, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
@@ -343,6 +343,12 @@ export function AcceptanceTaskView() {
 			: newConnectionsPerSecTarget;
 	const capacityTaskMetric = capacityTask?.metric || selectedCapacityMetric;
 	const capacityTaskBusy = Boolean(capacityTask && !["complete", "failed"].includes(capacityTask.stage));
+	// 参与压测的客户端 Agent 资源快照：/health 里的 capacity 用空请求算，
+	// 所以闸门拿"本档目标 vs 建议容量合计"自行判定，不能指望 headroom 现成可用。
+	const capacityAgentSnapshots = onlineClients
+		.map((agent) => agent.capacity || agent.agent_validity)
+		.filter((item): item is NonNullable<typeof item> => Boolean(item));
+	const agentGate = agentResourceGate(capacityAgentSnapshots, capacityTask?.target);
 	// 任务执行中固定按 running 处理：不让上一轮 businessSummaryRaw 或建池期
 	// 快照在新任务启动后提前给出 pass/fail 终态结论（历史串台）。
 	const capacityResult = useMemo(() => capacityTask && capacityTaskMetric ? evaluateCapacityAcceptance({
@@ -355,8 +361,9 @@ export function AcceptanceTaskView() {
 			? capacityTask.finalReadyCount ?? wireGuardClientReadyCount
 			: wireGuardClientReadyCount,
 		healthRows: wireGuardClientHealthRows.length,
-		capacity: businessSummaryRaw?.capacity
-	}) : null, [businessPhase, businessSummaryRaw, capacityInputTarget, capacityTask, capacityTaskBusy, capacityTaskMetric, wireGuardClientHealthRows.length, wireGuardClientReadyCount, wireGuardClientsPhase]);
+		capacity: businessSummaryRaw?.capacity,
+		agentValidity: capacityAgentSnapshots
+	}) : null, [businessPhase, businessSummaryRaw, capacityAgentSnapshots, capacityInputTarget, capacityTask, capacityTaskBusy, capacityTaskMetric, wireGuardClientHealthRows.length, wireGuardClientReadyCount, wireGuardClientsPhase]);
 	const wireGuardClientCreatedCount = useMemo(() => {
 		const fromJobs = (wireGuardClientsJobs || []).reduce((sum, job) => {
 			const summary = job.summary || {};
@@ -3129,6 +3136,12 @@ export function AcceptanceTaskView() {
                 descText = capacityResult?.state === "inconclusive"
                   ? capacityResult.explanation
                   : `稳态保持期内最低就绪 ${judgedReadyCount}/${target} 个客户端在线（要求 >= 目标值 ${target}）。`;
+                } else if (capacityResult?.state === "inconclusive" && capacityTask && !capacityTaskBusy) {
+                bannerClass = "idle";
+                verdictTag = <Tag color="warning" icon={<InfoCircleOutlined />}>无法判定</Tag>;
+                titleText = `最大在线用户数：无法判定 (${judgedReadyCount} / ${target} 用户)`;
+                rateText = `已就绪 ${judgedReadyCount} 人`;
+                descText = capacityResult.explanation;
                 } else if (capacityTask?.stage === "generating_context") {
                   bannerClass = "running";
                   verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>预生成阶段（旧模式）</Tag>;
@@ -3174,6 +3187,11 @@ export function AcceptanceTaskView() {
                 verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
                 titleText = "最大并发连接数：正在测量并发连接...";
                 rateText = `当前维持: ${maxConn}`;
+              } else if (capacityResult?.state === "inconclusive" && capacityTask) {
+                bannerClass = "idle";
+                verdictTag = <Tag color="warning" icon={<InfoCircleOutlined />}>无法判定</Tag>;
+                titleText = `最大并发连接数：无法判定 (${maxConn} / ${target} 连接)`;
+                rateText = `实测维持 ${maxConn}`;
               } else {
                 titleText = `最大并发连接数：准备就绪 (目标: ${target} 连接)`;
                 rateText = "基准线";
@@ -3199,6 +3217,11 @@ export function AcceptanceTaskView() {
                 verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>执行中 RUNNING</Tag>;
                 titleText = "新建连接数/秒：正在测量稳态新建速率...";
                 rateText = `当前峰值: ${cpsPeak.toFixed(0)} CPS`;
+              } else if (capacityResult?.state === "inconclusive" && capacityTask) {
+                bannerClass = "idle";
+                verdictTag = <Tag color="warning" icon={<InfoCircleOutlined />}>无法判定</Tag>;
+                titleText = `新建连接数/秒：无法判定 (目标 ${target} CPS)`;
+                rateText = `启动峰值 ${cpsPeak.toFixed(0)} CPS`;
               } else {
                 titleText = `新建连接数/秒：准备就绪 (目标: ${target} CPS)`;
                 rateText = "基准线";
@@ -3265,6 +3288,19 @@ export function AcceptanceTaskView() {
                   label="在线达成率"
                   value={`${((wireGuardClientReadyCount / Math.max(1, capacityTask?.target || onlineUsersTarget)) * 100).toFixed(1)}%`}
                   tone={capacityResult?.state === "pass" ? "success" : "default"}
+                />
+                {/* 两个数分开报：Agent 建议容量是发压端自己的资源上限，实测就绪才是被测侧表现。
+                    合在一起看会把"压不动"误读成"节点带不动"。 */}
+                <MetricTile
+                  label="Agent 建议容量"
+                  value={agentGate.suggested ?? "-"}
+                  suffix="用户"
+                  tone={agentGate.exhausted ? "warning" : "default"}
+                  footnote={agentGate.exhausted
+                    ? `已到发压端上限（余量 ${agentGate.headroom ?? 0}）`
+                    : agentGate.suggested !== undefined
+                      ? `未占用时余量 ${agentGate.headroom ?? "-"}`
+                      : "未取得 Agent 资源快照"}
                 />
                 <MetricTile
                   label="Token 续存率"

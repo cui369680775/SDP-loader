@@ -130,8 +130,12 @@ function terminalCapacityState(input: { target: number; actual?: number; phase: 
 // 隧道吞吐的"旋钮"（发送侧报价 Mbps）与"答案"（接收侧交付 Mbps）是分离的，
 // 所以能安全地二分逼近峰值。其余三项验收的旋钮本身就是 Agent 的资源预算：
 // 目标值一旦逼近 Agent 自己的容量上限，失败就无法归因给被测节点（AGENTS.md：
-// Agent 资源耗尽不得算到 SDP 节点头上）。这里只把 Agent 自己报告的两个事实
-// 当作证据——status=invalid，或 headroom_users<=0（计划量已达建议容量）。
+// Agent 资源耗尽不得算到 SDP 节点头上）。
+//
+// 参与压测的多个 Agent 容量是相加的（用户分散在各台机器上），所以门槛用
+// suggested 之和而不是最小值——否则 N 台各报 2000 时任何 ≥2000 的目标都会被
+// 闸住，真正的 fail 反而拿不到。/health 的容量用空请求算，headroom 就等于
+// suggested，因此这里必须拿"本档目标 vs 建议容量之和"自行判定，不能只看 headroom。
 //
 // 闸门是"收紧"而非"放宽"：没有 Agent 快照时行为完全不变，已有测试里无快照的
 // fail 仍然是 fail；也绝不把 pass 改写成别的状态。只有在 Agent 自证触顶时，
@@ -168,15 +172,18 @@ export function agentResourceGate(
     .map((item) => finiteNumber(item.headroom_users))
     .filter((value): value is number => value !== undefined);
   const reasons = [...new Set(snapshots.flatMap((item) => (item.reasons || []).filter((line) => String(line).trim())))];
-  const suggested = suggestedValues.length ? Math.min(...suggestedValues) : undefined;
-  const headroom = headroomValues.length ? Math.min(...headroomValues) : undefined;
+  // 多台参与机的容量相加；只统计报了建议容量的那些，缺字段的机器不冒充上限。
+  const suggested = suggestedValues.length ? suggestedValues.reduce((sum, value) => sum + value, 0) : undefined;
+  const headroom = suggested !== undefined && target !== undefined
+    ? suggested - target
+    : headroomValues.length ? Math.min(...headroomValues) : undefined;
   const invalid = snapshots.some((item) => item.status === "invalid");
   const atCeiling = headroom !== undefined && headroom <= 0;
   if (!invalid && !atCeiling) {
     return { exhausted: false, suggested, headroom, reasons, explanation: "" };
   }
   const facts: string[] = [];
-  if (suggested !== undefined) facts.push(`Agent 建议容量 ${suggested}`);
+  if (suggested !== undefined) facts.push(`参与 Agent 建议容量合计 ${suggested}`);
   if (headroom !== undefined) facts.push(`余量 ${headroom}`);
   if (target !== undefined) facts.push(`本档目标 ${target}`);
   const detail = facts.length ? `（${facts.join("，")}）` : "";
@@ -259,6 +266,8 @@ export type CapacityBannerVerdict = "pass" | "fail" | "none";
 // 在线用户验收横幅裁决：fail 优先于 pass，避免 stage 与 capacityResult
 // 不一致时横幅用"达标 PASS"压过失败结论；任务执行中（busy）不采信
 // capacityResult，防止上一轮业务结果或建池期快照提前给出终态结论。
+// 结论为 inconclusive 时既不能报 pass 也不能报 fail——stage=complete 只说明
+// 任务跑完了，不代表有足够证据，横幅必须停在"无法判定"。
 export function capacityBannerVerdict(input: {
   stage?: string;
   busy?: boolean;
@@ -266,6 +275,7 @@ export function capacityBannerVerdict(input: {
 }): CapacityBannerVerdict {
   const state = input.busy ? undefined : (input.resultState ?? undefined);
   if (input.stage === "failed" || state === "fail") return "fail";
+  if (state === "inconclusive") return "none";
   if (input.stage === "complete" || state === "pass") return "pass";
   return "none";
 }

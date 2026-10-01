@@ -17,6 +17,13 @@ describe("capacityBannerVerdict", () => {
 		expect(capacityBannerVerdict({ stage: "waiting_business", resultState: "inconclusive" })).toBe("none");
 		expect(capacityBannerVerdict({ stage: "complete", busy: true })).toBe("pass");
 	});
+
+	it("never claims pass once a completed run lacks the evidence to judge", () => {
+		// stage=complete 只说明任务跑完；结论是 inconclusive（证据不足或 Agent 触顶）时横幅不得报达标。
+		expect(capacityBannerVerdict({ stage: "complete", resultState: "inconclusive" })).toBe("none");
+		expect(capacityBannerVerdict({ stage: "complete", resultState: "pass" })).toBe("pass");
+		expect(capacityBannerVerdict({ stage: "complete", resultState: "fail" })).toBe("fail");
+	});
 });
 
 describe("online capacity acceptance phase contract", () => {
@@ -267,16 +274,35 @@ describe("agent resource gate", () => {
 		expect(gate.explanation).toBe("");
 	});
 
-	it("closes when the Agent reports itself invalid and keeps the binding capacity", () => {
+	it("closes when the Agent reports itself invalid and sums the participating capacity", () => {
 		const gate = agentResourceGate([
 			{ status: "invalid", suggested_max_online_users: 2000, headroom_users: -500, reasons: ["计划 2500 用户超过 Agent 建议容量 2000"] },
 			{ status: "valid", suggested_max_online_users: 3200, headroom_users: 700, reasons: [] }
 		], 2500);
 		expect(gate.exhausted).toBe(true);
-		expect(gate.suggested).toBe(2000);
-		expect(gate.explanation).toContain("Agent 建议容量 2000");
+		expect(gate.suggested).toBe(5200);
+		expect(gate.explanation).toContain("参与 Agent 建议容量合计 5200");
 		expect(gate.explanation).toContain("不能归因于被测节点");
 		expect(gate.reasons).toContain("计划 2500 用户超过 Agent 建议容量 2000");
+	});
+
+	it("closes on a plain health snapshot where the target exceeds the summed ceiling", () => {
+		// /health 用空请求算容量，headroom 只会等于 suggested；闸门必须自己拿目标去比。
+		const gate = agentResourceGate([
+			{ status: "valid", suggested_max_online_users: 1200, headroom_users: 1200 },
+			{ status: "valid", suggested_max_online_users: 800, headroom_users: 800 }
+		], 2500);
+		expect(gate.exhausted).toBe(true);
+		expect(gate.suggested).toBe(2000);
+		expect(gate.headroom).toBe(-500);
+		expect(gate.reasons).toEqual([]);
+	});
+
+	it("stays open when the fleet's summed ceiling comfortably covers the target", () => {
+		expect(agentResourceGate([
+			{ status: "valid", suggested_max_online_users: 1200, headroom_users: 1200 },
+			{ status: "valid", suggested_max_online_users: 800, headroom_users: 800 }
+		], 1500).exhausted).toBe(false);
 	});
 
 	it("closes when the plan sits exactly at the suggested capacity with zero headroom", () => {
