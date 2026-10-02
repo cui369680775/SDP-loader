@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"quic-loader/internal/llmclient"
 )
@@ -220,5 +221,23 @@ func TestRecordAgentBaseURL(t *testing.T) {
 	}
 	if got := recordAgentBaseURL(map[string]any{}); got != "" {
 		t.Fatalf("expected empty, got %q", got)
+	}
+}
+
+// Per-turn timeouts alone would let the loop outlive the GUI's client timeout
+// and keep spending API credit, so a session past its total budget must stop
+// before any LLM call happens.
+func TestDiagTurnStopsAtSessionBudget(t *testing.T) {
+	s := &Server{}
+	session := &diagSession{
+		id:       "diag-expired",
+		deadline: time.Now().Add(-time.Second),
+	}
+	_, err := s.runDiagTurn(session)
+	if err == nil || !strings.Contains(err.Error(), "总时长上限") {
+		t.Fatalf("expected a session-budget error, got %v", err)
+	}
+	if session.turns != 0 {
+		t.Fatalf("must stop before calling the LLM, turns=%d", session.turns)
 	}
 }

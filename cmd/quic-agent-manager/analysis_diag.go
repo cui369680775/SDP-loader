@@ -25,6 +25,12 @@ const (
 	diagSessionTTL     = 30 * time.Minute
 	diagCollectTimeout = 30 * time.Second
 	diagResultMaxChars = 16000
+	// diagSessionBudget bounds one session end to end, including the time a
+	// human spends deciding on a pending collect. Per-turn timeouts alone do
+	// not: runDiagTurn builds each context from context.Background(), so after
+	// the GUI's own 300s client timeout gives up the loop could keep calling
+	// the LLM indefinitely — and every extra turn costs API credit.
+	diagSessionBudget = 6 * time.Minute
 )
 
 var diagAllowedTools = map[string]bool{
@@ -123,6 +129,9 @@ type diagSession struct {
 	turns     int
 	collected int
 	lastUsed  time.Time
+	// deadline bounds the whole session (see diagSessionBudget); set at
+	// creation and enforced at the top of every turn.
+	deadline time.Time
 	// pendingAction is the collect awaiting human authorization; consumed by
 	// executeDiagCollect after approval.
 	pendingAction *diagAction
@@ -195,6 +204,7 @@ func (s *Server) handleAnalysisDiagStart(w http.ResponseWriter, r *http.Request)
 		agentBase: agentBase,
 		notes:     strings.TrimSpace(req.ExtraNotes),
 		lastUsed:  time.Now(),
+		deadline:  time.Now().Add(diagSessionBudget),
 	}
 	// 发布前就占住会话锁：会话一旦进 map，authorize 就可能找到它，若与首个
 	// 回合并发会同时改写 session.messages。
@@ -306,7 +316,18 @@ func (s *Server) handleAnalysisDiagAuthorize(w http.ResponseWriter, r *http.Requ
 // runDiagTurn performs one LLM call and classifies the answer as either a
 // pending collect request or the final report.
 func (s *Server) runDiagTurn(session *diagSession) (diagResponse, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(session.cfg.TimeoutSec)*time.Second+30*time.Second)
+	// Total-session budget first: each turn otherwise builds its own context
+	// from context.Background(), so a runaway recursion would outlive both the
+	// GUI's client timeout and any single turn's limit.
+	remaining := time.Until(session.deadline)
+	if remaining <= 0 {
+		return diagResponse{}, fmt.Errorf("排查会话已超出 %s 总时长上限（含人工批准等待），请重新开始一次排查", diagSessionBudget)
+	}
+	turnBudget := time.Duration(session.cfg.TimeoutSec)*time.Second + 30*time.Second
+	if remaining < turnBudget {
+		turnBudget = remaining
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), turnBudget)
 	defer cancel()
 	client := llmclient.New(session.cfg)
 	session.turns++
@@ -454,8 +475,10 @@ func (s *Server) executeDiagCollect(session *diagSession) (string, bool) {
 	if out.Error != "" {
 		text += "\nerror: " + out.Error
 	}
-	if len(text) > diagResultMaxChars {
-		text = text[:diagResultMaxChars] + "\n...[manager truncated]"
+	// Byte slicing here would split a multi-byte rune and emit invalid UTF-8
+	// into the conversation; cut on rune boundaries instead.
+	if runes := []rune(text); len(runes) > diagResultMaxChars {
+		text = string(runes[:diagResultMaxChars]) + "\n...[manager truncated]"
 	}
 	// Egress redaction: collected logs may carry tokens just like run logs.
 	// Agent-reported errors mean the tool run failed, so the caller must not

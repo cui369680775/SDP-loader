@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // diag.go implements the read-only diagnostics collect endpoint used by the
@@ -163,7 +164,9 @@ func handleDiagCollect(w http.ResponseWriter, r *http.Request) {
 	output := buf.String()
 	truncated := false
 	if len(output) > diagOutputMaxBytes {
-		output = output[:diagOutputMaxBytes] + "\n...[truncated]"
+		// Cutting on a byte count can split a multi-byte rune and put invalid
+		// UTF-8 into the JSON response; back up to a rune boundary.
+		output = trimUTF8Bytes(output, diagOutputMaxBytes) + "\n...[truncated]"
 		truncated = true
 	}
 	if strings.TrimSpace(output) == "" && errText == "" {
@@ -178,4 +181,16 @@ func handleDiagCollect(w http.ResponseWriter, r *http.Request) {
 		DurationMs: duration.Milliseconds(),
 		Error:      errText,
 	})
+}
+
+// trimUTF8Bytes returns at most limit bytes of text, never splitting a rune.
+func trimUTF8Bytes(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	end := limit
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end]
 }

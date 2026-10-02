@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestBuildDiagCommandWhitelistKinds(t *testing.T) {
@@ -127,5 +128,23 @@ func TestHandleDiagCollectHTTP(t *testing.T) {
 	}
 	if resp.Kind != "system" || resp.Command == "" {
 		t.Fatalf("unexpected response: %+v", resp)
+	}
+}
+
+func TestTrimUTF8BytesNeverSplitsRune(t *testing.T) {
+	// 4-byte runes straddling the limit must be dropped whole, not cut.
+	text := strings.Repeat("a", 9) + "🚀🚀🚀"
+	got := trimUTF8Bytes(text, 10)
+	if len(got) > 10 {
+		t.Fatalf("over budget: %d bytes", len(got))
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("cut produced invalid UTF-8: %q", got)
+	}
+	if got != strings.Repeat("a", 9) {
+		t.Fatalf("expected the partial rune dropped, got %q", got)
+	}
+	if back := trimUTF8Bytes("short", 100); back != "short" {
+		t.Fatalf("under-budget text must be returned unchanged, got %q", back)
 	}
 }
