@@ -73,7 +73,7 @@ func TestDiagLoopApproveFlow(t *testing.T) {
 
 	// start → pending
 	rec := httptest.NewRecorder()
-	s.handleAnalysisDiagStart(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/diag/start",
+	s.handleAnalysisDiagStart(rec, analysisRequest(http.MethodPost, "/api/analysis/diag/start",
 		strings.NewReader(`{"record_id":"run-1","agent_base_url":"`+agent.URL+`"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("start failed: %d %s", rec.Code, rec.Body.String())
@@ -94,7 +94,7 @@ func TestDiagLoopApproveFlow(t *testing.T) {
 
 	// authorize → done
 	rec2 := httptest.NewRecorder()
-	s.handleAnalysisDiagAuthorize(rec2, httptest.NewRequest(http.MethodPost, "/api/analysis/diag/authorize",
+	s.handleAnalysisDiagAuthorize(rec2, analysisRequest(http.MethodPost, "/api/analysis/diag/authorize",
 		strings.NewReader(`{"session_id":"`+pending.SessionID+`","approve":true}`)))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("authorize failed: %d %s", rec2.Code, rec2.Body.String())
@@ -134,7 +134,7 @@ func TestDiagLoopApproveFlow(t *testing.T) {
 
 	// 会话已结束 → 再授权 404
 	rec3 := httptest.NewRecorder()
-	s.handleAnalysisDiagAuthorize(rec3, httptest.NewRequest(http.MethodPost, "/api/analysis/diag/authorize",
+	s.handleAnalysisDiagAuthorize(rec3, analysisRequest(http.MethodPost, "/api/analysis/diag/authorize",
 		strings.NewReader(`{"session_id":"`+pending.SessionID+`","approve":true}`)))
 	if rec3.Code != http.StatusNotFound {
 		t.Fatalf("finished session must 404, got %d", rec3.Code)
@@ -159,7 +159,7 @@ func TestDiagLoopRejectFlow(t *testing.T) {
 	s.agents["agt-1"] = Agent{ID: "agt-1", BaseURL: agent.URL}
 
 	rec := httptest.NewRecorder()
-	s.handleAnalysisDiagStart(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/diag/start",
+	s.handleAnalysisDiagStart(rec, analysisRequest(http.MethodPost, "/api/analysis/diag/start",
 		strings.NewReader(`{"record_id":"run-1","agent_base_url":"`+agent.URL+`"}`)))
 	var pending diagResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &pending)
@@ -171,7 +171,7 @@ func TestDiagLoopRejectFlow(t *testing.T) {
 	}
 
 	rec2 := httptest.NewRecorder()
-	s.handleAnalysisDiagAuthorize(rec2, httptest.NewRequest(http.MethodPost, "/api/analysis/diag/authorize",
+	s.handleAnalysisDiagAuthorize(rec2, analysisRequest(http.MethodPost, "/api/analysis/diag/authorize",
 		strings.NewReader(`{"session_id":"`+pending.SessionID+`","approve":false}`)))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("reject failed: %d %s", rec2.Code, rec2.Body.String())
@@ -196,7 +196,7 @@ func TestDiagLoopRejectsUnknownTool(t *testing.T) {
 	s, _ := diagTestServer(t, mock.handler)
 
 	rec := httptest.NewRecorder()
-	s.handleAnalysisDiagStart(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/diag/start",
+	s.handleAnalysisDiagStart(rec, analysisRequest(http.MethodPost, "/api/analysis/diag/start",
 		strings.NewReader(`{"record_id":"run-1"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("start failed: %d %s", rec.Code, rec.Body.String())

@@ -141,6 +141,9 @@ func (s *Server) handleAnalysisDiagStart(w http.ResponseWriter, r *http.Request)
 	if r.Method == http.MethodOptions {
 		return
 	}
+	if s.rejectRemoteAnalysis(w, r) {
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		writeJSON(w, map[string]string{"error": "method not allowed"})
@@ -223,6 +226,9 @@ func (s *Server) handleAnalysisDiagStart(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAnalysisDiagAuthorize(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	if r.Method == http.MethodOptions {
+		return
+	}
+	if s.rejectRemoteAnalysis(w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -44,12 +45,39 @@ type analysisLLMResponse struct {
 	Attempts      int             `json:"attempts"`
 }
 
+// rejectRemoteAnalysis applies the host policy to the AI egress surface
+// (/api/analysis/*). By default only loopback callers may read the stored
+// configuration or trigger a call: these endpoints hold the API key, can
+// repoint base_url at any server, and can spend the operator's credit.
+// -analysis-remote lifts the policy for deployments that deliberately drive
+// the Manager over the network. Returns true when the request was rejected.
+func (s *Server) rejectRemoteAnalysis(w http.ResponseWriter, r *http.Request) bool {
+	if s.analysisRemote || isLoopbackPeer(r.RemoteAddr) {
+		return false
+	}
+	w.WriteHeader(http.StatusForbidden)
+	writeJSON(w, map[string]string{"error": "AI智能评估接口仅限本机访问；如确需远程调用，请以 -analysis-remote 启动 Manager"})
+	return true
+}
+
+func isLoopbackPeer(remote string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remote))
+	if err != nil {
+		host = strings.TrimSpace(remote)
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 // handleAnalysisLLM runs the evidence-grounded LLM diagnosis for one run.
 // The API key never leaves this process: it is loaded from llm-config.json,
 // used for the outbound call, and only ever returned to the UI masked.
 func (s *Server) handleAnalysisLLM(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	if r.Method == http.MethodOptions {
+		return
+	}
+	if s.rejectRemoteAnalysis(w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -184,6 +212,9 @@ func (s *Server) handleAnalysisConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		return
 	}
+	if s.rejectRemoteAnalysis(w, r) {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		cfg := s.loadLLMConfig()
@@ -227,6 +258,9 @@ func (s *Server) handleAnalysisConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAnalysisTest(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	if r.Method == http.MethodOptions {
+		return
+	}
+	if s.rejectRemoteAnalysis(w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {

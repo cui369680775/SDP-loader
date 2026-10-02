@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,12 +14,78 @@ import (
 	"quic-loader/internal/llmclient"
 )
 
+// analysisRequest builds a request as the local GUI would: httptest's default
+// peer is a public address, which the AI endpoints now reject as non-loopback.
+func analysisRequest(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.RemoteAddr = "127.0.0.1:51234"
+	return req
+}
+
+// The AI endpoints hold the API key and can repoint base_url at any server, so
+// an exposed Manager port must not offer them to remote callers.
+func TestAnalysisEndpointsRejectNonLoopback(t *testing.T) {
+	remote := func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/api/analysis/config", nil)
+		req.RemoteAddr = "203.0.113.7:40000"
+		return req
+	}
+	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "llm-config.json")}
+	for name, call := range map[string]func(*httptest.ResponseRecorder){
+		"config": func(rec *httptest.ResponseRecorder) {
+			s.handleAnalysisConfig(rec, remote())
+		},
+		"llm": func(rec *httptest.ResponseRecorder) {
+			s.handleAnalysisLLM(rec, remote())
+		},
+		"test": func(rec *httptest.ResponseRecorder) {
+			s.handleAnalysisTest(rec, remote())
+		},
+		"diag_start": func(rec *httptest.ResponseRecorder) {
+			s.handleAnalysisDiagStart(rec, remote())
+		},
+		"diag_authorize": func(rec *httptest.ResponseRecorder) {
+			s.handleAnalysisDiagAuthorize(rec, remote())
+		},
+	} {
+		rec := httptest.NewRecorder()
+		call(rec)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s from a public peer: expected 403, got %d %s", name, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "仅限本机访问") {
+			t.Fatalf("%s: rejection reason missing: %s", name, rec.Body.String())
+		}
+	}
+
+	// The opt-out keeps a deliberately networked deployment working.
+	s.analysisRemote = true
+	rec := httptest.NewRecorder()
+	s.handleAnalysisConfig(rec, remote())
+	if rec.Code == http.StatusForbidden {
+		t.Fatalf("-analysis-remote must allow remote callers, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestIsLoopbackPeer(t *testing.T) {
+	for _, peer := range []string{"127.0.0.1:80", "127.5.5.5:80", "[::1]:80", "[::ffff:127.0.0.1]:80"} {
+		if !isLoopbackPeer(peer) {
+			t.Fatalf("expected loopback: %q", peer)
+		}
+	}
+	for _, peer := range []string{"192.168.1.7:80", "203.0.113.7:80", "not-an-ip:80", ""} {
+		if isLoopbackPeer(peer) {
+			t.Fatalf("expected non-loopback: %q", peer)
+		}
+	}
+}
+
 func TestAnalysisConfigRoundtrip(t *testing.T) {
 	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "llm-config.json")}
 
 	post := func(body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		s.handleAnalysisConfig(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/config", strings.NewReader(body)))
+		s.handleAnalysisConfig(rec, analysisRequest(http.MethodPost, "/api/analysis/config", strings.NewReader(body)))
 		return rec
 	}
 	if rec := post(`{"base_url":"http://llm.test/v1","api_key":"sk-secret-abcdef","model":"qwen-max"}`); rec.Code != http.StatusOK {
@@ -26,7 +93,7 @@ func TestAnalysisConfigRoundtrip(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	s.handleAnalysisConfig(rec, httptest.NewRequest(http.MethodGet, "/api/analysis/config", nil))
+	s.handleAnalysisConfig(rec, analysisRequest(http.MethodGet, "/api/analysis/config", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("config read failed: %d", rec.Code)
 	}
@@ -93,7 +160,7 @@ func TestAnalysisLLMKnowledgeInjection(t *testing.T) {
 
 	// 默认：注入内嵌知识库
 	rec := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
+	s.handleAnalysisLLM(rec, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("analysis failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -113,7 +180,7 @@ func TestAnalysisLLMKnowledgeInjection(t *testing.T) {
 
 	// include_knowledge=false：关闭注入
 	rec2 := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec2, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
+	s.handleAnalysisLLM(rec2, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("analysis failed: %d %s", rec2.Code, rec2.Body.String())
 	}
@@ -164,7 +231,7 @@ func TestAnalysisLLMEgressPolicyFromConfig(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
+	s.handleAnalysisLLM(rec, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("analysis failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -188,7 +255,7 @@ func TestAnalysisLLMEgressPolicyFromConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec2 := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec2, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
+	s.handleAnalysisLLM(rec2, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("analysis failed: %d %s", rec2.Code, rec2.Body.String())
 	}
@@ -200,7 +267,7 @@ func TestAnalysisLLMEgressPolicyFromConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec3 := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec3, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
+	s.handleAnalysisLLM(rec3, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`)))
 	if rec3.Code != http.StatusOK {
 		t.Fatalf("analysis failed: %d %s", rec3.Code, rec3.Body.String())
 	}
@@ -225,7 +292,7 @@ func TestAnalysisTestEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	s.handleAnalysisTest(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/test", nil))
+	s.handleAnalysisTest(rec, analysisRequest(http.MethodPost, "/api/analysis/test", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "deepseek-v3") {
 		t.Fatalf("expected 200 with model note, got %d %s", rec.Code, rec.Body.String())
 	}
@@ -242,7 +309,7 @@ func TestAnalysisTestEndpoint(t *testing.T) {
 	// Unconfigured endpoint must fail fast with 400.
 	empty := &Server{llmConfigPath: filepath.Join(dir, "absent.json")}
 	rec2 := httptest.NewRecorder()
-	empty.handleAnalysisTest(rec2, httptest.NewRequest(http.MethodPost, "/api/analysis/test", nil))
+	empty.handleAnalysisTest(rec2, analysisRequest(http.MethodPost, "/api/analysis/test", nil))
 	if rec2.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for missing config, got %d", rec2.Code)
 	}
@@ -251,7 +318,7 @@ func TestAnalysisTestEndpoint(t *testing.T) {
 func TestAnalysisLLMMissingConfig(t *testing.T) {
 	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "missing.json")}
 	rec := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"x"}`)))
+	s.handleAnalysisLLM(rec, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"x"}`)))
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "未配置") {
 		t.Fatalf("expected 400 unconfigured, got %d %s", rec.Code, rec.Body.String())
 	}
@@ -268,7 +335,7 @@ func TestAnalysisLLMUnknownRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"nope"}`)))
+	s.handleAnalysisLLM(rec, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"nope"}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d %s", rec.Code, rec.Body.String())
 	}
@@ -324,7 +391,7 @@ func TestAnalysisLLMEndToEndWithMockLLM(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
+	s.handleAnalysisLLM(rec, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("analysis failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -394,7 +461,7 @@ func TestAnalysisLLMRepairsInvalidOutputOnce(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	s.handleAnalysisLLM(rec, httptest.NewRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
+	s.handleAnalysisLLM(rec, analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("analysis failed: %d %s", rec.Code, rec.Body.String())
 	}

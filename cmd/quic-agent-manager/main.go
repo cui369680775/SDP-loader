@@ -156,18 +156,22 @@ type Server struct {
 	historyPath            string
 	llmConfigPath          string
 	knowledgeDir           string
-	diagSessions           map[string]*diagSession
-	diagMu                 sync.Mutex
-	historyMu              sync.RWMutex
-	historyLoaded          bool
-	historyCache           []map[string]any
-	sshTunnels             map[string]*SSHTunnel
-	categrafDeployments    map[string]categrafDeployment
-	reverseSessions        map[string]*reverseSession
-	reversePending         map[string]chan agentgateway.CommandResult
-	publicURL              string
-	enrollmentToken        string
-	iperfLeases            map[string]iperfLease
+	// analysisRemote relaxes the AI egress endpoints' loopback-only policy
+	// (see rejectRemoteAnalysis). Default false: an exposed Manager port must
+	// not hand out a way to repoint the LLM base_url or burn API credit.
+	analysisRemote      bool
+	diagSessions        map[string]*diagSession
+	diagMu              sync.Mutex
+	historyMu           sync.RWMutex
+	historyLoaded       bool
+	historyCache        []map[string]any
+	sshTunnels          map[string]*SSHTunnel
+	categrafDeployments map[string]categrafDeployment
+	reverseSessions     map[string]*reverseSession
+	reversePending      map[string]chan agentgateway.CommandResult
+	publicURL           string
+	enrollmentToken     string
+	iperfLeases         map[string]iperfLease
 }
 
 // resolveLicensePath falls back to the machine-wide license location when the
@@ -212,6 +216,7 @@ func main() {
 	historyPath := flag.String("history-store", "./manager-data/run-history.json", "persistence store for run history records")
 	llmConfigFile := flag.String("llm-config", "./manager-data/llm-config.json", "persistence file for AI智能评估 LLM endpoint configuration (api key, 0600)")
 	knowledgeDirectory := flag.String("knowledge-dir", "", "directory of *.md knowledge documents for AI智能评估 (empty = built-in embedded knowledge)")
+	analysisRemote := flag.Bool("analysis-remote", false, "allow non-loopback callers to reach /api/analysis/* (default: loopback only, so an exposed Manager port cannot repoint the LLM endpoint or spend API credit)")
 	publicURL := flag.String("public-url", "", "stable public Manager URL advertised to Agents and install bundles")
 	enrollmentToken := flag.String("agent-enrollment-token", "", "shared enrollment token for first Agent registration; if empty, one is auto-generated and persisted next to -store")
 	licenseFile := flag.String("license", "", "license file path (default: license.dat next to the Agent config)")
@@ -251,6 +256,7 @@ func main() {
 		historyPath:            *historyPath,
 		llmConfigPath:          *llmConfigFile,
 		knowledgeDir:           strings.TrimSpace(*knowledgeDirectory),
+		analysisRemote:         *analysisRemote,
 		diagSessions:           map[string]*diagSession{},
 		sshTunnels:             make(map[string]*SSHTunnel),
 		categrafDeployments:    make(map[string]categrafDeployment),
