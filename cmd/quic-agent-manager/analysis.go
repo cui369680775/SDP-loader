@@ -140,7 +140,9 @@ func (s *Server) handleAnalysisLLM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result := analysis.SanitizeReport(&parsed, built)
-		warnings = append(warnings, result.Warnings...)
+		// 每轮重置：repair 后最终返回的只是最后一轮的报告，把首轮被丢弃的
+		// finding 的告警一并带回，会让 UI 显示报告里并不存在的问题。
+		warnings = result.Warnings
 		if result.NeedsRepair() && attempt == 0 {
 			messages = analysis.BuildRepairMessages(built, req.ExtraNotes, result.Structural)
 			continue
