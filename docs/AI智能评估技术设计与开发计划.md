@@ -10,9 +10,15 @@
 ### 红线（与 AGENTS.md 一致）
 
 1. **验收判定不由 LLM 做出**。容量验收始终走 `evaluateCapacityAcceptance` 等纯函数与 `internal/assessment` 规则引擎；AI 结论在 UI 与报告中固定携带免责行："诊断参考，验收判定以规则引擎为准"。
+   代码层兜底：`SanitizeReport` 用正则扫描 summary / findings / recommendations 中的
+   「验收通过 / 达标 / 满足目标」类措辞，命中即写入 `warnings`（GUI「校验提示」可见），
+   提示该句不作为验收依据——提示词约束是软的，这条是硬的。
 2. **证据约束防幻觉**：每个 finding 必须引用本次上下文中真实给出的 `evidence_refs`，服务端与客户端双重校验，非法引用直接剔除该条并记录 warning。
 3. **数据不完整必须降级**：上下文被截断/省略时，`data_quality` 强制从 `complete` 下调为 `partial`。
 4. **API Key 只存 Manager 侧**（`manager-data/llm-config.json`，0600），GET 配置返回掩码，日志不打印。
+5. **AI 端点默认只听本机**：`/api/analysis/*` 五个端点校验 `RemoteAddr` 为回环地址，
+   非本机调用返回 403 与可操作提示；确需远程调用时以 `-analysis-remote` 启动 Manager。
+   （回环判定不看 Host/X-Forwarded-For，只看 TCP 对端地址。）
 
 ## 2. 总体架构
 
@@ -42,7 +48,8 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
 |---|---|
 | `internal/llmclient/llmclient.go` | OpenAI 兼容 client：Config/Complete/TestConnection/MaskKey；429/5xx 重试一次；错误信息不含密钥 |
 | `internal/analysis/types.go` | `SuspiciousPoint` / `Report{summary,confidence,data_quality,findings,limitations,recommendations}` 及枚举常量 |
-| `internal/analysis/context.go` | `BuildContext(record, points, maxChars)`：10 个证据章节按优先级装入预算（默认 96000 字符），产出 `EvidenceKeys`（`data.*` / `assess.*` / `alert.*` / `suspicious.*`）、`Omitted`、`Truncated` |
+| `internal/analysis/context.go` | `BuildContext(record, points, maxChars)`：10 个证据章节按优先级装入预算（默认 96000 字符，`max_chars` 可由请求指定但
+  上限 `MaxCharsLimit` 400000——无上界会把超大上下文当默认值直接发出去），产出 `EvidenceKeys`（`data.*` / `assess.*` / `alert.*` / `suspicious.*`）、`Omitted`、`Truncated` |
 | `internal/analysis/prompt.go` | system prompt 硬规则（证据约束 / 数据质量 / 验收红线 / 至少 1 条 finding / 只输出 JSON）+ `BuildMessages` / `BuildRepairMessages` |
 | `internal/analysis/report.go` | `ParseReport`（去代码围栏、从首个 `{` 解码）、`SanitizeReport`（引用过滤、质量降级、超长裁剪，区分 warnings 与 structural） |
 | `cmd/quic-agent-manager/analysis.go` | `handleAnalysisLLM` / `handleAnalysisConfig` / `handleAnalysisTest` + llm-config 读写（`-llm-config` flag，默认 `./manager-data/llm-config.json`）+ 知识库加载（`-knowledge-dir` flag，默认内嵌） |
@@ -87,8 +94,10 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
 
 ## 5. 测试与验证
 
-- Go：`internal/llmclient`（8）、`internal/analysis`（14）、`cmd/quic-agent-manager` 分析端点（6，含 mock LLM 端到端、修复重试、配置掩码）
-- 前端 vitest：`analysisReport`(7) / `suspiciousPoints`(6) / `llmClient`(5) / `reportExport` AI 段(2)
+- Go：`internal/llmclient`（11）、`internal/analysis`（48，含脱敏/prompt/上下文/红线断言）、
+  `cmd/quic-agent-manager` 分析端点（15，含 mock LLM 端到端、修复重试、配置掩码、
+  非本机拒绝、排查会话总时长预算）
+- 前端 vitest：`analysisReport`(8) / `suspiciousPoints`(7) / `llmClient`(6) / `reportExport` AI 段(2)
 - 全量门禁：`rtk go test ./...`、`rtk npm test`、`rtk npm run build`、`rtk git diff --check`
 
 ## 6. Phase 4：授权式 Agent 排查（已实现）
@@ -109,10 +118,14 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
   `/home/xindun/sdp/<服务>/logs/*` 与 `/home/xindun/agw/logs/*`，pattern 字符集白名单 +
   禁止前导 `-` + `--` 分隔 + 15s 超时 + 64KB 输出上限；**无 shell 注入面，写操作永久禁用**。
 - **循环边界**：采集轮数上限 5（超出强制收敛输出报告）、非法工具自动拒绝并重提示、
-  解析/校验失败最多重试至轮数上限、会话 30 分钟 TTL（`Server.diagSessions`）。
+  解析/校验失败最多重试至轮数上限、**单次排查会话总时长 6 分钟**
+  （`diagSessionBudget`，含人工批准等待——每轮各自 `context.Background()` 超时
+  只能约束单轮，会话级预算才能防止循环活过 GUI 客户端 300s 超时继续烧 token）、
+  空闲会话 30 分钟 TTL 回收（`Server.diagSessions`）。
 - **端点**：`POST /api/analysis/diag/start`、`POST /api/analysis/diag/authorize`。
-- 测试：Agent `diag_test.go`（类型白名单/路径逃逸/pattern 注入/HTTP）、
-  Manager `analysis_diag_test.go`（批准流含采集脱敏断言/拒绝流/非法工具/会话回收）。
+- 测试：Agent `diag_test.go`（类型白名单/路径逃逸/pattern 注入/HTTP/64KB 截断不切 rune）、
+  Manager `analysis_diag_test.go`（批准流含采集脱敏断言/拒绝流/非法工具/会话回收/
+  总时长预算在调 LLM 前拦截）。
 
 ## 7. Phase 5：产品知识库（已实现）
 
@@ -145,6 +158,11 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
    `data.logs` 证据键同步移除）。附加说明 `extra_notes` 同样脱敏。
 3. **UI 披露**：配置区常驻「数据出境说明」——列出发送内容清单、去向 base_url、
    脱敏覆盖范围、API Key 存放位置（Manager 本地 0600）。
+4. **脱敏后复验 JSON**：文本级规则可能把 `"token":{"value":"..."}` 这类**对象值**
+   切坏（把 `":{` 当成值吃掉，产出非法 JSON）。`redactContextJSON` 先跑
+   `RedactText`，`json.Valid` 不过则回退到 `redactJSONTree`——按 key 在树上整块替换成
+   `"[REDACTED]"`/`"[REDACTED-ID]"` 再序列化，保证送出去的永远是合法 JSON。
+   敏感 key 白名单见 `sensitiveKeyRe` / `identityKeyRe`。
 
 知识库文档本身零凭据（`knowledge/README.md` 维护规则），随二进制内嵌分发。
 测试：`internal/analysis/redact_test.go`（规则用例 / JSON 保形 / 默认脱敏 /

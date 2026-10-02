@@ -857,3 +857,27 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 测试：analysisRequest 统一以 loopback peer 发起，新增 2 项覆盖 403、`-analysis-remote` 放行与 isLoopbackPeer 判定，包内 112 → 114
 
 ---
+## 2026-10-02 :: 88fc022 :: feat(analysis): 上下文预算设上限，脱敏后校验 JSON 结构
+
+- max_chars 原先只做 <=0 的默认值回退，请求方可以传任意大的值：新增 resolveMaxChars，超过 MaxCharsLimit（400000）一律钳到上限，避免单次请求把提示词撑到任意大甚至超过端点上下文窗口
+- 脱敏直接作用在序列化后的 JSON 上，凭据形 key 的取值是对象时规则会吞掉左花括号，产出的 payload 无法解析却照发不误。现改为脱敏后先验 json.Valid，不合法则回到解析后的树上做同样的掩码（字符串叶子过 RedactText，凭据/身份 key 整值替换），结构永远不被正则触碰
+- 测试 +2：上限钳位、对象型凭据值下 payload 仍合法且值已被掩码
+
+---
+
+## 2026-10-02 :: 09bdb64 :: fix(analysis): 排查会话加上总时长预算，采集输出按 rune 截断
+
+- runDiagTurn 每轮都从 context.Background() 起一个新超时，会话整体没有上限：GUI 的 300s 客户端超时断开后，循环仍可继续调用 LLM，每多一轮都是操作者的 API 费用。新增 diagSessionBudget（6 分钟，含人工批准等待），会话创建时写入 deadline，每轮先校验、再把单轮预算钳到剩余时间内
+- executeDiagCollect 与 Agent 侧 diag 输出原本按字节切 16000/64KB，会把多字节汉字或 emoji 从中间劈开，产生非法 UTF-8。两处改为 rune 边界截断，Agent 侧新增 trimUTF8Bytes（回退到完整 rune 起始）
+- 测试 +2：超时会话在调用 LLM 前即报错、trimUTF8Bytes 不产生非法 UTF-8
+
+---
+
+## 2026-10-02 :: 09147f4 :: feat(analysis): 代码层兜住「验收判定不由 LLM 做」这条红线
+
+- 红线①原先只有提示词第 3 条和 UI 免责文案兜着，模型写出「本次验收通过」时没有任何校验动作，读者会当成平台结论
+- SanitizeReport 新增 acceptanceVerdictPhrase：在 summary、finding 标题/正文、recommendations 中匹配「验收/目标/指标」与「通过/达标/满足/达成」等判定词相邻出现的情况，命中即产出校验告警（GUI 的「校验提示」框可见），指明该句不作为验收依据、结论只由规则引擎给出
+- 正则限定在 12 字符内的相邻窗口，只提目标值的诊断句（如「p95 为 520ms，对比目标值 200ms 偏高」）不会被误标
+- 测试 +2：三类判定措辞触发告警、普通目标提及不误报
+
+---
