@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"quic-loader/internal/analysis"
@@ -125,6 +126,12 @@ type diagSession struct {
 	// pendingAction is the collect awaiting human authorization; consumed by
 	// executeDiagCollect after approval.
 	pendingAction *diagAction
+	// mu guards every field above. One authorize turn owns it for its whole
+	// duration (TryLock, never blocking), so two concurrent approvals of the
+	// same session can no longer append to session.messages at once — a real
+	// data race on the backing array. diagMu is always released before this
+	// lock is taken, so the two never wait on each other.
+	mu sync.Mutex
 }
 
 // handleAnalysisDiagStart opens (or immediately completes) one deep-dive
@@ -186,6 +193,11 @@ func (s *Server) handleAnalysisDiagStart(w http.ResponseWriter, r *http.Request)
 		notes:     strings.TrimSpace(req.ExtraNotes),
 		lastUsed:  time.Now(),
 	}
+	// 发布前就占住会话锁：会话一旦进 map，authorize 就可能找到它，若与首个
+	// 回合并发会同时改写 session.messages。
+	session.mu.Lock()
+	defer session.mu.Unlock()
+
 	s.diagMu.Lock()
 	if s.diagSessions == nil {
 		s.diagSessions = map[string]*diagSession{}
@@ -235,6 +247,15 @@ func (s *Server) handleAnalysisDiagAuthorize(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, map[string]string{"error": "排查会话不存在或已过期，请重新开始"})
 		return
 	}
+	// 一轮 authorize 拿走整个会话的锁直到本轮回合结束。用 TryLock：同一个会话
+	// 的第二次批准不该排队等 LLM 调用，直接报“正在处理”即可；diagMu 已先释放，
+	// 两把锁不会互相卡住。
+	if !session.mu.TryLock() {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "该排查会话正在处理上一次授权，请稍候"})
+		return
+	}
+	defer session.mu.Unlock()
 
 	if !req.Approve {
 		session.pendingAction = nil
@@ -243,15 +264,24 @@ func (s *Server) handleAnalysisDiagAuthorize(w http.ResponseWriter, r *http.Requ
 			Content: "用户拒绝了本次采集请求。请基于已有证据继续：能下结论就输出完整报告 JSON（不带 action）；证据不足则在报告的 limitations 中说明还缺什么，不要重复请求同一工具。",
 		})
 	} else {
-		result := s.executeDiagCollect(session)
+		result, collected := s.executeDiagCollect(session)
 		session.pendingAction = nil
-		session.collected++
-		diagKey := fmt.Sprintf("diag.%d", session.collected)
-		session.built.EvidenceKeys = append(session.built.EvidenceKeys, diagKey)
-		session.messages = append(session.messages, llmclient.Message{
-			Role:    "user",
-			Content: fmt.Sprintf("工具执行结果（%s，新增可用 evidence_ref: %s）：\n%s", diagKey, diagKey, result),
-		})
+		if !collected {
+			// 没采到数据就不产生证据键：否则 diag.N 会指向一次失败采集，
+			// 模型可以拿它把「证据缺失」写成「有证据」。
+			session.messages = append(session.messages, llmclient.Message{
+				Role:    "user",
+				Content: "工具执行结果（未取得有效数据，不产生新的 evidence_ref）：\n" + result,
+			})
+		} else {
+			session.collected++
+			diagKey := fmt.Sprintf("diag.%d", session.collected)
+			session.built.EvidenceKeys = append(session.built.EvidenceKeys, diagKey)
+			session.messages = append(session.messages, llmclient.Message{
+				Role:    "user",
+				Content: fmt.Sprintf("工具执行结果（%s，新增可用 evidence_ref: %s）：\n%s", diagKey, diagKey, result),
+			})
+		}
 	}
 
 	resp, err := s.runDiagTurn(session)
@@ -369,15 +399,17 @@ func (s *Server) runDiagTurn(session *diagSession) (diagResponse, error) {
 }
 
 // executeDiagCollect dispatches the approved collect to the target Agent and
-// returns a conversation-ready, egress-redacted summary.
-func (s *Server) executeDiagCollect(session *diagSession) string {
+// returns a conversation-ready, egress-redacted summary. The second result
+// reports whether the Agent actually produced data; only then does the caller
+// mint a diag.N evidence key.
+func (s *Server) executeDiagCollect(session *diagSession) (string, bool) {
 	agent, ok := s.resolveDiagAgent(session)
 	if !ok {
-		return "采集失败：无法解析目标执行端（Agent），请改用其他证据或直接给出结论。"
+		return "采集失败：无法解析目标执行端（Agent），请改用其他证据或直接给出结论。", false
 	}
 	action := session.pendingAction
 	if action == nil {
-		return "采集失败：内部状态缺失，请重新开始排查会话。"
+		return "采集失败：内部状态缺失，请重新开始排查会话。", false
 	}
 	body := map[string]any{"kind": action.Tool}
 	for key, value := range action.Args {
@@ -393,10 +425,10 @@ func (s *Server) executeDiagCollect(session *diagSession) string {
 	raw, _ := json.Marshal(body)
 	resp, err := s.dispatchAgentRequest(agent, http.MethodPost, "/api/diag/collect", nil, raw, diagCollectTimeout)
 	if err != nil {
-		return "采集执行失败: " + err.Error()
+		return "采集执行失败: " + err.Error(), false
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Sprintf("采集被拒绝（HTTP %d）: %s", resp.StatusCode, clipDiagText(string(resp.Body), 800))
+		return fmt.Sprintf("采集被拒绝（HTTP %d）: %s", resp.StatusCode, clipDiagText(string(resp.Body), 800)), false
 	}
 	var out struct {
 		Command    string `json:"command"`
@@ -407,7 +439,7 @@ func (s *Server) executeDiagCollect(session *diagSession) string {
 		Error      string `json:"error"`
 	}
 	if err := json.Unmarshal(resp.Body, &out); err != nil {
-		return "采集响应无法解析: " + err.Error()
+		return "采集响应无法解析: " + err.Error(), false
 	}
 	text := fmt.Sprintf("command: %s\nexit_code: %d (%dms)%s\noutput:\n%s",
 		out.Command, out.ExitCode, out.DurationMs,
@@ -420,7 +452,9 @@ func (s *Server) executeDiagCollect(session *diagSession) string {
 		text = text[:diagResultMaxChars] + "\n...[manager truncated]"
 	}
 	// Egress redaction: collected logs may carry tokens just like run logs.
-	return analysis.RedactText(text)
+	// Agent-reported errors mean the tool run failed, so the caller must not
+	// mint an evidence key for it.
+	return analysis.RedactText(text), out.Error == ""
 }
 
 func (s *Server) resolveDiagAgent(session *diagSession) (Agent, bool) {
