@@ -3,6 +3,7 @@ package analysis
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -135,7 +136,37 @@ func SanitizeReport(report *Report, built BuiltContext) SanitizeResult {
 
 	report.Limitations = clipList(report.Limitations, 20, 500)
 	report.Recommendations = clipList(report.Recommendations, 20, 500)
+
+	// Red line ①: acceptance verdicts belong to the platform's rule engine
+	// (assessment), never to the model. The prompt forbids them; this makes
+	// the violation visible in the UI instead of letting the sentence pass
+	// as if the platform had judged it.
+	if phrase := acceptanceVerdictPhrase(report); phrase != "" {
+		warnf("输出含验收判定措辞（%q）：验收结论只由平台规则引擎给出，本报告的该句不作为验收依据", phrase)
+	}
 	return result
+}
+
+// acceptanceVerdictRe matches a verdict word next to an acceptance/target
+// word, in either order, within a short span so an ordinary sentence about
+// latency targets ("目标为 200ms") is not flagged.
+var acceptanceVerdictRe = regexp.MustCompile(
+	`(?:验收|目标|目标值|指标)[^。；\n]{0,12}(?:通过|不通过|未通过|达标|未达标|合格|不合格|满足|未满足|达成|未达成|达到|未达到)|(?:通过|不通过|未通过|达标|未达标|满足|未满足|达成|未达成|达到|未达到)[^。；\n]{0,12}(?:验收|目标|指标)`)
+
+// acceptanceVerdictPhrase reports the first acceptance verdict found in the
+// report body, or "" when the model stayed within its diagnostic lane.
+func acceptanceVerdictPhrase(report *Report) string {
+	candidates := []string{report.Summary}
+	for _, finding := range report.Findings {
+		candidates = append(candidates, finding.Title, finding.Detail)
+	}
+	candidates = append(candidates, report.Recommendations...)
+	for _, text := range candidates {
+		if match := acceptanceVerdictRe.FindString(text); match != "" {
+			return clip(match, 80)
+		}
+	}
+	return ""
 }
 
 func filterAllowed(refs []string, allowed map[string]bool) []string {

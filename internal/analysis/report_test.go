@@ -149,3 +149,55 @@ func TestBuildRepairMessagesCarriesIssues(t *testing.T) {
 		t.Fatalf("repair message must carry issues: %s", messages[3].Content)
 	}
 }
+
+// Red line ①: the model must not hand down an acceptance verdict — the rule
+// engine does. When it tries anyway, the violation has to surface as a
+// validation warning instead of reading as a platform judgment.
+func TestSanitizeReportFlagsAcceptanceVerdicts(t *testing.T) {
+	built := BuiltContext{EvidenceKeys: []string{"data.basic"}}
+	verdicts := []string{
+		"本次压测验收通过，各项目标值均达标。",
+		"错误率 1%，满足目标，建议验收。",
+		"各项指标已达成目标要求。",
+	}
+	for _, summary := range verdicts {
+		report := Report{
+			Summary:     summary,
+			Confidence:  "high",
+			DataQuality: "complete",
+			Findings: []Finding{
+				{Title: "结论", Severity: "info", Detail: summary, EvidenceRefs: []string{"data.basic"}},
+			},
+		}
+		result := SanitizeReport(&report, built)
+		found := false
+		for _, warning := range result.Warnings {
+			if strings.Contains(warning, "验收判定") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("verdict %q must raise an acceptance-verdict warning, got %v", summary, result.Warnings)
+		}
+	}
+}
+
+// Ordinary diagnostic sentences that merely mention targets must stay clean,
+// otherwise the warning stops meaning anything.
+func TestSanitizeReportIgnoresPlainTargetMentions(t *testing.T) {
+	built := BuiltContext{EvidenceKeys: []string{"data.basic"}}
+	report := Report{
+		Summary:     "p95 由 450ms 升到 520ms，业务请求延迟在目标区间内波动。",
+		Confidence:  "high",
+		DataQuality: "complete",
+		Findings: []Finding{
+			{Title: "延迟劣化", Severity: "warning", Detail: "并发 200 时 p95 为 520ms，对比目标值 200ms 偏高。", EvidenceRefs: []string{"data.basic"}},
+		},
+	}
+	result := SanitizeReport(&report, built)
+	for _, warning := range result.Warnings {
+		if strings.Contains(warning, "验收判定") {
+			t.Fatalf("plain target mention must not be flagged: %v", result.Warnings)
+		}
+	}
+}
