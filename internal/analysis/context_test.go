@@ -211,3 +211,56 @@ func TestBuildContextSurvivesOddShapes(t *testing.T) {
 		t.Fatal("basic section required")
 	}
 }
+
+func TestResolveMaxChars(t *testing.T) {
+	cases := map[int]int{
+		0:                 DefaultMaxChars,
+		-1:                DefaultMaxChars,
+		1234:              1234,
+		MaxCharsLimit:     MaxCharsLimit,
+		MaxCharsLimit + 1: MaxCharsLimit,
+		10_000_000:        MaxCharsLimit,
+	}
+	for requested, want := range cases {
+		if got := resolveMaxChars(requested); got != want {
+			t.Fatalf("resolveMaxChars(%d) = %d, want %d", requested, got, want)
+		}
+	}
+}
+
+// Redaction runs over the serialized payload, so a credential-shaped key whose
+// value is an object lets the rule consume the opening brace: the payload
+// would reach the model unparseable. The tree fallback must keep it valid and
+// still mask the value.
+func TestRedactionKeepsPayloadValidWhenCredentialValueIsObject(t *testing.T) {
+	record := fixtureRecord()
+	record["businessSummary"] = map[string]any{
+		"token":  map[string]any{"value": "supersecretvalue", "issued_at": "2026-01-01"},
+		"device": map[string]any{"devFp": "fp-not-really"},
+		"plain":  "INFO ok",
+	}
+	built := BuildContext(record, nil, 0)
+	if built.JSON == "" {
+		t.Fatal("empty context")
+	}
+	if !json.Valid([]byte(built.JSON)) {
+		t.Fatalf("redaction broke the payload: %s", built.JSON)
+	}
+	if strings.Contains(built.JSON, "supersecretvalue") || strings.Contains(built.JSON, "fp-not-really") {
+		t.Fatalf("secrets under credential/identity keys must be masked: %s", built.JSON)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(built.JSON), &payload); err != nil {
+		t.Fatalf("payload must stay parseable: %v", err)
+	}
+	summary, ok := payload["business_summary"].(map[string]any)
+	if !ok {
+		t.Fatalf("business_summary missing or wrong type: %#v", payload["business_summary"])
+	}
+	if summary["token"] != "[REDACTED]" {
+		t.Fatalf("credential key must be masked outright: %#v", summary)
+	}
+	if device, ok := summary["device"].(map[string]any); !ok || device["devFp"] != "[REDACTED-ID]" {
+		t.Fatalf("nested identity key must be masked: %#v", summary["device"])
+	}
+}

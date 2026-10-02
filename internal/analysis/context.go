@@ -14,6 +14,12 @@ import (
 // cloud (32k+) and self-hosted (vLLM/Ollama default) contexts.
 const DefaultMaxChars = 96000
 
+// MaxCharsLimit caps an operator-supplied max_chars. That field is a budget
+// hint, not permission to build an arbitrarily large prompt: unbounded it
+// turns every run into a large, expensive call and can exceed the endpoint's
+// context window outright. Requests above the cap are silently clamped.
+const MaxCharsLimit = 400000
+
 // BuiltContext is the token-budgeted evidence bundle for one run.
 type BuiltContext struct {
 	// EvidenceKeys lists every ref the LLM is allowed to cite.
@@ -62,16 +68,86 @@ func BuildContext(record map[string]any, points []SuspiciousPoint, maxChars int)
 func BuildContextWithOptions(record map[string]any, points []SuspiciousPoint, opts Options) BuiltContext {
 	built := buildContextCore(record, points, opts)
 	if !opts.KeepSensitive && built.JSON != "" {
-		built.JSON = RedactText(built.JSON)
+		built.JSON = redactContextJSON(built.JSON)
 	}
 	return built
 }
 
-func buildContextCore(record map[string]any, points []SuspiciousPoint, opts Options) BuiltContext {
-	maxChars := opts.MaxChars
-	if maxChars <= 0 {
-		maxChars = DefaultMaxChars
+// redactContextJSON masks the serialized payload. The text-level pass is the
+// fast path; when its replacement breaks structure — a credential-shaped key
+// whose value is an object makes the rule swallow the opening brace, leaving
+// the payload unparseable — the same masking is re-applied over the parsed
+// tree, where no rule can touch structure at all.
+func redactContextJSON(raw string) string {
+	redacted := RedactText(raw)
+	if json.Valid([]byte(redacted)) {
+		return redacted
 	}
+	return redactJSONTree(raw)
+}
+
+// redactJSONTree parses the payload, masks every string leaf, and fully masks
+// any value held under a credential/identity key, then re-serializes. The
+// parse is a defensive fallback: the input comes from marshalPayload, so it
+// is valid JSON by construction.
+func redactJSONTree(raw string) string {
+	var tree any
+	if err := json.Unmarshal([]byte(raw), &tree); err != nil {
+		return RedactText(raw)
+	}
+	obj, ok := tree.(map[string]any)
+	if !ok {
+		return RedactText(raw)
+	}
+	redactJSONNode(obj)
+	out, err := marshalPayload(obj)
+	if err != nil {
+		return RedactText(raw)
+	}
+	return string(out)
+}
+
+// Same key sets as credentialShape/identityShape in redact.go, anchored as
+// whole keys so a JSON field name masks its value outright.
+var (
+	sensitiveKeyRe = regexp.MustCompile(`(?i)^(authorization|access_token|refresh_token|refreshToken|token|password|passwd|pwd|secret|api_key|apikey|private_key|privateKey|preTicket|sessionId|cookie|devFp|device_fp|deviceId|device_id|sdp-device|userId|user_id|username)$`)
+	identityKeyRe  = regexp.MustCompile(`(?i)^(devFp|device_fp|deviceId|device_id|sdp-device|userId|user_id|username)$`)
+)
+
+// redactJSONNode mutates the tree in place: masked strings, masked secrets
+// under sensitive keys. Non-string values under a sensitive key are replaced
+// wholesale rather than descended into, so a nested secret cannot leak.
+func redactJSONNode(node any) {
+	switch typed := node.(type) {
+	case map[string]any:
+		for key, value := range typed {
+			if sensitiveKeyRe.MatchString(key) {
+				if identityKeyRe.MatchString(key) {
+					typed[key] = "[REDACTED-ID]"
+				} else {
+					typed[key] = "[REDACTED]"
+				}
+				continue
+			}
+			if child, ok := value.(string); ok {
+				typed[key] = RedactText(child)
+				continue
+			}
+			redactJSONNode(value)
+		}
+	case []any:
+		for index, value := range typed {
+			if child, ok := value.(string); ok {
+				typed[index] = RedactText(child)
+				continue
+			}
+			redactJSONNode(value)
+		}
+	}
+}
+
+func buildContextCore(record map[string]any, points []SuspiciousPoint, opts Options) BuiltContext {
+	maxChars := resolveMaxChars(opts.MaxChars)
 	keys := make([]string, 0, 32)
 	addKey := func(key string) {
 		keys = append(keys, key)
@@ -237,6 +313,19 @@ func buildContextCore(record map[string]any, points []SuspiciousPoint, opts Opti
 		built.Truncated = true
 	}
 	return built
+}
+
+// resolveMaxChars turns the operator's budget hint into the value the builder
+// actually enforces: unset means the default, anything above the cap is
+// clamped so one request cannot ask for an arbitrarily large prompt.
+func resolveMaxChars(requested int) int {
+	if requested <= 0 {
+		return DefaultMaxChars
+	}
+	if requested > MaxCharsLimit {
+		return MaxCharsLimit
+	}
+	return requested
 }
 
 func marshalPayload(payload map[string]any) ([]byte, error) {
