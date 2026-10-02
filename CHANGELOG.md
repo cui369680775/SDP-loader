@@ -848,3 +848,12 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 新增 prompt_test.go 6 项：定界符中和、JSON 仍可解析、notes 同样处理、规则存在于共享 system prompt
 
 ---
+
+## 2026-10-02 :: 1dccec2 :: feat(analysis): AI 端点默认仅限本机访问
+
+- Manager 监听 0.0.0.0:18081、`/api/*` 无认证且 CORS 为 `*`，任何能连到 18081 的主机都能把 base_url 改到自己的服务器让日志原样外发、或反复调用 `/api/analysis/llm` 消耗操作者的 API 额度
+- 五个 `/api/analysis/*` 入口统一先过 rejectRemoteAnalysis：默认拒绝非 loopback 来源（403 并说明原因），新增 `-analysis-remote=true` 供确需远程调用的部署显式放开；本机 Tauri GUI 走 127.0.0.1，行为不变
+- Agent 反向通道 `/api/agent/*` 已有 enrollment token，本改动不影响其可用性
+- 测试：analysisRequest 统一以 loopback peer 发起，新增 2 项覆盖 403、`-analysis-remote` 放行与 isLoopbackPeer 判定，包内 112 → 114
+
+---
