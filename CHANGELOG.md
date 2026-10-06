@@ -881,3 +881,14 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 测试 +2：三类判定措辞触发告警、普通目标提及不误报
 
 ---
+## 2026-10-06 :: 7eaac03 :: fix(acceptance): iperf 吞吐与 Mock 新建连接分端口，铺底数据预建两个工具应用
+
+- 目标验收页新增 Mock 服务独立端口（默认 10021），不再复用 iperf3 的 5201；两端口与同一台 Agent 绑定时给出冲突提示并拦截启动
+- iperf3 默认端口统一改为 10020（GUI、Agent 端、默认配置与文案）
+- 存量配置一次性迁移：只有 business.mockServerPort 缺失时才把 5201 迁成 10020，用户后续手工改回 5201 不会被再次改写
+- 铺底数据新增“工具应用铺底”面板：开关 + iperf/Mock 端口 + 回源 IP，seed-loader 默认创建两个工具应用（iperf 三协议 http/udp/tcp@10020、mock http@10021），自动并入绑定与性能组授权；回源 IP 留空时沿用应用目标起始 IP
+- 修复 managedMockServer 换端口失败时会把在跑服务停掉的问题：先绑定新端口再释放旧的，同端口换协议仍先释放再绑定
+- 测试：seed-loader 工具应用 payload 断言、Mock 端口争用回归、端口冲突 helper 四组合、存量配置迁移三条用例；四门禁 rtk go test 595 通过 / rtk npm test 355 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
