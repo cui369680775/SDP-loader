@@ -82,6 +82,24 @@ function successfulDialBuckets(capacity: any): Array<{ second: number; value: nu
 export const minSteadyDialBuckets = 5;
 export const minDialBucketCoverage = 0.5;
 
+// 吞吐压测（iperf3 -s）与新建连接验收（Mock 服务）跑在同一个 Agent 上，
+// 两端口相同会让后启动的一方绑定失败，或让前者的存活探测误判后者已就绪。
+export type AcceptanceServicePorts = {
+  iperfPort: number;
+  mockPort: number;
+  conflict: boolean;
+};
+
+export function acceptanceServicePorts(tunnelPort: number, mockPort: number): AcceptanceServicePorts {
+  const iperfPort = Number(tunnelPort) || 0;
+  const activeMockPort = Number(mockPort) || 0;
+  return {
+    iperfPort,
+    mockPort: activeMockPort,
+    conflict: iperfPort > 0 && iperfPort === activeMockPort
+  };
+}
+
 export type DialRateEvidence = {
   rate?: number;
   rejection?: string;

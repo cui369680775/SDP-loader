@@ -507,3 +507,87 @@ func TestWriteOutputsRedactsManagementSecrets(t *testing.T) {
 		t.Fatalf("control csv should keep generated user password for later control-layer load: %s", string(csvBytes))
 	}
 }
+
+// iperf 吞吐与 Mock 新建连接必须落在不同端口，否则同一 agent 上会互相抢占监听。
+func TestCreateToolAppsUseSeparatePorts(t *testing.T) {
+	var payloads []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/identity/appManage/save" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode app payload failed: %v", err)
+		}
+		payloads = append(payloads, body)
+		_, _ = w.Write([]byte(`{"code":"0","data":{"id":"tool-1"}}`))
+	}))
+	defer server.Close()
+
+	cfg := Config{
+		AppNamePrefix:    "性能压测应用",
+		AppCenterID:      "center",
+		AppLabelID:       "label",
+		GatewayVIP:       "10.255.255.1",
+		ToolTargetIP:     "192.153.0.50",
+		ToolTargetIPMock: "192.153.0.51",
+		IperfAppPort:     10020,
+		MockAppPort:      10021,
+	}
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	iperfApp, err := client.CreateToolApp(cfg, "iperf", 0)
+	if err != nil {
+		t.Fatalf("CreateToolApp iperf failed: %v", err)
+	}
+	mockApp, err := client.CreateToolApp(cfg, "mock", 1)
+	if err != nil {
+		t.Fatalf("CreateToolApp mock failed: %v", err)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("expected 2 app payloads, got %d", len(payloads))
+	}
+	if !strings.HasPrefix(iperfApp.Name, "性能压测应用") || !strings.HasPrefix(mockApp.Name, "性能压测应用") {
+		t.Fatalf("tool apps must keep the seed app prefix for cleanup: iperf=%q mock=%q", iperfApp.Name, mockApp.Name)
+	}
+	if iperfApp.Port == mockApp.Port || iperfApp.Port != 10020 || mockApp.Port != 10021 {
+		t.Fatalf("tool apps must use separate ports, got iperf=%d mock=%d", iperfApp.Port, mockApp.Port)
+	}
+
+	want := []struct {
+		label      string
+		targetIP   string
+		portRange  string
+		protocols  []string
+	}{
+		{label: "iperf", targetIP: "192.153.0.50", portRange: "10020/10020", protocols: []string{"http", "udp", "tcp"}},
+		{label: "mock", targetIP: "192.153.0.51", portRange: "10021/10021", protocols: []string{"http"}},
+	}
+	for i, payload := range payloads {
+		displayType, _ := payload["displayType"].([]any)
+		if len(displayType) == 0 {
+			t.Fatalf("%s: displayType missing: %#v", want[i].label, payload)
+		}
+		addrList, _ := payload["addrList"].([]any)
+		addr, _ := addrList[0].(map[string]any)
+		protocols, _ := addr["appProtocol"].([]any)
+		if len(protocols) != len(want[i].protocols) {
+			t.Fatalf("%s: unexpected addr appProtocol %#v", want[i].label, addr["appProtocol"])
+		}
+		for j, protocol := range protocols {
+			if protocol != want[i].protocols[j] {
+				t.Fatalf("%s: unexpected addr appProtocol %#v", want[i].label, protocols)
+			}
+		}
+		var access map[string]any
+		if err := json.Unmarshal([]byte(payload["accessConfigJson"].(string)), &access); err != nil {
+			t.Fatalf("%s: decode accessConfigJson failed: %v", want[i].label, err)
+		}
+		first := access["config"].([]any)[0].(map[string]any)
+		if first["ip"] != want[i].targetIP || first["port"] != want[i].portRange {
+			t.Fatalf("%s: unexpected access target %#v", want[i].label, first)
+		}
+		if !strings.Contains(first["protocol"].(string), want[i].protocols[0]) {
+			t.Fatalf("%s: unexpected protocol %v", want[i].label, first["protocol"])
+		}
+	}
+}

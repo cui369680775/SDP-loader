@@ -28,7 +28,7 @@ import type { Agent } from "./managerClient";
 import type { ScenarioModel, TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
-import { agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
+import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { isWireGuardContextUsable, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
@@ -247,7 +247,10 @@ export function AcceptanceTaskView() {
 	const [tablePageSize, setTablePageSize] = useState<number>(10);
 	const [capacityTargetMode, setCapacityTargetMode] = useState<"mock" | "business">("mock");
 	const [mockServerAgentId, setMockServerAgentId] = useState<string>(() => model.tunnel.serverAgentId || "");
-	const [mockServerPort, setMockServerPort] = useState<number>(() => model.tunnel.port || 19090);
+	const [mockServerPort, setMockServerPort] = useState<number>(() => model.business?.mockServerPort ?? 10021);
+	const servicePorts = acceptanceServicePorts(model.tunnel.port || 0, mockServerPort);
+	// 两端口相同且落在同一台 Agent 上时，iperf3 与 Mock 服务会互相抢监听。
+	const servicePortsConflict = servicePorts.conflict && (!mockServerAgentId || mockServerAgentId === (model.tunnel.serverAgentId || ""));
 	const [contextGenElapsedSec, setContextGenElapsedSec] = useState<number>(0);
   const [peakCeilingMbps, setPeakCeilingMbps] = useState(() => Math.max(profile.encryptedTrafficPressureMbps || 0, targetMbps * 2));
   const [peakResolutionMbps, setPeakResolutionMbps] = useState(50);
@@ -947,7 +950,7 @@ export function AcceptanceTaskView() {
   }>({
     open: false,
     serverIp: "",
-    serverPort: 5201,
+    serverPort: 10020,
     username: "",
     allowedIps: [],
     targetType: "业务服务"
@@ -962,11 +965,11 @@ export function AcceptanceTaskView() {
     };
   }, []);
 
-  const serverPort = model.tunnel.port || 5201;
+  const serverPort = model.tunnel.port || 10020;
 
   const previewCommand = useMemo(() => {
     const s = (model.tunnel.server || "").trim() || "10.255.255.10";
-    const p = model.tunnel.port || 5201;
+    const p = model.tunnel.port || 10020;
     const d = durationSec;
     const par = parallel;
     const proto = protocol;
@@ -981,7 +984,7 @@ export function AcceptanceTaskView() {
     const effectiveServer = (model.tunnel.autoServerEnabled
       ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
       : model.tunnel.server).trim();
-    const effectivePort = model.tunnel.port || 5201;
+    const effectivePort = model.tunnel.port || 10020;
     const allowedIps = contextStats?.allowedIps || [];
 
     // 若当前尚未登录建立虚拟隧道生成 AllowedIPs 路由表，不在此处静态阻断，交由建链阶段动态下发核验
@@ -1023,7 +1026,7 @@ export function AcceptanceTaskView() {
     const effectiveServer = (model.tunnel.autoServerEnabled
       ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
       : model.tunnel.server).trim();
-    const effectivePort = model.tunnel.port || 5201;
+    const effectivePort = model.tunnel.port || 10020;
     const allowedIps = contextStats?.allowedIps || [];
 
     // 1. 基础配置校验
@@ -1164,7 +1167,7 @@ export function AcceptanceTaskView() {
   const handleStartIperfServer = useCallback(async () => {
     setStartingServer(true);
     try {
-      const port = model.tunnel.port || 5201;
+      const port = model.tunnel.port || 10020;
       const isAuto = model.tunnel.autoServerEnabled;
       const effectiveServer = (isAuto
         ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
@@ -1258,7 +1261,7 @@ export function AcceptanceTaskView() {
       autoServerEnabled: isAuto,
       serverAgentId: isAuto ? model.tunnel.serverAgentId : "",
       server: isAuto ? model.tunnel.server : customServer,
-      port: model.tunnel.port || 5201,
+      port: model.tunnel.port || 10020,
       protocol,
       durationSec,
       parallel: protocol === "udp" ? 1 : parallel,
@@ -1276,7 +1279,7 @@ export function AcceptanceTaskView() {
     try {
       const isCustom = !model.tunnel.autoServerEnabled;
       const effectiveServer = (isCustom ? model.tunnel.server : (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
-      const effectivePort = model.tunnel.port || 5201;
+      const effectivePort = model.tunnel.port || 10020;
 
       // 阶段一：给 Agent 下发指令启动 iperf server 服务（容错 409 already leased / already running）
       setPipelineStage("阶段 1/4: 检查并启动 iperf server 服务...");
@@ -1615,7 +1618,11 @@ export function AcceptanceTaskView() {
 					return;
 				}
 				const mockHost = targetMockAgent.host || "127.0.0.1";
-				const mockPort = mockServerPort || 19090;
+				const mockPort = mockServerPort || 10021;
+				if (servicePortsConflict) {
+					message.error(`Mock 监听端口与 iperf 吞吐端口同为 ${servicePorts.iperfPort}，同一台 Agent 上两个服务会互相抢端口，请先把两端拆开再执行。`);
+					return;
+				}
 				try {
 					const mockRes = await proxyAgent(targetMockAgent.base_url, "/api/mock/start", "POST", {
 						port: mockPort,
@@ -2380,15 +2387,15 @@ export function AcceptanceTaskView() {
                     </div>
                   }
                   required
-                  hint="默认 5201 端口；可点击右上角「探测连通性」预先校验"
+                  hint="默认 10020 端口；可点击右上角「探测连通性」预先校验"
                 >
                   <InputNumber
                     style={{ width: "100%" }}
                     min={1}
                     max={65535}
-                    placeholder="5201"
-                    value={model.tunnel.port || 5201}
-                    onChange={(value) => patchTunnel({ port: Number(value) || 5201 })}
+                    placeholder="10020"
+                    value={model.tunnel.port || 10020}
+                    onChange={(value) => patchTunnel({ port: Number(value) || 10020 })}
                   />
                 </Field>
               </FieldGrid>
@@ -2681,9 +2688,15 @@ export function AcceptanceTaskView() {
                             disabled={capacityTaskBusy}
                             onChange={(value) => {
                               resetCapacityTask();
-                              setMockServerPort(Math.max(1, Number(value) || 19090));
+                              setMockServerPort(Math.max(1, Number(value) || 10021));
+                              patchModel({ ...model, business: { ...model.business, mockServerPort: Math.max(1, Number(value) || 10021) } });
                             }}
                           />
+                          {servicePortsConflict ? (
+                            <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                              与 iperf 吞吐端口 {servicePorts.iperfPort} 相同且在同一台 Agent 上，后启动的一方会绑定失败，请拆分为两个端口。
+                            </Typography.Text>
+                          ) : null}
                         </Field>
                       </>
                     ) : (
@@ -3702,7 +3715,7 @@ export function AcceptanceTaskView() {
                       icon={tunnelRunning ? <SyncOutlined spin /> : undefined}
                       message={
                         tunnelRunning
-                          ? `正在与目标 Server (${model.tunnel.server || "目标服务器"}:${model.tunnel.port || 5201}) 建立连接并等待首个采样周期...`
+                          ? `正在与目标 Server (${model.tunnel.server || "目标服务器"}:${model.tunnel.port || 10020}) 建立连接并等待首个采样周期...`
                           : "暂无隧道采样数据，启动隧道吞吐验收后实时展示。"
                       }
                       description={
@@ -3898,7 +3911,7 @@ export function AcceptanceTaskView() {
             const effectiveServer = (model.tunnel.autoServerEnabled
               ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
               : model.tunnel.server).trim();
-            const effectivePort = model.tunnel.port || 5201;
+            const effectivePort = model.tunnel.port || 10020;
             const allowedIps = contextStats?.allowedIps || [];
 
             const diag = diagnoseTunnelConnectivity({

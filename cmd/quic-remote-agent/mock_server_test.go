@@ -122,3 +122,35 @@ func TestMockServerStartStopTCP(t *testing.T) {
 		t.Fatalf("expected 0 active conns after close, got %d", statusAfterClose.ActiveConnections)
 	}
 }
+
+// 端口被别的服务（例如吞吐压测的 iperf3 -s）占着时，换端口启动必须失败，
+// 但原来那个还在跑的 Mock 不能被顺手停掉——否则验收任务会白白失去证据。
+func TestMockServerStartKeepsRunningWhenTargetPortIsTaken(t *testing.T) {
+	mock := newManagedMockServer()
+	defer func() { _ = mock.stop() }()
+
+	taken, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("failed to reserve port: %v", err)
+	}
+	defer taken.Close()
+	takenPort := taken.Addr().(*net.TCPAddr).Port
+
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to get free port: %v", err)
+	}
+	runningPort := free.Addr().(*net.TCPAddr).Port
+	_ = free.Close()
+
+	if err := mock.start(runningPort, "http"); err != nil {
+		t.Fatalf("failed to start mock on %d: %v", runningPort, err)
+	}
+	if err := mock.start(takenPort, "http"); err == nil {
+		t.Fatalf("expected port %d to be taken, but start succeeded", takenPort)
+	}
+	status := mock.status()
+	if !status.Running || status.Port != runningPort {
+		t.Fatalf("original mock must keep serving after a failed port switch, got %+v", status)
+	}
+}

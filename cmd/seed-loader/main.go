@@ -61,6 +61,11 @@ type Config struct {
 	AppAccountPassword  string   `json:"app_account_password"`
 	BindAppAccount      bool     `json:"bind_app_account"`
 	AuthorizeApps       bool     `json:"authorize_apps"`
+	CreateToolApps      bool     `json:"create_tool_apps"`
+	ToolTargetIP        string   `json:"tool_target_ip"`
+	ToolTargetIPMock    string   `json:"tool_target_ip_mock"`
+	IperfAppPort        int      `json:"iperf_app_port"`
+	MockAppPort         int      `json:"mock_app_port"`
 	AuthValidStart      string   `json:"auth_valid_start"`
 	AuthValidEnd        string   `json:"auth_valid_end"`
 }
@@ -256,6 +261,22 @@ func validateConfig(cfg *Config) error {
 	if strings.TrimSpace(cfg.GatewayVIP) == "" {
 		cfg.GatewayVIP = "10.255.255.1"
 	}
+	if !cfg.CreateToolApps {
+		cfg.CreateToolApps = true
+	}
+	if strings.TrimSpace(cfg.ToolTargetIP) == "" {
+		// 工具应用回源地址未单独配置时沿用常规应用的目标 IP。
+		cfg.ToolTargetIP = strings.TrimSpace(cfg.TargetIP)
+	}
+	if strings.TrimSpace(cfg.ToolTargetIPMock) == "" {
+		cfg.ToolTargetIPMock = ""
+	}
+	if cfg.IperfAppPort <= 0 {
+		cfg.IperfAppPort = 10020
+	}
+	if cfg.MockAppPort <= 0 {
+		cfg.MockAppPort = 10021
+	}
 	if strings.TrimSpace(cfg.AuthValidStart) == "" {
 		cfg.AuthValidStart = time.Now().Format("2006-01-02") + " 00:00:00"
 	}
@@ -359,6 +380,32 @@ func run(cfg Config) Summary {
 			continue
 		}
 		s.Apps = append(s.Apps, createdApps[i])
+	}
+	if cfg.CreateToolApps {
+		toolApps := []struct {
+			typ  string
+			next int
+		}{
+			{typ: "iperf", next: len(s.Apps)},
+			{typ: "mock", next: len(s.Apps) + 1},
+		}
+		created := make([]SeedApp, len(toolApps))
+		toolErrs := boundedParallel(len(toolApps), seedMaxParallel, func(i int) error {
+			app, err := c.CreateToolApp(cfg, toolApps[i].typ, toolApps[i].next)
+			if err != nil {
+				return err
+			}
+			created[i] = app
+			return nil
+		})
+		for i, err := range toolErrs {
+			if err != nil {
+				appErrs++
+				s.Errors = append(s.Errors, fmt.Sprintf("create tool app %s failed: %v", toolApps[i].typ, err))
+				continue
+			}
+			s.Apps = append(s.Apps, created[i])
+		}
 	}
 	fmt.Printf("apps done success=%d failed=%d\n", len(s.Apps), appErrs)
 	if cfg.BindAppAccount {
@@ -914,6 +961,122 @@ func (c *Client) CreateApp(cfg Config, typ string, index int) (SeedApp, error) {
 	return app, nil
 }
 
+func (c *Client) CreateToolApp(cfg Config, typ string, index int) (SeedApp, error) {
+	port := 0
+	name := ""
+	appProtocol := []string{}
+	protocol := ""
+	targetIP := ""
+	if typ == "iperf" {
+		port = cfg.IperfAppPort
+		appProtocol = []string{"http", "udp", "tcp"}
+		targetIP = cfg.ToolTargetIP
+	} else if typ == "mock" {
+		port = cfg.MockAppPort
+		appProtocol = []string{"http"}
+		protocol = "http"
+		targetIP = cfg.ToolTargetIPMock
+		if targetIP == "" {
+			targetIP = cfg.ToolTargetIP
+		}
+	}
+	targetIP = firstNonEmpty(strings.TrimSpace(targetIP), strings.TrimSpace(cfg.TargetIP), "192.153.0.33")
+	name = fmt.Sprintf("%s%s%03d", defaultString(cfg.AppNamePrefix, "性能压测应用"), typ, index+1)
+	app := SeedApp{Name: name, Type: typ, Port: port}
+	proxyModel := "1"
+	appID := fmt.Sprintf("e84b565eeef8b099%s%s%06d", time.Now().Format("15040500"), appTypeIDSegment(typ), index+1)
+	body := map[string]any{
+		"proxyModel":       proxyModel,
+		"checkboxdisabled": false,
+		"id":               appID,
+		"fileList": []map[string]any{{
+			"uid":    time.Now().UnixMilli(),
+			"url":    "",
+			"name":   "bs.png",
+			"status": "success",
+		}},
+		"customId":         name,
+		"names":            name,
+		"principal":        "seed-loader",
+		"phoneEmail":       "seed-loader@example.test",
+		"descriptions":     "",
+		"checked":          false,
+		"groupIds":         []string{"default_group"},
+		"groupName":        "",
+		"iconId":           "default_bs_png",
+		"groupIdsnew":      "1",
+		"addressType":      "1",
+		"releaseStartTime": "",
+		"releaseEndTime":   "",
+		"releaseStatus":    "1",
+		"centerId":         cfg.AppCenterID,
+		"localDnsId":       "",
+		"displayStatus":    "1",
+		"homePagePath":     "/",
+		"appLabelIds":      []string{cfg.AppLabelID},
+		"openType":         "0",
+		"evokeConfig":      []any{},
+		"templateMark":     "web",
+	}
+	if typ == "iperf" || typ == "mock" {
+		app.Target = targetIP
+	}
+	switch typ {
+	case "iperf":
+		l4Config := map[string]any{
+			"proxyModel":  "1",
+			"addressType": "1",
+			"stackType":   "1",
+			"config": []map[string]any{{
+				"ip":       targetIP,
+				"port":     fmt.Sprintf("%d/%d", port, port),
+				"protocol": strings.Join(appProtocol, ","),
+				"type":     "ipv4",
+			}},
+			"loadType": "",
+		}
+		body["stackType"] = "1"
+		body["loadType"] = "1"
+		body["addrList"] = []map[string]any{l4Addr(targetIP, port, appProtocol...)}
+		body["addripv6List"] = []map[string]any{emptyIPv6Addr()}
+		body["addrdomainList"] = []map[string]any{emptyDomainAddr()}
+		body["releaseConfigJson"] = mustJSON(l4Config)
+		body["accessConfigJson"] = mustJSON(l4Config)
+		body["displayType"] = []string{"2", "3", "4", "5", "6"}
+	case "mock":
+		l4Config := map[string]any{
+			"proxyModel":  "1",
+			"addressType": "1",
+			"stackType":   "1",
+			"config": []map[string]any{{
+				"ip":       targetIP,
+				"port":     fmt.Sprintf("%d/%d", port, port),
+				"protocol": protocol,
+				"type":     "ipv4",
+			}},
+			"loadType": "",
+		}
+		body["stackType"] = "1"
+		body["loadType"] = "1"
+		body["addrList"] = []map[string]any{l4Addr(targetIP, port, appProtocol...)}
+		body["addripv6List"] = []map[string]any{emptyIPv6Addr()}
+		body["addrdomainList"] = []map[string]any{emptyDomainAddr()}
+		body["releaseConfigJson"] = mustJSON(l4Config)
+		body["accessConfigJson"] = mustJSON(l4Config)
+		body["displayType"] = []string{"2", "3", "4", "5", "6"}
+	}
+	var out map[string]any
+	if err := c.postJSON("/identity/appManage/save", body, &out); err != nil {
+		return SeedApp{}, err
+	}
+	app.ID = extractID(out)
+	app.Names = app.Name
+	app.ResourceID = app.ID
+	app.ResourceName = app.Name
+	app.ResourceType = 1
+	return app, nil
+}
+
 func seedAppPort(cfg Config, typ string, index int) int {
 	base := cfg.TargetPortStart
 	if base <= 0 {
@@ -969,7 +1132,7 @@ func appTypeIDSegment(typ string) string {
 	}
 }
 
-func l4Addr(ip string, port int) map[string]any {
+func l4Addr(ip string, port int, protocols ...string) map[string]any {
 	parts := strings.Split(ip, ".")
 	for len(parts) < 4 {
 		parts = append(parts, "0")
@@ -1008,8 +1171,17 @@ func l4Addr(ip string, port int) map[string]any {
 		"index":        1,
 		"appPortstart": fmt.Sprintf("%d", port),
 		"appPortend":   fmt.Sprintf("%d", port),
-		"appProtocol":  []string{"http"},
+		"appProtocol":  l4AddrProtocols(protocols),
 	}
+}
+
+// l4AddrProtocols keeps the historic ["http"] default while letting callers
+// open the address to more protocols (iperf needs TCP+UDP on its port).
+func l4AddrProtocols(protocols []string) []string {
+	if len(protocols) == 0 {
+		return []string{"http"}
+	}
+	return append([]string{}, protocols...)
 }
 
 func emptyIPv6Addr() map[string]any {

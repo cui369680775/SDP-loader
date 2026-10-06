@@ -122,6 +122,21 @@ function normalizeRealBusinessFlow(node: any): any | undefined {
   };
 }
 
+// 旧配置里 iperf 吞吐与 Mock 新建连接共用 5201，两类验收指标会互相抢端口。
+// 这里只在配置里还没有独立的 business.mockServerPort 时做一次性迁移，
+// 说明保存过一次之后用户手工改回 5201 不会被再次改写。
+const LEGACY_SHARED_PORT = 5201;
+function migrateLegacySharedPort(tunnel: Record<string, any> | undefined, business: Record<string, any> | undefined): number {
+  const port = Number(tunnel?.port) || 0;
+  if (port === LEGACY_SHARED_PORT && business && business.mockServerPort == null) {
+    return 10020;
+  }
+  if (port > 0) {
+    return port;
+  }
+  return DEFAULT_MODEL.tunnel.port;
+}
+
 export function loadModel(): AppModel {
   try {
     const raw = localStorage.getItem(KEY);
@@ -173,7 +188,7 @@ export function loadModel(): AppModel {
       workloadPlan: migratedWorkload.plan,
       workloadMigrationWarnings: migratedWorkload.warnings,
       run,
-      tunnel: { ...DEFAULT_MODEL.tunnel, ...(parsed.tunnel || {}) },
+      tunnel: { ...DEFAULT_MODEL.tunnel, ...(parsed.tunnel || {}), port: migrateLegacySharedPort(parsed.tunnel, parsed.business) },
       business: { ...DEFAULT_MODEL.business, ...(parsed.business || {}), loadProfile: normalizeLoadModel((parsed.business as any)?.loadProfile), loadPlan: normalizeUnifiedLoadPlan((parsed.business as any)?.loadPlan || parsed.business, (DEFAULT_MODEL.business as any).loadPlan) },
       composite: { ...DEFAULT_MODEL.composite, ...(parsed.composite || {}) },
       realBusiness: {

@@ -82,14 +82,22 @@ func (m *managedMockServer) start(port int, protocol string) error {
 		if m.port == port && m.protocol == protocol {
 			return nil // already running with same config
 		}
-		m.stopLocked()
 	}
 
 	addr := fmt.Sprintf(":%d", port)
-	ln, err := net.Listen("tcp", addr)
+	// 先把新端口绑上，再停旧服务：否则换端口失败时会把在跑的服务停掉且无法恢复。
+	// 同端口换协议属于特例，必须先释放旧监听才可能绑上。
+	if m.running && m.port == port {
+		m.stopLocked()
+	}
+	newListener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s failed: %w", addr, err)
 	}
+	if m.running {
+		m.stopLocked()
+	}
+	ln := newListener
 
 	m.listener = ln
 	m.port = port

@@ -1,5 +1,29 @@
 import { describe, expect, it } from "vitest";
-import { agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps } from "./acceptanceTask";
+import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps } from "./acceptanceTask";
+
+describe("acceptanceServicePorts", () => {
+	it("keeps throughput and new-connection services apart on the shipped defaults", () => {
+		const ports = acceptanceServicePorts(10020, 10021);
+
+		expect(ports.conflict).toBe(false);
+		expect(ports.iperfPort).toBe(10020);
+		expect(ports.mockPort).toBe(10021);
+	});
+
+	it("flags the legacy shared port that made the two tasks fight over the listener", () => {
+		expect(acceptanceServicePorts(5201, 5201).conflict).toBe(true);
+	});
+
+	it("flags a deliberately collapsed configuration too", () => {
+		expect(acceptanceServicePorts(10020, 10020).conflict).toBe(true);
+	});
+
+	it("treats unset ports as no conflict rather than as a collapsed pair", () => {
+		expect(acceptanceServicePorts(0, 10021).conflict).toBe(false);
+		expect(acceptanceServicePorts(10020, 0).conflict).toBe(false);
+		expect(acceptanceServicePorts(0, 0).conflict).toBe(false);
+	});
+});
 
 describe("capacityBannerVerdict", () => {
 	it("prefers fail over pass when the stage and the evaluator disagree", () => {

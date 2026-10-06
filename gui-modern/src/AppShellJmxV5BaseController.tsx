@@ -731,6 +731,11 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       app_account_password: seed.appAccountPassword,
       bind_app_account: seed.bindAppAccount,
       authorize_apps: seed.authorizeApps,
+      create_tool_apps: seed.createToolApps,
+      tool_target_ip: seed.toolTargetIp.trim() || seed.targetIp.trim(),
+      tool_target_ip_mock: seed.toolTargetIpMock.trim(),
+      iperf_app_port: seed.iperfAppPort,
+      mock_app_port: seed.mockAppPort,
       auth_valid_start: seed.authValidStart.trim(),
       auth_valid_end: seed.authValidEnd.trim()
     };
@@ -759,6 +764,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       throw new Error("创建应用账号绑定时，请填写应用账号");
     }
     if (seed.targetPortEnd < seed.targetPortStart) throw new Error("结束端口不能小于起始端口");
+    if (seed.createToolApps && !seed.toolTargetIp.trim() && !seed.targetIp.trim()) throw new Error("工具应用目标IP不能为空，请填写或沿用应用目标起始IP");
   };
 
   const validateSeedCleanup = () => {
@@ -1930,10 +1936,10 @@ sudo yum install -y iperf3
 sudo apt-get update && sudo apt-get install -y iperf3
 
 # 启动 iperf3 服务端示例
-iperf3 -s -p 5201
+iperf3 -s -p 10020
 
 # 手工验证 UDP 打流示例
-iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 5201 -t 30
+iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 10020 -t 30
 
 # 卸载
 sudo systemctl disable --now sdp-perf-agent

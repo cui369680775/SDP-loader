@@ -62,4 +62,45 @@ describe("serializePersistedModel", () => {
     expect(model.workloadMigrationWarnings).toHaveLength(2);
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
   });
+
+  describe("legacy shared port migration", () => {
+    const withStored = (tunnel: Record<string, unknown>, business?: Record<string, unknown>) => {
+      const originalStorage = globalThis.localStorage;
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: () => JSON.stringify({ ...DEFAULT_MODEL, tunnel: { ...DEFAULT_MODEL.tunnel, ...tunnel }, business: business ? { ...DEFAULT_MODEL.business, ...business } : undefined })
+        }
+      });
+      return () => Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
+    };
+
+    it("moves the shared 5201 default apart so throughput and new-connection tasks stop colliding", () => {
+      const restore = withStored({ port: 5201 }, { mockServerPort: undefined } as any);
+      const model = loadModel();
+      restore();
+
+      expect(model.tunnel.port).toBe(10020);
+      expect(model.business.mockServerPort).toBe(10021);
+      expect(model.tunnel.port).not.toBe(model.business.mockServerPort);
+    });
+
+    it("keeps a user chosen iperf port untouched", () => {
+      const restore = withStored({ port: 5301 });
+      const model = loadModel();
+      restore();
+
+      expect(model.tunnel.port).toBe(5301);
+      expect(model.business.mockServerPort).toBe(10021);
+    });
+
+    it("stops rewriting once the config already carries a dedicated mock port", () => {
+      const restore = withStored({ port: 5201 }, { mockServerPort: 5201 });
+      const model = loadModel();
+      restore();
+
+      expect(model.tunnel.port).toBe(5201);
+      expect(model.business.mockServerPort).toBe(5201);
+    });
+  });
 });

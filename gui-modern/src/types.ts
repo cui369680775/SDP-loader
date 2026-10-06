@@ -134,6 +134,11 @@ export interface SeedDataConfig {
   appAccountPassword: string;
   bindAppAccount: boolean;
   authorizeApps: boolean;
+  createToolApps: boolean;
+  toolTargetIp: string;
+  toolTargetIpMock: string;
+  iperfAppPort: number;
+  mockAppPort: number;
   authValidStart: string;
   authValidEnd: string;
 }
@@ -232,6 +237,7 @@ export interface BusinessTestConfig {
   autoStopEnabled: boolean;
   maxErrorRatePercent: number;
   maxP95Ms: number;
+  mockServerPort?: number;
   minSamplesForAutoStop: number;
   wireguardInterface: string;
   contextPath: string;

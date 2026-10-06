@@ -1346,6 +1346,28 @@ export function AppShellJmxV5ContentA() {
                     </Field>
                   </FieldGrid>
                 </Section>
+                <Section
+                  title="工具应用铺底"
+                  description="为目标验收预建两个专用应用：iperf 吞吐压测走 10020，Mock 新建连接走 10021，端口分开后两类指标可连续执行互不占用。"
+                >
+                  <FieldGrid columns={3}>
+                    <Field label="创建工具应用" hint="默认开启；创建后自动完成账号绑定与性能组授权">
+                      <Switch checked={model.seedData.createToolApps} onChange={(v) => patchSeedData({ createToolApps: v })} />
+                    </Field>
+                    <Field label="iperf 应用端口" hint="协议 http/udp/tcp，与吞吐测试端口一致">
+                      <InputNumber min={1} max={65535} value={model.seedData.iperfAppPort} onChange={(v) => patchSeedData({ iperfAppPort: Number(v) || 10020 })} />
+                    </Field>
+                    <Field label="Mock 应用端口" hint="协议 http，与新建连接测试端口一致">
+                      <InputNumber min={1} max={65535} value={model.seedData.mockAppPort} onChange={(v) => patchSeedData({ mockAppPort: Number(v) || 10021 })} />
+                    </Field>
+                    <Field label="iperf 应用目标 IP" hint="工具应用回源地址，留空沿用应用目标起始 IP">
+                      <Input value={model.seedData.toolTargetIp} onChange={(e) => patchSeedData({ toolTargetIp: e.target.value })} />
+                    </Field>
+                    <Field label="Mock 应用目标 IP" hint="留空时沿用 iperf 应用目标 IP">
+                      <Input value={model.seedData.toolTargetIpMock} onChange={(e) => patchSeedData({ toolTargetIpMock: e.target.value })} />
+                    </Field>
+                  </FieldGrid>
+                </Section>
                 <Section title="应用账号与授权" description="铺底阶段只负责创建测试资产并完成可压测授权；失败原因会在执行结果中直接显示，详细资产写入输出文件。">
                   <Stack gap="sm">
                     <Toolbar dense>

@@ -3276,7 +3276,7 @@ export function AppShellJmxV5ContentB() {
                               )}
                             </Field>
                             <Field label="端口">
-                              <InputNumber value={model.tunnel.port} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, port: Number(v) || 5201 } })} />
+                              <InputNumber value={model.tunnel.port} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, port: Number(v) || 10020 } })} />
                             </Field>
                             <Field label="Client Agent" span={2} hint="未选择时使用终端管理中已选择的 Agent。">
                               <Select
