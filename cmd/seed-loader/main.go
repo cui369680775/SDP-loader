@@ -324,8 +324,10 @@ func run(cfg Config) Summary {
 	userErrs := 0
 	fmt.Printf("creating users parallel=%d...\n", seedMaxParallel)
 	createdUsers := make([]SeedUser, cfg.UserCount)
+	// 本轮建过组就等 AddUsersToGroup 统一挂组，避免并发创建用户时写同一个刚建的组。
+	deferGroup := cfg.CreateUserGroup && s.UserGroup.ID != ""
 	userErrors := boundedParallel(cfg.UserCount, seedMaxParallel, func(i int) error {
-		user, err := c.CreateUser(cfg, i)
+		user, err := c.CreateUser(cfg, i, deferGroup)
 		if err != nil {
 			return err
 		}
@@ -811,7 +813,9 @@ func (c *Client) DeleteDevicesByFingerprintsOrUser(usernamePrefix string, devFps
 	return nil
 }
 
-func (c *Client) CreateUser(cfg Config, index int) (SeedUser, error) {
+// deferGroup 为 true 时不在创建请求里写 groupIds：组员关系统一随后由 AddUsersToGroup 补。
+// 实测并发创建用户 + groupIds 指向同一轮里刚建好的组，平台会随机回 1121S0999 操作失败。
+func (c *Client) CreateUser(cfg Config, index int, deferGroup bool) (SeedUser, error) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano() + int64(index)))
 	username := fmt.Sprintf("%s%d", defaultString(cfg.UsernamePrefix, "test"), index+1)
 	user := SeedUser{
@@ -823,7 +827,7 @@ func (c *Client) CreateUser(cfg Config, index int) (SeedUser, error) {
 		Mac:      fmt.Sprintf("02:00:%02x:%02x:%02x:%02x", (index>>16)&0xff, (index>>8)&0xff, index&0xff, r.Intn(255)),
 	}
 	groupIDs := []string{}
-	if strings.TrimSpace(cfg.UserGroupID) != "" {
+	if !deferGroup && strings.TrimSpace(cfg.UserGroupID) != "" {
 		groupIDs = append(groupIDs, strings.TrimSpace(cfg.UserGroupID))
 	}
 	body := map[string]any{
@@ -970,6 +974,9 @@ func (c *Client) CreateToolApp(cfg Config, typ string, index int) (SeedApp, erro
 	if typ == "iperf" {
 		port = cfg.IperfAppPort
 		appProtocol = []string{"http", "udp", "tcp"}
+		// 平台按斜杠拼接协议串（实测 "http/udp/tcp"、"tcp/udp" 可用，逗号串被拒：
+		// business code=1121B3118 应用协议不合法）。
+		protocol = strings.Join(appProtocol, "/")
 		targetIP = cfg.ToolTargetIP
 	} else if typ == "mock" {
 		port = cfg.MockAppPort
@@ -1030,7 +1037,7 @@ func (c *Client) CreateToolApp(cfg Config, typ string, index int) (SeedApp, erro
 			"config": []map[string]any{{
 				"ip":       targetIP,
 				"port":     fmt.Sprintf("%d/%d", port, port),
-				"protocol": strings.Join(appProtocol, ","),
+				"protocol": protocol,
 				"type":     "ipv4",
 			}},
 			"loadType": "",

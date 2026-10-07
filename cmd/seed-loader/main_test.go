@@ -95,12 +95,29 @@ func TestCreateUserUsesSequentialUsername(t *testing.T) {
 	defer server.Close()
 
 	client := NewClient(Config{AdminBaseURL: server.URL})
-	user, err := client.CreateUser(Config{UsernamePrefix: "test", UserPassword: "Pass@123"}, 2)
+	user, err := client.CreateUser(Config{UsernamePrefix: "test", UserPassword: "Pass@123", UserGroupID: "g9"}, 2, true)
 	if err != nil {
 		t.Fatalf("CreateUser failed: %v", err)
 	}
 	if user.Username != "test3" || captured["username"] != "test3" {
 		t.Fatalf("expected sequential username test3, user=%+v payload=%#v", user, captured)
+	}
+	// deferGroup 时创建请求不带 groupIds，组关系统一由 AddUsersToGroup 写入，
+	// 否则并发建用户会打到刚建的组上，平台回 1121S0999 操作失败。
+	if groupIDs, _ := captured["groupIds"].([]any); len(groupIDs) != 0 {
+		t.Fatalf("expected deferred groupIds to be empty, got %#v", captured["groupIds"])
+	}
+
+	withGroup, err := client.CreateUser(Config{UsernamePrefix: "test", UserPassword: "Pass@123", UserGroupID: "g9"}, 3, false)
+	if err != nil {
+		t.Fatalf("CreateUser (immediate group) failed: %v", err)
+	}
+	if withGroup.Username != "test4" {
+		t.Fatalf("expected username test4, got %s", withGroup.Username)
+	}
+	groupIDs, _ := captured["groupIds"].([]any)
+	if len(groupIDs) != 1 || groupIDs[0] != "g9" {
+		t.Fatalf("expected groupIds to carry configured group id, got %#v", captured["groupIds"])
 	}
 }
 
@@ -558,9 +575,10 @@ func TestCreateToolAppsUseSeparatePorts(t *testing.T) {
 		targetIP   string
 		portRange  string
 		protocols  []string
+		protocol   string
 	}{
-		{label: "iperf", targetIP: "192.153.0.50", portRange: "10020/10020", protocols: []string{"http", "udp", "tcp"}},
-		{label: "mock", targetIP: "192.153.0.51", portRange: "10021/10021", protocols: []string{"http"}},
+		{label: "iperf", targetIP: "192.153.0.50", portRange: "10020/10020", protocols: []string{"http", "udp", "tcp"}, protocol: "http/udp/tcp"},
+		{label: "mock", targetIP: "192.153.0.51", portRange: "10021/10021", protocols: []string{"http"}, protocol: "http"},
 	}
 	for i, payload := range payloads {
 		displayType, _ := payload["displayType"].([]any)
@@ -588,6 +606,18 @@ func TestCreateToolAppsUseSeparatePorts(t *testing.T) {
 		}
 		if !strings.Contains(first["protocol"].(string), want[i].protocols[0]) {
 			t.Fatalf("%s: unexpected protocol %v", want[i].label, first["protocol"])
+		}
+		// 平台只认斜杠拼接（逗号串被 application code 1121B3118 拒绝），release 侧同样必须一致。
+		if first["protocol"] != want[i].protocol {
+			t.Fatalf("%s: protocol must be %q, got %v", want[i].label, want[i].protocol, first["protocol"])
+		}
+		var release map[string]any
+		if err := json.Unmarshal([]byte(payload["releaseConfigJson"].(string)), &release); err != nil {
+			t.Fatalf("%s: decode releaseConfigJson failed: %v", want[i].label, err)
+		}
+		releaseFirst := release["config"].([]any)[0].(map[string]any)
+		if releaseFirst["protocol"] != want[i].protocol {
+			t.Fatalf("%s: release protocol must be %q, got %v", want[i].label, want[i].protocol, releaseFirst["protocol"])
 		}
 	}
 }
