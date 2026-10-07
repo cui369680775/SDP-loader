@@ -892,3 +892,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+## 2026-10-07 :: 746d9b3 :: fix(seed-loader): 实测管理平台两处协议/建用户问题，铺底工具应用跑通
+
+- 工具应用协议串按平台实际口径用斜杠拼接：逗号串 http,udp,tcp 会被管理平台以 business code=1121B3118「应用协议不合法」拒绝，斜杠串 http/udp/tcp 实测可建；access 与 release 两侧都改成同一来源
+- 并发创建用户时不再在请求体里带 groupIds：本轮刚建好的组 + 并发写入会随机回 1121S0999「操作失败」（多次铺底各失败 1/2），组员关系统一交给随后的 AddUsersToGroup；仅当本轮不会补挂组时才把配置里的组 ID 带上
+- 测试：工具应用协议串断言到 access/release 精确值；CreateUser 覆盖 deferGroup 两种走向
+- 真机验证：192.168.91.243 平台上 3 应用全建成功（l4@18080、iperf@10020 http/udp/tcp、mock@10021 http），2 用户入组，授权覆盖 3 个应用，seed summary success=true
+- 四门禁：rtk go test 595 通过 / rtk npm test 355 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
