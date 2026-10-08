@@ -902,3 +902,16 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+## 2026-10-08 :: b9e8852 :: feat(analysis): AI 智能评估新增按 .docx 模板逐节生成交付报告
+
+- 新端点 POST /api/analysis/report/section：多条历史记录按专项聚合上下文（逐条复用 buildContextCore，证据键 runs[i]. 前缀命名空间化，知识库只挂第一条，合并后整体脱敏），报告专用 system prompt + 一次修复重试；与其余 /api/analysis/* 同一回环策略
+- 表格与曲线图的数据不经过模型：服务端只登记真实存在数据的 table.* 并从测量结果回填行列，模型只给 block_id；请求带入的 table id 一律拒绝，figure 目录由浏览器提供
+- 红线①落点：table.acceptance 直接来自规则引擎，SanitizeSectionAnswer 扫描验收措辞写入校验提示；段落 evidence_refs 过滤、未知块 id 丢弃、data_quality 随上下文裁剪降级
+- 前端 docxTemplate：jszip 解析章节骨架（w:outlineLvl/样式名定层级、目录与术语等标为固定内容、正文样式取 Normal 而非封面样式），DOM 级回填保留模板样式编号页眉页脚，支持替换/追加/保留三种正文模式，插图同步维护 media/rels/[Content_Types] 并保证 w:sectPr 仍在末位
+- 图表与架构图：复用 reportExport 的 SVG 图表引擎（新增 buildReportFigures，HTML 输出逐字节不变），架构图由模型出 layers/nodes/edges、本地自绘分层框图，预览内联 SVG、导出时才光栅化成 PNG；图题表题按章编号，预览与导出同源
+- AI 智能评估页新增第 5 节：模板上传、记录多选、逐节数据源与正文处理、进度与取消、结果预览、生成 Word；二进制另存走 save_download_file_base64（文本那条 String 直写会毁掉 zip）
+- 依赖：jszip、jsdom(dev)、Rust base64；设计文档补 §9
+- 测试：Go 新增 28 项（analysis 16 个用例含 4 组子用例、manager 端到端 mock LLM 8 项）、vitest 新增 33 项（docx 解析回填 11、框图 6、编号与映射 11、图片块 5）；四门禁 rtk go test 623 通过 / rtk npm test 388 通过 / rtk npm run build 通过 / rtk git diff --check 干净，另 cargo check --offline 通过
+
+---
+
