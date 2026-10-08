@@ -320,6 +320,35 @@ fn check_delivery_readiness() -> Result<DeliveryReadinessResp, String> {
 
 #[tauri::command]
 fn save_download_file(filename: String, content: String) -> Result<Option<String>, String> {
+    let Some(path) = prompt_save_path(&filename)? else {
+        return Ok(None);
+    };
+    fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+/// Binary sibling of `save_download_file`.
+///
+/// Text exports write a String straight to disk, which would corrupt a zip, so
+/// the generated .docx travels base64-encoded and is decoded back to bytes here.
+#[tauri::command]
+fn save_download_file_base64(filename: String, content_base64: String) -> Result<Option<String>, String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let bytes = STANDARD
+        .decode(content_base64.trim())
+        .map_err(|e| format!("文件内容解码失败: {e}"))?;
+    let Some(path) = prompt_save_path(&filename)? else {
+        return Ok(None);
+    };
+    fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+/// Opens the system save dialog and returns the chosen path, or None when the
+/// user cancelled. Both exporters share this so 文本 and binary saves behave
+/// identically (including the cancel/cancelled-dialog distinction below).
+fn prompt_save_path(filename: &str) -> Result<Option<PathBuf>, String> {
     let safe_name = filename
         .chars()
         .map(|c| match c {
@@ -355,9 +384,7 @@ fn save_download_file(filename: String, content: String) -> Result<Option<String
         // 对话框没返回任何结果：不能当成「用户取消」静默吞掉，否则导出看起来毫无反应。
         return Err("保存窗口没有返回结果，导出未完成".to_string());
     }
-    let path = PathBuf::from(selected);
-    fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(Some(path.to_string_lossy().to_string()))
+    Ok(Some(PathBuf::from(selected)))
 }
 
 /// 用户在保存对话框里点了取消时 PowerShell 回传的标记，用来和「对话框根本没起来」区分开。
@@ -1082,6 +1109,7 @@ fn main() {
             diagnose_local_services,
             check_delivery_readiness,
             save_download_file,
+            save_download_file_base64,
             read_csv_preview,
             open_offline_bundle_folder,
             read_license_file,

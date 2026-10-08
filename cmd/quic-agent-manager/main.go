@@ -344,6 +344,7 @@ func main() {
 	http.HandleFunc("/api/analysis/llm", s.handleAnalysisLLM)
 	http.HandleFunc("/api/analysis/config", s.handleAnalysisConfig)
 	http.HandleFunc("/api/analysis/test", s.handleAnalysisTest)
+	http.HandleFunc("/api/analysis/report/section", s.handleAnalysisReportSection)
 	http.HandleFunc("/api/analysis/diag/start", s.handleAnalysisDiagStart)
 	http.HandleFunc("/api/analysis/diag/authorize", s.handleAnalysisDiagAuthorize)
 	http.HandleFunc("/api/local-agent/ensure", s.handleEnsureLocalAgent)

@@ -1,5 +1,6 @@
 import type { AIAnalysisReport, AIAnalysisResponse } from "./analysisReport";
 import type { SuspiciousPoint } from "./suspiciousPoints";
+import type { BlockSpec, PriorSection, ReportSectionResult, ReportSectionSpec } from "./reportBlocks";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const ANALYSIS_TIMEOUT_MS = 300_000;
@@ -32,9 +33,22 @@ export type AnalysisRunPayload = {
   extra_notes?: string;
 };
 
-async function request<T>(managerBase: string, path: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+async function request<T>(
+  managerBase: string,
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  externalSignal?: AbortSignal
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // The report generator cancels the in-flight section when the operator hits
+  // 取消: propagate that to the underlying request without racing the timeout.
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     const resp = await fetch(`${managerBase.replace(/\/+$/, "")}${path}`, { ...init, signal: controller.signal });
     const text = await resp.text();
@@ -50,12 +64,16 @@ async function request<T>(managerBase: string, path: string, init: RequestInit =
     }
     return JSON.parse(text) as T;
   } catch (error) {
+    if (externalSignal?.aborted) {
+      throw new Error("已取消本次生成");
+    }
     if (error instanceof DOMException && error.name === "AbortError") {
       throw new Error(`网络请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
     }
     throw error;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -85,6 +103,44 @@ export function runAIAnalysis(managerBase: string, payload: AnalysisRunPayload):
       body: JSON.stringify(payload)
     },
     ANALYSIS_TIMEOUT_MS
+  );
+}
+
+// ---- 模板化报告：逐节生成 ----
+
+export type ReportSectionPayload = {
+  record_ids: string[];
+  /** 预检可疑点，按记录 id 分组。 */
+  suspicious_points?: Record<string, SuspiciousPoint[]>;
+  section: ReportSectionSpec;
+  prior_sections?: PriorSection[];
+  /** 浏览器能渲染的 figure/diagram 块 id，服务端会并入可引用目录。 */
+  available_blocks?: BlockSpec[];
+  max_chars?: number;
+  extra_notes?: string;
+  include_knowledge?: boolean;
+};
+
+/**
+ * runReportSection generates exactly one template section. The caller drives
+ * the section loop so a single failure only costs that section and progress
+ * stays visible, and passes a signal so 取消 stops the in-flight call.
+ */
+export function runReportSection(
+  managerBase: string,
+  payload: ReportSectionPayload,
+  signal?: AbortSignal
+): Promise<ReportSectionResult> {
+  return request<ReportSectionResult>(
+    managerBase,
+    "/api/analysis/report/section",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    },
+    ANALYSIS_TIMEOUT_MS,
+    signal
   );
 }
 

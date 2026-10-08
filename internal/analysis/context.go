@@ -32,6 +32,18 @@ type BuiltContext struct {
 	Truncated bool `json:"truncated"`
 	// JSON is the payload embedded into the user prompt.
 	JSON string `json:"-"`
+	// CatalogJSON lists the block ids the model may reference. Set only by
+	// the template-report path; the diagnosis path leaves it empty.
+	CatalogJSON string `json:"-"`
+}
+
+// BlockCatalogJSON returns the catalog for the prompt, or an empty array when
+// this context was built for a diagnosis rather than a report section.
+func (b BuiltContext) BlockCatalogJSON() string {
+	if strings.TrimSpace(b.CatalogJSON) == "" {
+		return "[]"
+	}
+	return b.CatalogJSON
 }
 
 // Options tunes BuildContextWithOptions.

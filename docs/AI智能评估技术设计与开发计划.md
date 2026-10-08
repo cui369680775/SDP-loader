@@ -167,3 +167,78 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
 知识库文档本身零凭据（`knowledge/README.md` 维护规则），随二进制内嵌分发。
 测试：`internal/analysis/redact_test.go`（规则用例 / JSON 保形 / 默认脱敏 /
 keep_sensitive / exclude_logs）、`cmd/quic-agent-manager` 出境策略端到端。
+
+## 9. 模板化性能测试报告（已实现）
+
+在「AI智能评估」页新增第 5 节：**上传公司 .docx 报告模板 → 按模板章节逐节生成 →
+导出可直接交付的 .docx**，人工只需最后一遍审核。
+
+### 9.1 设计取舍
+
+| 决策 | 结论与理由 |
+|---|---|
+| 模板与输出 | 上传 `.docx`，在**原文件副本**上回填：标题层级、编号、样式、页眉页脚、logo 全部原样保留。重新生成一份 docx 复刻不了公司模板。 |
+| 长报告 | **逐节多次调用**，不是一次生成：`max_tokens` 默认 4096，整份报告一次必然截断；逐节还能给出进度、失败只影响单节。浏览器侧驱动循环（每个请求各自独立，不引入服务端会话）。 |
+| 表格与图 | 数据块走**目录制**：服务端只登记真实存在数据的 `table.*`，浏览器登记自己能渲染的 `figure.*`，模型只能引用 id；表格行列由服务端从测量结果**回填**，模型碰不到数字。 |
+| 架构图 | 模型只出结构化 `layers/nodes/edges`，前端自绘分层框图 SVG → 光栅化 PNG。不引入 mermaid。 |
+| 曲线图 | 复用 `reportExport.ts` 的 SVG 图表引擎（`buildReportFigures`），与「专项报告」里的图同源；预览内联 SVG，导出时才转 PNG。 |
+| 章节↔数据 | 按 `record.domain` 对章节标题做**打分匹配**自动映射，面板可逐节改选；读不出专项的章节回退到全部记录。 |
+| 模板占位正文 | 每节可选「替换占位正文 / 追加到末尾 / 保留模板正文」；封面、目录、术语等固定章节不参与生成。 |
+
+### 9.2 数据流
+
+```
+上传 .docx → docxTemplate.parse（w:outlineLvl / 样式名解析标题层级，按 body 下标建章节树）
+勾选 N 条记录 → 按专项自动映射到各章节
+逐节 POST /api/analysis/report/section
+  Manager：逐条 BuildContext（分预算、脱敏、知识库只挂第一条）→ 合并成
+           {campaign, runs[]}，证据键按 runs[i]. 前缀命名空间化
+        → BuildBlockCatalog（表格）∪ 请求带入的 figure 目录
+        → 报告专用 system prompt → LLM 一次 + 一次修复重试
+        → SanitizeSectionAnswer：引用过滤 / 目录白名单 / 验收措辞告警 / 质量降级
+  ← {blocks[], data_quality, digest, warnings, evidence_keys, attempts}
+逐节结果 → 图题表题按章重编号（`captionWithNumbers`，预览与导出同源）
+        → 图/框图光栅化 PNG → docxTemplate.fill（替换/追加正文 + 插表 + 插图）
+        → 下载（Tauri 走 save_download_file_base64，二进制不能走 String 直写）
+```
+
+### 9.3 代码地图
+
+| 位置 | 职责 |
+|---|---|
+| `internal/analysis/reportsection.go` | 块协议（`ReportBlock`/`BlockSpec`/`SectionAnswer`）、`BuildReportContext` 多记录聚合、`BuildBlockCatalog` 与 `ResolveTableBlock`（表格数据回填） |
+| `internal/analysis/reportsection_sanitize.go` | `ParseSectionAnswer` / `SanitizeSectionAnswer`：证据引用过滤、目录白名单、框图边清理、验收措辞告警、data_quality 降级 |
+| `internal/analysis/reportprompt.go` | 报告专用 system prompt（9 条硬规则）+ 分节消息 / 修复消息 |
+| `cmd/quic-agent-manager/analysis_report.go` | `handleAnalysisReportSection` + `resolveReportRuns` + `mergeBlockCatalog`（表格 id 只能来自计算结果，浏览器带入的 table id 一律拒绝） |
+| `internal/analysis/context.go` | `BuiltContext.CatalogJSON`（块目录随提示词走，不混进 `<context>`） |
+| `gui-modern/src/docxTemplate.ts` | jszip 读写：骨架解析（标题层级/固定章节/正文样式取值）、DOM 级回填（段落/表格/图片 + `[Content_Types]` 与 `document.xml.rels`）、`w:sectPr` 保持末位 |
+| `gui-modern/src/reportBlocks.ts` | 段落协议 TS 类型、专项映射打分、`captionWithNumbers` 图表编号 |
+| `gui-modern/src/reportDiagram.ts` | 结构化节点/边 → 分层框图 SVG（纯字符串，可单测） |
+| `gui-modern/src/reportFigures.ts` | 图片块 id（按记录命名空间化 `figure:<recordId>:<base>`）、SVG→PNG 光栅化 |
+| `gui-modern/src/reportExport.ts` | `buildReportFigures`：把既有图表引擎的图按 `{id,title,svg}` 暴露（`buildCharts` 输出不变） |
+| `gui-modern/src/llmClient.ts` | `runReportSection`（300s 超时 + `AbortSignal` 支持取消） |
+| `gui-modern/src/AIAssessmentView.tsx` | 第 5 节：模板上传、记录多选、逐节表格、进度与取消、预览、生成 Word |
+| `gui-modern/src/download.ts` / `src-tauri/src/main.rs` | `downloadBlob` + `save_download_file_base64`（与文本导出共用保存对话框） |
+
+### 9.4 红线落点
+
+1. **验收判定不由 LLM 做**：`table.acceptance` 由规则引擎 `assessment` 直接生成，
+   `SanitizeSectionAnswer` 扫描 `acceptanceVerdictRe`，命中写 `warnings` 并在 UI 展示。
+2. **数字不经过模型**：`ResolveTableBlock` 从记录回填行列，模型自带的行会被丢弃。
+3. **引用白名单**：段落 `evidence_refs` 过滤到实际提供的键；未知 `block_id` 直接丢弃。
+4. **脱敏/回环**：沿用 `redactContextJSON`、`keep_sensitive`、`hide_logs`、`rejectRemoteAnalysis`。
+5. **模板外章节禁止生成**：模型不返回 section 结构，`section_id` 不匹配即判为结构性失败触发修复轮。
+
+### 9.5 测试与验证
+
+- Go：`internal/analysis/reportsection_test.go`（上下文命名空间/知识库单次注入/脱敏保形/
+  目录只登记有数据的表/表格回填/引用过滤/验收告警/质量降级/框图清理/修复消息）；
+  `cmd/quic-agent-manager/analysis_report_test.go`（mock LLM 端到端、提示词含章节与目录、
+  伪造 table id 被拒、修复重试、全丢弃报错、固定章节 400、未知记录 400、非本机 403）。
+- 前端 vitest：`docxTemplate`(11，jsdom) / `reportDiagram`(6) / `reportBlocks`(11) /
+  `reportFigures`(5)，另有既有 `reportExport` 四格式回归保证 HTML 输出逐字节不变。
+- 全量门禁：`rtk go test ./...`、`rtk npm test`、`rtk npm run build`、`rtk git diff --check`；
+  Tauri 侧 `cargo check --offline`（新增 `base64` 依赖）。
+- 手工：上传 `【安全网关】【v1.1.0】性能测试方案.docx` 试跑（编号 Heading1/2 + 表格，与报告模板同构），
+  导出后在 Word 中核对样式/编号/页眉页脚保留、正文被替换、表格与图正常，并按提示
+  `Ctrl+A → F9` 更新目录域。

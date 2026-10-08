@@ -1016,30 +1016,48 @@ function resourceMetricKeys(monitoring: unknown): Set<string> {
   return new Set(nodeIds.flatMap((nodeId) => resourceMetricDefsForNode(series.filter((item) => (item.node_id || "-") === nodeId)).map((def) => `${nodeId}\u0000${def.metric}`)));
 }
 
-function resourceCharts(monitoring: unknown): string {
+// A single chart rendered as standalone SVG. `buildReportFigures` exposes the
+// same charts the HTML report embeds, so the template-driven Word report can
+// cite them by id instead of re-implementing the chart engine.
+export type ReportFigure = { id: string; title: string; svg: string };
+
+type ResourceFigureGroup = { nodeId: string; label: string; nodeCount: number; figures: ReportFigure[] };
+
+function resourceFigureGroups(monitoring: unknown): ResourceFigureGroup[] {
   const snapshot = monitoring as {
     nodes?: Array<{ node_id?: string; display_name?: string }>;
     series?: Array<{ node_id?: string; metric?: string; points?: Array<{ at: string; value: number | null }> }>;
   } | undefined;
   const series = snapshot?.series || [];
-  if (!series.length) return "";
+  if (!series.length) return [];
   // Mirror the live 测试结果面板 (ResourceCorrelationPanel): resource metrics
   // are collected and displayed per monitored node, so the export must keep
   // the same per-node grouping instead of collapsing every node into a
   // single chart per metric (which silently dropped all but one node).
   const nodeIds = [...new Set(series.map((item) => item.node_id || "-"))];
   const nodeLabel = (nodeId: string) => snapshot?.nodes?.find((node) => (node.node_id || "-") === nodeId)?.display_name || nodeId;
-  const sections = nodeIds.map((nodeId) => {
+  const groups = nodeIds.map((nodeId) => {
     const nodeSeries = series.filter((item) => (item.node_id || "-") === nodeId);
-    const metricDefs = resourceMetricDefsForNode(nodeSeries);
-    const charts = metricDefs.map(({ title, metric, color, unit, scaleKind }) => {
-      const points = nodeSeries.find((item) => item.metric === metric)?.points || [];
-      return chartSvg(title, points.filter((point) => typeof point.value === "number" && Number.isFinite(point.value)).map((point) => ({ label: new Date(point.at).toLocaleTimeString(), value: point.value as number })), color, unit, scaleKind || "plain");
-    }).filter(Boolean).join("");
-    if (!charts) return "";
-    const heading = nodeIds.length > 1 ? `<h3>节点：${htmlCell(nodeLabel(nodeId))}</h3>` : "";
-    return `${heading}<div class="chart-grid">${charts}</div>`;
-  }).filter(Boolean).join("");
+    const figures = resourceMetricDefsForNode(nodeSeries)
+      .map(({ title, metric, color, unit, scaleKind }) => {
+        const points = nodeSeries.find((item) => item.metric === metric)?.points || [];
+        const svg = chartSvg(title, points.filter((point) => typeof point.value === "number" && Number.isFinite(point.value)).map((point) => ({ label: new Date(point.at).toLocaleTimeString(), value: point.value as number })), color, unit, scaleKind || "plain");
+        if (!svg) return null;
+        return { id: `figure.resource.${nodeId}.${metric}`, title, svg };
+      })
+      .filter((figure): figure is ReportFigure => Boolean(figure));
+    return { nodeId, label: nodeLabel(nodeId), nodeCount: nodeIds.length, figures };
+  });
+  return groups.filter((group) => group.figures.length > 0);
+}
+
+function resourceCharts(monitoring: unknown): string {
+  const groups = resourceFigureGroups(monitoring);
+  if (!groups.length) return "";
+  const sections = groups.map((group) => {
+    const heading = group.nodeCount > 1 ? `<h3>节点：${htmlCell(group.label)}</h3>` : "";
+    return `${heading}<div class="chart-grid">${group.figures.map((figure) => figure.svg).join("")}</div>`;
+  }).join("");
   return sections ? `<h2>资源监控趋势</h2><p>正文仅展示关键资源趋势；资源指标表达与性能结果的时间相关性，不自动判定根因。监控快照单序列上限 720 点，JSON/CSV 与本报告同源；全量原始采样在 Agent 输出目录 resource_summary.json。</p>${sections}` : "";
 }
 
@@ -1066,16 +1084,20 @@ function monitoringEvidence(monitoring: unknown): string {
     <div class="table-scroll">${table(["节点", "指标", "采样点", "最新", "平均", "最小", "最大", "单位"], metricRows, "monitoring-summary")}</div>`;
 }
 
-function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], business: BusinessReportData = {}, controlTrend: ControlTrendReportPoint[] = [], monitoring?: unknown): string {
-  const chartBlocks: string[] = [];
+// trendReportFigures renders the trend charts as individually addressable
+// figures. The HTML report joins their SVG; the Word report cites them by id.
+function trendReportFigures(controlTrend: ControlTrendReportPoint[] = [], business: BusinessReportData = {}, tunnels: TunnelReportRow[] = []): ReportFigure[] {
+  const figures: ReportFigure[] = [];
 
   // 1. 控制层专项趋势图表（对应测试结果面板中的图表）
   if (controlTrend.length > 0) {
     const timeLabels = controlTrend.map((row) => ({ label: new Date(row.at).toLocaleTimeString() }));
 
     // 吞吐量与响应时间趋势图 (TPS 柱状图 + 平均响应时间/P95 曲线)
-    chartBlocks.push(
-      multiSeriesChartSvg({
+    figures.push({
+      id: "figure.control_tps_trend",
+      title: "控制器吞吐量与响应时间趋势",
+      svg: multiSeriesChartSvg({
         title: "控制器吞吐量与响应时间趋势",
         yAxes: [
           { name: "TPS", unit: " TPS", scaleKind: "plain" },
@@ -1108,11 +1130,13 @@ function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], busin
           }
         ]
       })
-    );
+    });
 
     // 并发量与响应时间 / TPS 趋势图
-    chartBlocks.push(
-      multiSeriesChartSvg({
+    figures.push({
+      id: "figure.control_concurrency_trend",
+      title: "控制器并发量与响应时间趋势",
+      svg: multiSeriesChartSvg({
         title: "控制器并发量与响应时间趋势",
         yAxes: [
           { name: "并发数", unit: " 并发", scaleKind: "plain" },
@@ -1145,7 +1169,7 @@ function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], busin
           }
         ]
       })
-    );
+    });
   }
 
   // 2. 业务专项趋势图表（对应测试结果面板中的业务吞吐与响应时间/并发趋势）
@@ -1154,8 +1178,10 @@ function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], busin
     const bizTimeLabels = businessTrend.map((row) => ({ label: new Date(row.at).toLocaleTimeString() }));
 
     // 业务吞吐与带宽趋势 (RPS + 下载/上传带宽)
-    chartBlocks.push(
-      multiSeriesChartSvg({
+    figures.push({
+      id: "figure.business_throughput_trend",
+      title: "业务吞吐与网络带宽趋势",
+      svg: multiSeriesChartSvg({
         title: "业务吞吐与网络带宽趋势",
         yAxes: [
           { name: "RPS", unit: " RPS", scaleKind: "plain" },
@@ -1188,11 +1214,13 @@ function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], busin
           }
         ]
       })
-    );
+    });
 
     // 业务并发与响应时间趋势
-    chartBlocks.push(
-      multiSeriesChartSvg({
+    figures.push({
+      id: "figure.business_concurrency_trend",
+      title: "业务并发与响应时间趋势",
+      svg: multiSeriesChartSvg({
         title: "业务并发与响应时间趋势",
         yAxes: [
           { name: "并发数", unit: " 并发", scaleKind: "plain" },
@@ -1225,14 +1253,16 @@ function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], busin
           }
         ]
       })
-    );
+    });
   }
 
   // 3. 隧道吞吐趋势
   if (tunnels.length > 0) {
     const tunnelLabels = tunnels.map((row, index) => row.sampledAt || row.agent || String(index + 1));
-    chartBlocks.push(
-      multiSeriesChartSvg({
+    figures.push({
+      id: "figure.tunnel_throughput_trend",
+      title: "隧道链路吞吐趋势",
+      svg: multiSeriesChartSvg({
         title: "隧道链路吞吐趋势",
         yAxes: [{ name: "吞吐", unit: " Mbps", scaleKind: "plain" }],
         series: [
@@ -1254,10 +1284,21 @@ function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], busin
           }
         ]
       })
-    );
+    });
   }
 
-  const performance = chartBlocks.length ? `<h2>趋势图表</h2><div class="chart-grid">${chartBlocks.join("")}</div>` : "";
+  return figures;
+}
+
+// buildReportFigures is the same chart set the HTML report embeds, returned as
+// addressable figures so the Word report can cite them by block id.
+export function buildReportFigures(rows: LayeredResultRow[], tunnels: TunnelReportRow[], business: BusinessReportData = {}, controlTrend: ControlTrendReportPoint[] = [], monitoring?: unknown): ReportFigure[] {
+  return [...trendReportFigures(controlTrend, business, tunnels), ...resourceFigureGroups(monitoring).flatMap((group) => group.figures)];
+}
+
+function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], business: BusinessReportData = {}, controlTrend: ControlTrendReportPoint[] = [], monitoring?: unknown): string {
+  const figures = trendReportFigures(controlTrend, business, tunnels);
+  const performance = figures.length ? `<h2>趋势图表</h2><div class="chart-grid">${figures.map((figure) => figure.svg).join("")}</div>` : "";
   return `${performance}${resourceCharts(monitoring)}`;
 }
 

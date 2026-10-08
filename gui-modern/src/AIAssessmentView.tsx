@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert, AutoComplete, Button, Card, Empty, Input, message, Modal, Space, Spin, Switch, Table, Tag, Typography } from "antd";
-import { RobotOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { Alert, AutoComplete, Button, Card, Empty, Input, message, Modal, Progress, Select, Space, Spin, Switch, Table, Tag, Typography } from "antd";
+import { FileTextOutlined, RobotOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import {
   authorizeDiagAction,
   fetchLLMConfig,
   runAIAnalysis,
+  runReportSection,
   saveLLMConfig,
   startDiagAnalysis,
   testLLMConnection,
   type DiagResponse,
-  type LLMConfig
+  type LLMConfig,
+  type ReportSectionPayload
 } from "./llmClient";
 import {
   AI_CONFIDENCE_LABEL,
@@ -25,6 +27,24 @@ import { extractSuspiciousPoints, formatMetricValue, formatPointTime, metricMeta
 import { listRunHistory, updateRunHistory, type RunHistoryRecord } from "./runHistory";
 import { upsertManagerHistory } from "./managerClient";
 import { FieldGrid, Field, Section, Stack } from "./ui/Layout";
+import { downloadBlob } from "./download";
+import { fillTemplate, parseTemplate, type ParsedTemplate, type TemplateFillSection } from "./docxTemplate";
+import {
+  blocksOf,
+  captionWithNumbers,
+  domainLabel,
+  isGeneratable,
+  suggestRecordIdsForSection,
+  type BlockSpec,
+  type CaptionedSection,
+  type PriorSection,
+  type ReportBlock,
+  type ReportSectionSpec,
+  type SectionState
+} from "./reportBlocks";
+import { buildReportFigures, type ReportFigure } from "./reportExport";
+import { buildDiagramSvg } from "./reportDiagram";
+import { diagramBlockSpecs, figureBlockSpecs, parsePictureBlockId, rasterizeSvgToPng } from "./reportFigures";
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -53,7 +73,7 @@ function recordEvidence(record: RunHistoryRecord) {
 }
 
 export function AIAssessmentView() {
-  const { managerBase, history, setHistory } = useAppShellJmxV5Context();
+  const { managerBase, history, setHistory, buildHistoryReportInput } = useAppShellJmxV5Context();
   const [config, setConfig] = useState<LLMConfig>({ base_url: "", model: "" });
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [apiKeySet, setApiKeySet] = useState(false);
@@ -71,6 +91,26 @@ export function AIAssessmentView() {
   const [diagLog, setDiagLog] = useState<string[]>([]);
   const diagPointsRef = useRef<SuspiciousPoint[]>([]);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
+
+  // ---- 5. 模板化报告生成 ----
+  const templateInputRef = useRef<HTMLInputElement>(null);
+  const [templateBytes, setTemplateBytes] = useState<Uint8Array | null>(null);
+  const [template, setTemplate] = useState<ParsedTemplate | null>(null);
+  const [templateError, setTemplateError] = useState("");
+  const [reportRecordIds, setReportRecordIds] = useState<string[]>([]);
+  const [sectionStates, setSectionStates] = useState<Record<string, SectionState>>({});
+  const [generating, setGenerating] = useState(false);
+  const [genProgress, setGenProgress] = useState({ done: 0, total: 0 });
+  const [reportError, setReportError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [reportNotes, setReportNotes] = useState("");
+  const reportAbortRef = useRef<AbortController | null>(null);
+  // 图表渲染结果按记录缓存：同一张图只光栅化一次。
+  const figureCacheRef = useRef<Map<string, ReportFigure[]>>(new Map());
+  const sectionStatesRef = useRef<Record<string, SectionState>>({});
+  useEffect(() => {
+    sectionStatesRef.current = sectionStates;
+  }, [sectionStates]);
 
   const records = useMemo(
     () => [...(history || [])].sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()),
@@ -280,6 +320,230 @@ export function AIAssessmentView() {
     setAnalysisError("");
   };
 
+  // ---------------------------------------------------------- 模板化报告
+
+  const reportRecords = useMemo(
+    () => reportRecordIds.map((id) => records.find((record) => record.id === id)).filter((record): record is RunHistoryRecord => Boolean(record)),
+    [reportRecordIds, records]
+  );
+  const recordOptions = useMemo(
+    () => records.map((record) => ({ value: record.id, label: `${record.name || record.id} · ${domainLabel(record.domain)}` })),
+    [records]
+  );
+  const reportSections = template?.sections || [];
+
+  // 图表 SVG 由既有的报告图表引擎按记录生成，与「专项报告」里的是同一批图。
+  const figuresForRecordId = (recordId: string): ReportFigure[] => {
+    const cached = figureCacheRef.current.get(recordId);
+    if (cached) return cached;
+    const record = records.find((item) => item.id === recordId);
+    if (!record || !buildHistoryReportInput) return [];
+    try {
+      const input = buildHistoryReportInput(record);
+      const figures = buildReportFigures(input.rows, input.tunnels, input.business, input.trend, (input.meta as { monitoring?: unknown }).monitoring);
+      figureCacheRef.current.set(recordId, figures);
+      return figures;
+    } catch {
+      return [];
+    }
+  };
+
+  // 按专项把记录映射到章节；已生成的章节不回改，避免生成结果被后续选择冲掉。
+  useEffect(() => {
+    if (!template) return;
+    setSectionStates((prev) => {
+      const next: Record<string, SectionState> = { ...prev };
+      let changed = false;
+      for (const section of template.sections) {
+        const state = prev[section.id];
+        if (state?.status === "done" || state?.status === "running") continue;
+        const suggested = suggestRecordIdsForSection(section, reportRecords);
+        const mode = state?.mode ?? (section.fixed ? "keep" : "replace");
+        const unchanged = state
+          && state.recordIds.length === suggested.length
+          && state.recordIds.every((id, index) => id === suggested[index])
+          && state.mode === mode
+          && state.status === "pending";
+        if (unchanged) continue;
+        next[section.id] = {
+          status: state?.status === "error" ? "error" : "pending",
+          recordIds: suggested,
+          mode,
+          result: state?.result,
+          error: state?.error
+        };
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [template, reportRecords]);
+
+  const updateSectionState = (sectionId: string, patch: Partial<SectionState>) => {
+    setSectionStates((prev) => {
+      const defaults: SectionState = { status: "pending", recordIds: [], mode: "replace" };
+      return { ...prev, [sectionId]: { ...defaults, ...prev[sectionId], ...patch } };
+    });
+  };
+
+  const handleTemplateFile = async (file?: File | null) => {
+    if (!file) return;
+    setTemplateError("");
+    if (!/\.docx$/i.test(file.name)) {
+      setTemplateError("只支持 .docx 报告模板");
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const parsed = await parseTemplate(bytes, file.name);
+      const initial: Record<string, SectionState> = {};
+      for (const section of parsed.sections) {
+        initial[section.id] = { status: "pending", recordIds: [], mode: section.fixed ? "keep" : "replace" };
+      }
+      figureCacheRef.current = new Map();
+      setTemplateBytes(bytes);
+      setTemplate(parsed);
+      setSectionStates(initial);
+      setReportError("");
+      message.success(`模板已解析：识别到 ${parsed.sections.length} 个章节`);
+    } catch (error) {
+      setTemplate(null);
+      setTemplateBytes(null);
+      setTemplateError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const availableBlocksFor = (recordIds: string[]): BlockSpec[] => [
+    ...figureBlockSpecs(recordIds.map((id) => ({ recordId: id, figures: figuresForRecordId(id) }))),
+    ...diagramBlockSpecs(recordIds)
+  ];
+
+  // 只有收敛型章节才带上前面各节的摘要，其余章节拿全文摘要反而容易跑题。
+  const carriesPrior = (section: ReportSectionSpec) =>
+    section.level === 1 || /(总结|结论|评估|准出|概述|总述|汇总|改进)/.test(section.title);
+
+  const generateSections = async (targets: string[]) => {
+    if (!template) return;
+    if (!reportRecordIds.length) {
+      message.warning("请先选择参与报告的压测记录");
+      return;
+    }
+    const queue = targets.filter((id) => {
+      const section = template.sections.find((item) => item.id === id);
+      return Boolean(section && isGeneratable(section));
+    });
+    if (!queue.length) {
+      message.warning("没有可生成的章节");
+      return;
+    }
+    setGenerating(true);
+    setReportError("");
+    setGenProgress({ done: 0, total: queue.length });
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
+    const prior: PriorSection[] = [];
+
+    try {
+      for (let index = 0; index < queue.length; index++) {
+        const sectionId = queue[index];
+        const section = template.sections.find((item) => item.id === sectionId)!;
+        const state = sectionStatesRef.current[sectionId];
+        const recordIds = state?.recordIds?.length ? state.recordIds : reportRecordIds;
+        updateSectionState(sectionId, { status: "running", error: undefined });
+        try {
+          const payload: ReportSectionPayload = {
+            record_ids: recordIds,
+            suspicious_points: Object.fromEntries(recordIds.map((id) => [id, extractSuspiciousPoints(records.find((item) => item.id === id) || ({ id } as RunHistoryRecord))])),
+            section: { id: section.id, title: section.title, level: section.level, guidance: section.guidance || "" },
+            prior_sections: carriesPrior(section) && prior.length ? prior : undefined,
+            available_blocks: availableBlocksFor(recordIds),
+            extra_notes: reportNotes.trim() || undefined
+          };
+          const response = await runReportSection(managerBase, payload, controller.signal);
+          updateSectionState(sectionId, { status: "done", result: response, error: undefined });
+          if (response.digest) prior.push({ id: section.id, title: section.title, digest: response.digest });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (controller.signal.aborted) {
+            updateSectionState(sectionId, { status: "pending" });
+            setReportError("已取消本次生成");
+            break;
+          }
+          updateSectionState(sectionId, { status: "error", error: detail });
+        }
+        setGenProgress((prev) => ({ ...prev, done: index + 1 }));
+      }
+    } finally {
+      reportAbortRef.current = null;
+      setGenerating(false);
+    }
+  };
+
+  const cancelGenerate = () => reportAbortRef.current?.abort();
+
+  /**
+   * 图/表按模板自身的编号层级（"5.1" → 第 5 章）重新编号，返回值同时是
+   * 预览与导出的唯一来源，避免两处编号不一致。
+   */
+  const captionedSections = (): CaptionedSection[] =>
+    captionWithNumbers(
+      reportSections,
+      Object.fromEntries(reportSections.map((section) => [section.id, blocksOf(sectionStates[section.id])]))
+    );
+
+  const imagesForSections = async (filled: Array<{ section: ReportSectionSpec; blocks: ReportBlock[] }>) => {
+    const images: Record<string, string> = {};
+    for (const { section, blocks } of filled) {
+      for (let index = 0; index < blocks.length; index++) {
+        const block = blocks[index];
+        let svg = "";
+        if (block.type === "figure") {
+          const parsed = parsePictureBlockId(block.block_id || "");
+          if (!parsed) continue;
+          svg = figuresForRecordId(parsed.recordId).find((figure) => figure.id === parsed.baseId)?.svg || "";
+        } else if (block.type === "diagram") {
+          svg = buildDiagramSvg({ layers: block.layers || [], nodes: block.nodes || [], edges: block.edges || [] });
+        } else {
+          continue;
+        }
+        if (!svg) continue;
+        try {
+          images[`${section.id}#${index}`] = await rasterizeSvgToPng(svg);
+        } catch (error) {
+          message.warning(`图片渲染失败（${block.caption || block.block_id || "图"}）：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+    return images;
+  };
+
+  const handleExportWord = async () => {
+    if (!template || !templateBytes) {
+      message.warning("请先上传报告模板");
+      return;
+    }
+    const filled = captionedSections().filter((item) => item.blocks.length);
+    if (!filled.length) {
+      message.warning("还没有生成任何章节内容");
+      return;
+    }
+    setExporting(true);
+    try {
+      const images = await imagesForSections(filled);
+      const payload: TemplateFillSection[] = filled.map(({ section, blocks }) => ({
+        id: section.id,
+        mode: sectionStates[section.id]?.mode || "replace",
+        blocks
+      }));
+      const blob = await fillTemplate(templateBytes, template, payload, images);
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+      await downloadBlob(`${template.fileName.replace(/\.docx$/i, "")}-生成-${stamp}.docx`, blob);
+    } catch (error) {
+      message.error(`导出失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const columns = [
     {
       title: "任务名称",
@@ -341,6 +605,95 @@ export function AIAssessmentView() {
       width: 170,
       render: (_: unknown, record: RunHistoryRecord) =>
         record.aiAnalysis ? String(record.aiAnalysis.analyzed_at || "").replace("T", " ").slice(0, 19) : "-"
+    }
+  ];
+
+  const sectionStatusTag = (state?: SectionState) => {
+    switch (state?.status) {
+      case "running":
+        return <Tag color="blue">生成中</Tag>;
+      case "done":
+        return <Tag color="green">已生成</Tag>;
+      case "error":
+        return <Tag color="red">失败</Tag>;
+      default:
+        return <Tag>待生成</Tag>;
+    }
+  };
+
+  const reportSectionColumns = [
+    {
+      title: "章节",
+      key: "section",
+      render: (_: unknown, section: ReportSectionSpec) => (
+        <Space size={6} wrap>
+          <Text style={{ paddingLeft: Math.max(0, section.level - 1) * 14 }}>{section.title}</Text>
+          <Tag>{section.id}</Tag>
+          {section.fixed ? <Tag>模板固定</Tag> : null}
+        </Space>
+      )
+    },
+    {
+      title: "数据源",
+      key: "source",
+      width: 280,
+      render: (_: unknown, section: ReportSectionSpec) =>
+        section.fixed ? (
+          <Text type="secondary">原样保留</Text>
+        ) : (
+          <Select
+            mode="multiple"
+            size="small"
+            style={{ width: "100%" }}
+            value={sectionStates[section.id]?.recordIds || []}
+            options={recordOptions}
+            placeholder="选择记录"
+            onChange={(ids: string[]) => updateSectionState(section.id, { recordIds: ids })}
+          />
+        )
+    },
+    {
+      title: "正文处理",
+      key: "mode",
+      width: 140,
+      render: (_: unknown, section: ReportSectionSpec) =>
+        section.fixed ? (
+          <Text type="secondary">保留</Text>
+        ) : (
+          <Select
+            size="small"
+            style={{ width: "100%" }}
+            value={sectionStates[section.id]?.mode || "replace"}
+            options={[
+              { value: "replace", label: "替换占位正文" },
+              { value: "append", label: "追加到末尾" },
+              { value: "keep", label: "保留模板正文" }
+            ]}
+            onChange={(mode: SectionState["mode"]) => updateSectionState(section.id, { mode })}
+          />
+        )
+    },
+    {
+      title: "状态",
+      key: "status",
+      width: 110,
+      render: (_: unknown, section: ReportSectionSpec) => sectionStatusTag(sectionStates[section.id])
+    },
+    {
+      title: "操作",
+      key: "action",
+      width: 90,
+      render: (_: unknown, section: ReportSectionSpec) =>
+        section.fixed ? null : (
+          <Button
+            size="small"
+            loading={sectionStates[section.id]?.status === "running"}
+            disabled={generating || !configured}
+            onClick={() => generateSections([section.id])}
+          >
+            生成
+          </Button>
+        )
     }
   ];
 
@@ -624,8 +977,7 @@ export function AIAssessmentView() {
 
       {display ? (
       <Section
-        title="4. 分析结论"
-        extra={
+        title="4. 分析结论"        extra={
           <Space>
             {display.meta.model ? <Tag>模型 {display.meta.model}</Tag> : null}
             {display.meta.knowledge_docs?.length ? <Tag color="purple">知识库 {display.meta.knowledge_docs.length} 篇</Tag> : null}
@@ -712,6 +1064,230 @@ export function AIAssessmentView() {
           />
         </Section>
       ) : null}
+
+      <Section
+        title="5. 模板化报告生成"
+        extra={
+          <Space wrap>
+            {template ? <Tag color="green">模板 {template.sections.length} 个章节</Tag> : <Tag>未上传模板</Tag>}
+            <Tag>已选 {reportRecordIds.length} 条记录</Tag>
+            <Button size="small" icon={<FileTextOutlined />} onClick={() => templateInputRef.current?.click()}>
+              上传报告模板
+            </Button>
+          </Space>
+        }
+      >
+        <input
+          ref={templateInputRef}
+          type="file"
+          accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          style={{ display: "none" }}
+          onChange={(event) => {
+            void handleTemplateFile(event.target.files?.[0]);
+            event.target.value = "";
+          }}
+        />
+        <Alert
+          type="info"
+          showIcon
+          message="按公司报告模板逐节生成，导出可直接交付的 .docx"
+          description="模板的标题层级、编号、样式与页眉页脚原样保留；正文按所选模式替换或追加。表格数字与曲线图全部来自压测实测数据（由程序生成，不经过模型），验收结论由规则引擎给出，AI 只写叙述。"
+        />
+        {templateError ? (
+          <Alert style={{ marginTop: 12 }} type="error" showIcon message="模板解析失败" description={templateError} />
+        ) : null}
+        <FieldGrid columns={2}>
+          <Field label="参与报告的压测记录" hint="按专项自动映射到各章节，可在下方逐节改选">
+            <Select
+              mode="multiple"
+              allowClear
+              value={reportRecordIds}
+              options={recordOptions}
+              placeholder="选择要写进报告的压测记录"
+              onChange={(ids: string[]) => setReportRecordIds(ids)}
+            />
+          </Field>
+          <Field label="贯穿全文的补充要求（可选）">
+            <TextArea
+              rows={2}
+              value={reportNotes}
+              placeholder="例如：被测版本 v1.1.0；报告面向客户交付，避免内部术语。"
+              onChange={(event) => setReportNotes(event.target.value)}
+            />
+          </Field>
+        </FieldGrid>
+
+        {reportSections.length ? (
+          <Table
+            rowKey="id"
+            size="small"
+            style={{ marginTop: 12 }}
+            columns={reportSectionColumns}
+            dataSource={reportSections}
+            pagination={{ pageSize: 6, showSizeChanger: false }}
+          />
+        ) : (
+          <Empty style={{ marginTop: 16 }} description="上传 .docx 报告模板后，这里会列出可生成的章节" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+        )}
+
+        <Space style={{ marginTop: 12 }} wrap>
+          <Button
+            type="primary"
+            loading={generating}
+            disabled={!reportSections.length || !configured || !reportRecordIds.length}
+            onClick={() => generateSections(reportSections.map((section) => section.id))}
+          >
+            逐节生成全部章节
+          </Button>
+          <Button
+            loading={generating}
+            disabled={!configured || !Object.values(sectionStates).some((state) => state.status === "error")}
+            onClick={() => generateSections(Object.entries(sectionStates).filter(([, state]) => state.status === "error").map(([id]) => id))}
+          >
+            重试失败章节
+          </Button>
+          <Button danger onClick={cancelGenerate} disabled={!generating}>
+            取消
+          </Button>
+          <Button
+            icon={<FileTextOutlined />}
+            loading={exporting}
+            disabled={!template || !captionedSections().some((item) => item.blocks.length)}
+            onClick={() => void handleExportWord()}
+          >
+            生成 Word
+          </Button>
+          {!configured ? <Text type="danger">请先完成 LLM 配置</Text> : null}
+          {!reportRecordIds.length ? <Text type="secondary">未选择记录</Text> : null}
+        </Space>
+
+        {generating ? (
+          <Progress
+            style={{ marginTop: 12 }}
+            percent={genProgress.total ? Math.round((genProgress.done / genProgress.total) * 100) : 0}
+            status="active"
+            format={() => `第 ${genProgress.done}/${genProgress.total} 节`}
+          />
+        ) : null}
+        {reportError ? <Alert style={{ marginTop: 12 }} type="warning" showIcon message={reportError} /> : null}
+
+        {captionedSections()
+          .filter((item) => item.blocks.length || sectionStates[item.section.id]?.status === "error")
+          .map(({ section, blocks }) => {
+            const state = sectionStates[section.id];
+            const warnings = state?.result?.warnings || [];
+            return (
+              <Card
+                key={section.id}
+                size="small"
+                style={{ marginTop: 12 }}
+                title={
+                  <Space size={6} wrap>
+                    <Text strong>{section.title}</Text>
+                    <Tag>{section.id}</Tag>
+                    {sectionStatusTag(state)}
+                  </Space>
+                }
+                extra={
+                  state?.result?.data_quality ? (
+                    <Tag color={state.result.data_quality === "complete" ? "green" : "orange"}>
+                      数据 {AI_DATA_QUALITY_LABEL[state.result.data_quality] || state.result.data_quality}
+                    </Tag>
+                  ) : null
+                }
+              >
+                {state?.error ? (
+                  <Alert style={{ marginBottom: 8 }} type="error" showIcon message="本节生成失败" description={state.error} />
+                ) : null}
+                {warnings.length ? (
+                  <Alert
+                    style={{ marginBottom: 8 }}
+                    type="warning"
+                    showIcon
+                    message={`校验提示（${warnings.length}）`}
+                    description={
+                      <ul style={{ margin: 0, paddingLeft: 18 }}>
+                        {warnings.map((warning, index) => (
+                          <li key={index}>{warning}</li>
+                        ))}
+                      </ul>
+                    }
+                  />
+                ) : null}
+                {blocks.length ? (
+                  <ReportBlocksPreview blocks={blocks} figureSvg={(block) => figureSvgForBlock(block, figuresForRecordId)} />
+                ) : null}
+              </Card>
+            );
+          })}
+      </Section>
+    </Stack>
+  );
+}
+
+function figureSvgForBlock(block: ReportBlock, figuresForRecordId: (recordId: string) => ReportFigure[]): string {
+  if (block.type === "diagram") {
+    return buildDiagramSvg({ layers: block.layers || [], nodes: block.nodes || [], edges: block.edges || [] });
+  }
+  if (block.type !== "figure") return "";
+  const parsed = parsePictureBlockId(block.block_id || "");
+  if (!parsed) return "";
+  return figuresForRecordId(parsed.recordId).find((figure) => figure.id === parsed.baseId)?.svg || "";
+}
+
+/**
+ * 面板预览：直接内联 SVG，不走光栅化（导出时才转 PNG），所以预览秒开。
+ */
+function ReportBlocksPreview({ blocks, figureSvg }: { blocks: ReportBlock[]; figureSvg: (block: ReportBlock) => string }) {
+  return (
+    <Stack gap="xs">
+      {blocks.map((block, index) => {
+        if (block.type === "table" && block.headers?.length && block.rows?.length) {
+          const headers = block.headers;
+          return (
+            <div key={index}>
+              {block.caption ? <Text strong>{block.caption}</Text> : null}
+              <Table
+                size="small"
+                rowKey={(_row, position) => String(position ?? 0)}
+                columns={headers.map((header, position) => ({
+                  title: header,
+                  key: `c${position}`,
+                  render: (_: unknown, row: string[]) => row[position] ?? ""
+                }))}
+                dataSource={block.rows}
+                pagination={block.rows.length > 20 ? { pageSize: 20, showSizeChanger: false } : false}
+                scroll={{ x: "max-content" }}
+              />
+            </div>
+          );
+        }
+        if (block.type === "figure" || block.type === "diagram") {
+          const svg = figureSvg(block);
+          return (
+            <div key={index}>
+              {block.caption ? <Text strong>{block.caption}</Text> : null}
+              {svg ? (
+                <div style={{ maxWidth: "100%", overflowX: "auto" }} dangerouslySetInnerHTML={{ __html: svg }} />
+              ) : (
+                <Text type="secondary">图片暂不可用（缺少对应记录的图表数据）</Text>
+              )}
+            </div>
+          );
+        }
+        return (
+          <Paragraph key={index} style={{ margin: "4px 0", whiteSpace: "pre-wrap" }}>
+            <Text>{block.text}</Text>
+            {block.evidence_refs?.length ? (
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  证据：{block.evidence_refs.join("、")}
+                </Text>
+              </div>
+            ) : null}
+          </Paragraph>
+        );
+      })}
     </Stack>
   );
 }
