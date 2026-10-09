@@ -948,3 +948,31 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+## 2026-10-09 :: 99309e9 :: fix(wireguard): 池 TTL 复用续期，回收扫描不误删在用命名空间
+
+- expired() 改以 LastUsedAt 为基线（缺省回退 CreatedAt），复用即续期：活跃复用的池跨战役不掉线，闲置池仍在最后一次使用后 TTL 小时到期，契合界面承诺「复用时续期，到期后后台自动回收」
+- 扫描先分类：未过期池与任务 running/starting/stopping 的池先声明命名空间占用，过期池遇同名前缀被存活池占用时推迟回收，不再误删继承 <prefix>-NNN 命名空间的后继池
+- 客户端列表读取失败、清理不完整（Failed>0）时保留 meta 留待下次扫描重试，不再直接删 meta 导致命名空间永久泄漏
+- 测试覆盖续期基线、存活池占用冲突与清理失败保留场景
+
+---
+
+## 2026-10-09 :: 8e4e7b5 :: fix(ai-assessment): 测试连接先落盘配置，修复模型下拉与生成入口置灰
+
+- 测试连接前先保存 Base URL/API Key（api_key 传空时服务端保留原密钥），避免刚填未保存的值实际测的还是旧配置
+- 拉取模型列表后自动选择并持久化模型名，服务端立即识别为已配置，生成入口不再置灰
+- 模型名称输入框改为可手动输入（qwen-max/deepseek-v3 等），不再依赖测试连接解锁
+- 测试连接仅要求已填 Base URL；未填写时点击给出提示
+
+---
+
+## 2026-10-09 :: 7088e60 :: feat(gui): 固化本机监控与配置资产默认示例，资产菜单隐藏监控卡片
+
+- scenarios 换成本机导出的 3 条完整链路（完整登录链路/含登出/简易登录，含 flow 定义），保留内置 login_app_list 与 online_refresh_token 供 composite 控制生命周期与 realBusiness step-refresh 引用
+- templates：collectPolicy 请求体去掉 devInfo 块，删除无任何引用的 accessPolicyAgain；business 固化 203 服务/登录（凭据已脱敏）/内置 Mock 3 个接口与 2 个场景
+- monitoring 默认固化本机配置：启用 categraf、103 采集节点 + 249 Prometheus 节点、启动延迟 5s、回传地址指向 243，剥离绑定的 Agent id 让绑定走运行时兜底
+- 配置资产 4 个菜单隐藏「本次被测服务监控」卡片（仅专项页与终端管理保留），ContentB 渲染条件加 assetMode === "none"
+- startMonitoringRun 新增 Categraf 采集端自动兜底：绑定失效或为空时优先选在线可采集 Agent 重绑并回写模型；协调 Agent 运行时解析结果同步回写 coordinatorAgentId
+
+---
+
