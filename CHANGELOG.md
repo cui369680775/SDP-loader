@@ -1038,3 +1038,15 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+## 2026-10-09 :: 2069cd3 :: feat(隧道诊断): 隧道执行前主动探测 WireGuard 握手，对端数据面无响应不再等 iperf 超时
+
+- Agent 新增 POST /api/tunnel/handshake/probe：命名空间内先读 wg 接口与握手状态；无握手时向目标发 3 个 ICMP 探测包刺激建链（ping 缺失则退化为只读状态），再给 8s 观察窗口等 WireGuard 自身重传完成；握手未建立时返回明确根因（命名空间、接口、隧道端点、探测输出），非 WG 场景/无命名空间一律 skipped 不阻断
+- GUI 重新探测与正式执行前置检查都先探握手：握手不成立直接报「SDP 数据面无响应」，并省掉注定失败的 1s iperf 探测与 10s 超时
+- tunnelDiagnostics 新增 data_plane_unreachable 分类，握手类错误优先于超时分支命中：处置建议指向被测端 SDP 网关/数据面服务、UDP 端点端口放行、客户端注册，不再误导去查目标端口的 iperf3 监听
+- wg 输出解析按列数区分 latest-handshakes 与 dump 两种格式，避免把 persistent-keepalive（25）误读成握手时间戳
+- 测试：Go 6 例（两种格式解析、端点解析、消息指向数据面且不提 iperf3、探测输出截断）+ vitest 2 例（握手错误优先于 timed out、建议内容不含 iperf3 -s）
+- 门禁：rtk go test 677 通过（27 个包）/ rtk npm test 48 文件 406 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
