@@ -160,17 +160,40 @@ export function AIAssessmentView() {
   };
 
   const handleTestConnection = async () => {
+    if (!config.base_url.trim()) {
+      message.warning("请先填写 Base URL");
+      return;
+    }
     setTesting(true);
     try {
+      // /api/analysis/test 走的是服务端已保存的配置：先把手头的 Base URL/Key 存下去，
+      // 否则刚填未保存的值测的还是旧配置（api_key 传空时服务端保留原密钥）。
+      let savedConfig: LLMConfig;
+      try {
+        const saved = await saveLLMConfig(managerBase, { ...config, base_url: config.base_url.trim(), api_key: apiKeyInput });
+        savedConfig = saved.config || { ...config, api_key: "" };
+        setConfig(savedConfig);
+        setApiKeySet(Boolean(saved.api_key_set));
+        setApiKeyInput("");
+      } catch (error) {
+        message.error(`配置保存失败：${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
       const response = await testLLMConnection(managerBase);
       const models = (response.models || []).map((item) => String(item || "").trim()).filter(Boolean);
       setModelOptions(models);
       if (models.length) {
-        setConfig((prev) => ({
-          ...prev,
-          model: prev.model && models.includes(prev.model) ? prev.model : prev.model || models[0]
-        }));
-        message.success(`连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型，请在下拉中选择`);
+        const picked = savedConfig.model || models[0];
+        if (picked && picked !== savedConfig.model) {
+          // 自动补选的模型要落盘，否则服务端仍认为未配置，生成入口照样不可用
+          const saved = await saveLLMConfig(managerBase, { ...savedConfig, model: picked, api_key: "" });
+          const nextConfig = { ...(saved.config || savedConfig), model: picked };
+          setConfig(nextConfig);
+          setApiKeySet(Boolean(saved.api_key_set));
+          message.success(`连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型，已自动选择并保存「${picked}」`);
+        } else {
+          message.success(`连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型，请在下拉中选择`);
+        }
       } else {
         message.success(`连接测试通过：${response.message || "连通正常"}（端点未返回模型列表，可手动输入模型名称）`);
       }
@@ -713,7 +736,7 @@ export function AIAssessmentView() {
       <Section title="1. LLM 接入配置" extra={
         <Space>
           <Tag color={configured ? "green" : "red"}>{configured ? "已配置" : "未配置"}</Tag>
-          <Button size="small" onClick={handleTestConnection} loading={testing} disabled={!configured || configLoading}>测试连接</Button>
+          <Button size="small" onClick={handleTestConnection} loading={testing} disabled={!config.base_url.trim() || configLoading}>测试连接</Button>
           <Button size="small" type="primary" onClick={handleSaveConfig} loading={savingConfig}>保存配置</Button>
         </Space>
       }>
@@ -747,8 +770,12 @@ export function AIAssessmentView() {
                 />
               </Field>
             ) : (
-              <Field label="模型名称" hint="先填写 Base URL 与 API Key，点击「测试连接」后自动获取可用模型列表">
-                <Input disabled placeholder="测试连接后可从下拉选择" />
+              <Field label="模型名称" hint="点「测试连接」自动保存配置并拉取模型列表；也可直接手动输入">
+                <Input
+                  value={config.model}
+                  placeholder="测试连接后可从下拉选择，或直接输入如 qwen-max / deepseek-v3"
+                  onChange={(event) => setConfig({ ...config, model: event.target.value })}
+                />
               </Field>
             )}
             <Field label={`API Key${apiKeySet ? "（已保存，留空保持不变）" : ""}`}>
