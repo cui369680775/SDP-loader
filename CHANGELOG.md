@@ -1050,3 +1050,12 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+## 2026-10-09 :: ff6a2f5 :: fix(隧道诊断): 握手探测对旧版本 Agent 降级，不因新接口缺失阻断验收
+
+- 客户端 Agent 未升级到含 /api/tunnel/handshake/probe 的版本时探测调用会 404：重新探测流程捕获后继续走原 iperf 探测，正式执行前置检查吞掉 404 按未拦截处理
+- 非 404 的探测错误仍照常上抛，真实问题由后续 iperf 启动暴露，不被降级逻辑掩盖
+- 门禁：rtk npm test 48 文件 406 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
