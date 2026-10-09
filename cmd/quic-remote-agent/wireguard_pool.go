@@ -123,12 +123,21 @@ func normalizeWireGuardPoolTTLHours(hours float64) float64 {
 	return hours
 }
 
+// expired reports whether the pool is past its TTL. The clock starts at the
+// last reuse: touchWireGuardPoolMeta refreshes LastUsedAt, so an actively
+// reused pool never dies between campaigns while an abandoned one still
+// expires TTL hours after its last use (matching the GUI promise "复用时续期，
+// 到期后后台自动回收"). Metas without LastUsedAt fall back to CreatedAt.
 func (m *WireGuardClientPoolMeta) expired(now time.Time) bool {
 	if m == nil {
 		return true
 	}
+	base := m.LastUsedAt
+	if base.IsZero() {
+		base = m.CreatedAt
+	}
 	ttl := normalizeWireGuardPoolTTLHours(m.TTLHours)
-	return !now.Before(m.CreatedAt.Add(time.Duration(ttl * float64(time.Hour))))
+	return !now.Before(base.Add(time.Duration(ttl * float64(time.Hour))))
 }
 
 type WireGuardClientHealth struct {
@@ -1900,37 +1909,128 @@ type wireGuardCleanupResult struct {
 
 // sweepExpiredWireGuardPools reclaims pools past their TTL. It runs in the
 // background so abandoned pools (GUI closed, Manager restarted) never
-// accumulate into thousands of stale namespaces again.
+// accumulate into thousands of stale namespaces again. A pool is only
+// reclaimed when its own job is not running and none of its namespaces are
+// still owned by a live pool (pools created with the same namespace_prefix
+// share <prefix>-NNN names, so an expired pool must not delete the names its
+// successor now uses). Cleanup failures and unreadable client lists keep the
+// meta for the next sweep instead of silently leaking namespaces forever.
 func (s *Server) sweepExpiredWireGuardPools() int {
 	now := time.Now()
-	reclaimed := 0
 	entries, err := os.ReadDir(s.workDir)
 	if err != nil {
 		return 0
 	}
+	type poolRecord struct {
+		dir       string
+		outputDir string
+		meta      *WireGuardClientPoolMeta
+		job       *jobrunner.Job
+	}
+	pools := make([]poolRecord, 0, len(entries))
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "wg-clients-") {
 			continue
 		}
 		outputDir := filepath.Join(s.workDir, entry.Name(), "output")
 		meta, err := readWireGuardPoolMeta(outputDir)
-		if err != nil || !meta.expired(now) {
-			continue
-		}
-		instances, err := readWireGuardClientInstances(outputDir)
 		if err != nil {
-			_ = os.Remove(wireGuardPoolMetaPath(outputDir))
 			continue
 		}
-		job, _ := s.resolveWireGuardClientsJob(entry.Name())
-		if job == nil {
-			job = &jobrunner.Job{ID: entry.Name(), OutputDir: outputDir, LogMode: "quiet"}
+		pools = append(pools, poolRecord{dir: entry.Name(), outputDir: outputDir, meta: meta})
+	}
+	// Namespaces owned by pools that are still alive: not yet expired, or
+	// expired but with a job still running/starting/stopping.
+	claimed := make(map[string]struct{})
+	blockedPrefixes := make(map[string]struct{})
+	expired := make([]poolRecord, 0, len(pools))
+	for _, p := range pools {
+		if !p.meta.expired(now) {
+			if !claimWireGuardPoolNamespaces(p.outputDir, claimed) {
+				claimWireGuardPoolPrefix(p.meta, blockedPrefixes)
+			}
+			continue
 		}
-		cleanupWireGuardClientInstances(job, instances)
-		_ = os.Remove(wireGuardPoolMetaPath(outputDir))
+		job, _ := s.resolveWireGuardClientsJob(p.dir)
+		if job != nil && (job.Status == "running" || job.Status == "starting" || job.Status == "stopping") {
+			if !claimWireGuardPoolNamespaces(p.outputDir, claimed) {
+				claimWireGuardPoolPrefix(p.meta, blockedPrefixes)
+			}
+			continue
+		}
+		p.job = job
+		expired = append(expired, p)
+	}
+	reclaimed := 0
+	for _, p := range expired {
+		prefix := strings.TrimSpace(p.meta.NamespacePrefix)
+		if prefix != "" {
+			if _, blocked := blockedPrefixes[prefix]; blocked {
+				log.Printf("[wireguard-pool] sweep deferred dir=%s: namespace prefix %q is owned by a live pool with an unreadable client list", p.dir, prefix)
+				continue
+			}
+		}
+		instances, err := readWireGuardClientInstances(p.outputDir)
+		if err != nil {
+			// Keep the meta: dropping it would leak the namespaces forever
+			// with no record left to retry the sweep from.
+			log.Printf("[wireguard-pool] sweep deferred dir=%s: read clients: %v", p.dir, err)
+			continue
+		}
+		reclaimable := make([]WireGuardClientInstance, 0, len(instances))
+		for _, inst := range instances {
+			ns := strings.TrimSpace(inst.Namespace)
+			if ns == "" {
+				// Nothing to delete; carrying it would fail the sweep forever.
+				continue
+			}
+			if _, keep := claimed[ns]; keep {
+				continue
+			}
+			reclaimable = append(reclaimable, inst)
+		}
+		if len(reclaimable) > 0 {
+			job := p.job
+			if job == nil {
+				job = &jobrunner.Job{ID: p.dir, OutputDir: p.outputDir, LogMode: "quiet"}
+			}
+			result := cleanupWireGuardClientInstances(job, reclaimable)
+			if result.Failed > 0 {
+				// Keep the meta so the next sweep retries the leftovers;
+				// deleting it would orphan the failed namespaces for good.
+				log.Printf("[wireguard-pool] sweep incomplete dir=%s deleted=%d failed=%d, keeping meta for retry: %s",
+					p.dir, result.Deleted, result.Failed, strings.Join(result.Failures, "; "))
+				continue
+			}
+		}
+		_ = os.Remove(wireGuardPoolMetaPath(p.outputDir))
 		reclaimed++
 	}
 	return reclaimed
+}
+
+// claimWireGuardPoolNamespaces records every namespace of the pool's client
+// list in claimed. It reports false when the list is unreadable.
+func claimWireGuardPoolNamespaces(outputDir string, claimed map[string]struct{}) bool {
+	instances, err := readWireGuardClientInstances(outputDir)
+	if err != nil {
+		return false
+	}
+	for _, inst := range instances {
+		if ns := strings.TrimSpace(inst.Namespace); ns != "" {
+			claimed[ns] = struct{}{}
+		}
+	}
+	return true
+}
+
+func claimWireGuardPoolPrefix(meta *WireGuardClientPoolMeta, blocked map[string]struct{}) {
+	if meta == nil {
+		return
+	}
+	if prefix := strings.TrimSpace(meta.NamespacePrefix); prefix != "" {
+		blocked[prefix] = struct{}{}
+	}
 }
 
 func (s *Server) startWireGuardPoolSweeper() {

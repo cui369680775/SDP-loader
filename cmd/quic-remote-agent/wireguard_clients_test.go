@@ -1222,6 +1222,16 @@ func TestWireGuardPoolMetaTTLRules(t *testing.T) {
 	if !stale.expired(time.Now()) {
 		t.Fatal("3h-old pool with 2h ttl must be expired")
 	}
+	// 复用续期：创建已 3h，但 10 分钟前刚被 touch 过 → 不能过期（GUI 承诺「每次复用自动续期」）。
+	reused := &WireGuardClientPoolMeta{PoolID: "p3", CreatedAt: time.Now().Add(-3 * time.Hour), LastUsedAt: time.Now().Add(-10 * time.Minute), TTLHours: 2}
+	if reused.expired(time.Now()) {
+		t.Fatal("pool reused 10min ago must not be expired despite its age")
+	}
+	// 忘记复用：最后使用也在 3h 前 → 过期，后台回收兜底仍然生效。
+	idle := &WireGuardClientPoolMeta{PoolID: "p4", CreatedAt: time.Now().Add(-6 * time.Hour), LastUsedAt: time.Now().Add(-3 * time.Hour), TTLHours: 2}
+	if !idle.expired(time.Now()) {
+		t.Fatal("pool idle past its ttl must be expired even with LastUsedAt set")
+	}
 }
 
 func TestWireGuardPoolMetaRoundTrip(t *testing.T) {
@@ -1363,17 +1373,28 @@ func TestDeferredKeepaliveActivatesIndependentOfProgressThrottle(t *testing.T) {
 }
 
 func TestSweepExpiredWireGuardPools(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+	// `ip netns list` reports nothing: the namespaces are already gone, which
+	// is the cleanest success path (already-absent) on any OS.
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+		if name == "ip" {
+			return "", nil
+		}
+		return "", fmt.Errorf("unexpected command %s", name)
+	}
+
 	workDir := t.TempDir()
-	mkPool := func(jobID string, age time.Duration) {
+	mkPool := func(jobID string, age time.Duration, namespace string) {
 		outDir := filepath.Join(workDir, jobID, "output")
 		if err := os.MkdirAll(outDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		writeWireGuardPoolMeta(outDir, &WireGuardClientPoolMeta{PoolID: "pool-" + jobID, ClientsJobID: jobID, CreatedAt: time.Now().Add(-age), LastUsedAt: time.Now().Add(-age), TTLHours: 2})
-		writeWireGuardClientInstances(outDir, []WireGuardClientInstance{{Index: 1, Namespace: "sdp-test-1", Interface: "wg-test1"}})
+		writeWireGuardPoolMeta(outDir, &WireGuardClientPoolMeta{PoolID: "pool-" + jobID, ClientsJobID: jobID, NamespacePrefix: "sdp-test", CreatedAt: time.Now().Add(-age), LastUsedAt: time.Now().Add(-age), TTLHours: 2})
+		writeWireGuardClientInstances(outDir, []WireGuardClientInstance{{Index: 1, Namespace: namespace, Interface: "wg-test1"}})
 	}
-	mkPool("wg-clients-fresh", 30*time.Minute)
-	mkPool("wg-clients-stale", 3*time.Hour)
+	mkPool("wg-clients-fresh", 30*time.Minute, "sdp-test-fresh-001")
+	mkPool("wg-clients-stale", 3*time.Hour, "sdp-test-stale-001")
 	s := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
 	if got := s.sweepExpiredWireGuardPools(); got != 1 {
 		t.Fatalf("swept = %d, want 1", got)
@@ -1383,6 +1404,146 @@ func TestSweepExpiredWireGuardPools(t *testing.T) {
 	}
 	if _, err := readWireGuardPoolMeta(filepath.Join(workDir, "wg-clients-fresh", "output")); err != nil {
 		t.Fatalf("fresh pool meta should survive: %v", err)
+	}
+}
+
+func TestSweepExpiredWireGuardPoolsKeepsMetaOnCleanupFailure(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+
+	workDir := t.TempDir()
+	outDir := filepath.Join(workDir, "wg-clients-fail", "output")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeWireGuardPoolMeta(outDir, &WireGuardClientPoolMeta{PoolID: "pool-fail", ClientsJobID: "wg-clients-fail", NamespacePrefix: "sdp-fail", CreatedAt: time.Now().Add(-3 * time.Hour), LastUsedAt: time.Now().Add(-3 * time.Hour), TTLHours: 2})
+	writeWireGuardClientInstances(outDir, []WireGuardClientInstance{{Index: 1, Namespace: "sdp-fail-001", Interface: "wg-fail1"}})
+
+	// The namespace exists but deleting it fails: the sweep must keep the
+	// meta instead of dropping the only record that allows a retry.
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "netns list") {
+			return "sdp-fail-001\n", nil
+		}
+		if strings.Contains(joined, "netns delete") {
+			return "", errors.New("netlink busy")
+		}
+		return "", nil
+	}
+	s := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
+	if got := s.sweepExpiredWireGuardPools(); got != 0 {
+		t.Fatalf("swept = %d, want 0 while cleanup fails", got)
+	}
+	if _, err := readWireGuardPoolMeta(outDir); err != nil {
+		t.Fatalf("meta must survive a failed sweep for retry: %v", err)
+	}
+
+	// Once deletion works, the next sweep converges and reclaims the pool.
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+		return "", nil
+	}
+	if got := s.sweepExpiredWireGuardPools(); got != 1 {
+		t.Fatalf("swept = %d, want 1 after cleanup recovers", got)
+	}
+	if _, err := readWireGuardPoolMeta(outDir); err == nil {
+		t.Fatal("meta should be gone once cleanup succeeds")
+	}
+}
+
+func TestSweepExpiredWireGuardPoolsSkipsRunningJob(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+		return "", nil
+	}
+
+	workDir := t.TempDir()
+	outDir := filepath.Join(workDir, "wg-clients-run", "output")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeWireGuardPoolMeta(outDir, &WireGuardClientPoolMeta{PoolID: "pool-run", ClientsJobID: "wg-clients-run", NamespacePrefix: "sdp-run", CreatedAt: time.Now().Add(-3 * time.Hour), LastUsedAt: time.Now().Add(-3 * time.Hour), TTLHours: 2})
+	writeWireGuardClientInstances(outDir, []WireGuardClientInstance{{Index: 1, Namespace: "sdp-run-001", Interface: "wg-run1"}})
+
+	s := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{
+		"wg-clients-run": {ID: "wg-clients-run", Kind: "wireguard_clients", Status: "running", OutputDir: outDir, LogMode: "quiet"},
+	}}
+	if got := s.sweepExpiredWireGuardPools(); got != 0 {
+		t.Fatalf("swept = %d, want 0 while the pool job is running", got)
+	}
+	if _, err := readWireGuardPoolMeta(outDir); err != nil {
+		t.Fatalf("meta of a running pool must survive: %v", err)
+	}
+	s.jobs["wg-clients-run"].Status = "done"
+	if got := s.sweepExpiredWireGuardPools(); got != 1 {
+		t.Fatalf("swept = %d, want 1 after the job finished", got)
+	}
+}
+
+func TestSweepExpiredWireGuardPoolsKeepsLivePoolNamespaces(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+
+	var deleted []string
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "netns list") {
+			return "sdp-share-003\n", nil
+		}
+		if strings.Contains(joined, "netns delete") {
+			deleted = append(deleted, args[len(args)-1])
+		}
+		return "", nil
+	}
+
+	workDir := t.TempDir()
+	mkPool := func(jobID string, age time.Duration, namespaces []string) {
+		outDir := filepath.Join(workDir, jobID, "output")
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeWireGuardPoolMeta(outDir, &WireGuardClientPoolMeta{PoolID: "pool-" + jobID, ClientsJobID: jobID, NamespacePrefix: "sdp-share", CreatedAt: time.Now().Add(-age), LastUsedAt: time.Now().Add(-age), TTLHours: 2})
+		instances := make([]WireGuardClientInstance, 0, len(namespaces))
+		for i, ns := range namespaces {
+			instances = append(instances, WireGuardClientInstance{Index: i + 1, Namespace: ns, Interface: "wg-" + ns})
+		}
+		writeWireGuardClientInstances(outDir, instances)
+	}
+	// Pools created with the same namespace_prefix share sdp-share-NNN names:
+	// when the old pool expires, the live pool still owns 001/002.
+	mkPool("wg-clients-old", 3*time.Hour, []string{"sdp-share-001", "sdp-share-002", "sdp-share-003"})
+	mkPool("wg-clients-new", 10*time.Minute, []string{"sdp-share-001", "sdp-share-002"})
+
+	s := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
+	if got := s.sweepExpiredWireGuardPools(); got != 1 {
+		t.Fatalf("swept = %d, want 1", got)
+	}
+	if len(deleted) != 1 || deleted[0] != "sdp-share-003" {
+		t.Fatalf("deleted = %v, want only the abandoned [sdp-share-003]", deleted)
+	}
+	if _, err := readWireGuardPoolMeta(filepath.Join(workDir, "wg-clients-new", "output")); err != nil {
+		t.Fatalf("live pool meta must survive: %v", err)
+	}
+	if _, err := readWireGuardPoolMeta(filepath.Join(workDir, "wg-clients-old", "output")); err == nil {
+		t.Fatal("expired pool meta should be removed")
+	}
+}
+
+func TestSweepExpiredWireGuardPoolsKeepsMetaWhenClientsMissing(t *testing.T) {
+	workDir := t.TempDir()
+	outDir := filepath.Join(workDir, "wg-clients-noclients", "output")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeWireGuardPoolMeta(outDir, &WireGuardClientPoolMeta{PoolID: "pool-noclients", ClientsJobID: "wg-clients-noclients", NamespacePrefix: "sdp-none", CreatedAt: time.Now().Add(-3 * time.Hour), LastUsedAt: time.Now().Add(-3 * time.Hour), TTLHours: 2})
+
+	s := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
+	if got := s.sweepExpiredWireGuardPools(); got != 0 {
+		t.Fatalf("swept = %d, want 0 when the client list is unreadable", got)
+	}
+	if _, err := readWireGuardPoolMeta(outDir); err != nil {
+		t.Fatalf("meta must be kept so the sweep can retry: %v", err)
 	}
 }
 
