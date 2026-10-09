@@ -51,8 +51,40 @@ func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
-	go agentupdate.RunSelfUpdateJob(job, s.workDir, managerURL)
+	go agentupdate.RunSelfUpdateJob(job, s.workDir, s.selfUpdateInstall(managerURL))
 	writeJSON(w, http.StatusOK, StartResponse{JobID: job.ID, Status: job.Status, Command: job.Command})
+}
+
+// selfUpdateInstall describes this node's installation so the detached
+// re-install lands on the same layout instead of the root defaults. Every value
+// is read from the running Agent and nothing new is persisted, so nodes
+// installed by earlier builds are covered without a migration step.
+func (s *Server) selfUpdateInstall(managerURL string) agentupdate.SelfUpdateInstall {
+	return agentupdate.SelfUpdateInstall{
+		ManagerURL:  managerURL,
+		Transport:   s.transport,
+		DisplayName: s.displayName,
+		ConfigPath:  s.configPath,
+		InstallDir:  runningAgentDir(),
+		Listen:      s.listen,
+		UserMode:    !agentupdate.RunningUnderSystemd(),
+	}
+}
+
+// runningAgentDir is the directory holding the running binary, which is exactly
+// the install dir install-agent.sh used: it installs every binary next to the
+// one already running. Named to stay clear of agentInstallDir in uninstall.go,
+// which is a different thing entirely (it tests whether a directory looks like
+// an install dir).
+func runningAgentDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Dir(exe)
 }
 
 func (s *Server) handleSelfUpdatePreflight(w http.ResponseWriter, r *http.Request) {

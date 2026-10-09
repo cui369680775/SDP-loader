@@ -27,6 +27,7 @@ type Server struct {
 	managerURL              string
 	managerURLs             []string
 	configPath              string
+	listen                  string
 	agentID                 string
 	displayName             string
 	transport               string
@@ -135,6 +136,7 @@ func main() {
 		managerURL:        managerURL,
 		managerURLs:       append([]string(nil), cfg.Manager.URLs...),
 		configPath:        options.ConfigPath,
+		listen:            cfg.Listen,
 		agentID:           cfg.AgentID,
 		displayName:       cfg.DisplayName,
 		transport:         cfg.Manager.Transport,

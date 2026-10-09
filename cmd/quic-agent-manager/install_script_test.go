@@ -85,7 +85,7 @@ func TestOneClickInstallScriptBootstrapsWhenPiped(t *testing.T) {
 	script := string(data)
 	for _, want := range []string{
 		`if [ ! -f "$ROOT/install-agent.sh" ]; then`,
-		`BOOTSTRAP_BASE="${DEFAULT_MANAGER_URL:-}"`,
+		`BOOTSTRAP_BASE="${MANAGER_URL:-$DEFAULT_MANAGER_URL}"`,
 		"command -v curl",
 		`BOOTSTRAP_DIR="$(mktemp -d)"`,
 		`trap 'rm -rf "$BOOTSTRAP_DIR"' EXIT`,

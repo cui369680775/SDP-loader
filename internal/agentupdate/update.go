@@ -13,6 +13,16 @@ import (
 	"time"
 )
 
+// RunningUnderSystemd reports whether this process was started by systemd.
+// systemd exports INVOCATION_ID into every unit it starts, and
+// install-agent.sh only writes a unit in the root install layout -- the
+// user-mode layout runs the Agent under nohup with an agent.pid file and no
+// systemd anywhere. So the variable's absence is what tells the two apart, and
+// it needs no new on-disk marker to stay correct for already-installed nodes.
+func RunningUnderSystemd() bool {
+	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != ""
+}
+
 func ReleaseVersionAtLeast(version, minimum string) bool {
 	parse := func(value string) []int {
 		value = strings.TrimPrefix(strings.TrimSpace(value), "v")
@@ -40,18 +50,37 @@ func ReleaseVersionAtLeast(version, minimum string) bool {
 	return true
 }
 
-func RunSelfUpdateJob(job *jobrunner.Job, workDir, managerURL string) {
+// SelfUpdateInstall describes how the running Agent was installed, so the
+// detached re-install reproduces that same layout instead of guessing. A
+// user-mode Agent keeps its binaries and config under the user's home with no
+// systemd unit at all; re-running the installer with no arguments drops it back
+// into the root layout (/opt/quic-remote + systemd + /etc/sdp-perf-agent),
+// i.e. wrong directory, wrong config path, wrong restart, half-migrated node.
+//
+// Every field is something the running Agent already knows, so no new on-disk
+// marker is needed and nodes installed by earlier builds keep working.
+type SelfUpdateInstall struct {
+	ManagerURL  string
+	Transport   string
+	DisplayName string
+	ConfigPath  string
+	InstallDir  string
+	Listen      string
+	UserMode    bool
+}
+
+func RunSelfUpdateJob(job *jobrunner.Job, workDir string, install SelfUpdateInstall) {
 	jobDir := filepath.Join(workDir, job.ID)
 	outputDir := filepath.Join(jobDir, "output")
 	_ = os.MkdirAll(outputDir, 0o755)
 	job.Mu.Lock()
 	job.OutputDir = outputDir
 	job.Mu.Unlock()
-	installURL := managerURL + "/api/bundle/install.sh"
+	installURL := install.ManagerURL + "/api/bundle/install.sh"
 	jobrunner.AppendJobLog(job, "starting self update from "+installURL)
 	if runtime.GOOS == "linux" {
-	unit, err := ScheduleLinuxSelfUpdate(job, installURL, outputDir)
-	if err != nil {
+		unit, err := ScheduleLinuxSelfUpdate(job, installURL, outputDir, install)
+		if err != nil {
 			job.Mu.Lock()
 			job.FinishedAt = time.Now()
 			job.Status = "failed"
@@ -65,10 +94,11 @@ func RunSelfUpdateJob(job *jobrunner.Job, workDir, managerURL string) {
 		job.Status = "done"
 		job.ExitCode = 0
 		job.Mu.Unlock()
-		// systemd 单元是异步执行的：schedule 成功只代表「已排队」，脚本有没有真的
-		// 跑起来完全无从得知。之前这里直接收工，单元静默失败时 GUI 只能空等 2 分钟
-		// 然后报一个没有原因的超时。这里等一下日志落盘，拿不到就把 systemd 的现场
-		// （status/journal）抓回来写进任务，让失败立刻可见、可诊断。
+		// 排队机制（systemd 单元或 user-mode 的 setsid 会话）都是异步的：schedule
+		// 成功只代表「已交给后台」，脚本有没有真的跑起来完全无从得知。之前这里直接
+		// 收工，后台静默失败时 GUI 只能空等 2 分钟然后报一个没有原因的超时。这里等
+		// 一下日志落盘，拿不到就把 systemd 的现场（status/journal）抓回来写进任务，
+		// 让失败立刻可见、可诊断。
 		if !VerifyDetachedSelfUpdateStart(job, unit, filepath.Join(outputDir, "self-update.log"), DetachedSelfUpdateStartGrace) {
 			return
 		}
@@ -108,19 +138,59 @@ func RunSelfUpdateJob(job *jobrunner.Job, workDir, managerURL string) {
 	job.Mu.Unlock()
 }
 
-func ScheduleLinuxSelfUpdate(job *jobrunner.Job, installURL, outputDir string) (string, error) {
-	if _, err := exec.LookPath("systemd-run"); err != nil {
-		return "", fmt.Errorf("systemd-run not found; self update must run outside quic-remote-agent service, please run manually: curl -fsSL %s | sudo bash", installURL)
+// selfUpdateInstallArgs renders the installer flags that pin the re-install to
+// this node's existing layout. Without them install.sh falls back to the root
+// defaults (/opt/quic-remote, /etc/sdp-perf-agent/agent.yaml, systemd), so a
+// user-mode node would be migrated into the root layout by its own update: the
+// binaries land in an unwritable path and the restart targets a unit that was
+// never installed. The resolved, reachable Manager URL is passed explicitly for
+// the same reason -- the baked-in build-machine default is not necessarily
+// reachable from this host, which is exactly what resolveReachableManagerURL
+// exists to rule out.
+func selfUpdateInstallArgs(install SelfUpdateInstall) string {
+	managerURL := strings.TrimRight(strings.TrimSpace(install.ManagerURL), "/")
+	args := []string{"--manager-url", managerURL}
+	if value := strings.TrimSpace(install.Transport); value != "" {
+		args = append(args, "--mode", value)
 	}
-	logPath := filepath.Join(outputDir, "self-update.log")
-	scriptPath := filepath.Join(outputDir, "self-update.sh")
-	script := fmt.Sprintf(`#!/usr/bin/env bash
+	if value := strings.TrimSpace(install.DisplayName); value != "" {
+		args = append(args, "--name", value)
+	}
+	if value := strings.TrimSpace(install.ConfigPath); value != "" {
+		args = append(args, "--config", value)
+	}
+	if value := strings.TrimSpace(install.InstallDir); value != "" {
+		args = append(args, "--install-dir", value)
+	}
+	if value := strings.TrimSpace(install.Listen); value != "" {
+		args = append(args, "--listen", value)
+	}
+	if install.UserMode {
+		args = append(args, "--user-mode")
+	}
+	quoted := make([]string, 0, len(args))
+	for _, arg := range args {
+		quoted = append(quoted, ShellQuote(arg))
+	}
+	return strings.Join(quoted, " ")
+}
+
+// selfUpdateScript renders the detached installer. It is kept apart from
+// scheduling on purpose: running it for real means curling a bundle and
+// executing install-agent.sh, which no test may do, while the rendering is the
+// part that has to stay verifiable. The terminal markers are load bearing --
+// DetachedUpdateOutcome reads them back to decide whether the install finished,
+// so rewording them changes the protocol, not just the wording.
+func selfUpdateScript(installURL, logPath string, install SelfUpdateInstall) string {
+	installArgs := selfUpdateInstallArgs(install)
+	return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 rc=0
 {
   echo "self update started at $(date -Is)"
   echo "install url: %s"
-  curl -fsSL %s | bash || rc=$?
+  echo "install args: %s"
+  curl -fsSL %s | bash -s -- %s || rc=$?
   if [ "$rc" -eq 0 ]; then
     echo "self update finished at $(date -Is)"
   else
@@ -128,9 +198,24 @@ rc=0
   fi
 } >> %s 2>&1
 exit "$rc"
-`, installURL, ShellQuote(installURL), ShellQuote(logPath))
+`, installURL, installArgs, ShellQuote(installURL), installArgs, ShellQuote(logPath))
+}
+
+func ScheduleLinuxSelfUpdate(job *jobrunner.Job, installURL, outputDir string, install SelfUpdateInstall) (string, error) {
+	logPath := filepath.Join(outputDir, "self-update.log")
+	scriptPath := filepath.Join(outputDir, "self-update.sh")
+	script := selfUpdateScript(installURL, logPath, install)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		return "", err
+	}
+	// A user-mode node has neither root nor a systemd unit, so the systemd path
+	// below cannot work there at all. Branch ahead of the LookPath so the
+	// doomed attempt is never made.
+	if install.UserMode {
+		return scheduleUserModeSelfUpdate(job, scriptPath, logPath)
+	}
+	if _, err := exec.LookPath("systemd-run"); err != nil {
+		return "", fmt.Errorf("systemd-run not found; self update must run outside quic-remote-agent service, please run manually: curl -fsSL %s | sudo bash", installURL)
 	}
 	unit := strings.NewReplacer(":", "-", ".", "-", "_", "-").Replace(job.ID)
 	jobrunner.AppendJobLog(job, "scheduling detached systemd update unit: "+unit)
@@ -144,11 +229,55 @@ exit "$rc"
 		}
 	}
 	if err != nil {
+		// systemd's own diagnosis ("Failed to connect to bus", "Unit already
+		// exists", an option this host's systemd is too old to know) is the only
+		// actionable part, and job.Error is the field the GUI renders, so it has
+		// to travel with the wrapped error instead of being left behind in the
+		// log lines the GUI never shows.
+		if detail := strings.TrimSpace(string(out)); detail != "" {
+			return "", fmt.Errorf("schedule systemd self update failed: %w: %s", err, TailLines(detail, 10))
+		}
 		return "", fmt.Errorf("schedule systemd self update failed: %w", err)
 	}
 	jobrunner.AppendJobLog(job, "self update has been scheduled; quic-remote-agent may restart shortly")
 	jobrunner.AppendJobLog(job, "detached update log: "+logPath)
 	return unit, nil
+}
+
+// scheduleUserModeSelfUpdate detaches the install script the same way a
+// user-mode Agent itself is started: its own session, stdio on /dev/null, no
+// systemd involved. systemd-run in system mode needs root and a system manager,
+// so on a user-mode node it could only ever exit 1 -- that was the whole
+// failure, surfaced as a bare "exit status 1" with no usable reason attached.
+//
+// setsid is preferred because a fresh child of the Agent is not a process group
+// leader, so the child lands in a brand-new session and nothing the installer
+// does to this process group can take the update down with it. Where setsid is
+// unavailable, nohup still detaches stdio and ignores SIGHUP, which is enough to
+// outlive the Agent.
+func scheduleUserModeSelfUpdate(job *jobrunner.Job, scriptPath, logPath string) (string, error) {
+	launcher := "setsid"
+	if _, err := exec.LookPath("setsid"); err != nil {
+		launcher = "nohup"
+		jobrunner.AppendJobLog(job, "setsid not found; falling back to nohup for the detached update session")
+	}
+	jobrunner.AppendJobLog(job, "scheduling detached user-mode update session via "+launcher)
+	// Nil stdio connects the child to /dev/null; the script writes everything
+	// into logPath itself, so no pipe back to the Agent is needed.
+	cmd := exec.Command(launcher, "/bin/bash", scriptPath)
+	applyHiddenProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("start detached user-mode self update failed: %w", err)
+	}
+	// The install script stops and replaces this very process, so it may still
+	// be running when the Agent goes away. Releasing the handle keeps it out of
+	// Go's wait bookkeeping instead of leaving a zombie behind.
+	_ = cmd.Process.Release()
+	jobrunner.AppendJobLog(job, "self update has been scheduled; quic-remote-agent may restart shortly")
+	jobrunner.AppendJobLog(job, "detached update log: "+logPath)
+	// No unit name: nothing on this node has one, so the verification step must
+	// not go hunting for a systemd unit that cannot exist.
+	return "", nil
 }
 
 // DetachedSelfUpdateStartGrace is how long we wait for the detached update unit
@@ -190,7 +319,11 @@ func VerifyDetachedSelfUpdateStart(job *jobrunner.Job, unit, logPath string, gra
 	}
 
 	detail := fmt.Sprintf("detached update did not start within %s: no output at %s", grace, logPath)
-	if out, err := exec.Command("systemctl", "status", unit, "--no-pager", "-l", "-n", "20").CombinedOutput(); err != nil {
+	if unit == "" {
+		// user-mode 节点上根本没有 unit 可查，systemctl 的输出只会是噪音，
+		// 真正该看的是脚本路径本身。
+		detail += " [no systemd unit on this node; the update runs as a detached user-mode session]"
+	} else if out, err := exec.Command("systemctl", "status", unit, "--no-pager", "-l", "-n", "20").CombinedOutput(); err != nil {
 		detail += fmt.Sprintf(" [systemctl status failed: %v]", err)
 	} else if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
 		detail += "\n" + trimmed

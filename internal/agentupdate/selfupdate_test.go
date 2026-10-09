@@ -149,3 +149,102 @@ func TestWatchDetachedSelfUpdateResultTimesOutWithLogTail(t *testing.T) {
 		t.Fatalf("job log must keep the tail so the failure stays diagnosable:\n%s", strings.Join(job.LogLines, "\n"))
 	}
 }
+
+// user-mode 节点自更新曾经必然失败：脚本不带参数地跑 install.sh，会把 Agent
+// 装回 root 形态（/opt/quic-remote + systemd + /etc/sdp-perf-agent）。这里锁定
+// 真实的安装参数必须一路透传到脚本里，否则重装等于把节点迁移到错误的形态。
+func TestSelfUpdateScriptCarriesUserModeInstallLayout(t *testing.T) {
+	install := SelfUpdateInstall{
+		ManagerURL:  "http://10.0.0.9:18081",
+		Transport:   "reverse",
+		DisplayName: "monitor-01",
+		ConfigPath:  "/home/monitor/quic-remote/agent.yaml",
+		InstallDir:  "/home/monitor/quic-remote",
+		Listen:      "127.0.0.1:18081",
+		UserMode:    true,
+	}
+	script := selfUpdateScript("http://10.0.0.9:18081/api/bundle/install.sh", "/tmp/self-update.log", install)
+
+	for _, want := range []string{
+		"'--user-mode'",
+		"'--manager-url' 'http://10.0.0.9:18081'",
+		"'--config' '/home/monitor/quic-remote/agent.yaml'",
+		"'--install-dir' '/home/monitor/quic-remote'",
+		"'--listen' '127.0.0.1:18081'",
+		"'--mode' 'reverse'",
+		// 参数必须真正喂给 install.sh，而不是只打印出来。
+		"| bash -s -- ",
+		// 终止标记被 DetachedUpdateOutcome 读回判断安装是否收尾，改文案等于改协议。
+		"self update finished at",
+		"self update FAILED with exit code",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("self update script missing %q\nscript:\n%s", want, script)
+		}
+	}
+}
+
+// root 安装不能被误判成 user-mode：一旦多传一个 --user-mode，install-agent.sh
+// 就会跳过 systemd 改用 nohup，等于把一个 systemd 节点悄悄降级。
+func TestSelfUpdateScriptOmitsUserModeForSystemdInstall(t *testing.T) {
+	script := selfUpdateScript("http://10.0.0.9:18081/api/bundle/install.sh", "/tmp/self-update.log", SelfUpdateInstall{
+		ManagerURL: "http://10.0.0.9:18081",
+		ConfigPath: "/etc/sdp-perf-agent/agent.yaml",
+		InstallDir: "/opt/quic-remote",
+	})
+	if strings.Contains(script, "--user-mode") {
+		t.Fatalf("a systemd install must not be re-installed as user-mode:\n%s", script)
+	}
+	if !strings.Contains(script, "/opt/quic-remote") || !strings.Contains(script, "/etc/sdp-perf-agent/agent.yaml") {
+		t.Fatalf("root install layout must still be pinned:\n%s", script)
+	}
+}
+
+// Manager 地址末尾带斜杠时不能拼出 //api/bundle；同时空的可选参数不该产生
+// 空的命令行参数，那会让 install.sh 的 while 循环吃到空串。
+func TestSelfUpdateInstallArgsTrimAndSkipEmptyValues(t *testing.T) {
+	args := selfUpdateInstallArgs(SelfUpdateInstall{ManagerURL: "http://10.0.0.9:18081/"})
+	if !strings.Contains(args, "'--manager-url' 'http://10.0.0.9:18081'") {
+		t.Fatalf("manager url must be trimmed, got %q", args)
+	}
+	if strings.Contains(args, "''") {
+		t.Fatalf("empty optional values must be skipped, got %q", args)
+	}
+}
+
+// user-mode 路径不返回 unit 名，验证阶段就不能去查一个根本不存在的 systemd unit。
+func TestVerifyDetachedSelfUpdateStartWithoutUnitSkipsSystemctl(t *testing.T) {
+	job := &jobrunner.Job{ID: "self-update-user-mode", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}
+
+	VerifyDetachedSelfUpdateStart(job, "", filepath.Join(t.TempDir(), "self-update.log"), 100*time.Millisecond)
+
+	job.Mu.Lock()
+	status, jobErr, logs := job.Status, job.Error, strings.Join(job.LogLines, "\n")
+	job.Mu.Unlock()
+	if status != "failed" {
+		t.Fatalf("status=%q, want failed when the detached session never wrote a log", status)
+	}
+	if !strings.Contains(jobErr, "did not start within") {
+		t.Fatalf("error = %q, want the did-not-start reason", jobErr)
+	}
+	if strings.Contains(logs, "systemctl status") {
+		t.Fatalf("a node without a systemd unit must not go looking for one:\n%s", logs)
+	}
+}
+
+// INVOCATION_ID 是区分两种安装形态的唯一依据：install-agent.sh 只在 root 形态
+// 下写 unit，user-mode 形态只有 nohup + agent.pid。
+func TestRunningUnderSystemdFollowsInvocationID(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "")
+	if RunningUnderSystemd() {
+		t.Fatal("an unset INVOCATION_ID means nohup-started, i.e. not systemd-managed")
+	}
+	t.Setenv("INVOCATION_ID", "  ")
+	if RunningUnderSystemd() {
+		t.Fatal("a blank INVOCATION_ID must not count as systemd-managed")
+	}
+	t.Setenv("INVOCATION_ID", "5f3a1b2c4d5e6f")
+	if !RunningUnderSystemd() {
+		t.Fatal("systemd exports INVOCATION_ID into every unit it starts")
+	}
+}

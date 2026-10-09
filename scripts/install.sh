@@ -144,7 +144,10 @@ export SDP_AGENT_TOKEN="$TOKEN"
 # 最后一行会报「没有那个文件或目录」。这里从控制中心拉取离线包文件到临时目录，
 # 再让 ROOT 指向它；从解压后的离线包里直接运行时不会进入这个分支。
 if [ ! -f "$ROOT/install-agent.sh" ]; then
-  BOOTSTRAP_BASE="${DEFAULT_MANAGER_URL:-}"
+  # 优先用本次显式传入的 Manager 地址（Agent 自更新会带上它，且是 Agent 侧
+  # 实测可达的那一个），而不是打包时烤进来的构建机地址。两者不一致时回拉离线包
+  # 会打到一个 Agent 根本连不上的地址上。
+  BOOTSTRAP_BASE="${MANAGER_URL:-$DEFAULT_MANAGER_URL}"
   if [ -z "$BOOTSTRAP_BASE" ]; then
     echo "[错误] 脚本未携带控制中心地址，无法拉取离线包。" >&2
     echo "       请下载离线包后在解压目录内执行: sudo ./install.sh" >&2
