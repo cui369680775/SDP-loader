@@ -915,3 +915,36 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+## 2026-10-09 :: 2156ef9 :: feat(license): reverse 会话与注册回包随路下发 license.dat，Agent 端不再卡启动闸门
+
+- reverse 会话首次建立时 Manager 顺带下发自身 license.dat（PollResponse.LicenseDat），Agent 收到即落盘，供离线节点轮换到最新授权；缺失 license.dat 的新机仍需人工先放一份
+- Agent 注册回包同样携带 license：PostRegistration 改为返回响应体，注册成功后由 selfupdate 循环持久化，兼容旧 Manager 的空 JSON 回包
+- Agent 端移除启动期 requireAgentLicense 闸门：授权收敛到 Manager/GUI 侧校验，否则离线部署的新机没有 license.dat 连进程都起不来、永远注册不上
+
+---
+
+## 2026-10-09 :: ef943ba :: fix(uninstall): 卸载优先 Agent 自清理，无 SSH 凭据也能卸干净
+
+- Manager 卸载顺序反转：先调 Agent /api/self/uninstall（它最清楚自己的配置与工作目录，不需要 SSH 凭据——很多客户主机根本不给），失败或 Agent 离线时才回落到 Manager 保存的 SSH 凭据
+- GUI 卸载弹窗文案与顺序同步；补 try/catch，自清理与 SSH 都失败时弹错误提示而不是未捕获异常
+
+---
+
+## 2026-10-09 :: ff0a557 :: fix(monitoring): Categraf 改为 Agent 拉包部署，离线装机预装采集端
+
+- Manager 新增 /api/monitor/categraf/archive 下载端点（X-Agent-ID/X-Agent-Token 经 authorizeReverseAgent 鉴权），reverse 部署命令只带 archive_path+archive_sha256 并走 15 分钟异步派发（deploying 状态秒回）；旧 Agent 回 409 时才回退 90 秒内联 base64，下载失败 502 与内联超时分开处理，stop 遇未派发的空 job 置 stopping 并由 finishCategrafStart 成功后补发停止命令，status 处理器对 stopping/空 job 跳过 Agent 查询防止 404 伪造终态
+- Agent 新增 categraf_fetch.go：按归一化架构从 managerURLs 下载并校验 SHA-256（2 次重试、7 分钟超时、包体大小上限保护），装包复用 installCategrafArchiveBytes；成功后指纹 package-<sha12> 上报，Manager targetHasCategrafRelease 命中即整段跳过传包
+- GUI 验证配置并采样：安装期按 16 分钟截止时间续命并显示「正在安装 Categraf 采集端（…）」，覆盖不足且仍在装机时抛「Categraf 采集端安装未完成」而不是被 4 分钟命令超时误杀
+- 离线装机预装：install-agent.sh 新增 preinstall_managed_categraf（uname -m 选资产、SHA256SUMS 校验、按 config work_dir 解到 categraf-managed/package-<sha12> 并清理旧版本包），SSH 上传路径 remoteCategrafAssetFile 随包带 assets 并在 installCmd 里同样解包；缺资产/校验/解包失败一律回退运行时部署，管道安装不受影响
+- 节点表：Categraf 采集端下拉带主机名、新增「被测端地址」列；加载模型时作废遗留 categrafReceiverUrl 让回传地址自动推导；管道安装兜底拉取 wireguard-tools rpm
+- 测试：新增 manager categraf_pull_mode_test（鉴权/秒回/409 内联回退/stopping/status 跳过/finish 补发停止）与 agent categraf_fetch_test（下载/回退/摘要不符/502/装包指纹），install_script_test 补预装断言与顺序检查、sweep fixture 补 RemoteJobID；四门禁 rtk go test 642 通过 / rtk npm test 388 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
+## 2026-10-09 :: 553489d :: chore(samples): 铺底用户数据追加 2.5 万行并附扩展脚本
+
+- samples/users_base_info.csv 由 5000 行扩到 30001 行（表头 + 追加 25001 行），供铺底/压测数据面扩容
+- 新增 samples/extend_users_base_info.py：按既有行结构补齐到 3 万行——IP/MAC/devId/token 全量查重，设备与身份列沿用模板行保持 devType↔os 等行级不变量；已到目标行数时重跑不再追加
+
+---
+
