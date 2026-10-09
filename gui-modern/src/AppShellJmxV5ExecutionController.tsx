@@ -3958,16 +3958,24 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           // 握手前置检查：命名空间执行必须走虚拟隧道。配置齐全但对端数据面
           // 无应答时，iperf3 只会耗尽自己的超时再报 Operation timed out，
           // 这里先探握手，把根因直接摆到任务错误里。
-          const hs = await proxyAgent(
-            target.baseUrl,
-            "/api/tunnel/handshake/probe",
-            "POST",
-            { namespace: targetPayload.namespace, server_ip: targetPayload.server },
-            20000,
-            `tunnel-hs-${options.historyId || activeHistoryIdRef.current || "adhoc"}-${target.baseUrl}`
-          ) as { ok?: boolean; message?: string };
-          if (hs?.ok === false) {
-            throw new Error(formatAgentRequestError(hs.message || "WireGuard 握手未建立，对端 SDP 数据面无响应", target.label));
+          try {
+            const hs = await proxyAgent(
+              target.baseUrl,
+              "/api/tunnel/handshake/probe",
+              "POST",
+              { namespace: targetPayload.namespace, server_ip: targetPayload.server },
+              20000,
+              `tunnel-hs-${options.historyId || activeHistoryIdRef.current || "adhoc"}-${target.baseUrl}`
+            ) as { ok?: boolean; message?: string };
+            if (hs?.ok === false) {
+              throw new Error(formatAgentRequestError(hs.message || "WireGuard 握手未建立，对端 SDP 数据面无响应", target.label));
+            }
+          } catch (probeErr) {
+            // 旧版本 Agent 没有握手探测接口（404）：降级为不拦截，保持原执行路径；
+            // 其余错误照常上抛，由后续 iperf 启动暴露真实问题。
+            if (!String((probeErr as Error)?.message || "").includes("404")) {
+              throw probeErr;
+            }
           }
         }
         let data: RemoteStartResponse;
