@@ -87,13 +87,42 @@ func (s *Server) isLocalAgent(agent Agent) bool {
 	return base != "" && strings.EqualFold(base, strings.TrimRight(strings.TrimSpace(s.localAgentURL), "/"))
 }
 
-// uninstallRemoteAgent prefers SSH: it works even when the Agent is offline,
-// runs as root on the target and can remove the systemd unit file. Agents
-// installed without SSH credentials on file fall back to asking the Agent to
-// clean itself up, which knows its own config and working directory.
+// uninstallRemoteAgent prefers asking the Agent to clean itself up: it knows
+// its own config and working directory and needs no SSH credentials, which
+// many customer hosts never grant the Manager anyway. SSH stays as the
+// fallback for when the Agent process is gone and can no longer clean up —
+// SSH is the only path that works without it.
 func (s *Server) uninstallRemoteAgent(agent Agent) (string, []string, error) {
 	steps := []string{}
 	failures := []string{}
+
+	response, err := s.dispatchAgentRequest(agent, http.MethodPost, "/api/self/uninstall",
+		map[string]string{"Content-Type": "application/json"}, []byte(`{"confirm":"uninstall"}`), 30*time.Second)
+	if err != nil {
+		failures = append(failures, fmt.Sprintf("Agent 自清理失败：%v", err))
+	} else if response.StatusCode != http.StatusOK {
+		failures = append(failures, fmt.Sprintf("Agent 自清理返回 HTTP %d：%s", response.StatusCode, strings.TrimSpace(string(response.Body))))
+	} else {
+		var payload struct {
+			OK       bool     `json:"ok"`
+			Steps    []string `json:"steps"`
+			Failures []string `json:"failures"`
+			Message  string   `json:"message"`
+		}
+		if unmarshalErr := json.Unmarshal(response.Body, &payload); unmarshalErr != nil {
+			failures = append(failures, fmt.Sprintf("解析 Agent 自清理结果失败：%v", unmarshalErr))
+		} else {
+			if payload.Message != "" {
+				steps = append(steps, payload.Message)
+			}
+			steps = append(steps, payload.Steps...)
+			if !payload.OK {
+				failures = append(failures, strings.Join(payload.Failures, "；"))
+			} else {
+				return "self", steps, nil
+			}
+		}
+	}
 
 	if strings.TrimSpace(agent.SSHHost) != "" && strings.TrimSpace(agent.SSHUser) != "" {
 		client, err := sshDialFromRequest(sshRequestFromAgent(agent))
@@ -123,36 +152,6 @@ func (s *Server) uninstallRemoteAgent(agent Agent) (string, []string, error) {
 		}
 	} else {
 		failures = append(failures, "未保存 SSH 凭据")
-	}
-
-	// SSH 不可用时让 Agent 自清理；它最清楚自己的配置与工作目录。超时给到
-	// 30s：清理要同步执行完才会回报结果，测试目录大时删除本身就需要时间。
-	response, err := s.dispatchAgentRequest(agent, http.MethodPost, "/api/self/uninstall",
-		map[string]string{"Content-Type": "application/json"}, []byte(`{"confirm":"uninstall"}`), 30*time.Second)
-	if err != nil {
-		failures = append(failures, fmt.Sprintf("Agent 自清理失败：%v", err))
-	} else if response.StatusCode != http.StatusOK {
-		failures = append(failures, fmt.Sprintf("Agent 自清理返回 HTTP %d：%s", response.StatusCode, strings.TrimSpace(string(response.Body))))
-	} else {
-		var payload struct {
-			OK       bool     `json:"ok"`
-			Steps    []string `json:"steps"`
-			Failures []string `json:"failures"`
-			Message  string   `json:"message"`
-		}
-		if unmarshalErr := json.Unmarshal(response.Body, &payload); unmarshalErr != nil {
-			failures = append(failures, fmt.Sprintf("解析 Agent 自清理结果失败：%v", unmarshalErr))
-		} else {
-			if payload.Message != "" {
-				steps = append(steps, payload.Message)
-			}
-			steps = append(steps, payload.Steps...)
-			if !payload.OK {
-				failures = append(failures, strings.Join(payload.Failures, "；"))
-			} else {
-				return "self", steps, nil
-			}
-		}
 	}
 
 	return "", steps, fmt.Errorf("%s", strings.Join(failures, "；"))

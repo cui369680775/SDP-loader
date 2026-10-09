@@ -1597,25 +1597,29 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
             <li>清理成功后从终端列表移除该 Agent（失败则保留以便重试）</li>
           </ul>
           <Text type="secondary">
-            卸载方式：优先使用 Manager 保存的 SSH 凭据；没有 SSH 凭据时改为让 Agent 自行清理。
+            卸载方式：优先让 Agent 自行清理（无需 SSH 凭据）；Agent 离线或自清理失败时，才回落到 Manager 保存的 SSH 凭据。
           </Text>
           <Text type="danger">该操作不可撤销，请确认该节点上的压测已经停止。</Text>
         </Space>
       ),
       onOk: async () => {
-        const result = await uninstallAgent(managerBase, agent.id);
-        await fetchAgents();
-        const methodLabel = result.method === "ssh" ? "SSH 远程卸载" : "Agent 自清理";
-        Modal.info({
-          title: `Agent 已卸载（${methodLabel}）`,
-          width: 640,
-          okText: "知道了",
-          content: (
-            <pre style={{ background: "#f5f5f5", padding: 12, borderRadius: 4, whiteSpace: "pre-wrap", margin: 0 }}>
-              {(result.steps || []).join("\n") || "卸载完成，未返回详细步骤。"}
-            </pre>
-          )
-        });
+        try {
+          const result = await uninstallAgent(managerBase, agent.id);
+          await fetchAgents();
+          const methodLabel = result.method === "ssh" ? "SSH 远程卸载" : "Agent 自清理";
+          Modal.info({
+            title: `Agent 已卸载（${methodLabel}）`,
+            width: 640,
+            okText: "知道了",
+            content: (
+              <pre style={{ background: "#f5f5f5", padding: 12, borderRadius: 4, whiteSpace: "pre-wrap", margin: 0 }}>
+                {(result.steps || []).join("\n") || "卸载完成，未返回详细步骤。"}
+              </pre>
+            )
+          });
+        } catch (e) {
+          message.error(`卸载 Agent 失败: ${(e as Error).message}`);
+        }
       }
     });
   };
