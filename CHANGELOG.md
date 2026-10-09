@@ -976,3 +976,19 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+## 2026-10-09 :: 699a271 :: perf(tunnel): 反向隧道大包下发治理——gzip 压缩、快照截断、进度可感知
+
+- 协议新增 BodyEncoding：Command/CommandResult 双向对 ≥8KB 请求体 gzip 压缩（EncodeBody/DecodeBody，压不小则原样发送），场景 JSON + 整包 CSV 用户池经公网反向隧道体积降约一个量级；dispatcher 与 reverse_session 两侧接入，无标记时按原始字节解码保证混跑兼容
+- Agent 监控快照在响应路径按每序列 720 点截断（trimSnapshotForResponse，persist 写 resource_summary.json 的全量历史不受影响），长任务首次全量拉取不再撑爆下发截止时间；截断置 truncated 标志，GUI 侧仅作诊断展示
+- 大包下发超时整体放宽：GUI 默认请求超时 30s→120s、Agent 代理派发 35s→90s，监控快照轮询 10s→120s；jobutil 单文件读取 64MB→32MB，保证结果信封不超 Manager 48MB 上限
+- GUI 新增下发进度提示：≥512KB 的任务 POST 在状态栏展示「正在下发 X · N MB · 已用 Ns · 并发 N」与跨公网 gzip 说明，状态轮询/健康检查不触发；MonitoringSnapshot 类型补 truncated 可选字段
+- 测试：新增 agentgateway 协议 6 例（压缩往返/小包不压/不可压原样/标记缺失混跑/损坏标记兜底/JSON 往返）与 Agent 快照截断 2 例；门禁 rtk go test 654 通过 / rtk npm test 394 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
+## 2026-10-09 :: 2d06940 :: chore(release): 版本 0.6.7 → 0.6.8
+
+- gzip BodyEncoding 协议需要 Manager 与 Agent 同步升级，expectedLocalAgentVersion、agentVersion、EXPECTED_AGENT_VERSION 与 release-version.json 一并推进到 0.6.8，旧 Agent 会被版本闸门要求更新
+
+---
+
