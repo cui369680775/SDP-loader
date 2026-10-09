@@ -32,6 +32,11 @@ type PollResponse struct {
 	SupportsTextBody bool     `json:"supports_text_body,omitempty"`
 	Command          *Command `json:"command,omitempty"`
 	PollAfterMS      int      `json:"poll_after_ms,omitempty"`
+	// 与 license 授权的补齐：Manager 在新会话首次建立时顺手带一份自身的
+	// license.dat。离线部署的 Agent 没有其它渠道拿到启用授权；没有许可证
+	// 进程在启动阶段就被拒绝，所以这只是为了已带某个有效 license、只需
+	// 轮换到最新一份的节点自动同步。缺失 license.dat 的新机仍需人工先放一份。
+	LicenseDat string `json:"license_dat,omitempty"`
 }
 
 type CommandResult struct {

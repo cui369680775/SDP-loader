@@ -3,18 +3,21 @@ package main
 import (
 	"bytes"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"quic-loader/internal/agentgateway"
 	"quic-loader/internal/agentupdate"
+	"quic-loader/internal/license"
 )
 
 const reverseMaxResponseBytes = 32 * 1024 * 1024
@@ -90,6 +93,9 @@ func (s *Server) startReverseSession(insecureSkipVerify bool) {
 		if response.IssuedAuthToken != "" {
 			s.updateAuthToken(response.IssuedAuthToken)
 			s.requestAuthTokenPersistence(response.IssuedAuthToken)
+		}
+		if response.LicenseDat != "" {
+			s.persistManagerLicense(response.LicenseDat)
 		}
 		if response.Command == nil {
 			if response.PollAfterMS > 0 {
@@ -338,6 +344,34 @@ func cloneReverseCommandResult(result agentgateway.CommandResult) agentgateway.C
 		result.Headers = headers
 	}
 	return result
+}
+
+// persistManagerLicense stores the license the Manager shipped at session
+// establishment, but only when the local copy is missing or different. That
+// must never block the current process: a missing/expired license is still
+// fatal at startup, so this file only matters for the next restart or for
+// agents that already held a valid but stale copy.
+func (s *Server) persistManagerLicense(encoded string) {
+	persistManagerLicenseBase64(encoded, s.configPath)
+}
+
+// persistManagerLicenseBase64 stores the license the Manager shipped with the
+// same rules as persistManagerLicense: never replace nil/absent with noise,
+// never block startup on it — only the next process reads it.
+func persistManagerLicenseBase64(encoded, configPath string) {
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	target := license.PathBeside(configPath)
+	if existing, err := os.ReadFile(target); err == nil && bytes.Equal(existing, data) {
+		return
+	}
+	if err := os.WriteFile(target, data, 0o600); err != nil {
+		log.Printf("persist manager license failed: %v", err)
+		return
+	}
+	log.Printf("manager license persisted to %s", target)
 }
 
 func postReverseJSON(client *http.Client, endpoint string, payload any, result any) error {

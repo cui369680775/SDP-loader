@@ -12,21 +12,27 @@ import (
 	"strings"
 )
 
-func PostRegistration(client *http.Client, registerURL string, payload map[string]any) error {
+func PostRegistration(client *http.Client, registerURL string, payload map[string]any) (map[string]any, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := client.Post(registerURL, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return nil, fmt.Errorf("HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-	return nil
+	decoded := map[string]any{}
+	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		// An older Manager sends a tiny JSON object we cannot parse more deeply;
+		// registration itself already succeeded, so do not fail over noise.
+		return nil, nil
+	}
+	return decoded, nil
 }
 
 func AgentPublicEndpoint(publicURL, listen string) (baseURL string, host string, port int) {

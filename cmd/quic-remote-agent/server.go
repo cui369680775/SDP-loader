@@ -95,7 +95,11 @@ func main() {
 		log.Fatalf("invalid Agent configuration: %v", err)
 	}
 	cfg := options.Config
-	requireAgentLicense(options, cfg)
+	// 授权闸门只放在 Manager/GUI 端：远端 Agent 不做 license 校验，否则离线
+	// 部署的新机没有 license.dat 时无法启动、也永远注册不上，入口就不是拦住
+	// 非法用户而是挡住整个印包流程。Manager 端启动失败、GUI 的许可页仍会
+	// 触发。Agent 仍然接收并落盘 Manager 下发的 license.dat，供本机/本地
+	// 共用同一份授权时复用。
 	autoTuneLinuxKernelParameters()
 	managerURL := ""
 	if len(cfg.Manager.URLs) > 0 {
@@ -155,7 +159,7 @@ func main() {
 	if s.transport == agentconfig.TransportReverse {
 		go s.startReverseSession(cfg.Manager.InsecureSkipVerify)
 	} else {
-		go startManagerRegistrationLoop(managerURL, cfg.PublicURL, cfg.Listen, cfg.DisplayName, s.currentAuthToken, cfg.AgentID, cfg.AllowedRoles, cfg.Labels)
+		go startManagerRegistrationLoop(managerURL, cfg.PublicURL, cfg.Listen, cfg.DisplayName, s.currentAuthToken, cfg.AgentID, cfg.AllowedRoles, cfg.Labels, options.ConfigPath)
 	}
 	log.Fatal(http.ListenAndServe(cfg.Listen, mux))
 }

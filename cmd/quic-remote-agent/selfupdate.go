@@ -165,7 +165,7 @@ func resolveOptionalBin(configured string) (string, error) {
 	return "", err
 }
 
-func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName string, authToken func() string, agentID string, allowedRoles []string, labels map[string]string) {
+func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName string, authToken func() string, agentID string, allowedRoles []string, labels map[string]string, configPath string) {
 	managerURL = strings.TrimRight(strings.TrimSpace(managerURL), "/")
 	if managerURL == "" {
 		return
@@ -209,9 +209,13 @@ func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName strin
 		} else {
 			delete(payload, "auth_token")
 		}
-		if err := agentupdate.PostRegistration(client, registerURL, payload); err != nil {
+		resp, err := agentupdate.PostRegistration(client, registerURL, payload)
+		if err != nil {
 			log.Printf("agent self registration failed attempt=%d manager=%s error=%v", attempt, managerURL, err)
 		} else {
+			if data, ok := resp["license_dat"].(string); ok && data != "" {
+				persistManagerLicenseBase64(data, configPath)
+			}
 			log.Printf("agent self registered to manager=%s base_url=%s", managerURL, baseURL)
 			// The body must be closed, otherwise this loop leaks a connection
 			// and its read loop every cycle for the life of the process.

@@ -50,8 +50,8 @@ func RunSelfUpdateJob(job *jobrunner.Job, workDir, managerURL string) {
 	installURL := managerURL + "/api/bundle/install.sh"
 	jobrunner.AppendJobLog(job, "starting self update from "+installURL)
 	if runtime.GOOS == "linux" {
-		unit, err := ScheduleLinuxSelfUpdate(job, installURL, outputDir)
-		if err != nil {
+	unit, err := ScheduleLinuxSelfUpdate(job, installURL, outputDir)
+	if err != nil {
 			job.Mu.Lock()
 			job.FinishedAt = time.Now()
 			job.Status = "failed"

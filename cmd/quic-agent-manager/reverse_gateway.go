@@ -2,10 +2,12 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -97,6 +99,14 @@ func (s *Server) handleReversePoll(w http.ResponseWriter, r *http.Request) {
 	}
 	if issuedToken != "" {
 		response.IssuedAuthToken = issuedToken
+	}
+	// New or reattached session: hand over the Manager's license once (not on
+	// every 100ms poll). The Agent persists it when missing or out of date;
+	// without a valid local copy the process would never have started this poll.
+	if poll.SessionID == "" || poll.SessionID != session.ID {
+		if data, err := os.ReadFile(s.licensePath); err == nil && len(data) > 0 {
+			response.LicenseDat = base64.StdEncoding.EncodeToString(data)
+		}
 	}
 	if command := s.reverseInFlightCommand(session); command != nil {
 		response.Command = command
