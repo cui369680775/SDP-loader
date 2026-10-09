@@ -8,7 +8,8 @@ export type DiagnosticCategory =
   | "server_not_listening"
   | "network_unreachable"
   | "stream_socket_error"
-  | "invalid_config";
+  | "invalid_config"
+  | "data_plane_unreachable";
 
 export interface DiagnosticStep {
   layer: string;
@@ -108,6 +109,41 @@ export function diagnoseTunnelConnectivity({
         `新增应用（如命名为 iperf server），配置协议与地址：${cleanIp}，端口：${port}。`,
         `在【策略授权】中将该应用授权给当前测试账号【${user}】或其所在用户组。`,
         `授权后重新建立虚拟隧道，控制器将动态下发包含 ${cleanIp} 的 AllowedIPs 路由表。`
+      ]
+    };
+  }
+
+  // 3. WireGuard 握手未建立：对端数据面无响应（执行端主动探测已确认）
+  // 放在超时分支之前：这类错误措辞里也可能带 timed out，但根因是握手从未
+  // 完成，继续按“链路不可达”去查 iperf3 监听只会把人带偏。
+  if (/握手未建立|handshake (not )?established/i.test(err)) {
+    const rbacOk = hasAllowedIpsContext && rbacMatched;
+    return {
+      category: "data_plane_unreachable",
+      title: "【SDP 数据面无响应：WireGuard 握手未建立】",
+      summary: `执行端已在命名空间内主动探测：WireGuard 客户端与隧道端点之间始终没有完成握手（${err}）。控制器 AllowedIPs 匹配放行只说明控制面下发了路由，不代表被测端数据面在应答；故障发生在被测端 SDP 网关/数据面，与目标端口上有没有跑 iperf3 无关。`,
+      serverIp: cleanIp,
+      serverPort: port,
+      username: user,
+      rbacPassed: rbacOk,
+      portReachable: false,
+      steps: [
+        { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
+        {
+          layer: "L2 RBAC 授权",
+          name: "AllowedIPs 匹配",
+          status: hasAllowedIpsContext ? (rbacMatched ? "pass" : "fail") : "warn",
+          detail: hasAllowedIpsContext
+            ? (rbacMatched ? `AllowedIPs 策略匹配通过（网段已授权放行 ${cleanIp}）` : "接口返回报文未包含该目标网段")
+            : "尚未请求接口获取 AllowedIPs 策略路由（建链阶段动态核验）"
+        },
+        { layer: "L3 隧道链路", name: "WireGuard 握手", status: "fail", detail: `已向 ${cleanIp} 发出探测包，对端隧道端点无应答，握手始终未建立` }
+      ],
+      actionSuggestions: [
+        `在被测端（${cleanIp}）确认 SDP 网关/数据面服务正在运行，隧道端点端口（UDP）处于监听状态。`,
+        `确认被测端防火墙/安全组放行了 SDP 数据面端点端口（UDP），不是只放行了 iperf3 的 ${port}。`,
+        `确认客户端在 SDP 控制台的注册/登录仍有效，控制面会话与对端数据面状态一致。`,
+        `可在被测端执行 "ss -lunp | grep <端点端口>" 确认 UDP 端点监听；在客户端执行 "ip netns exec <命名空间> wg show" 复查 latest handshake。`
       ]
     };
   }

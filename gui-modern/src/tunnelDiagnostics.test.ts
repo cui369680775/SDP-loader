@@ -114,5 +114,35 @@ describe("diagnoseTunnelConnectivity", () => {
     expect(res.actionSuggestions.some((s) => s.includes("应用管理"))).toBe(true);
     expect(res.actionSuggestions.some((s) => s.includes("-l 1280"))).toBe(true);
   });
+
+  it("identifies data_plane_unreachable when the handshake probe never established", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "192.168.91.243",
+      serverPort: 10022,
+      allowedIps: ["192.168.91.0/24"],
+      username: "test_user_01",
+      rawError: "WireGuard 握手未建立：命名空间 sdp-client-001 内接口 wg-sdp1 与对端 192.168.91.243:60002；已向目标 192.168.91.243 发出探测包，对端始终无应答"
+    });
+    expect(res.category).toBe("data_plane_unreachable");
+    expect(res.title).toContain("握手未建立");
+    expect(res.rbacPassed).toBe(true);
+    expect(res.steps[2].layer).toBe("L3 隧道链路");
+    expect(res.steps[2].status).toBe("fail");
+    expect(res.actionSuggestions[0]).toContain("SDP 网关");
+    // 根因在数据面，不能再把人引去检查目标端口上的 iperf3 服务
+    expect(res.actionSuggestions.join(" ")).not.toContain("iperf3 -s -p");
+  });
+
+  it("prefers data_plane_unreachable over network_unreachable when the message also says timed out", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "192.168.91.243",
+      serverPort: 10022,
+      allowedIps: ["192.168.91.243/32"],
+      rawError: "WireGuard 握手未建立：对端 192.168.91.243:60002 无应答（previous attempt: Connection timed out）"
+    });
+    expect(res.category).toBe("data_plane_unreachable");
+    expect(res.summary).toContain("iperf3 无关");
+  });
+
 });
 

@@ -1081,6 +1081,29 @@ export function AcceptanceTaskView() {
     let probeError = "";
     try {
       const activeNs = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
+      // 4.1 隧道握手主动探测：配置齐全但对端数据面无应答时，iperf 探测
+      // 只会白等 5s 超时再报 unable to connect to server。先探握手，把根因
+      // 换成对端数据面无响应，并省掉这次注定失败的 iperf 探测。
+      if (remote) {
+        const hs = await proxyAgent(
+          targetAgent.base_url,
+          "/api/tunnel/handshake/probe",
+          "POST",
+          { namespace: activeNs, server_ip: effectiveServer },
+          20000,
+          `tunnel-hs-${targetAgent.id || targetAgent.base_url}-${effectiveServer}-${activeNs}`
+        ) as { ok?: boolean; message?: string };
+        if (hs?.ok === false) {
+          return diagnoseTunnelConnectivity({
+            serverIp: effectiveServer,
+            serverPort: effectivePort,
+            allowedIps,
+            username: effectiveUsername,
+            rawError: hs.message || "WireGuard 握手未建立，对端 SDP 数据面无响应"
+          });
+        }
+      }
+
       const probePayload = {
         server: effectiveServer,
         port: effectivePort,

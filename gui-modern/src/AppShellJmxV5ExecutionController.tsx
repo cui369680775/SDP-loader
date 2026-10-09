@@ -3954,6 +3954,22 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         if (model.run.remoteEnabled && options.completionBehavior === "stay" && !targetPayload.namespace) {
           throw new Error("隧道吞吐量验收必须在 WireGuard 客户端网络命名空间中执行，未检测到可用命名空间，已终止执行以防物理机直连假达标。");
         }
+        if (targetPayload.namespace) {
+          // 握手前置检查：命名空间执行必须走虚拟隧道。配置齐全但对端数据面
+          // 无应答时，iperf3 只会耗尽自己的超时再报 Operation timed out，
+          // 这里先探握手，把根因直接摆到任务错误里。
+          const hs = await proxyAgent(
+            target.baseUrl,
+            "/api/tunnel/handshake/probe",
+            "POST",
+            { namespace: targetPayload.namespace, server_ip: targetPayload.server },
+            20000,
+            `tunnel-hs-${options.historyId || activeHistoryIdRef.current || "adhoc"}-${target.baseUrl}`
+          ) as { ok?: boolean; message?: string };
+          if (hs?.ok === false) {
+            throw new Error(formatAgentRequestError(hs.message || "WireGuard 握手未建立，对端 SDP 数据面无响应", target.label));
+          }
+        }
         let data: RemoteStartResponse;
         try {
           data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targetPayload, undefined, `tunnel-${options.historyId || activeHistoryIdRef.current || "adhoc"}-${target.baseUrl}`) as RemoteStartResponse;

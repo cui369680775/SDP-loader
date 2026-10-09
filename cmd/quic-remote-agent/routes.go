@@ -32,6 +32,7 @@ func buildAgentMux(s *Server) *http.ServeMux {
 	mux.HandleFunc("/api/wireguard/clients/", guard(s.handleWireGuardClientsRun))
 	mux.HandleFunc("/api/wireguard/pools", guard(s.handleWireGuardPools))
 	mux.HandleFunc("/api/wireguard/pools/", guard(s.handleWireGuardPoolRun))
+	mux.HandleFunc("/api/tunnel/handshake/probe", guard(s.handleTunnelHandshakeProbe))
 	mux.HandleFunc("/api/tunnel/iperf3/start", guard(s.handleTunnelIperfStart))
 	mux.HandleFunc("/api/tunnel/iperf3/server/start", guard(s.handleTunnelIperfServerStart))
 	mux.HandleFunc("/api/tunnel/iperf3/", guard(s.handleTunnelIperfRun))
