@@ -992,3 +992,15 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+## 2026-10-09 :: 475471e :: feat(环境与监控): 测试环境多环境切换与生效标识，修复采集端绑定与验证文案
+
+- 测试环境支持多套配置：新增 environments/activeEnvironmentId，老配置加载时自动迁移；切换和编辑都不立即生效，点「应用到执行配置」才写入执行配置
+- 环境页顶部新增环境切换/新增/删除与醒目的「当前生效环境」标识，「应用到执行配置」从页面底部移到顶部；执行页顶部增加生效环境横幅，避免压测搞混环境
+- 资源监控节点展示名兜底：display_name 为空时回退到绑定采集端的 Agent 名，避免显示 node-2 这类内部 ID
+- 修复验证失败文案误判：timed out 不再被判定为反向连接断开
+- Categraf 采集端绑定增加在线与版本门槛，0.6.7 旧节点不再长期霸占绑定
+- 一并纳入此前未提交的 CSV 调度能力（csv_info.go / csvDispatch.ts）及 Agent、安装脚本相关改动
+- 门禁：rtk go test 665 通过（27 个包）/ rtk npm test 399 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
