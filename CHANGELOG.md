@@ -1014,3 +1014,27 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 门禁：rtk go test 396 通过（quic-agent-manager + quic-remote-agent）/ bash -n 与 git-bash 实跑验证 / rtk git diff --check 干净
 
 ---
+## 2026-10-09 :: 2e43c48 :: fix(验收路由): 客户端上下文生成不再下发到被测服务端，只携带目标行 CSV
+
+- generateWireGuardContexts 原先从「客户端池 + 全部非采集端 Agent」里抓第一个在线节点跑控制层登录，被测服务端（如 perftest-243，被测 + 监控角色）也会收到控制层任务并被内联整份 20MB 用户池
+- 新增 wireGuardContextTarget.ts：排除被测服务端（serverAgentId + server host 双重匹配）与纯 monitor_collector 节点，优先已选 WireGuard 客户端节点（namespace_mode 优先），无合格节点时明确报错
+- 控制层任务只携带 target 行账号（隧道验收为表头 + 1 行），不再内联 20.5MB 用户池，也不再绕过 resolveCsvDispatch 全量重推
+- 目标验收全部四个指标、隧道链路专项、客户端专项共用该路径，一并修复；删除验收里替换全局 CSV 缓存的副作用，改为按任务传入临时账号 CSV
+- 监控下发前用绑定 Agent 名填充 display_name，结果视图不再显示 node-2
+- 门禁：rtk go test 665 通过（27 个包）/ rtk npm test 48 文件 404 通过（含 wireGuardContextTarget 5 例）/ rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
+
+## 2026-10-09 :: 9a932e2 :: fix(自更新): user-mode 节点自更新保持安装形态，不再被自更新迁移回 root 布局
+
+- 自更新重装脚本带上本次安装形态：--user-mode/--install-dir/--config/--listen/--mode/--name，以及运行期实测可达的 Manager 地址；此前无参重跑 install.sh 会把 $HOME/quic-remote 的 user-mode 节点搬回 /opt/quic-remote + systemd + /etc/sdp-perf-agent，二进制落到不可写路径、重启指向从未安装的 unit
+- user-mode 节点没有 root 也没有 systemd，systemd-run 只可能 exit 1：改为 setsid（缺失时 nohup）拉起独立会话的分离式更新，stdio 接 /dev/null，进程句柄 Release 避免僵尸
+- install.sh 引导地址改为 MANAGER_URL 优先于烤进包的构建机默认值，避免自更新从 Agent 根本连不上的地址回拉离线包
+- systemd-run 失败时把 systemd 现场（CombinedOutput 尾部）并入 job.Error，GUI 直接可见，不再只有裸 exit status 1
+- user-mode 无 unit 可查时 VerifyDetachedSelfUpdateStart 跳过 systemctl 并注明
+- 新增 selfupdate_test.go：安装参数渲染与脚本渲染用例
+- 门禁：rtk go test 671 通过（27 个包）/ rtk npm test 404 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
