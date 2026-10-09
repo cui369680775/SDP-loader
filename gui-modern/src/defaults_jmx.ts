@@ -72,7 +72,7 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
     path: "/controller/strategy/collectPolicy",
     headers: JSON_HEADER,
     bodyTemplate:
-      "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\",\"devInfo\":{\"osVersion\":\"${osVersion}\",\"osName\":\"${osName}\",\"os\":\"${os}\",\"devType\":\"${devType}\",\"devName\":\"${devName}\",\"brand\":\"${brand}\",\"isRoot\":\"${isRoot}\",\"mac\":\"${mac}\"}},\"extData\":{\"token\":\"${token}\"}}",
+      "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"},\"extData\":{\"token\":\"${token}\"}}",
     extractors: []
   },
   {
@@ -94,16 +94,6 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
     bodyTemplate:
       "{\"extData\":{\"token\":\"${token}\",\"isSecondAuth\":${isSecondAuth},\"authn\":{\"authType\":\"${authType}\",\"preTicket\":\"${preTicket}\",\"credentials\":{\"code\":\"${code}\"}},\"devInfoExt\":{\"cpuArchitecture\":\"${cpuArchitecture}\",\"brandName\":\"${brandName}\",\"brandModel\":\"${brandModel}\"}},\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"}}",
     extractors: []
-  },
-  {
-    id: "accessPolicyAgain",
-    name: "accessPolicyAgain",
-    method: "POST",
-    path: "/controller/strategy/accessPolicy",
-    headers: JSON_HEADER,
-    bodyTemplate:
-      "{\"riskData\":{\"ipPrivate\":\"${ipPrivate}\",\"ipController\":\"${IP}:${ControllerPort}\",\"ipPublic\":\"${ipPublic}\",\"userId\":\"${username}\",\"agentVersion\":\"${agentVersion}\",\"devId\":\"${devId}\"},\"extData\":{\"token\":\"${token}\",\"pubkey\":\"${PublicKey}\"}}",
-    extractors: [{ key: "privateKey", jsonPath: "$.privateKey" }, { key: "publicKey", jsonPath: "$.publicKey" }, { key: "wireguard_private_key", jsonPath: "$.wireguard_private_key" }, { key: "wireguard_public_key", jsonPath: "$.wireguard_public_key" }, { key: "vip4", jsonPath: "$.data.dataCenterList.vip4" }, { key: "allowIps", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "MTU", jsonPath: "$.data.dataCenterList.MTU" }, { key: "l4gwVip", jsonPath: "$.data.dataCenterList.l4gwVip" }, { key: "l4gwPubkey", jsonPath: "$.data.dataCenterList.l4gwPubkey" }, { key: "dnsServers", jsonPath: "$.data.dataCenterList.dnsServers" }, { key: "appList", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "wireguard_peer_public_key", jsonPath: "$.data.dataCenterList.l4gwPubkey" }, { key: "wireguard_address", jsonPath: "$.data.dataCenterList.vip4" }, { key: "wireguard_allowed_ips", jsonPath: "$.data.dataCenterList.allowIps" }, { key: "wireguard_mtu", jsonPath: "$.data.dataCenterList.MTU" }, { key: "wireguard_gateway_tunnel_ip", jsonPath: "$.data.dataCenterList.l4gwVip" }]
   },
   {
     id: "appList",
@@ -233,14 +223,482 @@ export const DEFAULT_MODEL: AppModel = {
   templates: [...JMX_DEFAULT_TEMPLATES],
   scenarios: [
     {
-      id: "login_full_chain",
-      name: "登录完整链路",
-      steps: [
-        { templateId: "authInfo", alias: "authInfo", dependsOn: [], variableBindings: [] },
-        { templateId: "mfa", alias: "mfa", dependsOn: ["authInfo"], variableBindings: [] },
-        { templateId: "login", alias: "login", dependsOn: ["mfa"], variableBindings: [{ from: "mfa.preTicket", to: "preTicket" }] },
-        { templateId: "accessPolicy", alias: "accessPolicy", dependsOn: ["login"], variableBindings: [{ from: "login.token", to: "token" }] }
-      ]
+      "id": "login_full_chain",
+      "name": "完整登录链路",
+      "steps": [
+        {
+          "templateId": "authInfo",
+          "alias": "authInfo",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "mfa",
+          "alias": "mfa",
+          "dependsOn": [
+            "authInfo"
+          ],
+          "variableBindings": []
+        },
+        {
+          "templateId": "accessPolicy",
+          "alias": "accessPolicy",
+          "dependsOn": [
+            "login"
+          ],
+          "variableBindings": [
+            {
+              "from": "login.token",
+              "to": "token"
+            }
+          ]
+        },
+        {
+          "templateId": "getDistributeServer",
+          "alias": "getDistributeServer_5",
+          "dependsOn": [
+            "login"
+          ],
+          "variableBindings": [
+            {
+              "from": "login.token",
+              "to": "token"
+            }
+          ]
+        },
+        {
+          "templateId": "getUserInfo",
+          "alias": "getUserInfo_7",
+          "dependsOn": [
+            "login"
+          ],
+          "variableBindings": [
+            {
+              "from": "login.token",
+              "to": "token"
+            }
+          ]
+        },
+        {
+          "templateId": "deviceList",
+          "alias": "deviceList_8",
+          "dependsOn": [
+            "login",
+            "mfa"
+          ],
+          "variableBindings": [
+            {
+              "from": "login.token",
+              "to": "token"
+            },
+            {
+              "from": "mfa.preTicket",
+              "to": "preTicket"
+            }
+          ]
+        },
+        {
+          "templateId": "refreshToken",
+          "alias": "refreshToken_9",
+          "dependsOn": [
+            "login"
+          ],
+          "variableBindings": [
+            {
+              "from": "login.token",
+              "to": "token"
+            }
+          ]
+        },
+        {
+          "templateId": "appList",
+          "alias": "appList_10",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "deviceUpload",
+          "alias": "deviceUpload_11",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "login",
+          "alias": "login_10",
+          "dependsOn": [],
+          "variableBindings": []
+        }
+      ],
+      "flow": {
+        "id": "login_full_chain-flow",
+        "name": "登录链路流程",
+        "kind": "sequence",
+        "enabled": true,
+        "scope": "user",
+        "children": [
+          {
+            "id": "login_full_chain-flow-action-1",
+            "name": "authInfo (authInfo)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "authInfo"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-2",
+            "name": "mfa (mfa)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "mfa"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-3",
+            "name": "login (login)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "login"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-4",
+            "name": "accessPolicy (accessPolicy)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "accessPolicy"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-5",
+            "name": "getDistributeServer (getDistributeServer)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "getDistributeServer"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-6",
+            "name": "collectPolicy (collectPolicy)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "collectPolicy"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-7",
+            "name": "getUserInfo (getUserInfo)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "getUserInfo"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-9",
+            "name": "refreshToken (refreshToken)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "refreshToken"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-10",
+            "name": "appList (appList)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "appList"
+            }
+          },
+          {
+            "id": "login_full_chain-flow-action-11",
+            "name": "deviceUpload (deviceUpload)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "deviceUpload"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "scenario_1783420070730",
+      "name": "完整登录链路（含登出）",
+      "steps": [
+        {
+          "templateId": "authInfo",
+          "alias": "authInfo_1",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "mfa",
+          "alias": "mfa_2",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "login",
+          "alias": "login_3",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "accessPolicy",
+          "alias": "accessPolicy_4",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "getDistributeServer",
+          "alias": "getDistributeServer_5",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "collectPolicy",
+          "alias": "collectPolicy_6",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "getUserInfo",
+          "alias": "getUserInfo_7",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "deviceList",
+          "alias": "deviceList_8",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "appList",
+          "alias": "appList_9",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "deviceUpload",
+          "alias": "deviceUpload_10",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "refreshToken",
+          "alias": "refreshToken_11",
+          "dependsOn": [],
+          "variableBindings": []
+        },
+        {
+          "templateId": "logout",
+          "alias": "logout_12",
+          "dependsOn": [],
+          "variableBindings": []
+        }
+      ],
+      "flow": {
+        "id": "scenario_1783420070730-flow",
+        "name": "登录登出流程",
+        "kind": "sequence",
+        "enabled": true,
+        "scope": "user",
+        "children": [
+          {
+            "id": "scenario_1783420070730-flow-action-1",
+            "name": "authInfo (authInfo)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "authInfo"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-2",
+            "name": "mfa (mfa)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "mfa"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-3",
+            "name": "login (login)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "login"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-4",
+            "name": "accessPolicy (accessPolicy)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "accessPolicy"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-5",
+            "name": "getDistributeServer (getDistributeServer)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "getDistributeServer"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-6",
+            "name": "collectPolicy (collectPolicy)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "collectPolicy"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-7",
+            "name": "getUserInfo (getUserInfo)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "getUserInfo"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-8",
+            "name": "deviceList (deviceList)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "deviceList"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-9",
+            "name": "appList (appList)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "appList"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-10",
+            "name": "deviceUpload (deviceUpload)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "deviceUpload"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-11",
+            "name": "refreshToken (refreshToken)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "refreshToken"
+            }
+          },
+          {
+            "id": "scenario_1783420070730-flow-action-12",
+            "name": "logout (logout)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "logout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "scenario_1790070294714",
+      "name": "简易登录（含权限获取）",
+      "steps": [],
+      "flow": {
+        "id": "scenario_1790070294714-flow",
+        "name": "登录",
+        "kind": "sequence",
+        "enabled": true,
+        "scope": "user",
+        "children": [
+          {
+            "id": "scenario_1790070294714-flow-action-1",
+            "name": "authInfo (authInfo)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "authInfo"
+            }
+          },
+          {
+            "id": "scenario_1790070294714-flow-action-3",
+            "name": "mfa (mfa)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "mfa"
+            }
+          },
+          {
+            "id": "scenario_1790070294714-flow-action-4",
+            "name": "login (login)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "login"
+            }
+          },
+          {
+            "id": "node-1791528222050",
+            "name": "accessPolicy (accessPolicy)",
+            "kind": "action",
+            "enabled": true,
+            "scope": "user",
+            "action": {
+              "interface_id": "accessPolicy"
+            }
+          }
+        ]
+      }
     },
     {
       id: "login_app_list",
@@ -307,7 +765,35 @@ export const DEFAULT_MODEL: AppModel = {
     selectedAgentIds: [],
     agentWeights: {}
   },
-  monitoring: DEFAULT_MONITORING_CONFIG,
+  monitoring: {
+    ...DEFAULT_MONITORING_CONFIG,
+    enabled: true,
+    source: "categraf",
+    startDelaySec: 5,
+    prometheusUrl: "http://192.168.91.243:9999",
+    selectedNodeIds: ["103"],
+    nodes: [
+      {
+        node_id: "249",
+        display_name: "249环境",
+        source: "prometheus",
+        selector: "job=\"node-exporter\",instance=\"127.0.0.1\"",
+        prometheus_url: "http://192.168.91.249:9999",
+        label_name: "",
+        label_value: ""
+      },
+      {
+        node_id: "103",
+        display_name: "103环境",
+        source: "categraf",
+        categraf_agent_id: "",
+        selector: "",
+        prometheus_url: "",
+        label_name: "",
+        label_value: ""
+      }
+    ]
+  },
   specification: { ...DEFAULT_SPECIFICATION_CONFIG },
   tunnel: {
     enabled: false,
@@ -361,10 +847,10 @@ export const DEFAULT_MODEL: AppModel = {
     interfaces: [
       {
         id: "business-health",
-        name: "业务系统健康检查",
+        name: "203服务",
         kind: "http",
         method: "GET",
-        url: "https://10.0.0.10/",
+        url: "http://192.168.91.203:10022/index_128.html",
         headers: {},
         cookies: {},
         body: "",
@@ -373,16 +859,51 @@ export const DEFAULT_MODEL: AppModel = {
         extractors: [],
         upload: {},
         download: { save_body: false }
+      },
+      {
+        id: "business-api-1786414757070",
+        name: "登录",
+        kind: "http",
+        method: "POST",
+        url: "https://192.168.91.243:65443/identity/oauth2/token?randomStr=&code=&grant_type=password&scope=server",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        cookies: {},
+        body: "{\"username\":\"SuperAdmin\",\"password\":\"\"}",
+        content_type: "form-urlencoded",
+        timeoutSec: 10,
+        validation: { status_codes: [200] },
+        extractors: [{ name: "token", from: "json", path: "$.data.token" }],
+        upload: {},
+        download: { save_body: false }
+      },
+      {
+        id: "capacity-mock-iface",
+        name: "Agent内置Mock服务",
+        kind: "http",
+        method: "GET",
+        url: "http://192.168.91.243:10022/test",
+        headers: {},
+        cookies: {},
+        body: "",
+        content_type: "none"
       }
     ],
     scenarios: [
       {
         id: "business-default",
-        name: "默认业务访问场景",
-        mode: "sequence",
+        name: "203业务访问场景",
+        mode: "weighted_random",
         weight: 100,
         think_ms: 0,
-        steps: [{ interface_id: "business-health", enabled: true }]
+        steps: [{ interface_id: "business-health", enabled: true, weight: 100 }]
+      },
+      {
+        id: "capacity-mock-scenario",
+        name: "Agent内置Mock高并发场景",
+        mode: "sequence",
+        weight: 1,
+        think_ms: 0,
+        steps: [{ interface_id: "capacity-mock-iface", enabled: true }]
       }
     ]
   },

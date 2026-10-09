@@ -1176,7 +1176,7 @@ export function AppShellJmxV5ContentB() {
 {view === "run" && (
             <Card bordered={false}>
               <Stack gap="md">
-                {runDomain !== "env" ? renderMonitoringServicePicker() : null}
+                {runDomain !== "env" && assetMode === "none" ? renderMonitoringServicePicker() : null}
                 {runDomain === "env" && (
                   <Section
                     title={<SectionTitle title="终端管理" help="终端管理用于管理远程 Agent、确认节点在线状态、版本、namespace/WireGuard 能力、iperf3 能力，并配置多 Agent 分压比例。" />}

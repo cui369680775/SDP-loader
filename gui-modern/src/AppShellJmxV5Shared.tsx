@@ -143,6 +143,33 @@ export function publicMonitoringNodes(nodes: MonitoringNodeConfig[]): Monitoring
   return nodes.map((node) => ({ ...node, prometheus_bearer_token: "" }));
 }
 
+export function resolveCategrafNodeBindings(
+  nodes: MonitoringNodeConfig[],
+  source: MonitoringSource,
+  agents: Agent[]
+): { nodes: MonitoringNodeConfig[]; changed: boolean } {
+  if (source !== "categraf" && source !== "mixed") return { nodes, changed: false };
+  const usable = agents.filter(agentCanCollect);
+  if (usable.length === 0) return { nodes, changed: false };
+  const online = usable.filter((agent) => agent.status === "online");
+  const claimed = new Set<string>();
+  let changed = false;
+  const next = nodes.map((node) => {
+    if (monitoringNodeSource(node, source) !== "categraf") return node;
+    const current = String(node.categraf_agent_id || "");
+    if (current && usable.some((agent) => agent.id === current) && !claimed.has(current)) {
+      claimed.add(current);
+      return node;
+    }
+    const candidate = [...online, ...usable].find((agent) => !claimed.has(agent.id));
+    if (!candidate) return node;
+    claimed.add(candidate.id);
+    changed = true;
+    return { ...node, categraf_agent_id: candidate.id };
+  });
+  return { nodes: next, changed };
+}
+
 export function flowBranchTreeKey(nodeID: string, branchID: string) {
   return `${FLOW_BRANCH_KEY_PREFIX}${nodeID}:${branchID}`;
 }

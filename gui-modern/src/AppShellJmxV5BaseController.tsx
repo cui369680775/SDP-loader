@@ -72,6 +72,7 @@ import {
   monitoringRunSource,
   normalizedMonitoringNodes,
   publicMonitoringNodes,
+  resolveCategrafNodeBindings,
   flowBranchTreeKey,
   flowTreeData,
   flowExpandableNodeIDs,
@@ -1239,9 +1240,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       return false;
     }
     const configuredNodes = normalizedMonitoringNodes(model.monitoring);
-    const requestedNodeIds = nodeIds ?? configuredNodes.map((node) => node.node_id);
+    const boundCategraf = resolveCategrafNodeBindings(configuredNodes, model.monitoring.source, agents);
+    const requestedNodeIds = nodeIds ?? boundCategraf.nodes.map((node) => node.node_id);
     const requestedNodeIdSet = new Set(requestedNodeIds);
-    const monitoringNodes = configuredNodes.filter((node) => requestedNodeIdSet.has(node.node_id));
+    const monitoringNodes = boundCategraf.nodes.filter((node) => requestedNodeIdSet.has(node.node_id));
     if (!monitoringNodes.length) {
       message.error("请至少配置一个被测服务节点");
       return false;
@@ -1260,6 +1262,26 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     if (!agentVersionAtLeast(coordinator.version || "", EXPECTED_AGENT_VERSION)) {
       message.error(`资源监控协调 Agent 必须更新到 ${EXPECTED_AGENT_VERSION}；当前 ${agentDisplayName(coordinator)} 为 ${coordinator.version || "未知"}。旧版仍使用范围查询，可能产生错误曲线和采集缺口。`);
       return false;
+    }
+    const coordinatorAgentIdChanged = (model.monitoring.coordinatorAgentId || "") !== coordinator.id;
+    if (boundCategraf.changed || coordinatorAgentIdChanged) {
+      const nextMonitoringNodes = boundCategraf.changed
+        ? (model.monitoring.nodes || []).map((node) => {
+            const normalizedId = String(node.node_id || "").trim();
+            const bound = boundCategraf.nodes.find((item) => item.node_id === normalizedId);
+            return bound && bound.categraf_agent_id !== node.categraf_agent_id
+              ? { ...node, categraf_agent_id: bound.categraf_agent_id }
+              : node;
+          })
+        : model.monitoring.nodes;
+      baseFutureDependencies.current.patchModel({
+        ...model,
+        monitoring: {
+          ...model.monitoring,
+          nodes: nextMonitoringNodes,
+          coordinatorAgentId: coordinator.id
+        }
+      });
     }
     const runSource = monitoringRunSource(monitoringNodes, model.monitoring.source);
     const nodesWithoutPrometheusUrl = prometheusNodes.filter((node) => !node.prometheus_url?.trim());
@@ -1462,7 +1484,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       // run has been going; mergeMonitoringSnapshot folds the new points into
       // what's already rendered instead of replacing it.
       const since = monitoringSnapshotRef.current?.cursor;
-      const snapshot = await proxyAgent(monitoringAgentBaseUrl, `/api/monitor/runs/${encodeURIComponent(monitoringRunId)}/snapshot${since ? `?since=${encodeURIComponent(since)}` : ""}`, "GET", undefined, 10_000) as MonitoringSnapshot;
+      const snapshot = await proxyAgent(monitoringAgentBaseUrl, `/api/monitor/runs/${encodeURIComponent(monitoringRunId)}/snapshot${since ? `?since=${encodeURIComponent(since)}` : ""}`, "GET", undefined, 120_000) as MonitoringSnapshot;
 		updateMonitoringSnapshot(mergeMonitoringSnapshot(monitoringSnapshotRef.current, snapshot));
     } catch (error) {
       const detail = (error as Error).message;
@@ -1529,7 +1551,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         } else if (Date.now() >= deadline) {
           break;
         }
-        const fetched = await proxyAgent(agentURL, `/api/monitor/runs/${encodeURIComponent(monitorID)}/snapshot${latest?.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`, "GET", undefined, 10_000) as MonitoringSnapshot;
+        const fetched = await proxyAgent(agentURL, `/api/monitor/runs/${encodeURIComponent(monitorID)}/snapshot${latest?.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`, "GET", undefined, 120_000) as MonitoringSnapshot;
         latest = mergeMonitoringSnapshot(latest, fetched);
 		updateMonitoringSnapshot(latest);
         if (latest.coverage.expected > 0 && latest.coverage.reporting >= latest.coverage.expected) break;
