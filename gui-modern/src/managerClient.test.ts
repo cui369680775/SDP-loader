@@ -7,7 +7,7 @@ afterEach(() => {
 });
 
 describe("manager client request lifecycle", () => {
-  it("aborts a request that does not respond within the default timeout", async () => {
+  it("aborts a request that does not respond within the 120s default timeout", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () => reject(new DOMException("timeout", "AbortError")));
@@ -15,7 +15,7 @@ describe("manager client request lifecycle", () => {
 
     const request = listAgents("http://manager.test");
     const assertion = expect(request).rejects.toThrow("网络请求超时");
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(120_000);
     await assertion;
   });
 
@@ -46,8 +46,8 @@ describe("manager client request lifecycle", () => {
   it("explains Agent token mismatch without exposing the token", () => {
     expect(explainAgentProxyError(new Error("节点请求失败：http://agent.test:18080/api/run/list，HTTP 401，{\"error\":\"agent token required or invalid\"}")))
       .toBe("Agent Token 校验失败：Manager 保存的 Token 与节点当前 Token 不一致。请在该节点“更多 -> 修改 Token”中录入当前 Token 后重试。");
-    expect(explainAgentProxyError(new Error("网络请求超时（30 秒）：http://agent.test:18080/health")))
-      .toBe("网络请求超时（30 秒）：http://agent.test:18080/health");
+    expect(explainAgentProxyError(new Error("网络请求超时（120 秒）：http://agent.test:18080/health")))
+      .toBe("网络请求超时（120 秒）：http://agent.test:18080/health");
   });
 
   it("explains stale Agent for wireguard streaming empty input", () => {

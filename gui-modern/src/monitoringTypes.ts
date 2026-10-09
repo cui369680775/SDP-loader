@@ -60,6 +60,15 @@ export interface MonitoringSnapshot {
   alerts: MonitoringAlert[];
   error?: string;
   cursor?: string;
+  /**
+   * Set by the Agent when at least one series in this response was capped to
+   * the newest 720 points (see monitoringSnapshotMaxPointsPerSeries). Diagnostic
+   * only: the GUI folds each response into what it already holds, so a capped
+   * first pull still renders normally and history keeps filling in through
+   * incremental polls. The run's complete raw samples live on the Agent in
+   * resource_summary.json.
+   */
+  truncated?: boolean;
 }
 
 export const DEFAULT_MONITORING_CONFIG: MonitoringConfig = {

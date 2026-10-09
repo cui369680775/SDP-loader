@@ -29,7 +29,12 @@ func writeJobOutputFile(w http.ResponseWriter, r *http.Request, job *jobrunner.J
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid file path"})
 		return
 	}
-	const maxBytes = 64 * 1024 * 1024
+	// Cap the single-file read so the whole response still fits the reverse
+	// tunnel result envelope: the Agent gzips the body, but the envelope itself
+	// is marshalled as JSON where []byte becomes base64 (4/3 size), and the
+	// Manager bounds that envelope at 48MB (reverseResultMaxBytes). A 64MB read
+	// would blow the envelope and the result upload would be rejected outright.
+	const maxBytes = 32 * 1024 * 1024
 	b, truncated, err := jobrunner.ReadFileLimited(target, maxBytes)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})

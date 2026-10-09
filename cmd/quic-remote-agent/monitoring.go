@@ -59,7 +59,16 @@ const (
 	// trade-off already used for scheduler runtime timelines elsewhere in this
 	// codebase (e.g. cmd/business-loader/unified_runtime.go's 600-entry cap).
 	monitoringMaxPointsPerSeries = 17280
-	monitoringMaxRemoteCounters  = 4096
+	// monitoringSnapshotMaxPointsPerSeries caps how many points a single
+	// MonitoringSeries carries in one snapshot response. A first full pull
+	// (no `since`) on a long run over many nodes would otherwise ship the whole
+	// 17280-point history of every series back through the reverse tunnel in one
+	// response -- gigabytes on the WAN, far past the dispatch deadline. Keeping
+	// only the most recent window makes the first payload bounded no matter how
+	// long the run has been going; incremental polls (with `since`) are already
+	// small and unaffected.
+	monitoringSnapshotMaxPointsPerSeries = 720
+	monitoringMaxRemoteCounters          = 4096
 
 	// maxCategrafArchiveBytes must match maxInlineCategrafArchiveBytes in
 	// cmd/quic-agent-manager/monitoring.go.
@@ -160,6 +169,11 @@ type MonitoringSnapshot struct {
 	Alerts       []MonitoringAlert  `json:"alerts"`
 	Error        string             `json:"error,omitempty"`
 	Cursor       string             `json:"cursor,omitempty"`
+	// Truncated reports that at least one series in this response was capped to
+	// monitoringSnapshotMaxPointsPerSeries. The GUI uses it only for
+	// diagnostics; the render path is unaffected because the GUI already folds
+	// each response into what it holds (see mergeMonitoringSnapshot).
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 type monitoringRun struct {
@@ -1809,6 +1823,35 @@ func (m *monitoringManager) snapshot(run *monitoringRun, since time.Time) Monito
 	return MonitoringSnapshot{MonitorRunID: run.id, TestRunID: run.req.TestRunID, State: run.state, Source: run.req.Source, IntervalSec: run.req.IntervalSec, StartedAt: run.startedAt, FinishedAt: run.finishedAt, LastSampleAt: run.lastSample, Coverage: MonitoringCoverage{Expected: len(run.req.Nodes), Reporting: len(reportingEver)}, Nodes: publicMonitoringNodes(run.req.Nodes), Series: series, Gaps: gaps, Alerts: alerts, Error: run.errText, Cursor: cursor}
 }
 
+// trimSnapshotForResponse caps every series to the most recent
+// monitoringSnapshotMaxPointsPerSeries points before the snapshot is written to
+// an HTTP response.
+//
+// It runs only on the response path, never inside snapshot(), because persist()
+// uses snapshot() to write the run's full history to resource_summary.json and
+// the report export explicitly points readers at that file for the complete raw
+// samples. Truncating in snapshot() would silently shrink that offline artifact
+// too.
+//
+// Incremental polls (with `since`) already return only the newest handful of
+// points, so this cap only bites on a full pull, and it keeps that payload
+// bounded instead of growing with the length of the run. Dropping the oldest
+// points costs nothing: the cursor already advanced to the newest point actually
+// returned, so the next incremental poll continues from exactly where this one
+// ended and the GUI keeps folding new points into what it already holds.
+func trimSnapshotForResponse(snapshot MonitoringSnapshot) MonitoringSnapshot {
+	truncated := false
+	for i := range snapshot.Series {
+		points := snapshot.Series[i].Points
+		if len(points) > monitoringSnapshotMaxPointsPerSeries {
+			snapshot.Series[i].Points = points[len(points)-monitoringSnapshotMaxPointsPerSeries:]
+			truncated = true
+		}
+	}
+	snapshot.Truncated = truncated
+	return snapshot
+}
+
 func (m *monitoringManager) persist(run *monitoringRun) {
 	snapshot := m.snapshot(run, time.Time{})
 	writeMonitoringJSON(filepath.Join(run.outputDir, "resource_summary.json"), snapshot)
@@ -1995,7 +2038,7 @@ func (s *Server) handleMonitoringRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		writeJSON(w, http.StatusOK, s.monitoring.snapshot(run, time.Time{}))
+		writeJSON(w, http.StatusOK, trimSnapshotForResponse(s.monitoring.snapshot(run, time.Time{})))
 	case "snapshot":
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -2007,7 +2050,7 @@ func (s *Server) handleMonitoringRun(w http.ResponseWriter, r *http.Request) {
 				since = time.UnixMilli(millis)
 			}
 		}
-		writeJSON(w, http.StatusOK, s.monitoring.snapshot(run, since))
+		writeJSON(w, http.StatusOK, trimSnapshotForResponse(s.monitoring.snapshot(run, since)))
 	case "stop":
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -2018,7 +2061,7 @@ func (s *Server) handleMonitoringRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, s.monitoring.snapshot(stopped, time.Time{}))
+		writeJSON(w, http.StatusOK, trimSnapshotForResponse(s.monitoring.snapshot(stopped, time.Time{})))
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 	}

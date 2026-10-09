@@ -52,18 +52,24 @@ func (s *Server) dispatchReverseRequest(agent Agent, method, requestPath string,
 		delete(s.reversePending, commandID)
 		s.mu.Unlock()
 	}()
+	// Compress large command bodies (scenario JSON + whole CSV user pool) before
+	// they go on the wire. The reverse tunnel crosses a WAN/NAT hop where a
+	// multi-MB body would otherwise blow past the dispatch deadline; gzip on the
+	// wire bytes cuts the transfer by roughly an order of magnitude.
+	wireBody, bodyEncoding := agentgateway.EncodeBody(body)
 	command := agentgateway.Command{
-		ID:        commandID,
-		Method:    method,
-		Path:      requestPath,
-		Headers:   headers,
-		ExpiresAt: deadline,
-		IdemKey:   commandID,
+		ID:           commandID,
+		Method:       method,
+		Path:         requestPath,
+		Headers:      headers,
+		BodyEncoding: bodyEncoding,
+		ExpiresAt:    deadline,
+		IdemKey:      commandID,
 	}
-	if supportsTextBody && utf8.Valid(body) {
-		command.BodyText = string(body)
+	if supportsTextBody && utf8.Valid(wireBody) {
+		command.BodyText = string(wireBody)
 	} else {
-		command.Body = body
+		command.Body = wireBody
 	}
 	queueTimer := time.NewTimer(time.Until(deadline))
 	defer queueTimer.Stop()

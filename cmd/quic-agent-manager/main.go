@@ -1939,7 +1939,7 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	dispatched, err := s.dispatchAgentRequest(agent, req.Method, requestPath, req.Headers, requestBody, 35*time.Second)
+	dispatched, err := s.dispatchAgentRequest(agent, req.Method, requestPath, req.Headers, requestBody, 90*time.Second)
 	if err != nil {
 		if lease != nil {
 			s.releaseIperfLease(*lease)

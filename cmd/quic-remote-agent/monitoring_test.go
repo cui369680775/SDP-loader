@@ -1205,3 +1205,97 @@ func waitForCategrafExit(t *testing.T, pid int) {
 		t.Fatalf("collector pid %d is still alive", pid)
 	}
 }
+
+// TestTrimSnapshotForResponseBoundsFullPull guards the WAN-bound full pull: a
+// long run over many nodes accumulates up to monitoringMaxPointsPerSeries per
+// series, and shipping all of it in the first (since-less) snapshot response
+// would blow the reverse-tunnel dispatch deadline. The response path must cap
+// every series to the newest monitoringSnapshotMaxPointsPerSeries points, keep
+// the newest point of the kept window as the cursor (so the next incremental
+// poll continues exactly where this one ended), and flag the response.
+func TestTrimSnapshotForResponseBoundsFullPull(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run := &monitoringRun{
+		id:         "monitor-trim-test",
+		state:      "collecting",
+		series:     make(map[string]*MonitoringSeries),
+		gaps:       []MonitoringGap{},
+		alerts:     []MonitoringAlert{},
+		startedAt:  time.Now().Add(-6 * time.Hour),
+		outputDir:  t.TempDir(),
+		req:        MonitoringStartRequest{Nodes: []MonitoringNode{{NodeID: "app-01"}}},
+	}
+
+	const total = monitoringMaxPointsPerSeries + monitoringSnapshotMaxPointsPerSeries + 500
+	base := time.Now().Add(-6 * time.Hour)
+	value := 1.0
+	for i := 0; i < total; i++ {
+		manager.addPoint(run, "app-01", "cpu_usage_pct", "pct", MonitoringPoint{At: base.Add(time.Duration(i) * 15 * time.Second), Value: &value})
+	}
+
+	full := manager.snapshot(run, time.Time{})
+	if got := len(full.Series); got != 1 {
+		t.Fatalf("series count=%d, want 1", got)
+	}
+	if got := len(full.Series[0].Points); got != monitoringMaxPointsPerSeries {
+		t.Fatalf("in-memory series points=%d, want the full %d retained on the Agent", got, monitoringMaxPointsPerSeries)
+	}
+
+	trimmed := trimSnapshotForResponse(full)
+	if !trimmed.Truncated {
+		t.Fatal("expected truncated=true when a series exceeds the response cap")
+	}
+	if got := len(trimmed.Series[0].Points); got != monitoringSnapshotMaxPointsPerSeries {
+		t.Fatalf("trimmed series points=%d, want %d", got, monitoringSnapshotMaxPointsPerSeries)
+	}
+	newest := base.Add(time.Duration(total-1) * 15 * time.Second)
+	if trimmed.Series[0].Points[len(trimmed.Series[0].Points)-1].At != newest {
+		t.Fatal("trim kept the wrong end: the newest point must survive, older ones are dropped")
+	}
+	// The cursor must stay on the newest point that was actually returned, so
+	// the next since=poll continues from here rather than replaying trimmed
+	// history or skipping samples.
+	if trimmed.Cursor != strconv.FormatInt(newest.UnixMilli(), 10) {
+		t.Fatalf("cursor=%q, want the newest returned point %d", trimmed.Cursor, newest.UnixMilli())
+	}
+
+	// An incremental poll right after the trimmed full pull must not resend
+	// anything that was already delivered.
+	incremental := trimSnapshotForResponse(manager.snapshot(run, newest))
+	if len(incremental.Series) != 0 {
+		t.Fatalf("incremental poll after trimmed pull returned %d series, want 0", len(incremental.Series))
+	}
+	if incremental.Cursor != trimmed.Cursor {
+		t.Fatalf("incremental cursor=%q, want it held at %q", incremental.Cursor, trimmed.Cursor)
+	}
+	if incremental.Truncated {
+		t.Fatal("an incremental poll within the cap must not report truncated")
+	}
+}
+
+// A short run must pass through untouched: trimming only ever removes history
+// beyond the response window, never recent samples.
+func TestTrimSnapshotForResponseKeepsShortRunsIntact(t *testing.T) {
+	manager := newMonitoringManager(t.TempDir())
+	run := &monitoringRun{
+		id:        "monitor-short",
+		state:     "collecting",
+		series:    make(map[string]*MonitoringSeries),
+		gaps:      []MonitoringGap{},
+		alerts:    []MonitoringAlert{},
+		startedAt: time.Now().Add(-10 * time.Minute),
+		outputDir: t.TempDir(),
+		req:       MonitoringStartRequest{Nodes: []MonitoringNode{{NodeID: "app-01"}}},
+	}
+	value := 1.0
+	for i := 0; i < 30; i++ {
+		manager.addPoint(run, "app-01", "cpu_usage_pct", "pct", MonitoringPoint{At: time.Now().Add(time.Duration(i) * 15 * time.Second), Value: &value})
+	}
+	trimmed := trimSnapshotForResponse(manager.snapshot(run, time.Time{}))
+	if trimmed.Truncated {
+		t.Fatal("a 30-point series must not be flagged truncated")
+	}
+	if got := len(trimmed.Series[0].Points); got != 30 {
+		t.Fatalf("points=%d, want all 30 preserved", got)
+	}
+}

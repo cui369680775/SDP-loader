@@ -1,3 +1,5 @@
+import { beginDispatchProgress, endDispatchProgress } from "./dispatchProgress";
+
 export interface Agent {
   id: string;
   label?: string;
@@ -118,7 +120,7 @@ export type CategrafDeployment = {
   log_tail?: string;
 };
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 
 function trimBaseUrl(value: string): string {
   return value.replace(/\/+$/, "");
@@ -165,6 +167,23 @@ export async function refreshAgents(managerBase: string): Promise<void> {
   if (!resp.ok) throw new Error(`Agent 状态刷新失败: HTTP ${resp.status} | ${await resp.text()}`);
 }
 
+// 反向隧道带宽有限，几 MB 的任务包下发要十几秒。给出可感知的"正在下发 X，
+// 已等待 Ns"反馈，避免用户面对一个没有任何动静的按钮。
+const DISPATCH_LABEL_BY_SUFFIX: Array<[string, string]> = [
+  ["/api/run/start", "控制层任务"],
+  ["/api/business/start", "业务层任务"],
+  ["/api/mixed/start", "真实业务场景任务"],
+  ["/api/wireguard/clients/start", "WireGuard 客户端任务"],
+  ["/api/tunnel/iperf3/start", "隧道测速任务"],
+  ["/api/tunnel/iperf3/server/start", "隧道服务端任务"],
+  ["/api/monitor/runs/start", "资源监控任务"],
+];
+
+function dispatchLabelForPath(path: string) {
+  const clean = path.split("?")[0] || path;
+  return DISPATCH_LABEL_BY_SUFFIX.find(([suffix]) => clean.endsWith(suffix))?.[1] || "";
+}
+
 export async function proxyAgentRequest(managerBase: string, baseUrl: string, path: string, method = "GET", body?: unknown, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, requestId?: string): Promise<unknown> {
   const target = `${trimBaseUrl(baseUrl)}${path}`;
   const proxyUrl = `${trimBaseUrl(managerBase)}/api/agent/proxy`;
@@ -172,16 +191,26 @@ export async function proxyAgentRequest(managerBase: string, baseUrl: string, pa
   // start into the same job id instead of a second loader on the same target.
   const forwardedHeaders: Record<string, string> = body === undefined ? {} : { "Content-Type": "application/json" };
   if (requestId) forwardedHeaders["X-Request-Id"] = requestId;
-  const resp = await fetchWithContext(proxyUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      target_url: target,
-      method,
-      headers: forwardedHeaders,
-      body: body === undefined ? "" : JSON.stringify(body)
-    })
-  }, timeoutMs);
+  const serializedBody = body === undefined ? "" : JSON.stringify(body);
+  // 只有真正下发任务的 POST 才计入进度，状态轮询/健康检查体积小且频繁，不该弹进度。
+  const dispatchKey = method === "POST" && dispatchLabelForPath(path)
+    ? beginDispatchProgress(dispatchLabelForPath(path), baseUrl, serializedBody.length)
+    : "";
+  let resp: Response;
+  try {
+    resp = await fetchWithContext(proxyUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_url: target,
+        method,
+        headers: forwardedHeaders,
+        body: serializedBody
+      })
+    }, timeoutMs);
+  } finally {
+    endDispatchProgress(dispatchKey);
+  }
   const text = await resp.text();
   let parsed: unknown = text;
   try {

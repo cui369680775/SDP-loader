@@ -25,8 +25,10 @@ import { AIAssessmentView } from "./AIAssessmentView";
 import { LicenseView } from "./LicenseView";
 import { LicenseGate } from "./LicenseGate";
 import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
+import { formatDispatchBytes, useDispatchProgress } from "./dispatchProgress";
 
 export function AppShellJmxV5Layout() {
+  const dispatchProgress = useDispatchProgress();
   const {
     APP_VERSION_LABEL,
     ActionBar,
@@ -1237,6 +1239,17 @@ export function AppShellJmxV5Layout() {
               <div className="status-pill">
                 <span style={{ color: "#8c8c8c" }}>系统空闲</span>
               </div>
+            )}
+            {dispatchProgress.active && (
+              <Tooltip title={`正在向 ${dispatchProgress.targetLabel} 下发${dispatchProgress.label}，包大小 ${formatDispatchBytes(dispatchProgress.bytes)}。跨公网链路会先 gzip 压缩再走反向隧道，包越大下发越慢，请耐心等待，不要重复点击。`}>
+                <div className="status-pill" style={{ borderColor: "#d48806", background: "#fffbe6" }}>
+                  <SyncOutlined spin style={{ color: "#d48806", fontSize: 12 }} />
+                  <span style={{ color: "#ad6800", fontWeight: 600 }}>
+                    下发中 {dispatchProgress.label} · {formatDispatchBytes(dispatchProgress.bytes)} · 已用 {Math.round(dispatchProgress.elapsedMs / 1000)}s
+                    {dispatchProgress.concurrent > 1 ? ` · 并发 ${dispatchProgress.concurrent}` : ""}
+                  </span>
+                </div>
+              </Tooltip>
             )}
             {isAnyTestRunning && (
               <Popconfirm

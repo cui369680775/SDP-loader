@@ -306,7 +306,9 @@ func (s *Server) executeReverseCommandOnce(sessionID string, command agentgatewa
 	}
 	result.StatusCode = response.StatusCode
 	result.Headers = response.Header.Clone()
-	result.Body = body
+	// Compress large responses (job summaries, timeline exports, context dumps)
+	// so they cross the reverse tunnel within the dispatch deadline.
+	result.Body, result.BodyEncoding = agentgateway.EncodeBody(body)
 	return result
 }
 
