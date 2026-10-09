@@ -136,6 +136,14 @@ install_network_tools() {
   else
     echo "No supported package manager found; install iproute/iproute2 and wireguard-tools manually."
   fi
+  # 离线部署时仓库大概率不可用：仓库装不上就兜底解压包里的 rpm。
+  if ! command -v wg >/dev/null 2>&1; then
+    local_rpm="$(find "$ROOT" "$(dirname "$ROOT")" -maxdepth 4 -name 'wireguard-tools-*.rpm' 2>/dev/null | head -1)"
+    if [ -n "$local_rpm" ]; then
+      echo ">> 从离线包安装 WireGuard 工具: $local_rpm"
+      rpm -Uvh --replacepkgs "$local_rpm" || true
+    fi
+  fi
 }
 install_network_tools
 
@@ -332,6 +340,66 @@ else
   } > "$CONFIG_PATH"
   chmod 0600 "$CONFIG_PATH"
 fi
+
+# The offline bundle carries the Categraf collector package in assets/.
+# Unpack it into the managed release directory now (package-<sha12>, the exact
+# layout installCategrafArchiveBytes writes) so the first monitoring run does
+# not have to pull ~55 MiB over the test link: the fingerprint probe will
+# report the release as installed and the Manager skips the archive entirely.
+# Pipe installs fetch no assets and simply fall back to the Manager-side
+# deploy on the first monitoring run. A checksum failure never fails the
+# Agent install itself.
+preinstall_managed_categraf() {
+  local arch raw_arch candidates asset sha work_dir cfg_work_dir release_dir stale
+  raw_arch="$(uname -m 2>/dev/null || echo unknown)"
+  case "$raw_arch" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) echo ">> Categraf preinstall skipped: unsupported architecture $raw_arch"; return 0 ;;
+  esac
+  candidates=("$ROOT"/assets/categraf-*-linux-"$arch".tar.gz)
+  asset="${candidates[0]}"
+  if [ ! -f "$asset" ]; then
+    echo ">> Categraf offline package not found in $ROOT/assets; the Manager will deploy the collector on the first monitoring run"
+    return 0
+  fi
+  if ! verify_bundle_file "${asset#"$ROOT/"}"; then
+    echo ">> Categraf preinstall skipped: bundle checksum verification failed for $asset" >&2
+    return 0
+  fi
+  sha="$(sha256sum "$asset" | awk '{ print $1 }')"
+  work_dir="$INSTALL_DIR/remote-jobs"
+  if [ -f "$CONFIG_PATH" ]; then
+    cfg_work_dir="$(awk -F'"' '/^work_dir:/ { print $2; exit }' "$CONFIG_PATH" 2>/dev/null || true)"
+    if [ -n "$cfg_work_dir" ]; then
+      work_dir="$cfg_work_dir"
+    fi
+  fi
+  release_dir="$work_dir/categraf-managed/package-${sha:0:12}"
+  if find "$release_dir" -maxdepth 3 -type f -name categraf 2>/dev/null | grep -q .; then
+    echo ">> Categraf collector already preinstalled at $release_dir"
+    return 0
+  fi
+  # The Agent service is stopped and managed collectors were cleaned above, so
+  # release directories from other bundle versions can go. Leaving them would
+  # let the fingerprint probe pick a stale one first and silently pin the
+  # node to an old collector release.
+  if [ -d "$work_dir/categraf-managed" ]; then
+    for stale in "$work_dir/categraf-managed/package-"*; do
+      if [ -e "$stale" ] && [ "$stale" != "$release_dir" ]; then
+        rm -rf "$stale"
+      fi
+    done
+  fi
+  if ! mkdir -p "$release_dir" || ! tar -xzf "$asset" -C "$release_dir"; then
+    rm -rf "$release_dir"
+    echo ">> Categraf preinstall failed; the Manager will deploy the collector on the first monitoring run" >&2
+    return 0
+  fi
+  find "$release_dir" -maxdepth 3 -type f -name categraf -exec chmod 0750 {} + 2>/dev/null || true
+  echo ">> Categraf collector preinstalled at $release_dir"
+}
+preinstall_managed_categraf || echo ">> Categraf preinstall skipped" >&2
 
 if [ "$USER_MODE" = 1 ]; then
   # User mode: no systemd. Run the Agent in the background with nohup and

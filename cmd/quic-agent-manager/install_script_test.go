@@ -598,3 +598,65 @@ func TestNormalizeSSHInstallDir(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentInstallerPreinstallsBundledCategraf(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	for _, want := range []string{
+		"preinstall_managed_categraf() {",
+		`candidates=("$ROOT"/assets/categraf-*-linux-"$arch".tar.gz)`,
+		`verify_bundle_file "${asset#"$ROOT/"}"`,
+		`release_dir="$work_dir/categraf-managed/package-${sha:0:12}"`,
+		`tar -xzf "$asset" -C "$release_dir"`,
+		"preinstall_managed_categraf || echo",
+		"the Manager will deploy the collector on the first monitoring run",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("Agent installer Categraf preinstall missing %q", want)
+		}
+	}
+	// The work_dir is read from the agent config, so the config has to be
+	// written before the preinstall runs.
+	configWritten := strings.Index(script, `chmod 0600 "$CONFIG_PATH"`)
+	preinstalled := strings.Index(script, "preinstall_managed_categraf || echo")
+	if configWritten < 0 || preinstalled < 0 || preinstalled < configWritten {
+		t.Fatalf("Categraf preinstall must run after the config write (config=%d preinstall=%d)", configWritten, preinstalled)
+	}
+}
+
+func TestRemoteCategrafAssetFileMatchesRemoteArchitecture(t *testing.T) {
+	// findBundleFile also probes dist/ relative to the working directory; an
+	// isolated cwd keeps the missing-asset cases from resolving the real
+	// repository asset.
+	t.Chdir(t.TempDir())
+	bundleDir := t.TempDir()
+	assetDir := filepath.Join(bundleDir, "assets")
+	if err := os.MkdirAll(assetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	amd64Name := categrafArchives["amd64"].name
+	if err := os.WriteFile(filepath.Join(assetDir, amd64Name), []byte("archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{bundleDir: bundleDir}
+
+	file, ok := server.remoteCategrafAssetFile("amd64")
+	if !ok {
+		t.Fatal("expected amd64 offline package to resolve from the bundle")
+	}
+	if file.SubDir != "assets" || file.RemoteName != amd64Name {
+		t.Fatalf("unexpected asset spec: %+v", file)
+	}
+	if filepath.Base(file.LocalPath) != amd64Name {
+		t.Fatalf("asset local path = %q, want file %q", file.LocalPath, amd64Name)
+	}
+	if _, ok := server.remoteCategrafAssetFile("arm64"); ok {
+		t.Fatal("arm64 asset is not bundled, resolution should fail")
+	}
+	if _, ok := server.remoteCategrafAssetFile("mips"); ok {
+		t.Fatal("unsupported architecture should not resolve an asset")
+	}
+}

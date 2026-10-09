@@ -733,7 +733,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       authorize_apps: seed.authorizeApps,
       create_tool_apps: seed.createToolApps,
       tool_target_ip: seed.toolTargetIp.trim() || seed.targetIp.trim(),
-      tool_target_ip_mock: seed.toolTargetIpMock.trim(),
+      tool_target_ip_mock: seed.toolTargetIpMock.trim() || activeEnvironment?.controllerHost?.trim() ||"",
       iperf_app_port: seed.iperfAppPort,
       mock_app_port: seed.mockAppPort,
       auth_valid_start: seed.authValidStart.trim(),
@@ -1499,15 +1499,22 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       const monitorID = active ? monitoringRunId : started.snapshot.monitor_run_id;
       const agentURL = active ? monitoringAgentBaseUrl : monitoringRuntimeRef.current.agentBaseUrl || monitoringCoordinator()?.base_url || "";
       const deadline = Date.now() + Math.max(10_000, model.monitoring.intervalSec * 3_000);
+      // A first-time Categraf install pulls the ~55 MiB archive from the
+      // Manager on the Agent's own connection, so on a slow link the deploy
+      // can legitimately take minutes while the sample window is only tens of
+      // seconds. Deployments that are still pending extend the wait up to
+      // installDeadline instead of failing the verification prematurely.
+      const installDeadline = Date.now() + 16 * 60_000;
       // Seed from whatever is already rendered (active run) so this loop's
       // merges don't discard history the same way refreshMonitoringRun's would
       // -- see mergeMonitoringSnapshot for why series need point-level merging
       // rather than wholesale replacement.
       let latest: MonitoringSnapshot | null = active ? monitoringSnapshotRef.current : null;
       let latestDeployments = categrafDeployments;
-      while (Date.now() < deadline && monitorID && agentURL) {
-        const pendingDeployments = pendingCategrafDeployments(latestDeployments);
+      while (monitorID && agentURL) {
+        let pendingDeployments = pendingCategrafDeployments(latestDeployments);
         if (pendingDeployments.length) {
+          if (Date.now() >= installDeadline) break;
           const deploymentStatus = await fetchOfficialCategrafStatus(managerBase, pendingDeployments.map((item) => item.id));
           const nextDeployments = mergeCategrafDeployments(latestDeployments, deploymentStatus.deployments || []);
           const newlyTerminal = newlyTerminalCategrafDeployments(latestDeployments, nextDeployments);
@@ -1518,17 +1525,30 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
           // Aborting here would hide the nodes that are reporting fine, so the
           // shortfall is reported through coverage below instead.
           notifyCategrafDeploymentTrouble(newlyTerminal);
+          pendingDeployments = pendingCategrafDeployments(latestDeployments);
+        } else if (Date.now() >= deadline) {
+          break;
         }
         const fetched = await proxyAgent(agentURL, `/api/monitor/runs/${encodeURIComponent(monitorID)}/snapshot${latest?.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`, "GET", undefined, 10_000) as MonitoringSnapshot;
         latest = mergeMonitoringSnapshot(latest, fetched);
 		updateMonitoringSnapshot(latest);
         if (latest.coverage.expected > 0 && latest.coverage.reporting >= latest.coverage.expected) break;
-        const remainingSec = Math.max(0, Math.ceil((deadline - Date.now()) / 1_000));
-        setMonitoringVerification({ status: "checking", detail: `等待资源样本回传：${latest.coverage.reporting}/${latest.coverage.expected || model.monitoring.nodes.length} 个节点，最多还等待 ${remainingSec} 秒` });
+        const waitUntil = pendingDeployments.length ? installDeadline : deadline;
+        const remainingSec = Math.max(0, Math.ceil((waitUntil - Date.now()) / 1_000));
+        setMonitoringVerification({
+          status: "checking",
+          detail: pendingDeployments.length
+            ? `正在安装 Categraf 采集端（${pendingDeployments.map((item) => item.node_id || item.target_agent_id || item.id).join("、")}），最多还等待 ${remainingSec} 秒`
+            : `等待资源样本回传：${latest.coverage.reporting}/${latest.coverage.expected || model.monitoring.nodes.length} 个节点，最多还等待 ${remainingSec} 秒`
+        });
         await new Promise((resolve) => window.setTimeout(resolve, 1_000));
       }
       const troubled = troubledCategrafDeployments(latestDeployments);
       if (!latest || latest.coverage.reporting < latest.coverage.expected) {
+        const stillPending = pendingCategrafDeployments(latestDeployments);
+        if (stillPending.length) {
+          throw new Error(`Categraf 采集端安装未完成（${stillPending.map((item) => item.node_id || item.target_agent_id || item.id).join("、")}）；请检查节点到 Manager 的网络后重试`);
+        }
         const collectorSuffix = troubled.length ? `；采集进程异常：${formatCategrafDeploymentFailures(troubled)}` : "";
         const deploymentHint = troubled.map((item) => item.log_tail).filter(Boolean).join("\n");
         const logSuffix = deploymentHint ? `；Categraf 日志：${deploymentHint.slice(-800)}` : "";

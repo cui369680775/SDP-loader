@@ -168,6 +168,12 @@ export function loadModel(): AppModel {
     const environment = { ...DEFAULT_MODEL.environment, ...(parsed.environment || {}) };
     environment.csvPath = normalizeCsvPath(environment.csvPath);
     const monitoring = { ...DEFAULT_MODEL.monitoring, ...(parsed.monitoring || {}), prometheusBearerToken: "" };
+    // 历史上「协调 Agent 可达地址」手输字段存在过，但当前界面已经改成
+    // 节点表里每个被测服务节点各自选择 Categraf 采集端。旧的、被持久化
+    // 的 categrafReceiverUrl（如默认指向某个遗留主机）没有任何 UI 入口
+    // 能清空，会让 BaseController 里校验直接拦截。加载时直接作废它，
+    // 让系统从协调 Agent 自动推导回传地址。
+    monitoring.categrafReceiverUrl = "";
     monitoring.nodes = Array.isArray((parsed.monitoring || {}).nodes)
       ? (parsed.monitoring || {}).nodes.map((node: any) => ({ ...node, prometheus_bearer_token: "" }))
       : [];

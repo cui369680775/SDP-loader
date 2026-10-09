@@ -30,6 +30,23 @@ const (
 	// so this ceiling must stay in step with the Agent-side decode limit in
 	// cmd/quic-remote-agent/monitoring.go.
 	maxInlineCategrafArchiveBytes = 64 << 20
+
+	// categrafArchiveRoutePath is the Manager endpoint Agents pull the bundled
+	// archive from (archive_path in the start command). The path is relative so
+	// the Agent can resolve it against any of its configured manager.urls.
+	categrafArchiveRoutePath = "/api/monitor/categraf/archive"
+
+	// categrafArchiveShipTimeout bounds the asynchronous reverse-transport
+	// start dispatch. The Agent downloads the ~55 MiB archive itself over its
+	// own HTTP client, so the Manager must keep waiting long past the old 90s
+	// inline window -- on a slow link the pull alone can take minutes -- while
+	// the deploy HTTP response returns immediately.
+	categrafArchiveShipTimeout = 15 * time.Minute
+
+	// categrafArchiveInlineTimeout is the legacy inline-archive window, used
+	// only when an older Agent answers 409 and the archive has to travel
+	// inside the command body instead.
+	categrafArchiveInlineTimeout = 90 * time.Second
 )
 
 type categrafArchiveSpec struct {
@@ -90,7 +107,7 @@ func (s *Server) handleCategrafDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 	deployments := make([]categrafDeployment, 0, len(req.TargetAgentIDs))
 	for _, targetID := range req.TargetAgentIDs {
-		deployment, deployErr := s.deployCategrafToAgent(req, strings.TrimSpace(targetID))
+		deployment, plan, deployErr := s.deployCategrafToAgent(req, strings.TrimSpace(targetID))
 		if deployErr != nil {
 			deployment.Status, deployment.Error = "failed", deployErr.Error()
 		}
@@ -98,6 +115,12 @@ func (s *Server) handleCategrafDeploy(w http.ResponseWriter, r *http.Request) {
 		s.categrafDeployments[deployment.ID] = deployment
 		s.mu.Unlock()
 		deployments = append(deployments, deployment)
+		// The reverse start runs asynchronously: its dispatch can span minutes
+		// while the Agent pulls the archive, so the response above returns with
+		// the record in "deploying" and the GUI polls status until finish.
+		if deployErr == nil && plan != nil {
+			go s.runCategrafStartPlan(plan)
+		}
 	}
 	writeJSON(w, map[string]any{"version": categrafVersion, "offline_bundle": true, "deployments": deployments})
 }
@@ -145,6 +168,21 @@ func (s *Server) stopCategrafDeployments(deploymentIDs []string, cleanupOverride
 			continue
 		}
 		if strings.EqualFold(agent.Transport, "reverse") || strings.HasPrefix(strings.ToLower(agent.BaseURL), "reverse://") {
+			if item.RemoteJobID == "" && !categrafDeploymentTerminal(item.Status) {
+				// The asynchronous start dispatch has not reported a remote job
+				// yet -- the first install is likely still downloading the
+				// archive. Record the stop intent instead of asking the Agent
+				// about a deployment id it has never heard of; finishCategrafStart
+				// dispatches the real stop the moment the job exists, so a stop
+				// requested mid-install cannot leak a running collector.
+				item.Status, item.Error = "stopping", ""
+				item.LogTail = ""
+				s.mu.Lock()
+				s.categrafDeployments[item.ID] = item
+				s.mu.Unlock()
+				results = append(results, item)
+				continue
+			}
 			payload, _ := json.Marshal(map[string]any{"id": firstNonEmpty(item.RemoteJobID, item.ID), "cleanup": cleanup})
 			response, dispatchErr := s.dispatchAgentRequest(agent, http.MethodPost, "/api/monitor/categraf/stop", map[string]string{"Content-Type": "application/json"}, payload, 15*time.Second)
 			switch {
@@ -268,6 +306,14 @@ func (s *Server) handleCategrafStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		remoteID := firstNonEmpty(item.RemoteJobID, item.ID)
 		if strings.EqualFold(agent.Transport, "reverse") || strings.HasPrefix(strings.ToLower(agent.BaseURL), "reverse://") {
+			if item.RemoteJobID == "" || strings.EqualFold(item.Status, "stopping") {
+				// The asynchronous start is still in flight (or a stop is queued
+				// for after it), so the deployment id is not a remote job id:
+				// asking the Agent about it would 404 and fabricate a terminal
+				// state for a record that is still installing.
+				results = append(results, item)
+				continue
+			}
 			response, err := s.dispatchAgentRequest(agent, http.MethodGet, "/api/monitor/categraf/status?id="+url.QueryEscape(remoteID), nil, nil, 10*time.Second)
 			switch {
 			case err != nil:
@@ -334,91 +380,214 @@ func (s *Server) handleCategrafStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"deployments": results})
 }
 
-func (s *Server) deployCategrafToAgent(req categrafDeployRequest, targetID string) (categrafDeployment, error) {
+// handleCategrafArchive serves the bundled Categraf archive to an Agent that
+// is installing it (archive_path in the start command). Pulling beats pushing:
+// the download runs on the Agent's own HTTP connection with its own timeout
+// and retries, so a slow Manager->Agent link can no longer sit inside a
+// reverse poll response and starve every other queued monitoring command.
+func (s *Server) handleCategrafArchive(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.authorizeReverseAgent(r.Header.Get("X-Agent-ID"), r.Header.Get("X-Agent-Token")) {
+		http.Error(w, "invalid Agent credential", http.StatusUnauthorized)
+		return
+	}
+	archive, _, err := s.ensureBundledCategrafArchive(r.URL.Query().Get("arch"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.ServeFile(w, r, archive)
+}
+
+// categrafStartPlan carries everything the asynchronous reverse-transport
+// start dispatch needs after deployCategrafToAgent has validated the request
+// and fetched the configuration. The synchronous half (validation, archive
+// verification, coordinator config fetch) still runs inside the deploy HTTP
+// request; only the dispatch itself moves to a goroutine.
+type categrafStartPlan struct {
+	deploymentID string
+	targetID     string
+	req          categrafDeployRequest
+	nodeID       string
+	configTOML   string
+	binaryPath   string
+	archiveFile  string
+	archiveSpec  categrafArchiveSpec
+	downloadPath string
+	hostsRun     bool
+}
+
+// marshalStartPayload builds the Agent start command. The pull mode (default)
+// only references the archive by route, so the command body stays a few KiB;
+// the inline mode is the legacy path for an older Agent that answered 409.
+func (p *categrafStartPlan) marshalStartPayload(inlineArchive bool) ([]byte, error) {
+	payload := map[string]any{
+		"monitor_run_id": p.req.MonitorRunID,
+		"node_id":        p.nodeID,
+		"receiver_url":   p.req.ReceiverURL,
+		"config_toml":    p.configTOML,
+		"binary_path":    p.binaryPath,
+		"install_dir":    p.req.InstallDir,
+		"archive_sha256": p.archiveSpec.sha256,
+		"hosts_run":      p.hostsRun,
+	}
+	if inlineArchive {
+		archiveData, err := os.ReadFile(p.archiveFile)
+		if err != nil {
+			return nil, fmt.Errorf("read verified Categraf archive: %w", err)
+		}
+		if len(archiveData) > maxInlineCategrafArchiveBytes {
+			return nil, fmt.Errorf("verified Categraf archive exceeds %d MiB", maxInlineCategrafArchiveBytes>>20)
+		}
+		payload["archive_base64"] = base64.StdEncoding.EncodeToString(archiveData)
+	} else {
+		payload["archive_path"] = p.downloadPath
+	}
+	return json.Marshal(payload)
+}
+
+// runCategrafStartPlan dispatches the reverse start command without blocking
+// the deploy response. The Agent pulls the archive itself (archive_path), so
+// this wait can span minutes on a slow link; the deployment record stays in
+// "deploying" until the result arrives, and the GUI polls status meanwhile.
+func (s *Server) runCategrafStartPlan(plan *categrafStartPlan) {
 	s.mu.Lock()
-	coordinator, coordinatorOK := s.agents[req.CoordinatorAgentID]
-	target, targetOK := s.agents[targetID]
+	target, ok := s.agents[plan.targetID]
 	s.mu.Unlock()
-	nodeID := strings.TrimSpace(req.NodeIDs[targetID])
-	if nodeID == "" {
-		return categrafDeployment{TargetID: targetID, Status: "failed"}, fmt.Errorf("node_ids[%s] is required", targetID)
+	if !ok {
+		s.finishCategrafStart(plan, dispatchedAgentResponse{}, fmt.Errorf("target agent not found"), false)
+		return
 	}
-	item := categrafDeployment{ID: fmt.Sprintf("categraf-%d", time.Now().UnixNano()), MonitorRunID: req.MonitorRunID, CoordinatorID: req.CoordinatorAgentID, TargetID: targetID, NodeID: nodeID, CleanupOnStop: req.CleanupOnStop, StartedAt: time.Now(), Status: "deploying"}
-	if !coordinatorOK {
-		return item, fmt.Errorf("coordinator agent not found")
-	}
-	if !targetOK {
-		return item, fmt.Errorf("target agent not found")
-	}
-	archive, spec, err := s.ensureBundledCategrafArchive(target.Arch)
+	payload, err := plan.marshalStartPayload(false)
 	if err != nil {
-		return item, err
+		s.finishCategrafStart(plan, dispatchedAgentResponse{}, err, false)
+		return
 	}
-	item.ArchiveName = spec.name
-	item.ArchiveSHA256 = spec.sha256
-	configToml, err := s.fetchCategrafConfig(coordinator, req.MonitorRunID, req.ReceiverURL, nodeID)
-	if err != nil {
-		return item, err
+	response, dispatchErr := s.dispatchAgentRequest(target, http.MethodPost, "/api/monitor/categraf/start", map[string]string{"Content-Type": "application/json"}, payload, categrafArchiveShipTimeout)
+	inlineFallback := false
+	if dispatchErr == nil && response.StatusCode == http.StatusConflict {
+		// An Agent that does not understand archive_path (older release) or has
+		// no usable binary answers 409; re-send the archive the legacy way so a
+		// first deployment on an old Agent still works. A pull failure answers
+		// 502 instead and is reported as-is -- re-inlining the archive over a
+		// link that is already too slow would only re-create the poll-channel
+		// jam this design removed.
+		inlineFallback = true
+		payload, err = plan.marshalStartPayload(true)
+		if err == nil {
+			response, dispatchErr = s.dispatchAgentRequest(target, http.MethodPost, "/api/monitor/categraf/start", map[string]string{"Content-Type": "application/json"}, payload, categrafArchiveInlineTimeout)
+		}
 	}
-	if strings.EqualFold(target.Transport, "reverse") || strings.HasPrefix(strings.ToLower(target.BaseURL), "reverse://") {
-		// Ship the archive only when the target does not already run this exact
-		// release. Skipping it avoids base64-inflating ~55 MiB into a single JSON
-		// command on every deployment, which is both the slow path and the one
-		// that trips the inline size ceiling.
-		encodedArchive, archiveSHA := "", ""
-		if !targetHasCategrafRelease(target, spec) {
-			archiveData, readErr := os.ReadFile(archive)
-			if readErr != nil {
-				return item, fmt.Errorf("read verified Categraf archive: %w", readErr)
-			}
-			if len(archiveData) > maxInlineCategrafArchiveBytes {
-				return item, fmt.Errorf("verified Categraf archive exceeds %d MiB", maxInlineCategrafArchiveBytes>>20)
-			}
-			archiveDigest := sha256.Sum256(archiveData)
-			encodedArchive = base64.StdEncoding.EncodeToString(archiveData)
-			archiveSHA = hex.EncodeToString(archiveDigest[:])
-			item.ArchiveShipped = true
-		}
-		startPayload, marshalErr := json.Marshal(map[string]any{
-			"monitor_run_id": req.MonitorRunID,
-			"node_id":        nodeID,
-			"receiver_url":   req.ReceiverURL,
-			"config_toml":    configToml,
-			"binary_path":    target.CategrafPath,
-			"install_dir":    req.InstallDir,
-			"archive_base64": encodedArchive,
-			"archive_sha256": archiveSHA,
-			// The run lives on the coordinator, so a collector deployed to any
-			// other target must never be judged from that Agent's own run table
-			// -- its absence there is by design, not a terminal run.
-			"hosts_run": strings.EqualFold(strings.TrimSpace(targetID), strings.TrimSpace(req.CoordinatorAgentID)),
-		})
-		if marshalErr != nil {
-			return item, fmt.Errorf("encode Categraf deployment request: %w", marshalErr)
-		}
-		response, dispatchErr := s.dispatchAgentRequest(target, http.MethodPost, "/api/monitor/categraf/start", map[string]string{"Content-Type": "application/json"}, startPayload, 90*time.Second)
-		if dispatchErr != nil {
-			return item, dispatchErr
-		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return item, fmt.Errorf("reverse Agent Categraf start HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(response.Body)))
-		}
+	s.finishCategrafStart(plan, response, dispatchErr, inlineFallback)
+}
+
+// finishCategrafStart folds the start result into the deployment record. A
+// stop that arrived while the archive was still downloading (record status
+// "stopping") is honored immediately after the job id becomes known.
+func (s *Server) finishCategrafStart(plan *categrafStartPlan, response dispatchedAgentResponse, dispatchErr error, inlineFallback bool) {
+	s.mu.Lock()
+	item, exists := s.categrafDeployments[plan.deploymentID]
+	if !exists {
+		s.mu.Unlock()
+		return
+	}
+	priorStatus := item.Status
+	succeeded := false
+	switch {
+	case dispatchErr != nil:
+		item.Status, item.Error = "failed", dispatchErr.Error()
+	case response.StatusCode < 200 || response.StatusCode >= 300:
+		item.Status = "failed"
+		item.Error = fmt.Sprintf("reverse Agent Categraf start HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(response.Body)))
+	default:
 		var started struct {
 			ID        string `json:"id"`
 			RemoteDir string `json:"remote_dir"`
 			Status    string `json:"status"`
 		}
 		if err := json.Unmarshal(response.Body, &started); err != nil {
-			return item, err
+			item.Status, item.Error = "failed", fmt.Sprintf("invalid reverse Agent Categraf start response: %v", err)
+		} else if strings.TrimSpace(started.ID) == "" {
+			item.Status, item.Error = "failed", "reverse Agent Categraf start response did not include a job id"
+		} else {
+			item.RemoteDir = started.RemoteDir
+			item.RemoteJobID = started.ID
+			item.Status = firstNonEmpty(started.Status, "awaiting_samples")
+			item.Error = ""
+			succeeded = true
 		}
-		item.RemoteDir = started.RemoteDir
-		item.RemoteJobID = started.ID
-		item.Status = firstNonEmpty(started.Status, "awaiting_samples")
-		return item, nil
+	}
+	if succeeded && inlineFallback {
+		item.ArchiveShipped = true
+	}
+	s.categrafDeployments[item.ID] = item
+	s.mu.Unlock()
+	log.Printf("categraf deploy %s (target %s): start finished status=%s remote_job=%q error=%q", item.ID, item.TargetID, item.Status, item.RemoteJobID, item.Error)
+	if succeeded && priorStatus == "stopping" {
+		s.stopCategrafDeployments([]string{item.ID}, nil)
+	}
+}
+
+func (s *Server) deployCategrafToAgent(req categrafDeployRequest, targetID string) (categrafDeployment, *categrafStartPlan, error) {
+	s.mu.Lock()
+	coordinator, coordinatorOK := s.agents[req.CoordinatorAgentID]
+	target, targetOK := s.agents[targetID]
+	s.mu.Unlock()
+	nodeID := strings.TrimSpace(req.NodeIDs[targetID])
+	if nodeID == "" {
+		return categrafDeployment{TargetID: targetID, Status: "failed"}, nil, fmt.Errorf("node_ids[%s] is required", targetID)
+	}
+	item := categrafDeployment{ID: fmt.Sprintf("categraf-%d", time.Now().UnixNano()), MonitorRunID: req.MonitorRunID, CoordinatorID: req.CoordinatorAgentID, TargetID: targetID, NodeID: nodeID, CleanupOnStop: req.CleanupOnStop, StartedAt: time.Now(), Status: "deploying"}
+	if !coordinatorOK {
+		return item, nil, fmt.Errorf("coordinator agent not found")
+	}
+	if !targetOK {
+		return item, nil, fmt.Errorf("target agent not found")
+	}
+	archive, spec, err := s.ensureBundledCategrafArchive(target.Arch)
+	if err != nil {
+		return item, nil, err
+	}
+	item.ArchiveName = spec.name
+	item.ArchiveSHA256 = spec.sha256
+	configToml, err := s.fetchCategrafConfig(coordinator, req.MonitorRunID, req.ReceiverURL, nodeID)
+	if err != nil {
+		return item, nil, err
+	}
+	if strings.EqualFold(target.Transport, "reverse") || strings.HasPrefix(strings.ToLower(target.BaseURL), "reverse://") {
+		// Validation is done; hand the dispatch to runCategrafStartPlan. The
+		// Agent pulls the archive from /api/monitor/categraf/archive itself, so
+		// no base64-inflated ~55 MiB payload ever travels inside a single poll
+		// response -- the slow-link path that used to monopolize the reverse
+		// channel and time out every other monitoring command.
+		item.ArchiveShipped = !targetHasCategrafRelease(target, spec)
+		plan := &categrafStartPlan{
+			deploymentID: item.ID,
+			targetID:     targetID,
+			req:          req,
+			nodeID:       nodeID,
+			configTOML:   configToml,
+			binaryPath:   target.CategrafPath,
+			archiveFile:  archive,
+			archiveSpec:  spec,
+			downloadPath: categrafArchiveRoutePath + "?arch=" + url.QueryEscape(normalizeCategrafArch(target.Arch)),
+			// The run lives on the coordinator, so a collector deployed to any
+			// other target must never be judged from that Agent's own run table
+			// -- its absence there is by design, not a terminal run.
+			hostsRun: strings.EqualFold(strings.TrimSpace(targetID), strings.TrimSpace(req.CoordinatorAgentID)),
+		}
+		return item, plan, nil
 	}
 	client, err := sshDialFromRequest(sshRequestFromAgent(target))
 	if err != nil {
-		return item, fmt.Errorf("ssh connect failed: %w", err)
+		return item, nil, fmt.Errorf("ssh connect failed: %w", err)
 	}
 	defer client.Close()
 	base := strings.TrimSpace(req.InstallDir)
@@ -427,17 +596,17 @@ func (s *Server) deployCategrafToAgent(req categrafDeployRequest, targetID strin
 	}
 	base, err = resolveSSHInstallDir(client, base)
 	if err != nil {
-		return item, err
+		return item, nil, err
 	}
 	item.RemoteDir = strings.TrimRight(base, "/") + "/" + item.ID
 	if _, err = runSSHCommand(client, fmt.Sprintf("mkdir -p %s", shellQuote(item.RemoteDir))); err != nil {
-		return item, err
+		return item, nil, err
 	}
 	if err = scpFileToRemote(client, archive, item.RemoteDir+"/categraf.tar.gz", 0o644); err != nil {
-		return item, err
+		return item, nil, err
 	}
 	if err = scpTextToRemote(client, configToml, item.RemoteDir+"/config.toml", 0o600); err != nil {
-		return item, err
+		return item, nil, err
 	}
 	cmd := fmt.Sprintf(`set -e
 top=$(tar -tzf %s | head -n 1 | cut -d/ -f1)
@@ -451,10 +620,10 @@ sleep 1
 kill -0 $(cat %s/pid)
 `, shellQuote(item.RemoteDir+"/categraf.tar.gz"), shellQuote(item.RemoteDir+"/categraf.tar.gz"), shellQuote(item.RemoteDir), shellQuote(item.RemoteDir), shellQuote(item.RemoteDir+"/config.toml"), shellQuote(item.RemoteDir), shellQuote(item.RemoteDir), shellQuote(item.RemoteDir))
 	if out, err := runSSHCommand(client, cmd); err != nil {
-		return item, fmt.Errorf("Categraf start failed: %w; output=%s", err, strings.TrimSpace(out))
+		return item, nil, fmt.Errorf("Categraf start failed: %w; output=%s", err, strings.TrimSpace(out))
 	}
 	item.Status = "awaiting_samples"
-	return item, nil
+	return item, nil, nil
 }
 
 // targetHasCategrafRelease reports whether the target Agent already has the
@@ -475,14 +644,21 @@ func targetHasCategrafRelease(target Agent, spec categrafArchiveSpec) bool {
 	return strings.HasPrefix(expected, fingerprint)
 }
 
-func (s *Server) ensureBundledCategrafArchive(agentArch string) (string, categrafArchiveSpec, error) {
+// normalizeCategrafArch maps the architectures an Agent reports (uname-style,
+// GOARCH-style or empty) onto the keys of categrafArchives.
+func normalizeCategrafArch(agentArch string) string {
 	normalizedArch := strings.ToLower(strings.TrimSpace(agentArch))
-	if normalizedArch == "" || normalizedArch == "x86_64" || normalizedArch == "x64" {
-		normalizedArch = "amd64"
+	switch normalizedArch {
+	case "", "x86_64", "x64":
+		return "amd64"
+	case "aarch64":
+		return "arm64"
 	}
-	if normalizedArch == "aarch64" {
-		normalizedArch = "arm64"
-	}
+	return normalizedArch
+}
+
+func (s *Server) ensureBundledCategrafArchive(agentArch string) (string, categrafArchiveSpec, error) {
+	normalizedArch := normalizeCategrafArch(agentArch)
 	spec, supported := categrafArchives[normalizedArch]
 	if !supported {
 		return "", categrafArchiveSpec{}, fmt.Errorf("unsupported Agent architecture %q; bundled Categraf supports amd64 and arm64", agentArch)

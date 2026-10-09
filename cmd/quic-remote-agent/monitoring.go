@@ -204,6 +204,11 @@ type ManagedCategrafRequest struct {
 	InstallDir    string `json:"install_dir,omitempty"`
 	ArchiveBase64 string `json:"archive_base64,omitempty"`
 	ArchiveSHA256 string `json:"archive_sha256,omitempty"`
+	// ArchivePath is the Manager route the archive is pulled from instead of
+	// receiving it inline (see downloadCategrafArchive). Older Managers only
+	// send ArchiveBase64; newer Managers only send ArchivePath, except for the
+	// 409 inline fallback aimed at older Agents.
+	ArchivePath string `json:"archive_path,omitempty"`
 	// HostsRun tells this Agent whether the monitoring run the collector feeds
 	// lives here (the Manager knows: it starts the run on the coordinator and
 	// only deploys collectors to targets). When omitted the Agent falls back to
@@ -276,6 +281,26 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if binaryPath == "" && strings.TrimSpace(req.ArchiveBase64) != "" {
 		installed, installErr := installManagedCategrafArchive(s.workDir, req.InstallDir, req.ArchiveBase64, req.ArchiveSHA256)
+		if installErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": installErr.Error()})
+			return
+		}
+		binaryPath = installed
+		s.categrafBin = installed
+	}
+	if binaryPath == "" && strings.TrimSpace(req.ArchivePath) != "" {
+		// Pull mode: the ~55 MiB archive arrives on this Agent's own HTTP
+		// connection, not inside a reverse poll response, so the poll heartbeat
+		// (and every other queued monitoring command) stays responsive while a
+		// slow link chews through the download. A download failure is a 502 so
+		// the Manager can tell "route unavailable" apart from its own 409
+		// legacy-inline trigger.
+		archiveData, downloadErr := s.downloadCategrafArchive(req.ArchivePath, req.ArchiveSHA256)
+		if downloadErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": downloadErr.Error()})
+			return
+		}
+		installed, installErr := installCategrafArchiveBytes(s.workDir, req.InstallDir, archiveData, req.ArchiveSHA256)
 		if installErr != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": installErr.Error()})
 			return
@@ -443,6 +468,14 @@ func installManagedCategrafArchive(workDir, installDir, encodedArchive, expected
 	if err != nil {
 		return "", fmt.Errorf("decode Categraf archive: %w", err)
 	}
+	return installCategrafArchiveBytes(workDir, installDir, archiveData, expectedSHA256)
+}
+
+// installCategrafArchiveBytes unpacks a verified Categraf archive into the
+// managed release directory. It is shared by the inline (base64) and pull
+// (archive_path) paths so both enforce the same size cap, SHA-256 check and
+// extraction rules.
+func installCategrafArchiveBytes(workDir, installDir string, archiveData []byte, expectedSHA256 string) (string, error) {
 	if len(archiveData) == 0 || len(archiveData) > maxCategrafArchiveBytes {
 		return "", fmt.Errorf("Categraf archive must be between 1 byte and %d MiB", maxCategrafArchiveBytes>>20)
 	}

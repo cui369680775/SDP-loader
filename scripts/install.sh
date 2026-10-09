@@ -167,6 +167,12 @@ if [ ! -f "$ROOT/install-agent.sh" ]; then
     fi
   done
   curl -fsSL "$BOOTSTRAP_BASE/api/bundle/iperf3" -o "$BOOTSTRAP_DIR/iperf3" 2>/dev/null || rm -f "$BOOTSTRAP_DIR/iperf3"
+  # 仓库里没有 wireguard-tools 时 install-agent.sh 会兜底用离线 rpm，所以把它也拉下来。
+  mkdir -p "$BOOTSTRAP_DIR/linux-rpms"
+  if ! curl -fsSL "$BOOTSTRAP_BASE/api/bundle/linux-rpms/wireguard-tools-1.0.20210914-1.el8.x86_64.rpm" -o "$BOOTSTRAP_DIR/linux-rpms/wireguard-tools-1.0.20210914-1.el8.x86_64.rpm"; then
+    echo "[Warn] 拉取 wireguard-tools rpm 失败；安装时若源里也没有，请手工安装 WireGuard 工具。" >&2
+    rm -f "$BOOTSTRAP_DIR/linux-rpms/wireguard-tools-1.0.20210914-1.el8.x86_64.rpm"
+  fi
   ROOT="$BOOTSTRAP_DIR"
 fi
 

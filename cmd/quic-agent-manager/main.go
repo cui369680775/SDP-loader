@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -172,6 +173,7 @@ type Server struct {
 	publicURL           string
 	enrollmentToken     string
 	iperfLeases         map[string]iperfLease
+	licensePath         string
 }
 
 // resolveLicensePath falls back to the machine-wide license location when the
@@ -265,6 +267,7 @@ func main() {
 		publicURL:              strings.TrimRight(strings.TrimSpace(*publicURL), "/"),
 		enrollmentToken:        resolvedEnrollmentToken,
 		iperfLeases:            make(map[string]iperfLease),
+		licensePath:            resolveLicensePath(*licenseFile),
 	}
 	if abs, err := filepath.Abs(s.localAgentBin); err == nil {
 		s.localAgentBin = abs
@@ -323,6 +326,7 @@ func main() {
 	http.HandleFunc("/api/monitor/categraf/stop", s.handleCategrafStop)
 	http.HandleFunc("/api/monitor/categraf/stop-by-run", s.handleCategrafStopByRun)
 	http.HandleFunc("/api/monitor/categraf/status", s.handleCategrafStatus)
+	http.HandleFunc("/api/monitor/categraf/archive", s.handleCategrafArchive)
 	http.HandleFunc("/api/bundle/install.sh", s.handleBundleOneClickInstaller)
 	http.HandleFunc("/api/bundle/info", s.handleBundleInfo)
 	http.HandleFunc("/api/bundle/manifest", s.handleBundleManifest)
@@ -829,7 +833,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	a.Status = "online"
 	s.upsert(a)
 	go s.refreshHealthOnce()
-	writeJSON(w, map[string]string{"status": "registered"})
+	response := map[string]any{"status": "registered"}
+	// 离线部署的 Agent 没有任何渠道拿到 license.dat —— 服务端启动时就校验，
+	// 没有这个文件进程直接退出，等于注册都发生不了。注册响应里带上一份，
+	// Agent 若本地缺失/内容不一致就直接落盘，靠 systemd Restart=always 恢复。
+	// 找不到 Manager 的 license（例如 licensePath 被删）就不带字段，不阻塞注册。
+	if data, err := os.ReadFile(s.licensePath); err == nil && len(data) > 0 {
+		response["license_dat"] = base64.StdEncoding.EncodeToString(data)
+	}
+	writeJSON(w, response)
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
@@ -2385,6 +2397,12 @@ func (s *Server) uploadRemoteAgentBundleOverSSH(client *ssh.Client, req sshAgent
 	if err != nil {
 		return "", err
 	}
+	// Ship the Categraf offline package for the remote architecture too, so
+	// the uploaded bundle can preinstall the collector before the first
+	// monitoring run instead of pulling it over the test link.
+	if assetFile, ok := s.remoteCategrafAssetFile(remoteAgentArchitecture(client)); ok {
+		files = append(files, assetFile)
+	}
 	tmpDir := fmt.Sprintf("%s/.upload-%d", dir, time.Now().UnixNano())
 	var logs []string
 	setupCmd := fmt.Sprintf(`if ! mkdir -p %[1]s %[2]s/remote-jobs %[2]s/tools/linux-rpms 2>&1; then
@@ -2412,6 +2430,7 @@ fi
 	}
 	installCmd := fmt.Sprintf(`set -e
 systemctl stop quic-remote-agent 2>/dev/null || true
+systemctl stop sdp-perf-agent 2>/dev/null || true
 for f in manifest.json quic-remote-agent quic-loader business-loader seed-loader wg-loader iperf3; do
   if [ -f %[1]s/$f ]; then
     mv -f %[1]s/$f %[2]s/$f
@@ -2421,6 +2440,38 @@ done
 if [ -d %[1]s/linux-rpms ]; then
   mkdir -p %[2]s/tools/linux-rpms
   cp -f %[1]s/linux-rpms/*.rpm %[2]s/tools/linux-rpms/ 2>/dev/null || true
+fi
+# Preinstall the bundled Categraf collector into the managed release layout
+# (work_dir/categraf-managed/package-<sha12>) so the first monitoring run does
+# not have to pull the archive over the test link. Stale releases from other
+# bundle versions are removed while the service is stopped; any failure falls
+# back to the Manager-side deploy instead of failing the bundle upload.
+if [ -d %[1]s/assets ]; then
+  for asset in %[1]s/assets/categraf-*-linux-*.tar.gz; do
+    if [ -f "$asset" ]; then
+      categraf_sha="$(sha256sum "$asset" | awk '{ print $1 }')"
+      categraf_release=%[2]s/remote-jobs/categraf-managed/package-${categraf_sha:0:12}
+      if find "$categraf_release" -maxdepth 3 -type f -name categraf 2>/dev/null | grep -q .; then
+        echo "categraf collector already preinstalled at $categraf_release"
+      else
+        if [ -d %[2]s/remote-jobs/categraf-managed ]; then
+          for stale in %[2]s/remote-jobs/categraf-managed/package-*; do
+            if [ -e "$stale" ] && [ "$stale" != "$categraf_release" ]; then
+              rm -rf "$stale"
+            fi
+          done
+        fi
+        rm -rf "$categraf_release"
+        if mkdir -p "$categraf_release" && tar -xzf "$asset" -C "$categraf_release"; then
+          find "$categraf_release" -maxdepth 3 -type f -name categraf -exec chmod 0750 {} + 2>/dev/null || true
+          echo "categraf collector preinstalled at $categraf_release"
+        else
+          rm -rf "$categraf_release"
+          echo "categraf preinstall failed; the Manager will deploy it on the first monitoring run"
+        fi
+      fi
+    fi
+  done
 fi
 rm -rf %[1]s
 echo "bundle installed to %[2]s"
@@ -2466,6 +2517,32 @@ func (s *Server) remoteBundleFiles() ([]remoteBundleFile, error) {
 		out = append(out, spec)
 	}
 	return out, nil
+}
+
+// remoteAgentArchitecture probes the remote host with uname -m, defaulting to
+// amd64 when the probe fails so a missing uname never blocks the upload.
+func remoteAgentArchitecture(client *ssh.Client) string {
+	out, err := runSSHCommand(client, "uname -m")
+	if err != nil {
+		return "amd64"
+	}
+	return normalizeCategrafArch(out)
+}
+
+// remoteCategrafAssetFile resolves the bundled Categraf offline package for a
+// normalized architecture so the SSH upload path can ship it alongside the
+// Agent binaries. A missing asset is not an error: the Manager-side deploy
+// stays the fallback.
+func (s *Server) remoteCategrafAssetFile(arch string) (remoteBundleFile, bool) {
+	spec, ok := categrafArchives[arch]
+	if !ok {
+		return remoteBundleFile{}, false
+	}
+	path, found := s.findBundleFile("assets/" + spec.name)
+	if !found {
+		return remoteBundleFile{}, false
+	}
+	return remoteBundleFile{LocalPath: path, RemoteName: spec.name, SubDir: "assets", Mode: 0o644}, true
 }
 
 func (s *Server) findBundleFile(name string) (string, bool) {
@@ -2565,8 +2642,23 @@ func runSSHCommand(client *ssh.Client, cmd string) (string, error) {
 	var out bytes.Buffer
 	session.Stdout = &out
 	session.Stderr = &out
-	err = session.Run(cmd)
-	return out.String(), err
+	type runResult struct {
+		err error
+	}
+	done := make(chan runResult, 1)
+	go func() {
+		done <- runResult{err: session.Run(cmd)}
+	}()
+	select {
+	case res := <-done:
+		return out.String(), res.err
+	case <-time.After(3 * time.Minute):
+		// 远端脚本异常挂起时 session.Run 永远等不到终态，之前整个卸载请求
+		// 就连同 GUI 的 90s 超时一起静默吞掉，用户只看到「确认后无反应」。
+		_ = session.Signal(ssh.SIGKILL)
+		_ = session.Close()
+		return out.String(), fmt.Errorf("remote ssh command timed out after 3 minutes")
+	}
 }
 
 func pickFreeLocalPort() (int, error) {

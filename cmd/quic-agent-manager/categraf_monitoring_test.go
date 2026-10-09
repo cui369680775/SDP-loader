@@ -137,7 +137,7 @@ func TestSweepCategrafDeploymentsByCoordinatorRunState(t *testing.T) {
 			server, log := newCategrafSweepFixture(t, tc.runs, nil)
 			server.categrafDeployments["dep-1"] = categrafDeployment{
 				ID: "dep-1", MonitorRunID: "monitor-1", CoordinatorID: "agt-coord",
-				TargetID: "agt-target", NodeID: "243", Status: "awaiting_samples",
+				TargetID: "agt-target", NodeID: "243", RemoteJobID: "categraf-monitor-1-1", Status: "awaiting_samples",
 			}
 
 			server.sweepCategrafDeployments()
