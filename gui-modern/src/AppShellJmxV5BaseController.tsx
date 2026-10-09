@@ -1388,7 +1388,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         baseline_sec: model.monitoring.baselineSec,
         tail_sec: model.monitoring.tailSec,
         prometheus: { url: model.monitoring.prometheusUrl, bearer_token: model.monitoring.prometheusBearerToken, insecure_tls: model.monitoring.prometheusInsecureTLS },
-        nodes: monitoringNodes
+        // Fill the display name before dispatch: an empty display_name would let the
+        // Agent fall back to node_id, and every result view would show "node-2"
+        // instead of the bound Agent name (e.g. perftest-243).
+        nodes: monitoringNodes.map((node) => ({ ...node, display_name: monitoringNodeDisplayName(node, agents) }))
       });
       const snapshot = result.snapshot || result;
 		updateMonitoringSnapshot(snapshot);

@@ -1004,3 +1004,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 门禁：rtk go test 665 通过（27 个包）/ rtk npm test 399 通过 / rtk npm run build 通过 / rtk git diff --check 干净
 
 ---
+## 2026-10-09 :: 4b70079 :: fix(卸载): 离线包 uninstall.sh 支持 --user-mode 安装，非 root 也能彻底清理
+
+- 旧脚本硬性要求 root 且只认 /opt/quic-remote + systemd；install.sh 只是转发到 install-agent.sh，--user-mode 产物在 $HOME/quic-remote，导致无管理员权限的机器无法卸载、目录与 nohup 进程残留
+- 重写为模式感知：自动识别并清理 root 安装与当前用户 user-mode 安装；sudo 时顺带清理 SUDO_USER 家目录；支持 --user-mode / --install-dir / --all-users / --keep-config
+- 停进程改为 agent.pid + pkill 目录匹配，覆盖 nohup 启动的 Agent 及其子进程；systemd、/etc/sdp-perf-agent、netns 清理仅在 root 下执行，非 root 明确提示
+- 目录删除增加安全路径校验，重复执行幂等
+- 新增 cmd/quic-agent-manager/uninstall_script_test.go：内容断言 + Linux/macOS 下对临时 HOME 的真实执行用例
+- 门禁：rtk go test 396 通过（quic-agent-manager + quic-remote-agent）/ bash -n 与 git-bash 实跑验证 / rtk git diff --check 干净
+
+---

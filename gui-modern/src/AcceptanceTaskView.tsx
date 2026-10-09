@@ -1324,12 +1324,12 @@ export function AcceptanceTaskView() {
 
       // 阶段二：重新请求控制层接口登录并拉取最新 AllowedIPs 报文
       setPipelineStage("阶段 2/4: 重新请求控制层接口登录并拉取最新 AllowedIPs 策略...");
+let contextCsvOverride: string | undefined;
       if (effectiveUsername) {
         const effectiveCsv = getEffectiveCsvInput ? getEffectiveCsvInput() : { content: "" };
         if (!effectiveCsv.content.trim() || !effectiveCsv.content.includes(effectiveUsername)) {
-          if (setCsvContent) {
-            setCsvContent(`username,password\n${effectiveUsername},${effectivePassword || "123456"}\n`);
-          }
+          // 账号不在用户池里：只给本次上下文生成临时补一行账号，不再替换全局 CSV 缓存。
+          contextCsvOverride = `username,password\n${effectiveUsername},${effectivePassword || "123456"}\n`;
         }
       }
       if (setWireGuardContextTarget) {
@@ -1344,7 +1344,7 @@ export function AcceptanceTaskView() {
       if (generateWireGuardContexts) {
         try {
           // 显式传目标数：setWireGuardContextTarget 是 React state，紧接着调用会读到旧值。
-          const genRes = await generateWireGuardContexts(1);
+const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOverride: contextCsvOverride } : undefined);
           if (genRes?.ok && genRes?.contextContent) {
             latestContextContent = genRes.contextContent;
             latestContextUpdatedAt = new Date().toISOString();

@@ -10,6 +10,7 @@ import { loadModel, saveModel } from "./storage";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import type { CsvDispatch } from "./csvDispatch";
+import { pickWireGuardContextAgent, sliceContextCsvContent } from "./wireGuardContextTarget";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
@@ -2055,7 +2056,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
 
   const wireGuardContextGeneratingRef = useRef(false);
 
-  const generateWireGuardContexts = async (targetOverride?: number | unknown): Promise<{ ok: boolean; contextContent?: string; error?: string }> => {
+const generateWireGuardContexts = async (targetOverride?: number | unknown, options?: { csvOverride?: string }): Promise<{ ok: boolean; contextContent?: string; error?: string }> => {
     if (wireGuardContextGeneratingRef.current || wireGuardContextGenerating) return { ok: false, error: "上下文生成正在进行中" };
     const scenario = wireGuardContextScenario;
     if (!scenario) {
@@ -2084,7 +2085,10 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       message.error(err);
       return { ok: false, error: err };
     }
-    let effectiveCsv = getEffectiveCsvInput();
+const overrideCsv = String(options?.csvOverride || "").trim();
+let effectiveCsv = overrideCsv
+      ? { content: overrideCsv, name: "acceptance_account.csv", path: "", displayName: "acceptance_account.csv", source: "uploaded" as const }
+      : getEffectiveCsvInput();
     if (!effectiveCsv.content.trim()) {
       const fallbackUser = model.tunnel?.username?.trim() || model.environment?.defaultUsername?.trim() || "test_user_01";
       const fallbackPass = model.tunnel?.password?.trim() || model.environment?.defaultPassword?.trim() || "123456";
@@ -2132,14 +2136,23 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       message.error(err);
       return { ok: false, error: err };
     }
+// 只带 target 行账号：上下文生成只需要少量账号登录，内联整份用户池
+    // 会把控制层任务的 payload 放大到 20MB 级别。
+    const contextCsvContent = sliceContextCsvContent(effectiveCsv.content, target);
     wireGuardContextGeneratingRef.current = true;
     setWireGuardContextGenerating(true);
     try {
+// 被测服务端（iperf3 server）和纯监控节点不承载控制层任务：控制层登录是
+      // 客户端建链的前置步骤，只应落在压测/客户端池节点上。
       const remoteContextAgent = model.run.remoteEnabled
-        ? [...wireGuardSelectedAgents, ...pressureTestAgents].find((agent) => agent.status === "online" && agent.base_url)
+        ? pickWireGuardContextAgent([...wireGuardSelectedAgents, ...pressureTestAgents], {
+            wireGuardSelectedIds: wireGuardSelectedAgentIds,
+            serverAgentId: model.tunnel.serverAgentId,
+            serverHost: (model.tunnel.server || "").trim()
+          })
         : undefined;
       if (model.run.remoteEnabled && !remoteContextAgent) {
-        throw new Error("远程模式下没有可用的在线 Agent，请先在客户端池中选择执行 Agent");
+        throw new Error("没有可用于生成客户端上下文的压测节点：被测服务端与纯监控节点不承载控制层任务，请在客户端池或执行端中选择一个在线节点");
       }
       const executionBaseUrl = remoteContextAgent?.base_url || (await ensureManagedLocalAgent()).base_url || "http://127.0.0.1:18080";
       const scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true }, { includePhases: false });
@@ -2147,7 +2160,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       const generationConcurrency = Math.min(20, target);
       const started = await proxyAgent(executionBaseUrl, "/api/run/start", "POST", {
         ...payload,
-        csv_content: effectiveCsv.content,
+        csv_content: contextCsvContent,
         duration: "1s",
         iterations: target,
         concurrency: generationConcurrency,
