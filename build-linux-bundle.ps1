@@ -112,6 +112,19 @@ try {
   }
 
   $builtAt = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss zzz")
+  # Ship the sample user pools with the bundle so a freshly installed Agent
+  # can serve the default pool straight from disk: the GUI hash-checks the
+  # file and only re-pushes the CSV when it actually differs.
+  $sampleBundled = @()
+  $sampleBundleDir = Join-Path $bundle "samples"
+  [void](New-Item -ItemType Directory -Path $sampleBundleDir -Force)
+  foreach ($sampleName in @("users_base_info.csv", "users-platform-password.csv", "sample-users.csv", "sample-users-password.csv")) {
+    $src = Join-Path (Join-Path $root "samples") $sampleName
+    if (Test-Path $src) {
+      Copy-Item -LiteralPath $src -Destination (Join-Path $sampleBundleDir $sampleName) -Force
+      $sampleBundled += ("samples\" + $sampleName)
+    }
+  }
   $manifest = [ordered]@{
     agent_version = $agentVersion
     bundle_revision = ""
@@ -122,6 +135,7 @@ try {
   }
   $manifest.iperf3_bundled = $iperfBundled
   $manifest.linux_rpms = $rpmBundled
+  $manifest.samples = $sampleBundled
   Copy-Item -LiteralPath (Join-Path $root "scripts\install-agent.sh") -Destination (Join-Path $bundle "install-agent.sh") -Force
   $primaryLANIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and $_.InterfaceAlias -notmatch 'tap|vpn|vmnet|virtual|wsl|loopback' } | Select-Object -First 1 -ExpandProperty IPAddress)
   if (-not $primaryLANIP) {
@@ -145,6 +159,12 @@ try {
   }
   foreach ($rpmName in $rpmBundled) {
     $fileNames += ("linux-rpms\" + $rpmName)
+  }
+  # Samples join the manifest/SHA256SUMS so install-agent.sh can verify them,
+  # but they stay out of $revisionFileNames: a pool edit must not look like a
+  # new Agent release and trigger a self-update round.
+  foreach ($sampleName in $sampleBundled) {
+    $fileNames += $sampleName
   }
   foreach ($name in $fileNames) {
     $file = Join-Path $bundle $name

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -359,6 +361,47 @@ func TestManagerPublicURLForAgentPrefersExplicitURL(t *testing.T) {
 	}
 }
 
+func TestLearnAgentManagerURLUsesAgentPolledURL(t *testing.T) {
+	agentHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":           true,
+			"manager_urls": []string{"http://1.203.158.118:10025/"},
+		})
+	}))
+	defer agentHealth.Close()
+
+	server := &Server{}
+	got := server.learnAgentManagerURL(Agent{ID: "agt-1", BaseURL: agentHealth.URL})
+	if got != "http://1.203.158.118:10025" {
+		t.Fatalf("learned manager URL = %q, want the URL the Agent polls", got)
+	}
+}
+
+func TestLearnAgentManagerURLFallsBackWhenAgentUnreachable(t *testing.T) {
+	server := &Server{}
+	got := server.learnAgentManagerURL(Agent{ID: "agt-1", BaseURL: "http://127.0.0.1:1"})
+	if got != "" {
+		t.Fatalf("learned manager URL = %q, want empty when the Agent cannot answer", got)
+	}
+}
+
+func TestLearnAgentManagerURLSkipsBlankEntries(t *testing.T) {
+	agentHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"manager_urls": []string{"", "   "}})
+	}))
+	defer agentHealth.Close()
+
+	server := &Server{}
+	got := server.learnAgentManagerURL(Agent{ID: "agt-1", BaseURL: agentHealth.URL})
+	if got != "" {
+		t.Fatalf("learned manager URL = %q, want empty when no usable entry exists", got)
+	}
+}
+
 func TestAgentUpdateRejectsMissingRequiredBundleFiles(t *testing.T) {
 	t.Chdir(t.TempDir())
 	server := &Server{
@@ -398,9 +441,17 @@ func TestAgentUpdatePreflightMustConfirmReachableCurrentBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths := []string{}
+	bodies := map[string]string{}
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
+		var raw []byte
+		if r.Body != nil {
+			raw, _ = io.ReadAll(r.Body)
+		}
+		bodies[r.URL.Path] = string(raw)
 		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"ok":true,"manager_urls":["http://learned.example:9999/"]}`))
 		case "/api/self/update/preflight":
 			_, _ = w.Write([]byte(`{"reachable":true,"bundle_version":"` + expectedLocalAgentVersion + `","bundle_revision":"release-revision"}`))
 		case "/api/self/update":
@@ -422,8 +473,13 @@ func TestAgentUpdatePreflightMustConfirmReachableCurrentBundle(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected HTTP 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if len(paths) != 2 || paths[0] != "/api/self/update/preflight" || paths[1] != "/api/self/update" {
+	if len(paths) != 3 || paths[0] != "/health" || paths[1] != "/api/self/update/preflight" || paths[2] != "/api/self/update" {
 		t.Fatalf("unexpected agent update request sequence: %v", paths)
+	}
+	for _, path := range []string{"/api/self/update/preflight", "/api/self/update"} {
+		if !strings.Contains(bodies[path], `"manager_url":"http://learned.example:9999"`) {
+			t.Fatalf("%s should use the manager URL the Agent itself polls, got body: %s", path, bodies[path])
+		}
 	}
 	for _, want := range []string{`"expected_version":"` + expectedLocalAgentVersion + `"`, `"expected_bundle_revision":"release-revision"`} {
 		if !strings.Contains(rec.Body.String(), want) {

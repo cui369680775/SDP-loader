@@ -1,4 +1,4 @@
-import type { AppModel, InterfaceTemplate } from "./types";
+import type { AppModel, InterfaceTemplate, TestEnvironmentConfig } from "./types";
 import { DEFAULT_MONITORING_CONFIG } from "./monitoringTypes";
 import { DEFAULT_SPECIFICATION_CONFIG } from "./specification";
 
@@ -147,6 +147,33 @@ export const JMX_DEFAULT_TEMPLATES: InterfaceTemplate[] = [
   }
 ];
 
+const DEFAULT_ENVIRONMENT: TestEnvironmentConfig = {
+  id: "env-default",
+  name: "默认测试环境",
+  controllerHost: "192.168.91.243",
+  controllerPort: 60001,
+  controllerScheme: "https",
+  businessBaseUrl: "https://10.0.0.10",
+  gatewayHost: "",
+  gatewayPort: 0,
+  csvPath: "samples/users_base_info.csv",
+  defaultUsername: "",
+  defaultPassword: "Trusfort@20151010",
+  tlsInsecure: true,
+  remoteEnabled: false,
+  remotePullSec: 5,
+  variables: {
+    IP: "192.168.91.243",
+    ControllerPort: "60001",
+    password: "Trusfort@20151010",
+    agentVersion: "7.2.1",
+    authType: "password",
+    code: "Trusfort@20151010",
+    isSecondAuth: "false",
+    osTypeDetails: "Windows"
+  }
+};
+
 export const DEFAULT_MODEL: AppModel = {
   language: "zh",
   goal: "验证 SDP 控制层登录认证、业务访问和隧道链路的综合性能",
@@ -194,31 +221,9 @@ export const DEFAULT_MODEL: AppModel = {
     authValidStart: "",
     authValidEnd: ""
   },
-  environment: {
-    name: "默认测试环境",
-    controllerHost: "192.168.91.243",
-    controllerPort: 60001,
-    controllerScheme: "https",
-    businessBaseUrl: "https://10.0.0.10",
-    gatewayHost: "",
-    gatewayPort: 0,
-    csvPath: "samples/users_base_info.csv",
-    defaultUsername: "",
-    defaultPassword: "Trusfort@20151010",
-    tlsInsecure: true,
-    remoteEnabled: false,
-    remotePullSec: 5,
-    variables: {
-      IP: "192.168.91.243",
-      ControllerPort: "60001",
-      password: "Trusfort@20151010",
-      agentVersion: "7.2.1",
-      authType: "password",
-      code: "Trusfort@20151010",
-      isSecondAuth: "false",
-      osTypeDetails: "Windows"
-    }
-  },
+  environment: DEFAULT_ENVIRONMENT,
+  environments: [{ ...DEFAULT_ENVIRONMENT }],
+  activeEnvironmentId: "env-default",
   activeScenarioId: "login_full_chain",
   templates: [...JMX_DEFAULT_TEMPLATES],
   scenarios: [

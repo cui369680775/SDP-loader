@@ -279,6 +279,99 @@ func TestSelfUpdatePreflightVerifiesManagerBundleReachability(t *testing.T) {
 	}
 }
 
+func newBundleInfoManager(t *testing.T) *httptest.Server {
+	t.Helper()
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/bundle/info" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"bundle_ready":    true,
+			"bundle_version":  agentVersion,
+			"bundle_manifest": map[string]any{"bundle_revision": "release-revision"},
+		})
+	}))
+	t.Cleanup(manager.Close)
+	return manager
+}
+
+func TestSelfUpdatePreflightFallsBackToConfiguredManagerURL(t *testing.T) {
+	manager := newBundleInfoManager(t)
+	server := &Server{managerURLs: []string{manager.URL}}
+	req := httptest.NewRequest(http.MethodPost, "/api/self/update/preflight", strings.NewReader(`{"manager_url":"http://127.0.0.1:1"}`))
+	rec := httptest.NewRecorder()
+	server.handleSelfUpdatePreflight(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["reachable"] != true {
+		t.Fatalf("expected reachable response, got: %#v", got)
+	}
+	if got["manager_url"] != manager.URL {
+		t.Fatalf("expected fallback to configured manager URL %s, got: %v", manager.URL, got["manager_url"])
+	}
+}
+
+func TestSelfUpdatePreflightReportsAllCandidatesUnreachable(t *testing.T) {
+	server := &Server{managerURLs: []string{"http://127.0.0.1:1"}}
+	req := httptest.NewRequest(http.MethodPost, "/api/self/update/preflight", strings.NewReader(`{"manager_url":"http://127.0.0.1:2"}`))
+	rec := httptest.NewRecorder()
+	server.handleSelfUpdatePreflight(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected HTTP 502, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["reachable"] != false {
+		t.Fatalf("expected unreachable response, got: %#v", got)
+	}
+	tried, _ := got["tried_urls"].(string)
+	if !strings.Contains(tried, "http://127.0.0.1:2") || !strings.Contains(tried, "http://127.0.0.1:1") {
+		t.Fatalf("expected tried_urls to list every candidate, got: %v", tried)
+	}
+}
+
+func TestResolveReachableManagerURLPrefersPreferredThenFallback(t *testing.T) {
+	manager := newBundleInfoManager(t)
+	server := &Server{managerURLs: []string{manager.URL}}
+	got, err := server.resolveReachableManagerURL("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatalf("expected fallback URL, got error: %v", err)
+	}
+	if got != manager.URL {
+		t.Fatalf("expected %s, got %s", manager.URL, got)
+	}
+}
+
+func TestResolveReachableManagerURLRejectsWhenNothingAnswers(t *testing.T) {
+	server := &Server{managerURLs: []string{"http://127.0.0.1:1"}}
+	if _, err := server.resolveReachableManagerURL("http://127.0.0.1:2"); err == nil {
+		t.Fatal("expected error when no candidate Manager URL answers")
+	}
+}
+
+func TestManagerURLCandidatesDeduplicatesAndNormalizes(t *testing.T) {
+	got := managerURLCandidates("1.203.158.118:10025/", []string{"http://1.203.158.118:10025", "http://172.11.3.16:18081", ""})
+	want := []string{"http://1.203.158.118:10025", "http://172.11.3.16:18081"}
+	if len(got) != len(want) {
+		t.Fatalf("candidates = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("candidates = %#v, want %#v", got, want)
+		}
+	}
+}
+
 func TestReleaseVersionAtLeastAllowsUpgradeAndRejectsDowngrade(t *testing.T) {
 	if !agentupdate.ReleaseVersionAtLeast("0.5.46", "0.5.45") {
 		t.Fatal("newer manager bundle should be accepted for self update")

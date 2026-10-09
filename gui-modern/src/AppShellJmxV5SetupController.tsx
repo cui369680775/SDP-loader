@@ -9,6 +9,7 @@ import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioSte
 import { loadModel, saveModel } from "./storage";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
+import type { CsvDispatch } from "./csvDispatch";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
@@ -1920,8 +1921,9 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     }
   };
 
-  const createRunPayload = (scenarioContent: string, concurrency: number, overrides: Partial<{ durationSec: number; timeoutSec: number; csvPath: string; targetBaseUrl: string; loadPlan: unknown }> = {}) => {
+  const createRunPayload = (scenarioContent: string, concurrency: number, overrides: Partial<{ durationSec: number; timeoutSec: number; csvPath: string; targetBaseUrl: string; loadPlan: unknown; csvDispatch: CsvDispatch }> = {}) => {
     const effectiveCsv = getEffectiveCsvInput(overrides.csvPath);
+    const dispatch = overrides.csvDispatch;
     const loadPlan = agentLoadPlan(overrides.loadPlan ?? model.run.loadPlan, defaultUnifiedLoadPlan(model.run.concurrency, model.run.durationSec));
     const plannedDurationSec = agentLoadPlanDurationSec(loadPlan);
     const durationSec = overrides.durationSec ?? (plannedDurationSec || model.run.durationSec);
@@ -1943,9 +1945,11 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       precheck_concurrency: normalizePrecheckConcurrency(model.run.precheckConcurrency),
       access_policy_rps: model.run.accessPolicyRps,
       pull_interval_sec: model.run.remotePullSec,
-      csv_content: effectiveCsv.content,
+      // csvDispatch resolved the Agent's copy up front: empty content means
+      // the Agent already holds this exact pool and reads it from disk.
+      csv_content: dispatch ? dispatch.content : effectiveCsv.content,
       csv_name: effectiveCsv.displayName,
-      csv_path: csvPathForAgentTarget(effectiveCsv.path, overrides.targetBaseUrl),
+      csv_path: dispatch ? dispatch.path : csvPathForAgentTarget(effectiveCsv.path, overrides.targetBaseUrl),
       scenario_content: scenarioContent,
       scenario_name: "scenario.generated.json",
       user_context_output: "user_contexts.jsonl",

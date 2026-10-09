@@ -17,6 +17,7 @@ func buildAgentMux(s *Server) *http.ServeMux {
 	mux.HandleFunc("/api/preflight", guard(s.handlePreflight))
 	mux.HandleFunc("/api/self/auth-token", guard(s.handleAuthTokenUpdate))
 	mux.HandleFunc("/api/run/start", guard(s.handleStart))
+	mux.HandleFunc("/api/csv/info", guard(s.handleCSVInfo))
 	mux.HandleFunc("/api/run/list", guard(s.handleList))
 	mux.HandleFunc("/api/run/", guard(s.handleRun))
 	mux.HandleFunc("/api/seed/start", guard(s.handleSeedStart))

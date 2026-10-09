@@ -217,7 +217,7 @@ function ResourcePanelCard({ panel, series, aggregation }: { panel: typeof RESOU
 }
 
 export function ResourceCorrelationPanel({ title, snapshot }: { title: string; snapshot?: MonitoringSnapshot | null }) {
-  const nodeOptions = useMemo(() => (snapshot?.nodes || []).map((node) => ({ value: node.node_id, label: node.display_name || node.node_id })), [snapshot]);
+  const nodeOptions = useMemo(() => (snapshot?.nodes || []).map((node) => ({ value: node.node_id, label: String(node.display_name || "").trim() || node.node_id })), [snapshot]);
   const [nodeId, setNodeId] = useState("__all__");
   const visibleNodes = useMemo(() => nodeId === "__all__" ? nodeOptions : nodeOptions.filter((node) => node.value === nodeId), [nodeId, nodeOptions]);
   const gaps = snapshot?.gaps || [];

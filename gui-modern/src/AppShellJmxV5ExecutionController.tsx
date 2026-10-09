@@ -10,6 +10,7 @@ import { loadModel, saveModel } from "./storage";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
+import { resolveCsvDispatch } from "./csvDispatch";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
@@ -4148,7 +4149,17 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           const loadPlan = continuousStages
             ? { model: "staircase", stages: continuousStages }
             : { model: "fixed", targetConcurrency: peakConcurrency, rampUpSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.rampUpSec : 0, holdSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.holdSec : model.run.durationSec };
-          const payload = createRunPayload(content, peakConcurrency, { targetBaseUrl: target.baseUrl, loadPlan });
+          // Hash-check the pool against the Agent's disk copy first: a rarely
+          // changing CSV ships with the bundle or lands there on the first
+          // push, and every later start dispatches by path alone.
+          const csvInput = getEffectiveCsvInput();
+          const csvDispatch = await resolveCsvDispatch({
+            proxyAgent,
+            baseUrl: target.baseUrl,
+            content: csvInput.content,
+            path: csvPathForAgentTarget(csvInput.path || activeEnvironment.csvPath || model.run.csvPath, target.baseUrl),
+          });
+          const payload = createRunPayload(content, peakConcurrency, { targetBaseUrl: target.baseUrl, loadPlan, csvDispatch });
           // Same history id + shard index => same key, so a retry after this
           // caller's own timeout re-attaches to the running job instead of
           // starting a second loader and doubling the load.

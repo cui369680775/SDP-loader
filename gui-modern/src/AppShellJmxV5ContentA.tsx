@@ -125,6 +125,12 @@ export function AppShellJmxV5ContentA() {
     WorkloadSceneEditor,
     actionCol,
     activeEnvironment,
+    environments: environmentList,
+    selectedEnvironment,
+    selectedEnvironmentId,
+    setSelectedEnvironmentId,
+    addEnvironment,
+    removeEnvironment,
     activeHistoryId,
     activeHistoryIdRef,
     activeRealBusinessJourney,
@@ -1530,29 +1536,57 @@ export function AppShellJmxV5ContentA() {
                   showIcon
                   message="接口调试、场景调试、控制层压测、业务访问测试都会引用这里的环境信息。切换项目或服务地址时，先在此修改并「应用到执行配置」，再执行调试或压测。"
                 />
+                <Section title="环境切换与生效">
+                  <Stack gap="sm">
+                    <Space wrap>
+                      <Select
+                        style={{ width: 260 }}
+                        value={selectedEnvironment.id}
+                        options={environmentList.map((item) => ({ value: item.id, label: item.name || item.id }))}
+                        onChange={(value) => setSelectedEnvironmentId(value)}
+                      />
+                      <Button onClick={addEnvironment}>新增环境</Button>
+                      <Button
+                        danger
+                        disabled={environmentList.length <= 1 || selectedEnvironment.id === model.activeEnvironmentId}
+                        onClick={() => removeEnvironment(selectedEnvironment.id)}
+                      >删除当前环境</Button>
+                      <Button type="primary" onClick={applyEnvironmentToExecution}>应用到执行配置</Button>
+                    </Space>
+                    <Space wrap>
+                      <Tag color="green">当前生效环境：{activeEnvironment.name || "未命名环境"}</Tag>
+                      <Text type="secondary">{`${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.controllerPort}`}</Text>
+                      {selectedEnvironment.id === model.activeEnvironmentId ? (
+                        <Text type="secondary">当前编辑的就是生效环境；修改后需点「应用到执行配置」才会更新执行配置。</Text>
+                      ) : (
+                        <Text type="warning">正在编辑非生效环境，修改不会影响执行配置；点「应用到执行配置」后才会生效。</Text>
+                      )}
+                    </Space>
+                  </Stack>
+                </Section>
                 <Section title="基础信息">
                   <FieldGrid columns={3}>
                     <Field label="环境名称" required>
-                      <Input value={activeEnvironment.name} onChange={(e) => patchEnvironment({ name: e.target.value })} />
+                      <Input value={selectedEnvironment.name} onChange={(e) => patchEnvironment({ name: e.target.value })} />
                     </Field>
                     <Field label="控制层地址" required span={2} hint="协议 + IP/域名 + 端口，三者共同决定控制面接入点">
                       <Space.Compact style={{ width: "100%" }}>
                         <Select
                           style={{ width: 96 }}
-                          value={activeEnvironment.controllerScheme}
+                          value={selectedEnvironment.controllerScheme}
                           options={[{ label: "HTTPS", value: "https" }, { label: "HTTP", value: "http" }]}
                           onChange={(v) => patchEnvironment({ controllerScheme: v })}
                         />
                         <Input
                           style={{ flex: 1 }}
                           placeholder="控制层 IP 或域名"
-                          value={activeEnvironment.controllerHost}
+                          value={selectedEnvironment.controllerHost}
                           onChange={(e) => patchEnvironment({ controllerHost: e.target.value })}
                         />
                         <InputNumber
                           style={{ width: 110 }}
                           prefix="端口"
-                          value={activeEnvironment.controllerPort}
+                          value={selectedEnvironment.controllerPort}
                           onChange={(v) => patchEnvironment({ controllerPort: Number(v) || 0 })}
                         />
                       </Space.Compact>
@@ -1562,11 +1596,11 @@ export function AppShellJmxV5ContentA() {
                         min={1}
                         addonAfter="秒"
                         value={model.run.remotePullSec}
-                        onChange={(v) => patchModel({ ...model, run: { ...model.run, remotePullSec: Number(v) || 5 }, environment: { ...model.environment, remotePullSec: Number(v) || 5 } })}
+                        onChange={(v) => patchModel({ ...model, run: { ...model.run, remotePullSec: Number(v) || 5 } })}
                       />
                     </Field>
                     <Field label="TLS 校验" hint="控制层使用自签名证书时勾选">
-                      <Checkbox checked={activeEnvironment.tlsInsecure} onChange={(e) => patchEnvironment({ tlsInsecure: e.target.checked })}>跳过 TLS 校验</Checkbox>
+                      <Checkbox checked={selectedEnvironment.tlsInsecure} onChange={(e) => patchEnvironment({ tlsInsecure: e.target.checked })}>跳过 TLS 校验</Checkbox>
                     </Field>
                   </FieldGrid>
                 </Section>
@@ -1587,12 +1621,12 @@ export function AppShellJmxV5ContentA() {
                         span={2}
                         hint={getEffectiveCsvInput().content
                           ? `当前使用已上传内容：${getEffectiveCsvInput().name || "CSV"}，调试和压测都会优先使用该内容`
-                          : activeEnvironment.csvPath
+                          : selectedEnvironment.csvPath
                             ? "当前使用执行端路径读取，调试和压测启动时会读取该路径文件"
                             : "尚未配置 CSV"}
                       >
                         <Input
-                          value={getEffectiveCsvInput().content ? getEffectiveCsvInput().name : activeEnvironment.csvPath}
+                          value={getEffectiveCsvInput().content ? getEffectiveCsvInput().name : selectedEnvironment.csvPath}
                           placeholder="例如 /data/accounts.csv"
                           onChange={(e) => updateEnvironmentCsvPath(e.target.value)}
                         />
@@ -1626,8 +1660,7 @@ export function AppShellJmxV5ContentA() {
                 </Section>
                 <ActionBar
                   sticky
-                  primary={<Button type="primary" onClick={applyEnvironmentToExecution}>应用到执行配置</Button>}
-                  note="修改环境后需应用一次，压测与调试才会使用新地址"
+                  note={`执行配置当前使用：${activeEnvironment.name || "未命名环境"}（${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.controllerPort}）；切换或修改环境后需点上方「应用到执行配置」才会生效`}
                   secondary={
                     <>
                       <Button type="link" onClick={() => setView("seed")}>下一步：铺底数据</Button>

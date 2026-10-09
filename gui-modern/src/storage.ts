@@ -167,6 +167,7 @@ export function loadModel(): AppModel {
     run.csvPath = normalizeCsvPath(run.csvPath);
     const environment = { ...DEFAULT_MODEL.environment, ...(parsed.environment || {}) };
     environment.csvPath = normalizeCsvPath(environment.csvPath);
+    const environmentCollection = normalizeEnvironmentCollection((parsed as any).environments, environment, (parsed as any).activeEnvironmentId);
     const monitoring = { ...DEFAULT_MODEL.monitoring, ...(parsed.monitoring || {}), prometheusBearerToken: "" };
     // 历史上「协调 Agent 可达地址」手输字段存在过，但当前界面已经改成
     // 节点表里每个被测服务节点各自选择 Categraf 采集端。旧的、被持久化
@@ -189,6 +190,8 @@ export function loadModel(): AppModel {
       seedData: normalizedSeedData,
       templates: mergeDefaultTemplateExtractors(parsed.templates),
       environment,
+      environments: environmentCollection.environments,
+      activeEnvironmentId: environmentCollection.activeEnvironmentId,
       monitoring,
       specification: { ...DEFAULT_MODEL.specification, ...(parsed.specification || {}) },
       workloadPlan: migratedWorkload.plan,
@@ -277,11 +280,40 @@ export function serializePersistedModel(model: AppModel): AppModel {
   } as AppModel;
 }
 
+function normalizeEnvironmentCollection(rawList: unknown, activeEnvironment: AppModel["environment"], rawActiveId: unknown) {
+  const used = new Set<string>();
+  const ensureID = (value: unknown, index: number) => {
+    const base = String((value as string) || "").trim() || `env-${index + 1}`;
+    let id = base;
+    let suffix = 2;
+    while (used.has(id)) { id = `${base}-${suffix}`; suffix += 1; }
+    used.add(id);
+    return id;
+  };
+  const list = Array.isArray(rawList) && rawList.length
+    ? (rawList as any[]).map((item, index) => {
+      const merged = { ...DEFAULT_MODEL.environment, ...(item || {}) };
+      merged.csvPath = normalizeCsvPath(merged.csvPath);
+      return { ...merged, id: ensureID(item?.id, index) };
+    })
+    : [{ ...activeEnvironment, id: ensureID((activeEnvironment as any).id, 0) }];
+  const requested = String((rawActiveId as string) || "").trim();
+  const activeId = list.some((item) => item.id === requested) ? requested : list[0].id;
+  // model.environment 是执行配置实际使用的环境，也是运行期直接写入的那份；
+  // 加载时让它覆盖生效环境对应的那条，保证运行期的改动不会丢。
+  return {
+    environments: list.map((item) => (item.id === activeId ? { ...activeEnvironment, id: item.id } : item)),
+    activeEnvironmentId: activeId
+  };
+}
+
 function compactPersistedModel(model: AppModel): AppModel {
   const persisted = serializePersistedModel(model);
   return {
     ...DEFAULT_MODEL,
     environment: persisted.environment,
+    environments: persisted.environments,
+    activeEnvironmentId: persisted.activeEnvironmentId,
     templates: persisted.templates,
     scenarios: persisted.scenarios,
     activeScenarioId: persisted.activeScenarioId,

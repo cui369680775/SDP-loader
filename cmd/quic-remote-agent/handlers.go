@@ -280,6 +280,11 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Remember an inlined pool under a stable name so the next dispatch can
+	// reference it by path instead of pushing tens of MB again.
+	cachedCSVPath, cacheErr := s.persistSharedCSV(req.CSVName, req.CSVContent)
+	logCSVCachePersist(req.CSVName, cachedCSVPath, cacheErr)
+
 	scenarioPath := ""
 	if strings.TrimSpace(req.ScenarioContent) != "" {
 		scenarioPath = filepath.Join(jobDir, cleanName(req.ScenarioName, "scenario.json"))
@@ -394,35 +399,46 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func readCSVPathForJob(csvPath string, workDir string) ([]byte, string, error) {
+	resolved, err := resolveCSVPathForJob(csvPath, workDir)
+	if err != nil {
+		return nil, normalizeIncomingCSVPath(csvPath), err
+	}
+	b, err := os.ReadFile(resolved)
+	if err != nil {
+		return nil, resolved, err
+	}
+	return b, resolved, nil
+}
+
+// resolveCSVPathForJob maps an incoming csv_path onto a file this Agent can
+// actually read, without loading it. Callers that only need to know "do I
+// already hold this CSV, and where" use it to avoid pulling tens of MB of
+// csv_content across the tunnel on every start.
+func resolveCSVPathForJob(csvPath string, workDir string) (string, error) {
 	csvPath = normalizeIncomingCSVPath(csvPath)
 	if csvPath == "" {
-		return nil, "", errors.New("csv_path is empty")
+		return "", errors.New("csv_path is empty")
 	}
-	if b, err := os.ReadFile(csvPath); err == nil {
-		return b, csvPath, nil
+	if info, err := os.Stat(csvPath); err == nil && !info.IsDir() {
+		return csvPath, nil
 	} else if filepath.IsAbs(csvPath) {
-		return nil, csvPath, err
+		return "", err
 	}
 
-	var firstErr error
 	seen := map[string]struct{}{}
-	tryPath := func(path string) ([]byte, string, bool) {
+	tryPath := func(path string) (string, bool) {
 		if strings.TrimSpace(path) == "" {
-			return nil, "", false
+			return "", false
 		}
 		cleaned := filepath.Clean(path)
 		if _, ok := seen[cleaned]; ok {
-			return nil, "", false
+			return "", false
 		}
 		seen[cleaned] = struct{}{}
-		b, err := os.ReadFile(cleaned)
-		if err == nil {
-			return b, cleaned, true
+		if info, err := os.Stat(cleaned); err == nil && !info.IsDir() {
+			return cleaned, true
 		}
-		if firstErr == nil {
-			firstErr = err
-		}
-		return nil, "", false
+		return "", false
 	}
 	addAncestors := func(base string, out *[]string) {
 		base = strings.TrimSpace(base)
@@ -449,14 +465,11 @@ func readCSVPathForJob(csvPath string, workDir string) ([]byte, string, error) {
 		addAncestors(filepath.Dir(exe), &bases)
 	}
 	for _, base := range bases {
-		if b, resolved, ok := tryPath(filepath.Join(base, csvPath)); ok {
-			return b, resolved, nil
+		if resolved, ok := tryPath(filepath.Join(base, csvPath)); ok {
+			return resolved, nil
 		}
 	}
-	if firstErr != nil {
-		return nil, csvPath, firstErr
-	}
-	return nil, csvPath, os.ErrNotExist
+	return "", os.ErrNotExist
 }
 
 func normalizeIncomingCSVPath(csvPath string) string {

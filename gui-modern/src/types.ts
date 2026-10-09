@@ -82,6 +82,8 @@ export interface RunConfig {
 }
 
 export interface TestEnvironmentConfig {
+  /** 稳定标识；旧配置没有该字段，加载时会自动补齐。 */
+  id?: string;
   name: string;
   controllerHost: string;
   controllerPort: number;
@@ -661,6 +663,9 @@ export interface AppModel {
   goal: string;
   seedData: SeedDataConfig;
   environment: TestEnvironmentConfig;
+  /** 全部测试环境；environment 始终是当前生效的那一条。 */
+  environments?: TestEnvironmentConfig[];
+  activeEnvironmentId?: string;
   templates: InterfaceTemplate[];
   scenarios: ScenarioModel[];
   activeScenarioId: string;

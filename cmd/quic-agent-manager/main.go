@@ -343,6 +343,7 @@ func main() {
 	http.HandleFunc("/api/bundle/wg-loader", s.handleBundleWGLoaderBinary)
 	http.HandleFunc("/api/bundle/iperf3", s.handleBundleIperf3Binary)
 	http.HandleFunc("/api/bundle/linux-rpms/", s.handleBundleLinuxRPM)
+	http.HandleFunc("/api/bundle/samples/", s.handleBundleSample)
 	http.HandleFunc("/api/health", s.handleHealth)
 	http.HandleFunc("/api/assessment/evaluate", s.handleAssessmentEvaluate)
 	http.HandleFunc("/api/analysis/llm", s.handleAnalysisLLM)
@@ -1079,6 +1080,12 @@ func (s *Server) handleAgentUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	managerURL := s.managerPublicURLForAgent(agent, r.Host)
+	// Prefer the Manager URLs the Agent itself polls: they are proven reachable
+	// from that Agent's site, while the advertised LAN address (or -public-url)
+	// can be unroutable there — see learnAgentManagerURL.
+	if learned := s.learnAgentManagerURL(agent); learned != "" {
+		managerURL = learned
+	}
 	preflightData, preflightStatus, preflightErr := s.postAgentJSON(agent, "/api/self/update/preflight", map[string]any{"manager_url": managerURL})
 	preflightMode := "verified"
 	if preflightErr != nil {
@@ -1427,6 +1434,8 @@ for file in quic-remote-agent agentctl quic-loader business-loader seed-loader w
   curl -fL "$MANAGER_URL/api/bundle/$file" -o "$file"
 done
 curl -fL "$MANAGER_URL/api/bundle/iperf3" -o iperf3 2>/dev/null || rm -f iperf3
+mkdir -p samples
+curl -fL "$MANAGER_URL/api/bundle/samples/users_base_info.csv" -o samples/users_base_info.csv 2>/dev/null || rm -rf samples
 chmod +x install-agent.sh quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader
 if [ -f iperf3 ]; then chmod +x iperf3; fi
 exec bash ./install-agent.sh --manager-url "$MANAGER_URL" --mode "${SDP_AGENT_MODE:-reverse}"
@@ -1566,6 +1575,7 @@ func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 		"iperf3_url":          base + "/api/bundle/iperf3",
 		"bundle_ready":        s.validateRequiredRemoteBundle() == nil,
 		"wg_loader_bundled":   s.bundleFileExists("wg-loader"),
+		"samples_csv_bundled": s.bundleFileExists(filepath.Join("samples", "users_base_info.csv")),
 		"seed_loader_bundled": s.bundleFileExists("seed-loader"),
 		"iperf3_bundled":      s.bundleFileExists("iperf3"),
 		"curl_command": fmt.Sprintf(
@@ -1722,6 +1732,39 @@ func (s *Server) managerPublicURL(requestHost string) string {
 	return "http://" + managerPublicHost(requestHost)
 }
 
+// learnAgentManagerURL asks the Agent for the Manager URLs it actually polls
+// (exposed on /health by every deployed release) and returns the first one,
+// normalized. The Agent's own refresh loop proves those URLs work from its
+// site, whereas the Manager's advertised address can be unroutable there: an
+// Agent behind the public relay hangs for eight seconds on a LAN bundle URL
+// and its update is rejected before it starts, while a -public-url relay
+// address is unreachable from the office LAN (no NAT hairpin). Failing over to
+// "" keeps the previous advertisement, so Agents that cannot answer keep
+// working exactly as before.
+func (s *Server) learnAgentManagerURL(agent Agent) string {
+	response, err := s.dispatchAgentRequest(agent, http.MethodGet, "/health", nil, nil, 10*time.Second)
+	if err != nil || response.StatusCode != http.StatusOK {
+		return ""
+	}
+	var health struct {
+		ManagerURLs []string `json:"manager_urls"`
+	}
+	if err := json.Unmarshal(response.Body, &health); err != nil {
+		return ""
+	}
+	for _, raw := range health.ManagerURLs {
+		base := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if base == "" {
+			continue
+		}
+		if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+			base = "http://" + base
+		}
+		return base
+	}
+	return ""
+}
+
 func (s *Server) managerPublicURLForAgent(agent Agent, requestHost string) string {
 	if strings.TrimSpace(s.publicURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(s.publicURL), "/")
@@ -1821,6 +1864,18 @@ func (s *Server) handleBundleLinuxRPM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveBundleBinary(w, r, name)
+}
+
+// The default user pool travels with the bundle so a fresh Agent can serve
+// the GUI's csv_path from disk instead of downloading tens of MB per run.
+func (s *Server) handleBundleSample(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	name := path.Base(strings.TrimPrefix(r.URL.Path, "/api/bundle/samples/"))
+	if name == "." || name == "/" || !strings.EqualFold(filepath.Ext(name), ".csv") {
+		http.Error(w, "sample not found", http.StatusNotFound)
+		return
+	}
+	s.serveBundleBinary(w, r, filepath.Join("samples", name))
 }
 
 func bundleFileExists(bundleDir, name string) bool {
@@ -2437,6 +2492,10 @@ for f in manifest.json quic-remote-agent quic-loader business-loader seed-loader
     chmod +x %[2]s/$f || true
   fi
 done
+if [ -d %[1]s/samples ]; then
+  mkdir -p %[2]s/samples
+  cp -f %[1]s/samples/users_base_info.csv %[2]s/samples/ 2>/dev/null || true
+fi
 if [ -d %[1]s/linux-rpms ]; then
   mkdir -p %[2]s/tools/linux-rpms
   cp -f %[1]s/linux-rpms/*.rpm %[2]s/tools/linux-rpms/ 2>/dev/null || true
@@ -2498,6 +2557,7 @@ func (s *Server) remoteBundleFiles() ([]remoteBundleFile, error) {
 		{RemoteName: "seed-loader", Mode: 0o755, Required: true},
 		{RemoteName: "wg-loader", Mode: 0o755},
 		{RemoteName: "iperf3", Mode: 0o755},
+		{RemoteName: "users_base_info.csv", SubDir: "samples", Mode: 0o644},
 		{RemoteName: "wireguard-tools-1.0.20210914-1.el8.x86_64.rpm", SubDir: "linux-rpms", Mode: 0o644},
 	}
 	out := []remoteBundleFile{}

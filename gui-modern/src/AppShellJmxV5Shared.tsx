@@ -123,6 +123,19 @@ export function monitoringNodeSource(node: MonitoringNodeConfig, fallback: Monit
   return fallback === "categraf" ? "categraf" : "prometheus";
 }
 
+export function monitoringNodeDisplayName(node: MonitoringNodeConfig, agents: Agent[] = []): string {
+  const explicit = String(node.display_name || "").trim();
+  if (explicit) return explicit;
+  // 「添加节点」生成的内部 ID（node-2）只是标识，不该被当成展示名。
+  // Categraf 节点回退到绑定采集端的 Agent 名（如 perftest-243），最后才用 node_id。
+  const boundAgentId = String(node.categraf_agent_id || "").trim();
+  if (boundAgentId) {
+    const bound = agents.find((agent) => agent.id === boundAgentId);
+    if (bound) return agentDisplayName(bound);
+  }
+  return String(node.node_id || "").trim() || "未命名节点";
+}
+
 export function monitoringRunSource(nodes: MonitoringNodeConfig[], fallback: MonitoringSource): MonitoringSource {
   const sources = new Set(nodes.map((node) => monitoringNodeSource(node, fallback)));
   if (sources.size > 1) return "mixed";
@@ -152,18 +165,29 @@ export function resolveCategrafNodeBindings(
   const usable = agents.filter(agentCanCollect);
   if (usable.length === 0) return { nodes, changed: false };
   const online = usable.filter((agent) => agent.status === "online");
+  // 采集端优先用版本达标的在线 Agent。旧版节点（如 0.6.7）会因为「已绑定且在线」
+  // 长期霸占绑定，采集超时和 Categraf 部署失败会拖累整次监控采样。
+  const preferred = online.filter((agent) => agentVersionAtLeast(agent.version || "", EXPECTED_AGENT_VERSION));
   const claimed = new Set<string>();
   let changed = false;
   const next = nodes.map((node) => {
     if (monitoringNodeSource(node, source) !== "categraf") return node;
     const current = String(node.categraf_agent_id || "");
-    if (current && usable.some((agent) => agent.id === current) && !claimed.has(current)) {
+    const currentAgent = usable.find((agent) => agent.id === current);
+    const stale = Boolean(currentAgent)
+      && (currentAgent?.status !== "online" || !agentVersionAtLeast(currentAgent?.version || "", EXPECTED_AGENT_VERSION));
+    if (current && currentAgent && !claimed.has(current) && !stale) {
       claimed.add(current);
       return node;
     }
-    const candidate = [...online, ...usable].find((agent) => !claimed.has(agent.id));
-    if (!candidate) return node;
+    const candidate = [...preferred, ...online, ...usable].find((agent) => !claimed.has(agent.id));
+    if (!candidate) {
+      // 没有更合适的候选时保留原绑定，宁可不动也不要置空。
+      if (current && currentAgent && !claimed.has(current)) claimed.add(current);
+      return node;
+    }
     claimed.add(candidate.id);
+    if (candidate.id === current) return node;
     changed = true;
     return { ...node, categraf_agent_id: candidate.id };
   });

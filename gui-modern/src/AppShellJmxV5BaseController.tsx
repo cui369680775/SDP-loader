@@ -69,6 +69,7 @@ import {
   FLOW_NODE_KIND_OPTIONS,
   FLOW_BRANCH_KEY_PREFIX,
   monitoringNodeSource,
+  monitoringNodeDisplayName,
   monitoringRunSource,
   normalizedMonitoringNodes,
   publicMonitoringNodes,
@@ -408,7 +409,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       : (node.label_value || node.selector || node.prometheus_url || model.monitoring.prometheusUrl || "由协调 Agent 查询");
     return {
       value: node.node_id,
-      label: `${node.display_name || node.node_id}（${source === "categraf" ? "Categraf 部署" : "Prometheus 查询"} / ${collector}）`
+      label: `${monitoringNodeDisplayName(node, agents)}（${source === "categraf" ? "Categraf 部署" : "Prometheus 查询"} / ${collector}）`
     };
   }), [agents, model.monitoring.prometheusUrl, model.monitoring.source, monitoringServiceNodes]);
   const [monitoringLoading, setMonitoringLoading] = useState(false);
@@ -570,6 +571,23 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const tunnelHoldMonitoringRef = useRef(false);
   const wireGuardPoolHistoryIdRef = useRef("");
   const managerBase = (model.run.remoteUrl || "http://127.0.0.1:18081").replace(/\/+$/, "");
+  // 测试环境支持多套配置：model.environment 始终是「当前生效环境」（执行配置实际使用的），
+  // model.environments 保存全部环境，model.activeEnvironmentId 指向生效的那条。
+  const environmentList = useMemo(() => {
+    const list = Array.isArray(model.environments) && model.environments.length ? model.environments : [model.environment];
+    const used = new Set<string>();
+    return list.map((item, index) => {
+      const base = String(item?.id || "").trim() || `env-${index + 1}`;
+      let id = base;
+      let suffix = 2;
+      while (used.has(id)) { id = `${base}-${suffix}`; suffix += 1; }
+      used.add(id);
+      return { ...item, id };
+    });
+  }, [model.environments, model.environment]);
+  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(() => environmentList[0]?.id || "");
+  const selectedEnvironment = environmentList.find((item) => item.id === selectedEnvironmentId) || environmentList[0] || model.environment;
+  const selectedEnvironmentIsActive = selectedEnvironment.id === model.activeEnvironmentId;
   const activeEnvironment = model.environment;
   const environmentController = `${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.controllerPort}`;
   const csvInputSummary = (preferredPath = "") => {
@@ -583,7 +601,11 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     baseFutureDependencies.current.patchModel({ ...model, seedData: { ...model.seedData, ...patch } });
   };
   const patchEnvironment = (patch: Partial<AppModel["environment"]>) => {
-    baseFutureDependencies.current.patchModel({ ...model, environment: { ...model.environment, ...patch } });
+    // 只改「正在编辑」的那条环境；点「应用到执行配置」才会同步到 model.environment 和执行配置。
+    baseFutureDependencies.current.patchModel({
+      ...model,
+      environments: environmentList.map((item) => (item.id === selectedEnvironment.id ? { ...item, ...patch } : item))
+    });
   };
   const clearUploadedCsvCache = (notify = false) => {
     if (!csvContent && !csvName) return;
@@ -598,6 +620,32 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const updateEnvironmentCsvPath = (csvPath: string) => {
     clearUploadedCsvCache(Boolean(csvPath));
     patchEnvironment({ csvPath });
+  };
+  const addEnvironment = () => {
+    const created = {
+      ...selectedEnvironment,
+      id: `env-${Date.now().toString(36)}`,
+      name: `新测试环境 ${environmentList.length + 1}`
+    };
+    baseFutureDependencies.current.patchModel({ ...model, environments: [...environmentList, created] });
+    setSelectedEnvironmentId(created.id);
+    message.info(`已新增「${created.name}」，填写地址后点「应用到执行配置」才会生效`);
+  };
+  const removeEnvironment = (id: string) => {
+    if (environmentList.length <= 1) {
+      message.warning("至少保留一个测试环境");
+      return;
+    }
+    if (id === model.activeEnvironmentId) {
+      message.warning("当前生效环境不能删除，请先把其他环境应用到执行配置");
+      return;
+    }
+    const target = environmentList.find((item) => item.id === id);
+    baseFutureDependencies.current.patchModel({ ...model, environments: environmentList.filter((item) => item.id !== id) });
+    if (selectedEnvironmentId === id) {
+      setSelectedEnvironmentId(environmentList.find((item) => item.id !== id)?.id || "");
+    }
+    message.success(`已删除测试环境「${target?.name || id}」`);
   };
   const getCachedCsv = () => {
     return { content: csvContent, name: csvName, source: csvSource };
@@ -628,27 +676,30 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     return csvPath;
   };
   const applyEnvironmentToExecution = () => {
+    const next = {
+      ...selectedEnvironment,
+      variables: {
+        ...selectedEnvironment.variables,
+        IP: selectedEnvironment.controllerHost,
+        ControllerPort: String(selectedEnvironment.controllerPort)
+      }
+    };
     baseFutureDependencies.current.patchModel({
       ...model,
-      environment: {
-        ...model.environment,
-        variables: {
-          ...model.environment.variables,
-          IP: activeEnvironment.controllerHost,
-          ControllerPort: String(activeEnvironment.controllerPort)
-        }
-      },
+      environment: next,
+      environments: environmentList.map((item) => (item.id === next.id ? next : item)),
+      activeEnvironmentId: next.id,
       run: {
         ...model.run,
-        host: activeEnvironment.controllerHost,
-        port: activeEnvironment.controllerPort,
-        csvPath: activeEnvironment.csvPath,
-        insecure: activeEnvironment.tlsInsecure,
+        host: next.controllerHost,
+        port: next.controllerPort,
+        csvPath: next.csvPath,
+        insecure: next.tlsInsecure,
         remoteEnabled: model.run.remoteEnabled,
         remotePullSec: model.run.remotePullSec
       }
     });
-    message.success("已将当前测试环境应用到执行配置");
+    message.success(`已应用「${next.name}」到执行配置，后续压测与调试都会使用该环境`);
   };
 
   const applyEnvironmentToSeedData = () => {
@@ -1590,9 +1641,9 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       }
     } catch (error) {
       const rawDetail = (error as Error).message || String(error);
-      const detail = /not connected|reverse agent/i.test(rawDetail)
+      const detail = /not connected/i.test(rawDetail)
         ? "协调 Agent 的反向连接已断开，请在终端管理中刷新 Agent 状态并确认节点在线后重试。"
-        : /timeout|超时/i.test(rawDetail)
+        : /timed out|timeout|deadline exceeded|超时/i.test(rawDetail)
           ? "协调 Agent 请求超时，请确认 Manager 到 Agent 的网络链路正常后重试。"
           : rawDetail;
       setMonitoringVerification({ status: "failed", detail, checkedAt: new Date().toISOString() });
@@ -2280,6 +2331,8 @@ sudo ./install.sh http://<本机IP>:18081
     completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,
     wireGuardHoldMonitoringRef, tunnelHoldMonitoringRef, wireGuardPoolHistoryIdRef,
     managerBase, activeEnvironment, environmentController, csvInputSummary, patchSeedData,
+    environments: environmentList, selectedEnvironment, selectedEnvironmentId, selectedEnvironmentIsActive,
+    setSelectedEnvironmentId, addEnvironment, removeEnvironment,
     patchEnvironment, clearUploadedCsvCache, updateEnvironmentCsvPath, getCachedCsv, getEffectiveCsvInput,
     isLocalAgentTarget, csvPathForAgentTarget, applyEnvironmentToExecution, applyEnvironmentToSeedData, seedPlanPreview,
     createSeedLoaderConfig, validateSeedData, validateSeedCleanup, stopSeedPolling, pollSeedJob,

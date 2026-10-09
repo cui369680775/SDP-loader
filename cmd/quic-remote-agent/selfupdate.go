@@ -29,13 +29,10 @@ func (s *Server) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
 		ManagerURL string `json:"manager_url"`
 	}
 	_ = decodeJSON(r.Body, &req)
-	managerURL := strings.TrimRight(strings.TrimSpace(firstNonEmptyString(req.ManagerURL, s.managerURL)), "/")
-	if managerURL == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "manager_url is required; agent was not started with -manager-url"})
+	managerURL, err := s.resolveReachableManagerURL(normalizeManagerBaseURL(firstNonEmptyString(req.ManagerURL, s.managerURL)))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
-	}
-	if !strings.HasPrefix(managerURL, "http://") && !strings.HasPrefix(managerURL, "https://") {
-		managerURL = "http://" + managerURL
 	}
 	jobID := "self-update-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
 	job := &jobrunner.Job{
@@ -82,17 +79,71 @@ func (s *Server) handleSelfUpdatePreflight(w http.ResponseWriter, r *http.Reques
 	if !strings.HasPrefix(managerURL, "http://") && !strings.HasPrefix(managerURL, "https://") {
 		managerURL = "http://" + managerURL
 	}
+	candidates := managerURLCandidates(managerURL, s.managerURLs)
+	var failureStatus int
+	var failure map[string]any
+	for _, base := range candidates {
+		status, payload, unreachable := probeBundleReachability(base)
+		if !unreachable {
+			writeJSON(w, status, payload)
+			return
+		}
+		failureStatus, failure = status, payload
+	}
+	failure["tried_urls"] = strings.Join(candidates, ", ")
+	writeJSON(w, failureStatus, failure)
+}
+
+// normalizeManagerBaseURL trims trailing slashes and adds a scheme so the same
+// base can be compared for deduplication.
+func normalizeManagerBaseURL(raw string) string {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if base == "" {
+		return ""
+	}
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		base = "http://" + base
+	}
+	return base
+}
+
+// managerURLCandidates lists the preferred Manager URL first, then the Agent's
+// own configured manager URLs, deduplicated. The Manager advertises the URL it
+// believes Agents should use (its LAN address, or -public-url), but a site that
+// reaches the Manager only through a public relay fails on that advertised
+// address while its own configured URLs keep working — the reverse poll proves
+// they work every few seconds.
+func managerURLCandidates(preferred string, fallbacks []string) []string {
+	seen := make(map[string]struct{}, 1+len(fallbacks))
+	candidates := make([]string, 0, 1+len(fallbacks))
+	for _, raw := range append([]string{preferred}, fallbacks...) {
+		base := normalizeManagerBaseURL(raw)
+		if base == "" {
+			continue
+		}
+		if _, ok := seen[base]; ok {
+			continue
+		}
+		seen[base] = struct{}{}
+		candidates = append(candidates, base)
+	}
+	return candidates
+}
+
+// probeBundleReachability checks one Manager base URL. Only a transport error
+// (connection refused, reset, timeout — no HTTP response at all) reports
+// unreachable=true, which is the signal to fall back to the next candidate; a
+// server that answered is authoritative for this Agent, whatever its status.
+func probeBundleReachability(baseURL string) (int, map[string]any, bool) {
 	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Get(managerURL + "/api/bundle/info")
+	resp, err := client.Get(baseURL + "/api/bundle/info")
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"reachable": false, "manager_url": managerURL, "error": err.Error()})
-		return
+		return http.StatusBadGateway, map[string]any{"reachable": false, "manager_url": baseURL, "error": err.Error()}, true
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		writeJSON(w, http.StatusBadGateway, map[string]any{"reachable": false, "manager_url": managerURL, "error": fmt.Sprintf("bundle info HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))})
-		return
+		return http.StatusBadGateway, map[string]any{"reachable": false, "manager_url": baseURL, "error": fmt.Sprintf("bundle info HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}, false
 	}
 	var info struct {
 		BundleVersion  string         `json:"bundle_version"`
@@ -100,16 +151,34 @@ func (s *Server) handleSelfUpdatePreflight(w http.ResponseWriter, r *http.Reques
 		BundleManifest map[string]any `json:"bundle_manifest"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"reachable": false, "manager_url": managerURL, "error": "invalid bundle info: " + err.Error()})
-		return
+		return http.StatusBadGateway, map[string]any{"reachable": false, "manager_url": baseURL, "error": "invalid bundle info: " + err.Error()}, false
 	}
 	revision, _ := info.BundleManifest["bundle_revision"].(string)
 	revision = strings.TrimSpace(revision)
 	if !info.BundleReady || !agentupdate.ReleaseVersionAtLeast(info.BundleVersion, agentVersion) || revision == "" {
-		writeJSON(w, http.StatusConflict, map[string]any{"reachable": false, "manager_url": managerURL, "bundle_version": info.BundleVersion, "bundle_revision": revision, "error": "manager bundle is incomplete or older than this Agent release"})
-		return
+		return http.StatusConflict, map[string]any{"reachable": false, "manager_url": baseURL, "bundle_version": info.BundleVersion, "bundle_revision": revision, "error": "manager bundle is incomplete or older than this Agent release"}, false
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"reachable": true, "manager_url": managerURL, "bundle_version": info.BundleVersion, "bundle_revision": revision})
+	return http.StatusOK, map[string]any{"reachable": true, "manager_url": baseURL, "bundle_version": info.BundleVersion, "bundle_revision": revision}, false
+}
+
+// resolveReachableManagerURL picks the first candidate Manager URL that
+// answers at HTTP level. The self-update download fetches install.sh directly
+// from that URL, so it must be a URL this Agent's site can actually reach —
+// the advertised address alone is not enough on relayed sites.
+func (s *Server) resolveReachableManagerURL(preferred string) (string, error) {
+	candidates := managerURLCandidates(preferred, s.managerURLs)
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("manager_url is required; agent was not started with -manager-url")
+	}
+	var lastError any
+	for _, base := range candidates {
+		_, payload, unreachable := probeBundleReachability(base)
+		if !unreachable {
+			return base, nil
+		}
+		lastError = payload["error"]
+	}
+	return "", fmt.Errorf("agent cannot reach manager from any configured URL (tried %s): %v", strings.Join(candidates, ", "), lastError)
 }
 
 func resolveLoaderBin(configured string) (string, error) {

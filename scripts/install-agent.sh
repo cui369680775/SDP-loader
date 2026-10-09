@@ -116,6 +116,9 @@ if command -v sha256sum >/dev/null 2>&1; then
   if [ -f "$ROOT/iperf3" ]; then
     verify_bundle_file iperf3
   fi
+  if [ -f "$ROOT/samples/users_base_info.csv" ]; then
+    verify_bundle_file samples/users_base_info.csv
+  fi
 else
   echo "sha256sum is required to verify the offline Agent bundle" >&2
   exit 5
@@ -312,6 +315,14 @@ for file in quic-remote-agent agentctl quic-loader business-loader seed-loader w
 done
 if [ -f "$ROOT/iperf3" ]; then
   install -m 0755 "$ROOT/iperf3" "$INSTALL_DIR/iperf3"
+fi
+# Default user pool lives beside the binary: the service WorkingDirectory is
+# $INSTALL_DIR, so the GUI's default csv_path (samples/users_base_info.csv)
+# resolves without any inline upload.
+if [ -f "$ROOT/samples/users_base_info.csv" ]; then
+  mkdir -p "$INSTALL_DIR/samples"
+  install -m 0644 "$ROOT/samples/users_base_info.csv" "$INSTALL_DIR/samples/users_base_info.csv"
+  echo ">> Default user pool installed at $INSTALL_DIR/samples/users_base_info.csv"
 fi
 
 if [ -f "$CONFIG_PATH" ]; then
