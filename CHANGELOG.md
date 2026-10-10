@@ -1114,3 +1114,14 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 通过 ss/netstat 探测，兼容 :18080 / 127.0.0.1:18082 / 18080 等写法
 
 ---
+
+## 2026-10-10 :: 3bdf647 :: fix(客户端上下文): 控制器地址匹配覆盖全部在线节点，修243 被当监控节点过滤后漂到无关节点
+
+- 现象：243 已升级到 v0.6.8、重新打包桌面端后，上下文生成仍报 HTTP 400 invalid json，实际请求发到了无关节点 agt-c1bc5a...(10.19.240.28, v0.6.7)
+- 根因：cc386d5 只把 picker 改成「优先匹配 controllerHost」，但调用点 AppShellJmxV5SetupController.tsx:2148 喂进去的是已剔除 Categraf 监控节点的 pressureTestAgents。perftest-243 同时是测试环境控制器和 Categraf 监控节点(categraf_available=true, 已部署到 remote-jobs/categraf-managed)，在上游就被过滤掉，导致 controllerHost=192.168.91.243 在候选池里永远匹配不到，回退到排序第一个在线节点，漂到 10.19.240.28
+- 修复：控制器地址匹配改用全量在线节点(allAgents)搜索；匹配不到时才回退到压测候选池排序，行为不变
+- 回归用例覆盖「控制器节点同时被当作 Categraf 监控节点过滤，仍必须命中控制器」
+- 门禁：rtk npx tsc --noEmit 无错 / rtk npm test 48 文件 409 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
