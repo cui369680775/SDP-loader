@@ -270,6 +270,10 @@ type AppShellJmxV5BaseFutureDependencies = {
 };
 export function useAppShellJmxV5BaseController(baseFutureDependencies: { current: AppShellJmxV5BaseFutureDependencies }) {
   const [model, setModel] = useState<AppModel>(() => loadModel());
+  // modelRef 始终指向最新模型，供异步回调（Agent 轮询对账等）读取，避免用闭包里的
+  // 旧快照做 reconcile 导致反复弹提示、并把用户期间的修改覆盖回旧值。
+  const modelRef = useRef(model);
+  modelRef.current = model;
 	const [wireGuardClientPagination, setWireGuardClientPagination] = useState({ current: 1, pageSize: 20 });
   const [view, setView] = useState<ViewKey>("environment");
   const [acceptanceSubMetric, setAcceptanceSubMetric] = useState<AcceptanceSubMetric>("tunnel");
@@ -1246,8 +1250,12 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       setAgents(latest);
       // Agent 重装后 id 会变，配置里残留的旧 id 会让下拉框直接显示 agt-xxxx 原文，
       // 这里对账清掉失效引用，让选择回到占位提示、可重新挑选。
-      const reconciled = reconcileAgentSelection(model, latest);
-      if (reconciled !== model) {
+      // 必须基于最新 model（modelRef）做：失效 id 清掉后本就是幂等的，若用闭包旧
+      // 快照会每轮都判定“有变化”而反复弹提示，并覆盖用户期间的修改。
+      const base = modelRef.current;
+      const reconciled = reconcileAgentSelection(base, latest);
+      if (reconciled !== base) {
+        modelRef.current = reconciled;
         baseFutureDependencies.current.patchModel(reconciled);
         message.info("检测到部分 Agent 已重新安装（ID 变化），已清除失效的节点选择，请重新选择需要使用的节点");
       }
