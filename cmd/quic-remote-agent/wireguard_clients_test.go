@@ -1099,7 +1099,7 @@ func TestBuildNetemTcCommand(t *testing.T) {
 	}
 }
 
-func TestCreateWireGuardClientInstanceAppliesTcNetem(t *testing.T) {
+func TestCreateWireGuardClientInstanceAppliesTcNetemAndUnderlay(t *testing.T) {
 	oldFn := jobrunner.CommandOutputWithTimeoutFn
 	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
 
@@ -1107,6 +1107,16 @@ func TestCreateWireGuardClientInstanceAppliesTcNetem(t *testing.T) {
 	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
 		executedCommands = append(executedCommands, cmdStr)
+		// The underlay setup asks the routing table which interface reaches
+		// the WireGuard endpoint; answer like the kernel would.
+		if name == "ip" && len(args) >= 2 && args[0] == "route" {
+			return "192.168.91.243 via 192.168.91.1 dev ens32 src 192.168.91.201 uid 0", nil
+		}
+		// The masquerade rule is probed with -C before being appended;
+		// report it absent so the append is exercised.
+		if name == "iptables" && len(args) >= 3 && args[2] == "-C" {
+			return "", os.ErrNotExist
+		}
 		return "", nil
 	}
 
@@ -1120,6 +1130,7 @@ func TestCreateWireGuardClientInstanceAppliesTcNetem(t *testing.T) {
 		Index:          1,
 		Namespace:      "sdp-test-ns",
 		Interface:      "wg-test",
+		Endpoint:       "192.168.91.243:60002",
 		PrivateKeyFile: confPath,
 		WeakNetwork: &WeakNetworkProfile{
 			Enabled:     true,
@@ -1136,16 +1147,29 @@ func TestCreateWireGuardClientInstanceAppliesTcNetem(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	var foundTc bool
+	hostVeth, nsVeth := wireGuardUnderlayVethNames("sdp-test-ns")
 	expectedTc := "ip netns exec sdp-test-ns tc qdisc add dev wg-test root netem delay 50ms 10ms loss 2.00% rate 1000kbit"
-	for _, cmd := range executedCommands {
-		if cmd == expectedTc {
-			foundTc = true
-			break
-		}
+	expected := []string{
+		expectedTc,
+		"ip link add " + hostVeth + " type veth peer name " + nsVeth,
+		"ip link set " + nsVeth + " netns sdp-test-ns",
+		"ip netns exec sdp-test-ns ip route replace default via 10.253.0.1 dev " + nsVeth + " table " + wireGuardUnderlayRouteTable,
+		"ip netns exec sdp-test-ns ip rule add fwmark " + wireGuardUnderlayFwMark + " lookup " + wireGuardUnderlayRouteTable + " priority " + wireGuardUnderlayRulePriority,
+		"ip netns exec sdp-test-ns wg set wg-test fwmark " + wireGuardUnderlayFwMark,
+		"sysctl -q -w net.ipv4.ip_forward=1",
+		"iptables -t nat -A POSTROUTING -s " + wireGuardUnderlayNet + " -o ens32 -j MASQUERADE",
 	}
-	if !foundTc {
-		t.Fatalf("tc netem command was not executed! Executed commands: %v", executedCommands)
+	for _, want := range expected {
+		var found bool
+		for _, cmd := range executedCommands {
+			if cmd == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("command %q was not executed! Executed commands: %v", want, executedCommands)
+		}
 	}
 }
 

@@ -1746,6 +1746,7 @@ func createWireGuardClientInstance(job *jobrunner.Job, inst WireGuardClientInsta
 	if cleanupExisting {
 		_ = jobrunner.RunJobCommand(job, "ip", "netns", "delete", inst.Namespace)
 		_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", inst.Interface)
+		deleteWireGuardUnderlay(job, inst.Namespace)
 		_ = removeWireGuardNamespaceResolver(inst.Namespace)
 	}
 	if err := writeWireGuardNamespaceResolver(inst); err != nil {
@@ -1776,6 +1777,14 @@ func createWireGuardClientInstance(job *jobrunner.Job, inst WireGuardClientInsta
 		if err := jobrunner.RunJobCommand(job, "ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", route, "dev", inst.Interface); err != nil {
 			return err
 		}
+	}
+	// The namespace is a sealed island by itself: without the underlay veth
+	// pair the handshake packets WireGuard emits to the endpoint have no way
+	// out and every load test over the tunnel dies on the first connect. Only
+	// WireGuard transport packets carry the fwmark; tunnel payloads stay on
+	// the wg interface.
+	if err := setupWireGuardClientUnderlay(job, inst); err != nil {
+		return err
 	}
 	if inst.WeakNetwork != nil && inst.WeakNetwork.Enabled {
 		tcCmd := buildNetemTcCommand(inst.Namespace, inst.Interface, inst.WeakNetwork)
@@ -2078,6 +2087,7 @@ func deleteWireGuardNamespace(job *jobrunner.Job, namespace string) (deleted, al
 	exists, err := wireGuardNamespaceExists(namespace)
 	if err == nil && !exists {
 		jobrunner.AppendJobLog(job, fmt.Sprintf("namespace %s already absent, cleanup skipped", namespace))
+		deleteWireGuardUnderlay(job, namespace)
 		if removeErr := removeWireGuardNamespaceResolver(namespace); removeErr != nil {
 			return false, false, removeErr
 		}
@@ -2094,6 +2104,7 @@ func deleteWireGuardNamespace(job *jobrunner.Job, namespace string) (deleted, al
 		jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] cleanup namespace=%s failed: %v", namespace, err))
 		return false, false, fmt.Errorf("namespace %s: %w", namespace, err)
 	}
+	deleteWireGuardUnderlay(job, namespace)
 	if err := removeWireGuardNamespaceResolver(namespace); err != nil {
 		return false, false, fmt.Errorf("namespace resolver %s: %w", namespace, err)
 	}
