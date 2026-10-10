@@ -136,6 +136,7 @@ func (s *Server) reconcileReverseIdentity(agentID string, snapshot map[string]an
 	if host == "" || host == "<nil>" {
 		return
 	}
+	name := strings.TrimSpace(fmt.Sprint(snapshot["name"]))
 
 	now := time.Now()
 	s.mu.Lock()
@@ -144,8 +145,19 @@ func (s *Server) reconcileReverseIdentity(agentID string, snapshot map[string]an
 		return
 	}
 	var candidateID string
+	// Identity is keyed on the stable Agent name (hostname-derived at install
+	// time) first, and host second. A reinstall can change the reported host
+	// (e.g. the Agent starts self-reporting a tunnel masquerade address), and
+	// a pure host match would then leave the stale offline record behind as a
+	// ghost entry. Name survives reinstalls on the same machine, so it is the
+	// more reliable key; host is kept as a fallback for records without a name.
 	for id, candidate := range s.agents {
-		if id == "" || id == agentID || candidate.Host != host {
+		if id == "" || id == agentID {
+			continue
+		}
+		if name != "" && candidate.Name == name {
+			// Same installed machine: strongest signal.
+		} else if candidate.Host != host {
 			continue
 		}
 		if candidate.Transport != "reverse" && !strings.HasPrefix(strings.ToLower(candidate.BaseURL), "reverse://") {
@@ -158,7 +170,7 @@ func (s *Server) reconcileReverseIdentity(agentID string, snapshot map[string]an
 			continue
 		}
 		if candidateID != "" {
-			// The host is not unique enough to migrate safely.
+			// Neither name nor host is unique enough to migrate safely.
 			s.mu.Unlock()
 			return
 		}

@@ -231,6 +231,66 @@ func TestReversePollRegistersStableAgent(t *testing.T) {
 	<-done
 }
 
+func TestReversePollMigratesOfflineAgentWhenHostChangedButNameStable(t *testing.T) {
+	// A reinstall can make the Agent self-report a different host (e.g. a
+	// tunnel masquerade address). The hostname-derived Name survives the
+	// reinstall, so the stale offline record must still be migrated instead of
+	// lingering as a ghost entry in the terminal list.
+	server := &Server{
+		agents: map[string]Agent{
+			"agt-old": {
+				ID:           "agt-old",
+				BaseURL:      "reverse://agt-old",
+				Transport:    "reverse",
+				Name:         "jmeter-slave-201",
+				DisplayName:  "业务节点-201",
+				Host:         "10.253.0.173",
+				AllowedRoles: []string{"load_generator"},
+				Status:       "offline",
+				AuthToken:    "old-token",
+			},
+		},
+		reverseSessions: map[string]*reverseSession{},
+		reversePending:  map[string]chan agentgateway.CommandResult{},
+		enrollmentToken: "enroll-stable",
+		bundleDir:       t.TempDir(),
+		storePath:       t.TempDir() + "/agents.json",
+	}
+	body, _ := json.Marshal(agentgateway.PollRequest{
+		ProtocolVersion: agentgateway.ProtocolVersionV1,
+		AgentID:         "agt-new",
+		AuthToken:       "enroll-stable",
+		Agent: map[string]any{
+			"host":         "192.168.91.201",
+			"name":         "jmeter-slave-201",
+			"display_name": "业务节点-201",
+			"version":      expectedLocalAgentVersion,
+		},
+	})
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		server.handleReversePoll(recorder, httptest.NewRequest(http.MethodPost, "/api/agent/session/poll", bytes.NewReader(body)))
+		close(done)
+	}()
+	session := awaitReverseSession(t, server, "agt-new")
+	session.Commands <- agentgateway.Command{ID: "finish", Method: http.MethodGet, Path: "/health", ExpiresAt: time.Now().Add(time.Second)}
+	<-done
+
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if _, exists := server.agents["agt-old"]; exists {
+		t.Fatal("stale offline Agent record with a changed host was not migrated by name")
+	}
+	got, exists := server.agents["agt-new"]
+	if !exists {
+		t.Fatal("migrated Agent record is missing")
+	}
+	if got.Name != "jmeter-slave-201" {
+		t.Fatalf("stable Agent name was not carried over: %q", got.Name)
+	}
+}
+
 func TestReversePollMigratesOfflineAgentAfterIdentityReset(t *testing.T) {
 	server := &Server{
 		agents: map[string]Agent{
