@@ -1413,7 +1413,16 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
       let activeNamespace: string | undefined = undefined;
       if (remote) {
         setPipelineStage("阶段 4/4: 创建 WireGuard 客户端建立虚拟隧道并启动 20s Token 续存...");
-        const selectedAgentId = clientIds[0] || onlineClients[0]?.id;
+        // 优先使用在线 Agent：配置里的 id 可能因为 Agent 重装后 id 变化而已失效，
+        // 直接派发到不存在的 id 会导致任务永远不完成、隧道永远不就绪。
+        const selectedAgentId = onlineClients[0]?.id || clientIds[0];
+        const selectedAgentExists = pressureTestAgents.some((agent) => agent.id === selectedAgentId);
+        if (clientIds.length > 0 && !selectedAgentExists) {
+          return { ok: false, error: `选择的执行端 Agent 已失效（${selectedAgentId}），可能因 Agent 重装导致 ID 变化或节点已从终端管理移除。请重新选择在线 Agent 后再试。` };
+        }
+        if (clientIds.length > 0 && selectedAgentExists && !onlineClients.length) {
+          return { ok: false, error: `选择的执行端 Agent 当前离线（${selectedAgentId}），请刷新终端管理确认节点在线，或改选其他在线 Agent。` };
+        }
         patchModel({
           ...model,
           wireguardClientSim: {
@@ -1467,6 +1476,10 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           const currentJobs = wireGuardClientsJobsRef?.current || [];
           if (currentJobs.some((j) => j.status === "failed")) {
             return { ok: false, error: "WireGuard 虚拟隧道创建失败，请查看客户端专项日志" };
+          }
+          // Agent 掉线/失效时任务永远不会完成，立刻中止并给出可读原因，避免干等超时。
+          if (currentJobs.some((j) => /not connected|无法从执行端确认任务状态|节点已离线|agent not found/i.test(j.error || ""))) {
+            return { ok: false, error: "创建 WireGuard 客户端失败：执行端 Agent 已掉线或失效（重装后 ID 变化也会导致失效）。请刷新终端管理确认节点在线，并重新选择在线 Agent 后重试。" };
           }
           if (currentJobs.length > 0 && currentJobs.every((j) => j.status === "done")) {
             tunnelReady = true;
