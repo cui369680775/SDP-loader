@@ -867,24 +867,31 @@ export function AcceptanceTaskView() {
 		const timer = window.setInterval(() => {
 			const elapsed = Math.floor((Date.now() - capacityTask.observeStartedAt!) / 1000);
 			const remaining = Math.max(0, totalHoldSec - elapsed);
-			onlineMinReadyRef.current = Math.min(onlineMinReadyRef.current, wireGuardClientReadyCount);
+			// 只采信有就绪明细的轮次：Agent 状态瞬时失败/在途重连时 health rows 与
+			// 任务列表会短暂为空，把它当成 0 会把整档永久钉死成未达标（就绪 5/5
+			// 却判 0/5 就是这么来的）。缺证据不等于 0 在线。
+			const tickHasEvidence = wireGuardClientHealthRows.length > 0 || (wireGuardClientsJobs || []).length > 0;
+			if (tickHasEvidence) onlineMinReadyRef.current = Math.min(onlineMinReadyRef.current, wireGuardClientReadyCount);
 			if (remaining <= 0) {
 				window.clearInterval(timer);
-				// 与 evaluateCapacityAcceptance 同口径：无 95% 容忍，按期内最低就绪数
-				// 对目标值判定（AGENTS.md：有效证据低于目标即 fail）。
-				const minReady = Math.min(onlineMinReadyRef.current, wireGuardClientReadyCount);
-				const isPassed = minReady >= capacityTask.target;
+				// 同样口径：整档都没拿到过就绪明细 = 缺证据（无法判定），
+				// 只有拿得到明细且低于目标才判未达标。
+				const finalHasEvidence = onlineMinReadyRef.current !== Number.POSITIVE_INFINITY;
+				const minReady = finalHasEvidence ? Math.min(onlineMinReadyRef.current, wireGuardClientReadyCount) : wireGuardClientReadyCount;
+				const isPassed = finalHasEvidence && minReady >= capacityTask.target;
 				setCapacityTask((prev) => prev ? {
 					...prev,
-					stage: isPassed ? "complete" : "failed",
+					stage: isPassed || !finalHasEvidence ? "complete" : "failed",
 					observeRemainingSec: 0,
-					finalReadyCount: minReady
+					finalReadyCount: finalHasEvidence ? minReady : undefined
 				} : prev);
 				setOnlineUsersPoints((prev) => [
 					...prev.slice(-199),
 					{ time: new Date().toLocaleTimeString(), online: wireGuardClientReadyCount, target: capacityTask.target }
 				]);
-				if (capacityTask.observeStartFailed) {
+				if (!finalHasEvidence) {
+					message.warning("稳态保持期内未取到任何客户端就绪明细，缺证据无法判定；请检查 Agent 状态轮询是否持续中断（不代表被测节点未达标）。");
+				} else if (capacityTask.observeStartFailed) {
 					message.error(`稳态在线观测未启动，Token 续存与在线用户数均无有效证据，本次验收无法判定（不代表被测节点未达标）：稳态期内最低就绪 ${minReady}/${capacityTask.target} 个客户端。`);
 				} else if (isPassed) {
 					message.success(`最大在线用户数验收达标！在 ${totalHoldSec} 秒稳态保持期内，最低就绪保持 ${minReady}/${capacityTask.target} 个客户端在线且 Token 续存正常。`);
