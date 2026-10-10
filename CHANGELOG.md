@@ -1125,3 +1125,14 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+## 2026-10-10 :: b87a7ac :: fix(隧道): masquerade 规则加 -w 等锁+互斥+重试，修并发建池 xtables 锁争用导致池创建中断
+
+- 现象一：最大隧道吞吐量启动在线观测失败 `open .../wg-clients-req-.../output/clients.json: no such file or directory`；最大并发连接报 `客户端池创建未完成：client 1: underlay sdp-client-001: masquerade ... iptables -t nat -A POSTROUTING ... failed: exit status 4: Another app is currently holding the xtables lock`；报错后新建连接测试一并失效
+- 根因：三个报错同源。createWireGuardClientBatch 最多 32 worker 并发建池，每个 worker 都对同一条全局 underlay masquerade 规则先 -C 检查再 -A 添加；这些 iptables 调用既互相抢 xtables 锁(exit status 4)，又有 check-then-add 竞态。任一 worker 失败即中断整池创建，clients.json 不产出，于是 observe/start 读不到它报 no such file，新建连接也因池不存在而失败
+- 修复：所有 iptables 调用加 -w 15 等锁而非立刻失败；进程内互斥把 check-then-add 串行化保证规则只加一次；-A 失败先重新 -C 再退避重试(最多 3 次)避免重复规则
+- 测试：新增 2 例(抢锁重试成功、规则已存在则跳过)，同步更新既有 netem/underlay 用例的 -C 探测与期望命令
+- 门禁：rtk go test ./... 684 通过(27 个包) / rtk git diff --check 干净
+
+---
+
