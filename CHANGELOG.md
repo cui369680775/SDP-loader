@@ -1147,3 +1147,14 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+## 2026-10-10 :: 9b61d6d :: fix(构建): 去掉 Tauri beforeBuildCommand 重复编译前端
+
+- 打包时前端被 Vite 编译两遍：build_desktop.ps1 的 Ensure-FrontendBuild 先跑 npm run build，紧接着 Ensure-TauriBuild 里的 npm run tauri build 又触发 tauri.conf.json 的 beforeBuildCommand(npm run build) 再编译一次，白费 30-40 秒
+- 修复：新增跨平台包装 gui-modern/scripts/tauri-prebuild.mjs，检测环境变量 SDP_FRONTEND_PREBUILT。发布路径由 build_desktop.ps1 设置该变量，Tauri 的 before 步骤跳过前端构建(dist 刚由外层构建好且未变动)；单独跑 npm run tauri build(dev) 时变量不存在，行为不变照常构建
+- 前端输入哈希仍只由 build_desktop.ps1 一处维护，避免两处哈希不同步
+- 已实测两个分支：设变量时秒退跳过、未设变量时正常完成 tsc -b + vite build；PS1 解析通过
+- 门禁：rtk git diff --check 干净
+
+---
+
