@@ -123,6 +123,49 @@ else
   echo "sha256sum is required to verify the offline Agent bundle" >&2
   exit 5
 fi
+# Pre-flight check for the Agent listen port. In reverse mode the Manager
+# controls this Agent through the outbound tunnel (the manager.urls poll), so
+# the listen port only serves the local health probe -- picking a different one
+# never breaks Manager control. What it does break is startup: if the port is
+# already taken the Agent cannot bind, the health probe fails, and the install
+# dies with a confusing "did not become healthy". Detect it here and say who is
+# holding the port and how to move it.
+detect_listen_port() {
+  local digits="${1##*:}"
+  case "$digits" in
+    ""|*[!0-9]*) echo ""; return 1 ;;
+  esac
+  echo "$digits"
+}
+
+LISTEN_PORT="$(detect_listen_port "$LISTEN")"
+if [ -n "$LISTEN_PORT" ]; then
+  port_holders=""
+  if command -v ss >/dev/null 2>&1; then
+    port_holders="$(ss -ltnp 2>/dev/null | grep -E "LISTEN[[:space:]]+.*[:.]$LISTEN_PORT[[:space:]]" || true)"
+  fi
+  if [ -z "$port_holders" ] && command -v netstat >/dev/null 2>&1; then
+    port_holders="$(netstat -ltnp 2>/dev/null | grep -E "[:.]$LISTEN_PORT[[:space:]]" || true)"
+  fi
+  if [ -n "$port_holders" ]; then
+    echo "" >&2
+    echo "[WARN] Listen port $LISTEN_PORT is already in use before install:" >&2
+    echo "$port_holders" | sed "s/^/       /" >&2
+    if echo "$port_holders" | grep -qi "quic-remote-agent"; then
+      echo "" >&2
+      echo "       It is held by an existing SDP Agent (quic-remote-agent)." >&2
+      echo "       Stop or uninstall it first (scripts/uninstall.sh), then re-run this installer." >&2
+    else
+      echo "" >&2
+      echo "       This port belongs to another process. You can install on a different" >&2
+      echo "       port, for example:" >&2
+      echo "         sudo ./install-agent.sh --manager-url <url> --listen :18082" >&2
+      echo "       In reverse mode this only changes the local health probe; the" >&2
+      echo "       Manager controls the Agent over the outbound tunnel regardless of port." >&2
+    fi
+    echo "" >&2
+  fi
+fi
 
 install_network_tools() {
   command -v ip >/dev/null 2>&1 && command -v wg >/dev/null 2>&1 && return 0
