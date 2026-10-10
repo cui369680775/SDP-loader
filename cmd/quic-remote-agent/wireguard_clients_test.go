@@ -1114,7 +1114,7 @@ func TestCreateWireGuardClientInstanceAppliesTcNetemAndUnderlay(t *testing.T) {
 		}
 		// The masquerade rule is probed with -C before being appended;
 		// report it absent so the append is exercised.
-		if name == "iptables" && len(args) >= 3 && args[2] == "-C" {
+		if name == "iptables" && strings.Contains(strings.Join(args, " "), " -C ") {
 			return "", os.ErrNotExist
 		}
 		return "", nil
@@ -1157,7 +1157,7 @@ func TestCreateWireGuardClientInstanceAppliesTcNetemAndUnderlay(t *testing.T) {
 		"ip netns exec sdp-test-ns ip rule add fwmark " + wireGuardUnderlayFwMark + " lookup " + wireGuardUnderlayRouteTable + " priority " + wireGuardUnderlayRulePriority,
 		"ip netns exec sdp-test-ns wg set wg-test fwmark " + wireGuardUnderlayFwMark,
 		"sysctl -q -w net.ipv4.ip_forward=1",
-		"iptables -t nat -A POSTROUTING -s " + wireGuardUnderlayNet + " -o ens32 -j MASQUERADE",
+		"iptables " + strings.Join(wireGuardIptablesArgs("-t", "nat", "-A", "POSTROUTING", "-s", wireGuardUnderlayNet, "-o", "ens32", "-j", "MASQUERADE"), " "),
 	}
 	for _, want := range expected {
 		var found bool
@@ -1807,4 +1807,73 @@ func jobLogContains(job *jobrunner.Job, needle string) bool {
 		}
 	}
 	return false
+}
+
+func TestEnsureWireGuardUnderlayMasqueradeWaitsForLockAndRetries(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+
+	var mu sync.Mutex
+	addCalls := 0
+	sawWaitFlag := false
+	jobrunner.CommandOutputWithTimeoutFn = func(_ time.Duration, name string, args ...string) (string, error) {
+		if name != "iptables" {
+			return "", fmt.Errorf("unexpected command %s", name)
+		}
+		joined := strings.Join(args, " ")
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(joined, "-w ") {
+			sawWaitFlag = true
+		}
+		if strings.Contains(joined, " -C ") {
+			// rule not present yet
+			return "", errors.New("iptables: Bad rule (does a matching rule exist in that chain?).")
+		}
+		// add path: the first attempt loses the xtables lock race exactly as the
+		// real parallel pool build did, the retry then succeeds.
+		addCalls++
+		if addCalls == 1 {
+			return "", errors.New("iptables: Another app is currently holding the xtables lock. Perhaps you want to use the -w option?")
+		}
+		return "", nil
+	}
+
+	job := &jobrunner.Job{ID: "masq-retry", LogMode: "quiet", OutputDir: t.TempDir()}
+	if err := ensureWireGuardUnderlayMasquerade(job, "ens32"); err != nil {
+		t.Fatalf("expected the retry to succeed despite the xtables lock, got %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if addCalls < 2 {
+		t.Fatalf("expected an initial add plus a retry, got %d add attempts", addCalls)
+	}
+	if !sawWaitFlag {
+		t.Fatal("iptables invocations must pass -w so they wait for the xtables lock")
+	}
+}
+
+func TestEnsureWireGuardUnderlayMasqueradeSkipsWhenRulePresent(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+
+	addCalls := 0
+	jobrunner.CommandOutputWithTimeoutFn = func(_ time.Duration, name string, args ...string) (string, error) {
+		if name != "iptables" {
+			return "", fmt.Errorf("unexpected command %s", name)
+		}
+		if strings.Contains(strings.Join(args, " "), " -C ") {
+			return "", nil // rule already present
+		}
+		addCalls++
+		return "", nil
+	}
+
+	job := &jobrunner.Job{ID: "masq-present", LogMode: "quiet", OutputDir: t.TempDir()}
+	if err := ensureWireGuardUnderlayMasquerade(job, "ens32"); err != nil {
+		t.Fatalf("unexpected error when the rule already exists: %v", err)
+	}
+	if addCalls != 0 {
+		t.Fatalf("must not append when the rule is present, got %d add attempts", addCalls)
+	}
 }

@@ -6,6 +6,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"quic-loader/internal/jobrunner"
 )
@@ -175,18 +177,54 @@ func setupWireGuardClientUnderlay(job *jobrunner.Job, inst WireGuardClientInstan
 	return nil
 }
 
+// createWireGuardClientBatch runs up to 32 workers in parallel and every one of
+// them reaches the masquerade setup below. Without a mutex they race on the
+// check-then-add of the SAME shared rule: all of them can observe it as absent
+// and then all append it, while each iptables call also fights every other
+// process on the host for the xtables lock (exit status 4). Serialize the whole
+// check-then-add so the rule is added exactly once, and let iptables wait for
+// the lock instead of failing instantly.
+var wireGuardMasqueradeMu sync.Mutex
+
+// wireGuardIptablesArgs prefixes every iptables invocation with -w so the call
+// waits up to wireGuardIptablesWaitSec for the xtables lock to be released
+// instead of aborting with "Another app is currently holding the xtables lock".
+const (
+	wireGuardIptablesWaitSec = "15"
+	wireGuardMasqueradeTries = 3
+)
+
+func wireGuardIptablesArgs(rest ...string) []string {
+	return append([]string{"-w", wireGuardIptablesWaitSec}, rest...)
+}
+
 // ensureWireGuardUnderlayMasquerade makes the underlay subnet routable from
 // the outside: without SNAT the gateway answers to 10.253.x.2, which it has
 // no route for, and the tunnel stays one-way. The rule covers the whole
 // underlay aggregate and is added at most once.
 func ensureWireGuardUnderlayMasquerade(job *jobrunner.Job, uplink string) error {
-	if err := jobrunner.CommandOK("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", wireGuardUnderlayNet, "-o", uplink, "-j", "MASQUERADE"); err == nil {
+	wireGuardMasqueradeMu.Lock()
+	defer wireGuardMasqueradeMu.Unlock()
+	check := wireGuardIptablesArgs("-t", "nat", "-C", "POSTROUTING", "-s", wireGuardUnderlayNet, "-o", uplink, "-j", "MASQUERADE")
+	if err := jobrunner.CommandOK("iptables", check...); err == nil {
 		return nil
 	}
-	if err := jobrunner.RunJobCommand(job, "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", wireGuardUnderlayNet, "-o", uplink, "-j", "MASQUERADE"); err != nil {
-		return fmt.Errorf("masquerade underlay %s out %s: %w", wireGuardUnderlayNet, uplink, err)
+	add := wireGuardIptablesArgs("-t", "nat", "-A", "POSTROUTING", "-s", wireGuardUnderlayNet, "-o", uplink, "-j", "MASQUERADE")
+	var lastErr error
+	for attempt := 0; attempt < wireGuardMasqueradeTries; attempt++ {
+		if attempt > 0 {
+			// Another process may have added the rule while we backed off, so
+			// re-check before appending a duplicate.
+			if err := jobrunner.CommandOK("iptables", check...); err == nil {
+				return nil
+			}
+			time.Sleep(time.Duration(attempt) * 300 * time.Millisecond)
+		}
+		if lastErr = jobrunner.RunJobCommand(job, "iptables", add...); lastErr == nil {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("masquerade underlay %s out %s: %w", wireGuardUnderlayNet, uplink, lastErr)
 }
 
 // deleteWireGuardUnderlay removes the host side of the namespace underlay
