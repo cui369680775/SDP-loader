@@ -680,7 +680,11 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 		  : clientKeepalive === jobKeepalive?.by_namespace?.[namespace]
 		    ? jobKeepalive
 		    : observeKeepalive || jobKeepalive;
-		const keepalivePhase = String(keepalive?.phase || (observe ? "steady" : "creating"));
+		const keepalivePhase = String(
+		  (observe ? observeKeepalive?.phase || "steady" : undefined)
+		  || keepalive?.phase
+		  || (observe ? "steady" : "creating")
+		);
         const tokenKeepaliveAttempts = Number(clientKeepalive?.attempts || 0);
         const tokenKeepaliveSucceeded = Number(clientKeepalive?.succeeded || 0);
         const tokenKeepaliveFailed = Number(clientKeepalive?.failed || 0);

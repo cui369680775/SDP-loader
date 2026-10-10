@@ -356,7 +356,7 @@ export function AcceptanceTaskView() {
 	const capacityAgentSnapshots = onlineClients
 		.map((agent) => agent.capacity || agent.agent_validity)
 		.filter((item): item is NonNullable<typeof item> => Boolean(item));
-	const agentGate = agentResourceGate(capacityAgentSnapshots, capacityTask?.target);
+	const agentGate = agentResourceGate(capacityAgentSnapshots, capacityTask?.clientCount ?? capacityTask?.target);
 	// 任务执行中固定按 running 处理：不让上一轮 businessSummaryRaw 或建池期
 	// 快照在新任务启动后提前给出 pass/fail 终态结论（历史串台）。
 	const capacityResult = useMemo(() => capacityTask && capacityTaskMetric ? evaluateCapacityAcceptance({
@@ -370,7 +370,8 @@ export function AcceptanceTaskView() {
 			: wireGuardClientReadyCount,
 		healthRows: wireGuardClientHealthRows.length,
 		capacity: businessSummaryRaw?.capacity,
-		agentValidity: capacityAgentSnapshots
+		agentValidity: capacityAgentSnapshots,
+		clientCount: capacityTask?.clientCount
 	}) : null, [businessPhase, businessSummaryRaw, capacityAgentSnapshots, capacityInputTarget, capacityTask, capacityTaskBusy, capacityTaskMetric, wireGuardClientHealthRows.length, wireGuardClientReadyCount, wireGuardClientsPhase]);
 	const wireGuardClientCreatedCount = useMemo(() => {
 		const fromJobs = (wireGuardClientsJobs || []).reduce((sum, job) => {
@@ -1907,7 +1908,10 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 		const failedTargets = records.filter((record) => record.state === "fail").map((record) => record.target);
 		const previousPassed = passedTargets.length ? Math.max(...passedTargets) : undefined;
 		const upperFailed = failedTargets.length ? Math.min(...failedTargets) : undefined;
-		const gate = agentResourceGate(capacityAgentSnapshots, capacityPeakProbe.currentTarget);
+		const peakProbeGateTarget = selectedCapacityMetric === "online_users"
+			? capacityPeakProbe.currentTarget
+			: Math.max(1, Number(capacityClientCount) || 1);
+		const gate = agentResourceGate(capacityAgentSnapshots, peakProbeGateTarget);
 		const decision = nextCapacityPeakProbe({
 			currentTarget: capacityPeakProbe.currentTarget,
 			currentState: state,
@@ -2994,7 +2998,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                           : "正在通过虚拟隧道向目标服务发起连接与业务测量..."}
                       </Typography.Text>
                       {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" ? (
-                        <Tag color="green">已上线就绪: {wireGuardClientReadyCount} / {capacityTask.target || capacityTask.clientCount}</Tag>
+                        <Tag color="green">已上线就绪: {wireGuardClientReadyCount} / {capacityTask.clientCount}</Tag>
                       ) : null}
                     </div>
                     {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" ? (
@@ -3204,6 +3208,16 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           {/* 1. 验收结论 Banner */}
           {(() => {
             const isTunnel = acceptanceMetric === "tunnel";
+            // 无法判定/未达标时把首个业务失败样本摆到横幅上：连接类验收拿不到证据时，
+            // 只有失败样本能说明是隧道没建连、目标不可达还是被测节点拒绝。
+            const firstBusinessFailure = (() => {
+              const samples = Array.isArray(businessSummaryRaw?.failure_samples) ? businessSummaryRaw.failure_samples : [];
+              const sample = samples.find((item: any) => item?.error_msg || item?.error_type) || samples[0];
+              if (!sample) return "";
+              const detail = [sample.error_type, sample.error_msg].filter(Boolean).join(": ");
+              if (!detail) return "";
+              return `首个失败样本：${sample.user || "-"} ${detail}${sample.status_code ? ` (HTTP ${sample.status_code})` : ""}`;
+            })();
             let bannerClass = "idle";
             let verdictTag = <Tag color="default">待执行 IDLE</Tag>;
             let titleText = "";
@@ -3329,7 +3343,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 titleText = `最大并发连接数：准备就绪 (目标: ${target} 连接)`;
                 rateText = "基准线";
               }
-              descText = capacityResult?.explanation || `将在 ${capacityClientCount} 个隧道客户端内并发发起并保持 ${target} 条长连接。`;
+              descText = [capacityResult?.explanation || `将在 ${capacityClientCount} 个隧道客户端内并发发起并保持 ${target} 条长连接。`, firstBusinessFailure].filter(Boolean).join("。");
             } else {
               const target = capacityTask?.target || capacityInputTarget;
               const cpsPeak = Number(businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak || 0);
@@ -3359,7 +3373,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 titleText = `新建连接数/秒：准备就绪 (目标: ${target} CPS)`;
                 rateText = "基准线";
               }
-              descText = capacityResult?.explanation || `将在 ${capacityClientCount} 个隧道客户端内关闭连接复用发起持续新建请求，评估网关 CPS 极限。`;
+              descText = [capacityResult?.explanation || `将在 ${capacityClientCount} 个隧道客户端内关闭连接复用发起持续新建请求，评估网关 CPS 极限。`, firstBusinessFailure].filter(Boolean).join("。");
             }
 
             return (
@@ -3437,7 +3451,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 />
                 <MetricTile
                   label="Token 续存率"
-                  value={wireGuardTokenKeepaliveTotals.attempts > 0 ? `${((wireGuardTokenKeepaliveTotals.succeeded / wireGuardTokenKeepaliveTotals.attempts) * 100).toFixed(1)}%` : (capacityTask?.stage === "observing_online" ? "100%" : (wireGuardClientReadyCount > 0 ? "稳态保持中启动" : "-"))}
+                  value={wireGuardTokenKeepaliveTotals.attempts > 0 ? `${((wireGuardTokenKeepaliveTotals.succeeded / wireGuardTokenKeepaliveTotals.attempts) * 100).toFixed(1)}%` : (capacityTask?.stage === "observing_online" ? "等待首轮续存" : (wireGuardClientReadyCount > 0 ? "稳态保持中启动" : "-"))}
                   tone={wireGuardTokenKeepaliveTotals.failed > 0 ? "error" : wireGuardTokenKeepaliveTotals.succeeded > 0 ? "success" : "default"}
                   footnote={wireGuardTokenKeepaliveTotals.attempts > 0 ? `成功 ${wireGuardTokenKeepaliveTotals.succeeded} / 失败 ${wireGuardTokenKeepaliveTotals.failed}` : (capacityTask?.stage === "observing_online" ? "稳态期持续保活" : "建池完成后每20s保活")}
                 />

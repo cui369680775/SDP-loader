@@ -358,6 +358,33 @@ describe("capacity acceptance with the agent resource gate", () => {
 		expect(online(2500, 2500, { status: "invalid", suggested_max_online_users: 2000, headroom_users: -500 }).state).toBe("pass");
 	});
 
+	it("gates connection metrics against the client budget, not the connection target", () => {
+		// 建议容量是用户/命名空间口径：目标 10000 连接不是 10000 个隧道客户端，
+		// 用它比建议在线用户数会把并发连接指标误判成 Agent 触顶。
+		const evidence = {
+			connection_mode: "hold_open",
+			connection_peak_basis: "overlapping_hold_open_windows",
+			hold_open_connection_windows: [{ started_at_unix_ms: 1, ended_at_unix_ms: 1000, connections: 0 }],
+			max_business_tcp_tls_connections: 0
+		};
+		expect(evaluateCapacityAcceptance({
+			metric: "concurrent_connections",
+			target: 10000,
+			clientCount: 20,
+			phase: "done",
+			capacity: evidence,
+			agentValidity: [{ status: "valid", suggested_max_online_users: 800, headroom_users: 800 }, { status: "valid", suggested_max_online_users: 633, headroom_users: 633 }]
+		}).state).toBe("fail");
+		expect(evaluateCapacityAcceptance({
+			metric: "concurrent_connections",
+			target: 10000,
+			clientCount: 2000,
+			phase: "done",
+			capacity: evidence,
+			agentValidity: [{ status: "valid", suggested_max_online_users: 800, headroom_users: 800 }, { status: "valid", suggested_max_online_users: 633, headroom_users: 633 }]
+		}).state).toBe("inconclusive");
+	});
+
 	it("gates a held-connection failure the same way as online users", () => {
 		const evidence = {
 			connection_mode: "hold_open",

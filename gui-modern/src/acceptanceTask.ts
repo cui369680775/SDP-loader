@@ -222,8 +222,11 @@ export function evaluateCapacityAcceptance(input: {
   healthRows?: number;
   capacity?: any;
   agentValidity?: AgentValiditySnapshot | AgentValiditySnapshot[] | null;
+  clientCount?: number;
 }): CapacityAcceptanceResult {
-  const gate = agentResourceGate(input.agentValidity, input.target);
+  // 建议容量是用户/命名空间口径：连接数与 CPS 目标不能直接去比，否则并发连接
+  // 指标会被误判成 Agent 触顶。
+  const gate = agentResourceGate(input.agentValidity, input.clientCount ?? input.target);
   const withGate = (result: CapacityAcceptanceResult): CapacityAcceptanceResult => {
     if (result.state !== "fail" || !gate.exhausted) return result;
     return {

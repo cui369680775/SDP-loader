@@ -270,7 +270,7 @@ function parseServerIntervalLine(rawLine: string): { stream: string; startSec: n
   return null;
 }
 
-function normalizeInterval(input: any, protocol: TunnelProtocol, base: TunnelSummary, index: number, serverStats?: Map<string, ServerIntervalStats>): TunnelLogSample | null {
+function normalizeInterval(input: any, protocol: TunnelProtocol, base: TunnelSummary, index: number, serverStats?: Map<string, ServerIntervalStats>, serverList?: ServerIntervalStats[]): TunnelLogSample | null {
   const sum = input?.sum || input?.sum_sent || input?.sum_received;
   if (!sum || typeof sum !== "object") return null;
   const startSec = numberValue(sum.start ?? input?.start);
@@ -280,7 +280,8 @@ function normalizeInterval(input: any, protocol: TunnelProtocol, base: TunnelSum
   const sentMbps = mbpsFromBits(sentSource?.bits_per_second);
   // 客户端 interval 只有一个方向的 `sum`；服务端回报的接收侧数据在
   // server_output_text 里，逐秒匹配到本区间时优先采用。
-  const stats = serverStats?.get(serverIntervalKey(startSec, endSec));
+  const stats = serverStats?.get(serverIntervalKey(startSec, endSec))
+    ?? (serverList?.length ? matchServerInterval(serverList, startSec, endSec) : undefined);
   const receivedMbps = stats?.receivedMbps ?? (receivedSource ? mbpsFromBits(receivedSource.bits_per_second) : undefined);
   const lostPackets = stats?.lostPackets ?? optionalNumber(sum.lost_packets);
   const packets = stats?.packets ?? optionalNumber(sum.packets);
@@ -326,7 +327,7 @@ function jsonObjectsFromLog(log: string): any[] {
   return out;
 }
 
-export function parseIperf3ClientLogSamples(log: string, base: TunnelSummary, agent = base.agent): TunnelLogSample[] {
+export function parseIperf3ClientLogSamples(log: string, base: TunnelSummary, agent = base.agent, serverIntervals?: ServerIntervalStats[]): TunnelLogSample[] {
   const objects = jsonObjectsFromLog(log);
   const protocol = base.protocol;
   const intervals: any[] = [];
@@ -355,8 +356,13 @@ export function parseIperf3ClientLogSamples(log: string, base: TunnelSummary, ag
       for (const [key, stats] of parseServerOutputIntervals(text)) serverStats.set(key, stats);
     }
   }
+  // 运行中客户端日志里还没有 server_output_text 事件，接收侧数据来自轮询时的服务端
+  // console；它作为容差回退来源附在文本解析出的区间之后。
+  const serverList: ServerIntervalStats[] | undefined = serverIntervals?.length
+    ? (serverStats ? [...serverStats.values(), ...serverIntervals] : serverIntervals)
+    : undefined;
   return intervals
-    .map((item, index) => normalizeInterval(item, protocol, { ...base, agent }, index, serverStats))
+    .map((item, index) => normalizeInterval(item, protocol, { ...base, agent }, index, serverStats, serverList))
     .filter((item): item is TunnelLogSample => Boolean(item));
 }
 
@@ -376,7 +382,7 @@ export function parseIperf3ClientLogSamples(log: string, base: TunnelSummary, ag
 export function buildTunnelSampleRows(
   job: { jobId?: string; label: string; status: string; startedAt?: string; iperf3ClientLog?: string },
   summary: TunnelSummary,
-  options: { sampledAt: string; terminal: boolean }
+  options: { sampledAt: string; terminal: boolean; serverIntervals?: ServerIntervalStats[] }
 ): TunnelSampleRecord[] {
   const identity = job.jobId || job.label;
   const final = options.terminal && !summary.partial;
@@ -390,7 +396,7 @@ export function buildTunnelSampleRows(
   };
   if (!job.iperf3ClientLog) return [finalRow];
   const startedMs = job.startedAt ? new Date(job.startedAt).getTime() : Number.NaN;
-  const intervalRows = parseIperf3ClientLogSamples(job.iperf3ClientLog, summary, job.label).map((sample) => ({
+  const intervalRows = parseIperf3ClientLogSamples(job.iperf3ClientLog, summary, job.label, options.serverIntervals).map((sample) => ({
     ...sample,
     key: `${identity}-interval-${sample.intervalIndex}`,
     sampledAt: Number.isFinite(startedMs)

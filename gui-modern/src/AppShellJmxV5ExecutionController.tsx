@@ -1124,7 +1124,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       const nextSampleRows = nextJobs.flatMap((job) => {
         const summary = withServerConsole(normalizeTunnelSummary(job.summary, job.label));
         if (!summary) return [];
-        return buildTunnelSampleRows(job, summary, { sampledAt, terminal: isTerminalJobStatus(job.status) }) as TunnelSampleRow[];
+        return buildTunnelSampleRows(job, summary, { sampledAt, terminal: isTerminalJobStatus(job.status), serverIntervals: serverConsoleIntervals }) as TunnelSampleRow[];
       });
       if (nextSampleRows.length) {
         const nextSamples = mergeTunnelSampleRows(tunnelSamplesRef.current, nextSampleRows as TunnelSampleRecord[]);

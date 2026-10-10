@@ -215,6 +215,27 @@ describe("buildTunnelSampleRows", () => {
     expect(rows[0].sampledAt).toBe("2026-08-17T10:43:37.000Z");
   });
 
+  it("fills running-interval receive rate, loss and jitter from the polled server console", () => {
+    const serverConsole = parseServerOutputIntervalList([
+      "[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams",
+      "[  5]   0.00-1.00   sec  91.1 MBytes  750 Mbits/sec  0.011 ms  185/73243 (0.253%)  ",
+      "[  5]   1.00-2.00   sec  91.1 MBytes  750 Mbits/sec  0.013 ms  200/73243 (0.273%)  "
+    ].join("\n"));
+    const rows = buildTunnelSampleRows(
+      { ...job, status: "running" },
+      { ...FINAL_SUMMARY, partial: true, receivedMbps: undefined },
+      { sampledAt: "2026-08-17T10:44:00.000Z", terminal: false, serverIntervals: serverConsole }
+    );
+
+    // 运行中客户端 interval 只有发送侧；接收速率/丢包/Jitter 必须由轮询到的
+    // 服务端 console 逐秒补齐，否则丢包率与抖动图在采样期间全空。
+    expect(rows[0].receivedMbps).toBe(750);
+    expect(rows[0].lossPercent).toBe(0.253);
+    expect(rows[0].jitterMs).toBe(0.011);
+    expect(rows[1].receivedMbps).toBe(750);
+    expect(rows[1].lossPercent).toBe(0.273);
+  });
+
   it("does not mark a stopped job without a final iperf3 summary as final", () => {
     const rows = buildTunnelSampleRows(
       { ...job, status: "stopped" },
