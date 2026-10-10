@@ -665,10 +665,22 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 		const health = isObservedActive ? { ...item, ...observedHealth } : capacityReady
 		  ? { ...item, ready: true, namespace_exists: true, interface_exists: true, address_configured: true, routes_configured: 1, peer_configured: true }
 		  : (observedHealth ? { ...item, ...observedHealth, ready: item.ready ?? observedHealth.ready } : item);
-		const keepalive = observe?.summary?.token_keepalive || job.summary?.token_keepalive;
-		const keepalivePhase = String((observe?.summary?.token_keepalive as any)?.phase || (job.summary?.token_keepalive as any)?.phase || (observe ? "steady" : "creating"));
 		const namespace = String(health.namespace || fallback.namespace || "");
-		const clientKeepalive = keepalive?.by_namespace?.[namespace];
+		const jobKeepalive = job.summary?.token_keepalive as any;
+		const observeKeepalive = observe?.summary?.token_keepalive as any;
+		// 稳态observe 的续存数据才是当前真实状态；创建任务那份快照在建完池时就冻结了
+		// （keepalive goroutine 随job 结束停止），最后一批创建的客户端在里面永远
+		// 是 attempts=0，任务结束后整列会一直显示「【创建期】等待首次 refreshToken」。
+		// 所以按命名空间取数时优先用 observe 的条目，只有它还没有任何成功续存时才
+		// 回退创建期条目兜底。
+		const nsCandidates = [observeKeepalive?.by_namespace?.[namespace], jobKeepalive?.by_namespace?.[namespace]].filter(Boolean) as any[];
+		const clientKeepalive = nsCandidates.find((item) => Number(item.attempts || 0) > 0) || nsCandidates[0];
+		const keepalive = clientKeepalive === observeKeepalive?.by_namespace?.[namespace]
+		  ? observeKeepalive
+		  : clientKeepalive === jobKeepalive?.by_namespace?.[namespace]
+		    ? jobKeepalive
+		    : observeKeepalive || jobKeepalive;
+		const keepalivePhase = String(keepalive?.phase || (observe ? "steady" : "creating"));
         const tokenKeepaliveAttempts = Number(clientKeepalive?.attempts || 0);
         const tokenKeepaliveSucceeded = Number(clientKeepalive?.succeeded || 0);
         const tokenKeepaliveFailed = Number(clientKeepalive?.failed || 0);
@@ -686,7 +698,11 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
             ? "登录已过期，请重新生成上下文"
             : tokenKeepaliveAttempts > 0
               ? `【${phaseLabel}】${tokenKeepaliveSucceeded}/${tokenKeepaliveAttempts} 成功，失败 ${tokenKeepaliveFailed}`
-              : `【${phaseLabel}】等待首次 refreshToken`;
+              : observe
+                ? `【${phaseLabel}】等待首次 refreshToken`
+                : isTerminalJobStatus(job.status)
+                  ? "创建期已结束，等待稳态保活启动"
+                  : `【${phaseLabel}】等待首次 refreshToken`;
         const observedRoutes = Array.isArray(health.observed_routes) ? health.observed_routes : (Array.isArray(health.observedRoutes) ? health.observedRoutes : []);
         const allowedIps = health.allowed_ips ?? health.allowedIps ?? fallback.allowed_ips ?? fallback.allowedIps;
         return {

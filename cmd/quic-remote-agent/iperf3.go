@@ -320,12 +320,13 @@ func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {
 		if resp.Summary != nil {
 			resp.SummarySource = "iperf3.json"
 		}
-		if jobrunner.IsTerminalStatus(resp.Status) {
-			clientLog, clientLogPath, truncated := iperf3.ReadIperf3ClientLog(job.OutputDir, 32*1024*1024)
-			resp.Iperf3ClientLog = clientLog
-			resp.Iperf3ClientLogPath = clientLogPath
-			resp.Iperf3ClientLogTruncated = truncated
-		}
+		// 客户端用 --json-stream --forceflush 运行，iperf3 每秒把 interval 事件
+		// 刷进 iperf3.json，所以执行中也读得到已产生的逐秒数据。让 GUI 在采样
+		// 过程中就能画出吞吐/丢包/Jitter 曲线，而不是等任务结束后一次性补齐。
+		clientLog, clientLogPath, truncated := iperf3.ReadIperf3ClientLog(job.OutputDir, 32*1024*1024)
+		resp.Iperf3ClientLog = clientLog
+		resp.Iperf3ClientLogPath = clientLogPath
+		resp.Iperf3ClientLogTruncated = truncated
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

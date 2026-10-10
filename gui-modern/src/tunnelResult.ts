@@ -1,3 +1,5 @@
+import { isTerminalJobStatus } from "./runJob";
+
 export type TunnelProtocol = "tcp" | "udp";
 
 export interface TunnelSummary {
@@ -361,12 +363,15 @@ export function parseIperf3ClientLogSamples(log: string, base: TunnelSummary, ag
 /**
  * 把一个 iperf3 任务的一次轮询结果展开成采样行。
  *
- * 终态任务如果留有 `--json-stream` 客户端日志，就用日志里的 interval 还原出秒级
- * 趋势；客户端 interval 只有发送侧数据，接收速率、TCP 重传、UDP 全程丢包/Jitter
- * 存在于 iperf3 的 `end` 汇总里，UDP 每秒接收侧丢包/Jitter 在 `server_output_text`
- * 事件（服务端控制台回传）。所以最终汇总行必须与 interval 一起保留，否则总览卡片
- * 只能拿发送侧的 interval 平均值顶替，得出「平均接收 == 平均发送」「重传累计 0」
- * 这类错误结论。
+ * 只要留有 `--json-stream` 客户端日志（iperf3 每秒 forceflush 一次，Agent 执行中也
+ * 能读到），就用日志里的 interval 还原秒级趋势：客户端 interval 只有发送侧数据，
+ * 接收速率、TCP 重传、UDP 全程丢包/Jitter 存在于 iperf3 的 `end` 汇总里，UDP 每秒
+ * 接收侧丢包/Jitter 在 `server_output_text` 事件（服务端控制台回传）。所以终态时
+ * 最终汇总行必须与 interval 一起保留，否则总览卡片只能拿发送侧的 interval 平均值
+ * 顶替，得出「平均接收 == 平均发送」「重传累计 0」这类错误结论。
+ *
+ * 运行中只返回 interval 行：累计行是逐轮询采样的累计值，画进曲线会变成一条爬升后
+ * 走平的折线，真实的秒级波动反而被抹平。
  */
 export function buildTunnelSampleRows(
   job: { jobId?: string; label: string; status: string; startedAt?: string; iperf3ClientLog?: string },
@@ -383,7 +388,7 @@ export function buildTunnelSampleRows(
     final,
     jobId: job.jobId
   };
-  if (!final || !job.iperf3ClientLog) return [finalRow];
+  if (!job.iperf3ClientLog) return [finalRow];
   const startedMs = job.startedAt ? new Date(job.startedAt).getTime() : Number.NaN;
   const intervalRows = parseIperf3ClientLogSamples(job.iperf3ClientLog, summary, job.label).map((sample) => ({
     ...sample,
@@ -395,5 +400,26 @@ export function buildTunnelSampleRows(
     final: false,
     jobId: job.jobId
   } as TunnelSampleRecord));
-  return intervalRows.length ? [...intervalRows, finalRow] : [finalRow];
+  if (!intervalRows.length) return [finalRow];
+  // 终态（含 stopped/partial 这种没有最终汇总的）保留汇总行，运行中只留逐秒行。
+  return options.terminal ? [...intervalRows, finalRow] : intervalRows;
+}
+
+/**
+ * 把本轮轮询展开出的采样行并进历史采样。
+ *
+ * 运行中每个任务每轮都会把整份 iperf3 interval 日志重新展开成固定 key 的逐秒行，
+ * 直接追加会一轮一轮叠加出重复曲线；这里按 key 幂等替换：终态任务清掉历史行后由
+ * 终态结果接管，运行中任务只保留本轮重新展开的行（顺带清掉日志出现前的累计行，
+ * 否则吞吐图前半段仍是那条爬升折线）。
+ */
+export function mergeTunnelSampleRows(existing: TunnelSampleRecord[], next: TunnelSampleRecord[]): TunnelSampleRecord[] {
+  if (!next.length) return existing;
+  const jobIds = (rows: TunnelSampleRecord[]) => rows.map((row) => row.jobId).filter(Boolean) as string[];
+  // 这两类任务的采样行是每轮从整份日志重新展开的，历史行必然是同一批数据的旧
+  // 快照，留着只会叠加出重复曲线，所以本轮出现它们的任务历史整批作废重算。
+  // 其余任务（日志还没出现的累计行）保持按key 追加的原有行为。
+  const replacedJobIds = new Set(jobIds(next.filter((row) => isTerminalJobStatus(row.status) || row.key.includes("-interval-"))));
+  const kept = existing.filter((item) => !replacedJobIds.has(item.jobId ?? ""));
+  return [...kept, ...next].slice(-2000);
 }

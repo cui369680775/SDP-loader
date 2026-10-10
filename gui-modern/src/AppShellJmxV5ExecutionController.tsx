@@ -26,7 +26,7 @@ import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioConte
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
 import { compileRealBusinessJourneySteps, defaultRealBusinessJourney, journeyModeFor, normalizeRealBusinessJourney, realBusinessJourneyFor } from "./realBusinessJourney";
-import { aggregateTunnelTransfer, applyServerConsoleToSummary, buildTunnelSampleRows, normalizeTunnelSummary, parseServerOutputIntervalList, type ServerIntervalStats, type TunnelSampleRecord, type TunnelSummary } from "./tunnelResult";
+import { aggregateTunnelTransfer, applyServerConsoleToSummary, buildTunnelSampleRows, mergeTunnelSampleRows, normalizeTunnelSummary, parseServerOutputIntervalList, type ServerIntervalStats, type TunnelSampleRecord, type TunnelSummary } from "./tunnelResult";
 import { LoadPlanEditor } from "./loadPlanEditor";
 import { validateBusinessConfiguration, validateBusinessInterfaceUrl } from "./businessValidation";
 import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadPlan, type UnifiedLoadStage } from "./loadModel";
@@ -1127,9 +1127,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         return buildTunnelSampleRows(job, summary, { sampledAt, terminal: isTerminalJobStatus(job.status) }) as TunnelSampleRow[];
       });
       if (nextSampleRows.length) {
-        const finalJobIds = new Set(nextSampleRows.filter((row) => isTerminalJobStatus(row.status)).map((row) => row.jobId).filter(Boolean));
-        const existing = tunnelSamplesRef.current.filter((item) => !finalJobIds.has(item.jobId));
-        const nextSamples = [...existing, ...nextSampleRows].slice(-2000);
+        const nextSamples = mergeTunnelSampleRows(tunnelSamplesRef.current, nextSampleRows as TunnelSampleRecord[]);
         tunnelSamplesRef.current = nextSamples;
         setTunnelSamples(nextSamples);
       }

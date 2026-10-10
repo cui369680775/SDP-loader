@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aggregateTunnelTransfer, applyServerConsoleToSummary, buildTunnelSampleRows, matchServerInterval, normalizeTunnelSummary, parseIperf3ClientLogSamples, parseServerOutputIntervalList, parseServerOutputIntervals, type ServerIntervalStats, type TunnelSummary } from "./tunnelResult";
+import { aggregateTunnelTransfer, applyServerConsoleToSummary, buildTunnelSampleRows, matchServerInterval, mergeTunnelSampleRows, normalizeTunnelSummary, parseIperf3ClientLogSamples, parseServerOutputIntervalList, parseServerOutputIntervals, type ServerIntervalStats, type TunnelSummary } from "./tunnelResult";
 
 const FINAL_SUMMARY: TunnelSummary = {
   kind: "tunnel_iperf3",
@@ -202,6 +202,19 @@ describe("buildTunnelSampleRows", () => {
     expect(rows[0].key).toBe("job-1-2026-08-17T10:44:00.000Z");
   });
 
+  it("expands streaming intervals of a running job so the chart draws points while sampling", () => {
+    const rows = buildTunnelSampleRows(
+      { ...job, status: "running" },
+      { ...FINAL_SUMMARY, partial: true, receivedMbps: undefined },
+      { sampledAt: "2026-08-17T10:44:00.000Z", terminal: false }
+    );
+
+    // 运行中也要划点：只返回逐秒区间行，累计行会把吞吐画成爬升折线。
+    expect(rows.map((row) => row.key)).toEqual(["job-1-interval-0", "job-1-interval-1"]);
+    expect(rows.every((row) => row.final === false)).toBe(true);
+    expect(rows[0].sampledAt).toBe("2026-08-17T10:43:37.000Z");
+  });
+
   it("does not mark a stopped job without a final iperf3 summary as final", () => {
     const rows = buildTunnelSampleRows(
       { ...job, status: "stopped" },
@@ -209,8 +222,68 @@ describe("buildTunnelSampleRows", () => {
       { sampledAt: "2026-08-17T10:44:00.000Z", terminal: true }
     );
 
-    expect(rows).toHaveLength(1);
-    expect(rows[0].final).toBe(false);
+    expect(rows).toHaveLength(3);
+    expect(rows.every((row) => row.final === false)).toBe(true);
+    expect(rows[rows.length - 1].key).toBe("job-1-2026-08-17T10:44:00.000Z");
+  });
+});
+
+describe("mergeTunnelSampleRows", () => {
+  const row = (key: string, extra: Record<string, unknown> = {}) => ({
+    key,
+    sampledAt: "2026-08-17T10:44:00.000Z",
+    final: false,
+    status: "running",
+    jobId: "job-1",
+    ...extra
+  } as any);
+
+  it("replaces rows of a running job instead of duplicating them every poll", () => {
+    const existing = [row("job-1-2026-08-17T10:43:00.000Z"), row("job-1-interval-0", { sentMbps: 100 })];
+    const next = [row("job-1-interval-0", { sentMbps: 120 }), row("job-1-interval-1", { sentMbps: 130 })];
+
+    const merged = mergeTunnelSampleRows(existing, next);
+
+    // 累计行被逐秒行顶掉，interval-0 按 key 幂等替换，不会出现两条 interval-0。
+    expect(merged.map((item) => item.key)).toEqual(["job-1-interval-0", "job-1-interval-1"]);
+    expect(merged[0].sentMbps).toBe(120);
+  });
+
+  it("keeps a growing running trend across polls", () => {
+    const existing = [row("job-1-interval-0"), row("job-1-interval-1")];
+    const next = [row("job-1-interval-0"), row("job-1-interval-1"), row("job-1-interval-2")];
+
+    expect(mergeTunnelSampleRows(existing, next).map((item) => item.key)).toEqual([
+      "job-1-interval-0",
+      "job-1-interval-1",
+      "job-1-interval-2"
+    ]);
+  });
+
+  it("lets the terminal expansion take over the whole job", () => {
+    const existing = [row("job-1-interval-0"), row("job-1-interval-1")];
+    const next = [
+      row("job-1-interval-0", { status: "done" }),
+      row("job-1-interval-1", { status: "done" }),
+      row("job-1-final", { status: "done", final: true })
+    ];
+
+    expect(mergeTunnelSampleRows(existing, next).map((item) => item.key)).toEqual([
+      "job-1-interval-0",
+      "job-1-interval-1",
+      "job-1-final"
+    ]);
+  });
+
+  it("does not touch rows of other jobs", () => {
+    const existing = [row("job-2-interval-0", { jobId: "job-2" })];
+    const next = [row("job-1-interval-0"), row("job-1-interval-1")];
+
+    expect(mergeTunnelSampleRows(existing, next).map((item) => item.key)).toEqual([
+      "job-2-interval-0",
+      "job-1-interval-0",
+      "job-1-interval-1"
+    ]);
   });
 });
 
