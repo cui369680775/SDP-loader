@@ -1225,3 +1225,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 深度排查：授权带 read_only 标记，首次批准后本轮其余只读采集自动执行并在日志留痕，非只读动作仍逐条弹框。
 - 测试：Go 三包通过；前端 tsc 零报错，436 用例全绿。
 ---
+
+## 2026-10-10 :: 1819ea1 :: fix(资源监控): 修复验证采集时的误报"进程已退出"并补全采集进程停止原因
+- GUI：验证成功后主动停止采集器时先标记 intentional-stop，后台轮询不再把 GUI 自己的停止误报为采集进程异常
+- GUI：采集异常文案显示绑定 Agent 友好名（perftest-243）而非内部 node_id（node-2）
+- Agent：采集进程消失/异常退出路径补上明确原因，不再返回空 reason
+- Manager：未知 reverse:// 目标返回 404，不再伪造空 Agent 报 "reverse Agent is not connected"
+---
