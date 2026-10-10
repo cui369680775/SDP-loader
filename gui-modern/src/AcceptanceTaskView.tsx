@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Alert, Button, Checkbox, Collapse, Input, InputNumber, message, Popconfirm, Progress, Radio, Select, Segmented, Space, Steps, Table, Tag, Tooltip, Typography } from "antd";
 import {
   BarChartOutlined,
@@ -15,6 +15,7 @@ import {
   LinkOutlined,
   LockOutlined,
   MonitorOutlined,
+  QuestionCircleOutlined,
   ReloadOutlined,
   SearchOutlined,
   SettingOutlined,
@@ -111,35 +112,13 @@ function capacityMetricUnit(metric: CapacityAcceptanceMetric): string {
   return ({ online_users: "用户", concurrent_connections: "连接", new_connections: "连接/秒" } as Record<CapacityAcceptanceMetric, string>)[metric];
 }
 
-function PresetTags<T extends number | string>({
-  presets,
-  current,
-  unit,
-  onSelect,
-  disabled
-}: {
-  presets: T[];
-  current?: T;
-  unit?: string;
-  onSelect: (val: T) => void;
-  disabled?: boolean;
-}) {
+// 收敛说明：把原先常驻在控件下方的文字说明收进标签右侧的问号提示，
+// 表单只留控件本身，鼠标悬停问号才展开解释，保持面板干净。
+function HelpTip({ text }: { text: ReactNode }) {
   return (
-    <div className="acceptance-preset-tags">
-      {presets.map((val) => (
-        <span
-          key={String(val)}
-          className={`acceptance-preset-tag ${current === val ? "selected" : ""}`}
-          role="button"
-          tabIndex={disabled ? -1 : 0}
-          onKeyDown={keyActivate}
-          onClick={() => !disabled && onSelect(val)}
-          style={disabled ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
-        >
-          {val}{unit ? ` ${unit}` : ""}
-        </span>
-      ))}
-    </div>
+    <Tooltip title={text}>
+      <QuestionCircleOutlined className="ui-field-help-icon" />
+    </Tooltip>
   );
 }
 
@@ -2068,7 +2047,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
               {acceptanceMetric === "tunnel" ? (
                 <>
-                  <Field label={acceptanceMode === "peak" ? "峰值探测起始目标" : "吞吐保证线"} span={2} hint="可直接修改或点击快捷预设；结论依此判定。">
+                  <Field label={acceptanceMode === "peak" ? "峰值探测起始目标" : "吞吐保证线"} span={2} help={<HelpTip text="目标吞吐 Mbps，结论依此判定；可手动修改。" />}>
                     <InputNumber
                       min={1}
                       max={100000}
@@ -2082,18 +2061,6 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                         setPeakProbe(null);
                         setPeakCeilingMbps((previous) => Math.max(nextTargetMbps, previous));
                         patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: nextTargetMbps } });
-                      }}
-                    />
-                    <PresetTags
-                      presets={[50, 100, 200, 500, 1000, 2000]}
-                      current={targetMbps}
-                      unit="Mbps"
-                      disabled={tunnelRunning || peakProbeActive}
-                      onSelect={(val) => {
-                        setTargetMbps(val);
-                        setPeakProbe(null);
-                        setPeakCeilingMbps((previous) => Math.max(val, previous));
-                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: val } });
                       }}
                     />
                   </Field>
@@ -2114,7 +2081,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                   </Field>
                   {acceptanceMode === "peak" ? (
                     <>
-                      <Field label="峰值探测上限" hint="达到上限停止向上探测">
+                      <Field label="峰值探测上限" help={<HelpTip text="达到上限停止向上探测" />}>
                         <InputNumber
                           min={targetMbps}
                           max={100000}
@@ -2124,15 +2091,8 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                           value={peakCeilingMbps}
                           onChange={(value) => setPeakCeilingMbps(Math.max(targetMbps, Number(value) || targetMbps))}
                         />
-                        <PresetTags
-                          presets={[200, 500, 1000, 2000, 5000]}
-                          current={peakCeilingMbps}
-                          unit="Mbps"
-                          disabled={tunnelRunning || peakProbeActive}
-                          onSelect={(val) => setPeakCeilingMbps(Math.max(targetMbps, val))}
-                        />
                       </Field>
-                      <Field label="收敛分辨率" hint="未达标后的精细探测步长">
+                      <Field label="收敛分辨率" help={<HelpTip text="未达标后的精细探测步长" />}>
                         <InputNumber
                           min={10}
                           max={1000}
@@ -2143,19 +2103,12 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                           value={peakResolutionMbps}
                           onChange={(value) => setPeakResolutionMbps(Math.max(10, Number(value) || 50))}
                         />
-                        <PresetTags
-                          presets={[10, 20, 50, 100]}
-                          current={peakResolutionMbps}
-                          unit="Mbps"
-                          disabled={tunnelRunning || peakProbeActive}
-                          onSelect={(val) => setPeakResolutionMbps(val)}
-                        />
                       </Field>
                     </>
                   ) : null}
                 </>
               ) : acceptanceMetric === "online_users" ? (
-                <Field label="最大在线用户数" span={2} hint="自动批量创建独立的 WireGuard 客户端隧道，并进行稳态保持与 20s refreshToken 续存。">
+                <Field label="最大在线用户数" span={2} help={<HelpTip text="自动批量创建独立的 WireGuard 客户端隧道，并进行稳态保持与 20s refreshToken 续存。" />}>
                   <InputNumber
                     min={1}
                     max={1000000}
@@ -2171,22 +2124,10 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, onlineUsersTarget: target } });
                     }}
                   />
-                  <PresetTags
-                    presets={[100, 500, 1000, 2000, 5000]}
-                    current={capacityInputTarget}
-                    unit="用户"
-                    disabled={capacityTaskBusy}
-                    onSelect={(val) => {
-                      resetCapacityTask();
-                      setOnlineUsersTarget(val);
-                      setCapacityClientCount(val);
-                      patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, onlineUsersTarget: val } });
-                    }}
-                  />
                 </Field>
               ) : acceptanceMetric === "concurrent_connections" ? (
                 <>
-                  <Field label="目标并发连接数" hint="在所有隧道客户端内保持的长连接总数。">
+                  <Field label="目标并发连接数" help={<HelpTip text="在所有隧道客户端内保持的长连接总数。" />}>
                     <InputNumber
                       min={1}
                       max={1000000}
@@ -2201,19 +2142,8 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                         patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, concurrentConnectionsTarget: target } });
                       }}
                     />
-                    <PresetTags
-                      presets={[500, 1000, 5000, 10000, 20000]}
-                      current={capacityInputTarget}
-                      unit="连接"
-                      disabled={capacityTaskBusy}
-                      onSelect={(val) => {
-                        resetCapacityTask();
-                        setConcurrentConnectionsTarget(val);
-                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, concurrentConnectionsTarget: val } });
-                      }}
-                    />
                   </Field>
-                  <Field label="参与隧道用户数" hint="自动建池并分摊连接压测。">
+                  <Field label="参与隧道用户数" help={<HelpTip text="自动建池并分摊连接压测。" />}>
                     <InputNumber
                       min={1}
                       max={100000}
@@ -2226,21 +2156,11 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                         setCapacityClientCount(Math.max(1, Number(value) || 1));
                       }}
                     />
-                    <PresetTags
-                      presets={[10, 50, 100, 200]}
-                      current={capacityClientCount}
-                      unit="用户"
-                      disabled={capacityTaskBusy}
-                      onSelect={(val) => {
-                        resetCapacityTask();
-                        setCapacityClientCount(val);
-                      }}
-                    />
                   </Field>
                 </>
               ) : (
                 <>
-                  <Field label="目标新建速率 (CPS)" hint="跨隧道每秒发起的瞬时短连接建连次数。">
+                  <Field label="目标新建速率 (CPS)" help={<HelpTip text="跨隧道每秒发起的瞬时短连接建连次数。" />}>
                     <InputNumber
                       min={1}
                       max={1000000}
@@ -2255,19 +2175,8 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                         patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, newConnectionsPerSecTarget: target } });
                       }}
                     />
-                    <PresetTags
-                      presets={[50, 100, 200, 500, 1000, 2000]}
-                      current={capacityInputTarget}
-                      unit="CPS"
-                      disabled={capacityTaskBusy}
-                      onSelect={(val) => {
-                        resetCapacityTask();
-                        setNewConnectionsPerSecTarget(val);
-                        patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, newConnectionsPerSecTarget: val } });
-                      }}
-                    />
                   </Field>
-                  <Field label="参与隧道用户数" hint="自动建池并分摊建连 Worker。">
+                  <Field label="参与隧道用户数" help={<HelpTip text="自动建池并分摊建连 Worker。" />}>
                     <InputNumber
                       min={1}
                       max={100000}
@@ -2278,16 +2187,6 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       onChange={(value) => {
                         resetCapacityTask();
                         setCapacityClientCount(Math.max(1, Number(value) || 1));
-                      }}
-                    />
-                    <PresetTags
-                      presets={[10, 50, 100, 200]}
-                      current={capacityClientCount}
-                      unit="用户"
-                      disabled={capacityTaskBusy}
-                      onSelect={(val) => {
-                        resetCapacityTask();
-                        setCapacityClientCount(val);
                       }}
                     />
                   </Field>
@@ -2312,7 +2211,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                   </Field>
                   {capacityPeakMode === "peak" ? (
                     <>
-                      <Field label="峰值探测上限" hint="达到上限停止向上探测；发压端到顶则提前停止">
+                      <Field label="峰值探测上限" help={<HelpTip text="达到上限停止向上探测；发压端到顶则提前停止" />}>
                         <InputNumber
                           min={1}
                           max={100000000}
@@ -2323,7 +2222,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                           onChange={(value) => setCapacityPeakCeiling(Math.max(1, Number(value) || capacityInputTarget * 4))}
                         />
                       </Field>
-                      <Field label="收敛分辨率" hint="未达标后的精细探测步长">
+                      <Field label="收敛分辨率" help={<HelpTip text="未达标后的精细探测步长" />}>
                         <InputNumber
                           min={1}
                           max={1000000}
@@ -2375,7 +2274,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 </Field>
 
                 {model.tunnel.autoServerEnabled ? (
-                  <Field label="Server Agent 节点" required hint="将在该节点自动拉起 iperf3 服务端">
+                  <Field label="Server Agent 节点" required help={<HelpTip text="将在该节点自动拉起 iperf3 服务端" />}>
                     <Select
                       style={{ width: "100%" }}
                       placeholder={remote ? "选择在线 Server Agent" : "本地执行端"}
@@ -2390,7 +2289,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     />
                   </Field>
                 ) : (
-                  <Field label="iperf3 Server IP 地址" required hint="必须在 WireGuard 虚拟隧道内可达">
+                  <Field label="iperf3 Server IP 地址" required help={<HelpTip text="必须在 WireGuard 虚拟隧道内可达" />}>
                     <Input
                       placeholder="例如 10.255.255.10"
                       value={model.tunnel.server}
@@ -2416,7 +2315,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     </div>
                   }
                   required
-                  hint="默认 10020 端口；可点击右上角「探测连通性」预先校验"
+                  help={<HelpTip text="默认 10020 端口；可点击右上角「探测连通性」预先校验" />}
                 >
                   <InputNumber
                     style={{ width: "100%" }}
@@ -2452,7 +2351,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
               {/* 核心打流参数与快捷 Tags */}
               <FieldGrid columns={2} minColumnWidth={180} style={{ marginTop: 12 }}>
-                <Field span={2} label="传输协议" hint="UDP 验证带宽线；TCP 验证拥塞">
+                <Field span={2} label="传输协议" help={<HelpTip text="UDP 验证带宽线；TCP 验证拥塞" />}>
                   <Segmented
                     block
                     value={protocol}
@@ -2473,7 +2372,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     </Typography.Text>
                   ) : null}
                 </Field>
-                <Field label="压测采样时长" hint="持续打流时间（秒）">
+                <Field label="压测采样时长" help={<HelpTip text="持续打流时间（秒）" />}>
                   <InputNumber
                     min={10}
                     max={3600}
@@ -2482,14 +2381,8 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     value={durationSec}
                     onChange={(value) => setDurationSec(Math.max(10, Number(value) || 60))}
                   />
-                  <PresetTags
-                    presets={[10, 30, 60, 120]}
-                    current={durationSec}
-                    unit="秒"
-                    onSelect={(val) => setDurationSec(val)}
-                  />
                 </Field>
-                <Field label="并行流数" hint="iperf3 -P 并行流">
+                <Field label="并行流数" help={<HelpTip text="iperf3 -P 并行流" />}>
                   <InputNumber
                     min={1}
                     max={64}
@@ -2497,12 +2390,6 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     style={{ width: "100%" }}
                     value={parallel}
                     onChange={(value) => setParallel(Math.max(1, Number(value) || 1))}
-                  />
-                  <PresetTags
-                    presets={[1, 4, 8, 16]}
-                    current={parallel}
-                    unit="流"
-                    onSelect={(val) => setParallel(val)}
                   />
                 </Field>
               </FieldGrid>
@@ -2513,7 +2400,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 <pre style={{ margin: "6px 0", padding: "8px 12px", background: "#f5f5f5", borderRadius: 4, fontFamily: "monospace", fontSize: 12, wordBreak: "break-all" }}>
                   {previewCommand}
                 </pre>
-                <Field label="自定义附加命令行参数" hint="可向 iperf3 注入附加参数（如 -l 1400 -w 256k --omit 3 等），留空使用默认">
+                <Field label="自定义附加命令行参数" help={<HelpTip text="可向 iperf3 注入附加参数（如 -l 1400 -w 256k --omit 3 等），留空使用默认" />}>
                   <Input
                     placeholder="例如：-l 1400 -w 256k --omit 3"
                     value={model.tunnel.customArgs || ""}
@@ -2589,7 +2476,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
               <FieldGrid columns={2} minColumnWidth={220}>
                 {acceptanceMetric === "online_users" ? (
                   <>
-                    <Field label="客户端上线行为编排场景 (Scenario)" span={2} required hint="每个客户端按所选场景编排的接口动作流水执行（认证 ➔ 策略 ➔ 虚拟网卡 ➔ 稳态保持），全链路还原真实客户端行为。">
+                    <Field label="客户端上线行为编排场景 (Scenario)" span={2} required help={<HelpTip text="每个客户端按所选场景编排的接口动作流水执行（认证 ➔ 策略 ➔ 虚拟网卡 ➔ 稳态保持），全链路还原真实客户端行为。" />}>
                       <Select
                         style={{ width: "100%" }}
                         disabled={capacityTaskBusy}
@@ -2673,7 +2560,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                   </>
                 ) : (
                   <>
-                    <Field label="目标服务模式" span={2} hint="并发连接与新建连接需目标服务端承载。默认推荐使用 Agent 内置高性能 Mock 服务，亦可选择自定义真实业务场景。">
+                    <Field label="目标服务模式" span={2} help={<HelpTip text="并发连接与新建连接需目标服务端承载。默认推荐使用 Agent 内置高性能 Mock 服务，亦可选择自定义真实业务场景。" />}>
                       <Segmented
                         block
                         value={capacityTargetMode}
@@ -2691,7 +2578,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
                     {capacityTargetMode === "mock" ? (
                       <>
-                        <Field label="Mock 服务端 Agent" required hint="将在该 Agent 上自动拉起高速 HTTP/TCP Mock 服务，轻松承载海量长连接与高频新建连接。">
+                        <Field label="Mock 服务端 Agent" required help={<HelpTip text="将在该 Agent 上自动拉起高速 HTTP/TCP Mock 服务，轻松承载海量长连接与高频新建连接。" />}>
                           <Select
                             style={{ width: "100%" }}
                             placeholder="选择 Mock 服务端 Agent"
@@ -2708,7 +2595,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                             }}
                           />
                         </Field>
-                        <Field label="Mock 服务监听端口" required hint="完全由您自定义，请确保与 SDP 管理控制台授权策略中的 AllowedIPs 端口保持一致。">
+                        <Field label="Mock 服务监听端口" required help={<HelpTip text="完全由您自定义，请确保与 SDP 管理控制台授权策略中的 AllowedIPs 端口保持一致。" />}>
                           <InputNumber
                             min={1}
                             max={65535}
@@ -2729,7 +2616,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                         </Field>
                       </>
                     ) : (
-                      <Field label="业务场景" required hint="连接目标取自该场景第一个已启用接口。">
+                      <Field label="业务场景" required help={<HelpTip text="连接目标取自该场景第一个已启用接口。" />}>
                         <Select
                           allowClear
                           style={{ width: "100%" }}
@@ -2756,7 +2643,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                   </>
                 )}
 
-                <Field label="客户端执行 Agent" span={2} required hint="支持选择多个在线 Linux Agent 协同分摊创建客户端池，共同承载目标在线用户数。">
+                <Field label="客户端执行 Agent" span={2} required help={<HelpTip text="支持选择多个在线 Linux Agent 协同分摊创建客户端池，共同承载目标在线用户数。" />}>
                   {remote ? (
                     <div>
                       <Select
@@ -2803,7 +2690,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
                 {/* 连接模型选择器：由拥挤的 Segmented 升级为现代直观的 Radio 卡片 */}
                 {acceptanceMetric === "concurrent_connections" ? (
-                  <Field label="连接模型" span={2} hint="长连接挂起用于验证会话承载上限；持续业务交互用于评估高并发业务吞吐">
+                  <Field label="连接模型" span={2} help={<HelpTip text="长连接挂起用于验证会话承载上限；持续业务交互用于评估高并发业务吞吐" />}>
                     <div className="acceptance-radio-card">
                       <div
                         role="button"
@@ -2887,7 +2774,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 ) : null}
 
                 {acceptanceMetric === "online_users" ? (
-                  <Field label="稳态保持观测时长" span={2} hint="客户端创建就绪后，维持 20s refreshToken 续存保活的观测时间。">
+                  <Field label="稳态保持观测时长" span={2} help={<HelpTip text="客户端创建就绪后，维持 20s refreshToken 续存保活的观测时间。" />}>
                     <InputNumber
                       min={10}
                       max={3600}
@@ -2900,19 +2787,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                         setCapacityDurationSec(Math.max(10, Number(value) || 60));
                       }}
                     />
-                    <PresetTags
-                      presets={[30, 60, 120, 300]}
-                      current={capacityDurationSec}
-                      unit="秒"
-                      disabled={capacityTaskBusy}
-                      onSelect={(val) => {
-                        resetCapacityTask();
-                        setCapacityDurationSec(val);
-                      }}
-                    />
                   </Field>
                 ) : (
-                  <Field label="稳定观测时长" hint="并发连接保持时长或新建连接采样时长。">
+                  <Field label="稳定观测时长" help={<HelpTip text="并发连接保持时长或新建连接采样时长。" />}>
                     <InputNumber
                       min={5}
                       max={3600}
@@ -2923,16 +2800,6 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       onChange={(value) => {
                         resetCapacityTask();
                         setCapacityDurationSec(Math.max(5, Number(value) || 5));
-                      }}
-                    />
-                    <PresetTags
-                      presets={[10, 30, 60, 120]}
-                      current={capacityDurationSec}
-                      unit="秒"
-                      disabled={capacityTaskBusy}
-                      onSelect={(val) => {
-                        resetCapacityTask();
-                        setCapacityDurationSec(val);
                       }}
                     />
                   </Field>

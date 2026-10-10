@@ -480,34 +480,7 @@ body,
   margin-bottom: var(--ui-space-md);
 }
 
-.acceptance-preset-tags {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 4px;
-}
-
-.acceptance-preset-tag {
-  cursor: pointer;
-  font-size: 11px;
-  padding: 1px 7px;
-  border-radius: 4px;
-  border: 1px solid var(--ui-border);
-  background: var(--ui-surface-muted);
-  color: var(--ui-text-2);
-  transition: all 0.2s ease;
-  user-select: none;
-}
-
-.acceptance-preset-tag:hover {
-  color: var(--ui-brand);
-  border-color: var(--ui-brand);
-  background: var(--ui-brand-surface);
-}
-
 /* 自定义可点元素的键盘焦点环；antd 控件自带 focus-visible，自定义控件补上 */
-.acceptance-preset-tag:focus-visible,
 .acceptance-radio-item:focus-visible {
   outline: 2px solid var(--ui-brand);
   outline-offset: 1px;
@@ -828,6 +801,18 @@ body,
 .ui-field-control > .ant-cascader,
 .ui-field-control > .ant-slider {
   width: 100%;
+}
+
+.ui-field-help-icon {
+  margin-left: 4px;
+  color: var(--ui-text-3);
+  cursor: help;
+  font-size: 12px;
+  vertical-align: middle;
+}
+
+.ui-field-help-icon:hover {
+  color: var(--ui-brand);
 }
 
 .ui-field-hint {
