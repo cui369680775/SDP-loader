@@ -1136,3 +1136,14 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+## 2026-10-10 :: e0a55ae :: refactor(目标验收): 说明文字收进问号提示，去掉快捷预设标签
+
+- 目标验收表单太啰嗦：26 处说明文字常驻在控件下方，另有 12 组快捷预设标签挤占空间
+- 说明文字(hint)全部改为标签右侧问号 Tooltip(help)，新增 HelpTip 组件(QuestionCircleOutlined)+ ui-field-help-icon 样式，鼠标悬停问号才展开解释
+- 删除 12 处快捷预设标签(PresetTags)及其组件与 CSS；原先提示里"点击快捷预设"的措辞同步改为手动修改
+- 表单只保留控件本身，鼠标悬停问号才展开解释，保持面板干净
+- 门禁：rtk npx tsc --noEmit 无错 / rtk npm test 48 文件 409 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
