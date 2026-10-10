@@ -124,6 +124,62 @@ function Stop-PortableRuntimeProcesses {
   Start-Sleep -Milliseconds 600
 }
 
+# Force-stop any local runtime that belongs to THIS repository before the
+# heavy build steps run. A stray quic-agent-manager/quic-remote-agent left over
+# from a previous session keeps port 18080/18081 (and files under the portable
+# directory) locked, which used to abort the build half-way through with
+# "Cannot refresh portable directory" or make the Tauri link step flaky.
+function Stop-RepoLocalRuntime {
+  param([string]$RootDir)
+
+  $repoRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd("\") + "\"
+  $stopped = @{}
+
+  foreach ($port in @(18080, 18081)) {
+    try {
+      $lines = netstat -ano | Select-String ":$port .*LISTENING"
+      foreach ($line in $lines) {
+        $parts = ($line.ToString() -split "\s+") | Where-Object { $_ }
+        $pidText = $parts[-1]
+        $pidValue = 0
+        if ([int]::TryParse($pidText, [ref]$pidValue) -and $pidValue -gt 0 -and -not $stopped.ContainsKey($pidValue)) {
+          $path = ""
+          try { $path = (Get-Process -Id $pidValue -ErrorAction Stop).Path } catch { $path = "" }
+          if ([string]::IsNullOrWhiteSpace($path) -or $path.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id $pidValue -Force -ErrorAction SilentlyContinue
+            $stopped[$pidValue] = $true
+            Write-Host "[INFO] Stopped local runtime on port $port pid=$pidValue ($path)"
+          }
+        }
+      }
+    } catch {
+      Write-Host "[WARN] Failed to inspect port ${port}: $($_.Exception.Message)"
+    }
+  }
+
+  foreach ($name in @("sdp_perfload", "quic-agent-manager", "quic-remote-agent", "quic-loader", "business-loader", "wg-loader")) {
+    try {
+      Get-Process -Name $name -ErrorAction SilentlyContinue | ForEach-Object {
+        $path = ""
+        try { $path = $_.Path } catch { $path = "" }
+        if (-not $stopped.ContainsKey($_.Id) -and ([string]::IsNullOrWhiteSpace($path) -or $path.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase))) {
+          Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+          $stopped[$_.Id] = $true
+          Write-Host "[INFO] Stopped $name pid=$($_.Id)"
+        }
+      }
+    } catch {
+      Write-Host "[WARN] Failed to stop ${name}: $($_.Exception.Message)"
+    }
+  }
+
+  if ($stopped.Count -eq 0) {
+    Write-Host "[OK] No local runtime process of this repository is running."
+  } else {
+    Start-Sleep -Milliseconds 800
+  }
+}
+
 function Remove-PortableDirectory {
   param([string]$Path)
 
@@ -131,12 +187,28 @@ function Remove-PortableDirectory {
     return
   }
   Stop-PortableRuntimeProcesses -PackageDir $Path
-  try {
-    Remove-Item -LiteralPath $Path -Recurse -Force
-  } catch {
-    throw "Cannot refresh portable directory: $Path. A runtime file is still locked. Close running sdp_perfload/quic-agent-manager/quic-remote-agent processes or run scripts\\stop-local-runtime.bat, then build again. Original error: $($_.Exception.Message)"
+  # Retry: a just-killed runtime (or an antivirus/indexer scan) can still hold
+  # the handle for a moment, and one failed delete used to abort the release.
+  $removed = $false
+  $lastError = ""
+  for ($attempt = 1; $attempt -le 5; $attempt++) {
+    try {
+      Remove-Item -LiteralPath $Path -Recurse -Force
+      $removed = $true
+      break
+    } catch {
+      $lastError = $_.Exception.Message
+      Write-Host "[WARN] Portable directory still locked (attempt $attempt/5): $lastError"
+      Stop-PortableRuntimeProcesses -PackageDir $Path
+      Start-Sleep -Milliseconds (800 * $attempt)
+    }
   }
-}
+  if (-not $removed) {
+    $msg = "Cannot refresh portable directory: $Path. A runtime file is still locked. " +
+      "Close running sdp_perfload/quic-agent-manager/quic-remote-agent processes or run " +
+      "scripts stop-local-runtime.bat, then build again. Original error: $lastError"
+    throw $msg
+  }}
 
 function Resolve-GoExe {
   $preferred = "D:\Program Files\Go\bin\go.exe"
@@ -408,6 +480,7 @@ $releaseAgentVersion = Get-ReleaseAgentVersion -RootDir $rootDir
 $releaseGuiVersion = Get-ReleaseGuiVersion -RootDir $rootDir
 Write-ReleaseVersionBindings -RootDir $rootDir -AgentVersion $releaseAgentVersion -GuiVersion $releaseGuiVersion
 Write-LicensePublicKeyBinding -RootDir $rootDir
+Invoke-BuildStep "Stop local runtime" { Stop-RepoLocalRuntime -RootDir $rootDir }
 Invoke-BuildStep "Validate desktop entry" { Assert-DesktopEntry -GuiDir $guiDir }
 Invoke-BuildStep "Write frontend build info" { Write-FrontendBuildInfo -RootDir $rootDir -GuiDir $guiDir }
 if ($CleanFrontend) {
