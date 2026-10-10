@@ -1059,3 +1059,27 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+
+## 2026-10-10 :: b5aa093 :: fix(隧道): 给WireGuard客户端命名空间补underlay出口，握手包才能发出去
+
+- 根因：客户端命名空间是密封孤岛（只有 lo + wg-sdpN），WireGuard 握手包发往 endpoint 时唯一的路由就是隧道自己，内核成环丢弃，对端永远收不到握手，所有隧道内验收任务必然超时
+- 方案：为每个命名空间建 veth 对 + 独立 /30 underlay 地址（10.253.x.1/.2，按客户端序号规划），命名空间内加 table 100 默认路由与 fwmark 51820 策略规则，仅 WireGuard 传输包走 underlay 出网；业务流量（iperf3 到被测端口）不打标，仍留在 wg-sdpN 进隧道
+- 宿主机开启 ip_forward 并加一条覆盖 10.253.0.0/16 的幂等 MASQUERADE；出口网卡由 ip route get <endpoint> 推导，不硬编码 ens32/eth0
+- 清理闭环：删除命名空间、TTL 清扫、cleanup_existing 重建时一并删除宿主侧 veth，避免每过期一个客户端留一条悬空 veth
+- 测试：underlay 纯函数 4 例（veth 名字 15 字符限制且仅由命名空间决定、/30 地址规划不重叠、endpoint 主机解析、路由 dev 解析）+ 客户端创建用例扩展为同时断言 veth/fwmark/sysctl/MASQUERADE 全链路命令
+- 门禁：rtk go test 682 通过（27 个包）/ rtk npm test 48 文件 408 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
+
+## 2026-10-10 :: 50bc498 :: fix(隧道诊断): 客户端池被TTL清理单独归类，不再误报为被测端数据面无响应
+
+- 握手探测新增 pool_missing 原因码：命名空间或WireGuard接口不存在时，明确提示根因在本机客户端池（TTL到期/未创建），把人导向重建客户端池而不是排查被测端网关
+- 前端诊断新增 client_pool_missing 分类与专属处置建议（TTL 配置、重建后用 wg show 确认握手）
+- 区分于 handshake_failed：池活着但握手不成立时才提示排查被测端 SDP 网关/数据面
+- 测试：Go 新增 pool_missing 文案不甩锅网关、不提 iperf3 的用例；vitest 新增分类用例
+- 门禁：rtk go test 682 通过（27 个包）/ rtk npm test 48 文件 408 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
