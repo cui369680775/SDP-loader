@@ -4,26 +4,33 @@ import type { Agent } from "./managerClient";
 // 真正承担压测/客户端池的执行节点上：被测服务端（iperf3 server）和纯监控节点
 // 既不该收到控制层任务，更不该为它们内联整份用户池。243 这类「被测服务 + 监控」
 // 节点一旦被选中，登录任务会和 iperf3 server 抢资源，采样也会被污染。
-export function isContextGenerationNode(agent: Agent, opts: { serverAgentId?: string; serverHost?: string }): boolean {
+// 上下文生成 = 跑一次控制层 login + accessPolicy 短任务，向测试环境配置的
+// 控制器下发请求、拿回每用户 WireGuard 上下文。被测服务端（iperf3 server）
+// 和纯监控节点（monitor_collector）不承载控制层任务，不应被选中。
+export function isContextGenerationNode(agent: Agent): boolean {
   const roles = agent.allowed_roles || [];
   if (roles.length > 0 && roles.every((role) => role === "monitor_collector")) return false;
-  if (opts.serverAgentId && agent.id === opts.serverAgentId) return false;
-  const host = String(opts.serverHost || "").trim();
-  if (host) {
-    const agentHost = agent.host || agent.base_url.replace(/^(?:reverse|https?):\/\//i, "").split(":")[0] || "";
-    if (agentHost && agentHost === host) return false;
-  }
   return true;
 }
 
-// WireGuard 客户端节点要用这份上下文建链，优先让它们执行登录；在线状态优先。
+function agentHost(agent: Agent): string {
+  return String(agent.host || agent.base_url.replace(/^(?:reverse|https?):\/\//i, "").split(":")[0] || "").trim();
+}
+
+// 上下文生成必须发到测试环境里配置的那个控制器地址对应的节点——只有它才在
+// 同一网络内、才能访问该环境的 SDP 控制器。不能从终端管理的在线节点里随意
+// 挑选：那些节点可能根本不在这个环境里，访问不到目标控制器。
+// 优先级：控制器地址匹配节点 > 显式选中的 WireGuard 客户端节点 > 任意在线节点。
 export function pickWireGuardContextAgent(
   agents: Agent[],
-  opts: { wireGuardSelectedIds?: string[]; serverAgentId?: string; serverHost?: string }
+  opts: { wireGuardSelectedIds?: string[]; controllerHost?: string }
 ): Agent | undefined {
   const candidates = agents.filter(
-    (agent) => agent.status === "online" && agent.base_url && isContextGenerationNode(agent, opts)
+    (agent) => agent.status === "online" && agent.base_url && isContextGenerationNode(agent)
   );
+  const ctrl = String(opts.controllerHost || "").trim();
+  const onController = ctrl ? candidates.find((agent) => agentHost(agent) === ctrl) : undefined;
+  if (onController) return onController;
   const rank = (agent: Agent) =>
     ((opts.wireGuardSelectedIds || []).includes(agent.id) ? 0 : 2) + (agent.namespace_mode ? 0 : 1);
   return [...candidates].sort((a, b) => rank(a) - rank(b))[0];

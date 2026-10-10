@@ -2147,8 +2147,7 @@ let effectiveCsv = overrideCsv
       const remoteContextAgent = model.run.remoteEnabled
         ? pickWireGuardContextAgent([...wireGuardSelectedAgents, ...pressureTestAgents], {
             wireGuardSelectedIds: wireGuardSelectedAgentIds,
-            serverAgentId: model.tunnel.serverAgentId,
-            serverHost: (model.tunnel.server || "").trim()
+            controllerHost: String(activeEnvironment.controllerHost || model.run.host || "").trim()
           })
         : undefined;
       if (model.run.remoteEnabled && !remoteContextAgent) {

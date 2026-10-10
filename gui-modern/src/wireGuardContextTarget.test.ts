@@ -12,34 +12,37 @@ const agent = (patch: Partial<Agent>): Agent => ({
 });
 
 const loadNode = agent({ id: "agt-201", host: "192.168.91.201", namespace_mode: true });
-const serverNode = agent({ id: "agt-243", host: "192.168.91.243", allowed_roles: ["load_generator", "network_client", "network_server"] });
+const controllerNode = agent({ id: "agt-243", host: "192.168.91.243", allowed_roles: ["load_generator", "network_client", "network_server"] });
 const monitorNode = agent({ id: "agt-mon", host: "192.168.91.244", allowed_roles: ["monitor_collector"] });
+const otherNode = agent({ id: "agt-24028", host: "10.19.240.28", namespace_mode: true });
 
 describe("wireGuardContextTarget", () => {
-  it("excludes the tunnel server host and monitor-only nodes", () => {
-    expect(isContextGenerationNode(serverNode, { serverAgentId: "agt-243" })).toBe(false);
-    expect(isContextGenerationNode(serverNode, { serverHost: "192.168.91.243" })).toBe(false);
-    expect(isContextGenerationNode(monitorNode, {})).toBe(false);
-    expect(isContextGenerationNode(loadNode, { serverHost: "192.168.91.243" })).toBe(true);
+  it("excludes monitor-only nodes but keeps the被测服务 controller node eligible", () => {
+    expect(isContextGenerationNode(monitorNode)).toBe(false);
+    expect(isContextGenerationNode(controllerNode)).toBe(true);
+    expect(isContextGenerationNode(loadNode)).toBe(true);
   });
 
-  it("never routes the control-plane job to the被测服务端 even when it is online", () => {
-    const picked = pickWireGuardContextAgent([serverNode, loadNode], { serverAgentId: "agt-243", serverHost: "192.168.91.243" });
+  it("routes the control-plane job to the configured controller address, not an unrelated online node", () => {
+    // Regression: an unrelated online node (10.19.240.28) used to win when the
+    // controller node was excluded, sending the login to the wrong environment.
+    const picked = pickWireGuardContextAgent([otherNode, controllerNode, loadNode], {
+      controllerHost: "192.168.91.243"
+    });
+    expect(picked?.id).toBe("agt-243");
+  });
+
+  it("falls back to a selected WireGuard client node when no node matches the controller host", () => {
+    const picked = pickWireGuardContextAgent([otherNode, loadNode], { wireGuardSelectedIds: ["agt-201"] });
     expect(picked?.id).toBe("agt-201");
   });
 
-  it("returns undefined when only the被测服务端 and monitor nodes are online", () => {
+  it("never picks an offline or monitor-only node", () => {
     const picked = pickWireGuardContextAgent(
-      [serverNode, monitorNode, agent({ id: "agt-off", status: "offline", host: "192.168.91.202" })],
-      { serverAgentId: "agt-243" }
+      [monitorNode, agent({ id: "agt-off", status: "offline", host: "192.168.91.243" })],
+      { controllerHost: "192.168.91.243" }
     );
     expect(picked).toBeUndefined();
-  });
-
-  it("prefers a selected WireGuard client node over other load nodes", () => {
-    const other = agent({ id: "agt-202", host: "192.168.91.202" });
-    const picked = pickWireGuardContextAgent([other, loadNode], { wireGuardSelectedIds: ["agt-201"] });
-    expect(picked?.id).toBe("agt-201");
   });
 
   it("slices the CSV to header + target rows", () => {
