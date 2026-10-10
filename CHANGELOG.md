@@ -1158,3 +1158,15 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+## 2026-10-10 :: 2ccc9ae :: feat(任务生命周期): 启动提示 + 关闭拦截，根治未结束任务的漏停与失控
+
+- 问题：GUI 关闭/重启后 Agent 侧任务不会自动结束。此前启动时静默自动续接（只接内存里那一个、全局停止也只停那一个），导致真实业务场景(composite)续接直接 return 只弹提示不接轮询，全局停止够不着但 Agent 仍在跑；同会话其它并发任务同样漏停
+- 新增 pendingTasks 模块：把历史里所有非终态 job 按域摊平成统一停止目标（composite→/api/mixed，控制层→/api/run，隧道/业务/wg 客户端各自端点），含去重汇总
+- 启动提示：不再静默自动续接。发现未结束任务即弹框列出，选项「停止全部并进入 / 继续跟踪 / 知道了」
+- 关闭拦截：注册 Tauri onCloseRequested，关闭前扫历史+运行态，有任务则拦下并弹框，「停止全部任务并退出 / 直接退出（任务继续跑）/ 取消」
+- 全局停止改为基于历史全量扫描（stopEverything），不再只停内存那一个
+- 测试：pendingTasks 5 例；门禁 rtk npx tsc --noEmit 无错 / rtk npm test 49 文件 414 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
