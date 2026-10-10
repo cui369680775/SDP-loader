@@ -2315,7 +2315,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     </div>
                   }
                   required
-                  help={<HelpTip text="默认 10020 端口；可点击右上角「探测连通性」预先校验" />}
+                  help={<HelpTip text={`当前端口 ${model.tunnel.port || 10020}；可点击右上角「探测连通性」预先校验`} />}
                 >
                   <InputNumber
                     style={{ width: "100%" }}
