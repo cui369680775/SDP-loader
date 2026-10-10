@@ -403,9 +403,19 @@ function Ensure-TauriBuild {
   }
   Push-Location $GuiDir
   try {
-    npm run tauri build
-    if ($LASTEXITCODE -ne 0) {
-      throw "Tauri release build failed."
+    # Ensure-FrontendBuild already produced a fresh dist right before this
+    # step (and cleared the tauri marker if dist changed), so Tauri must NOT
+    # run its beforeBuildCommand and rebuild the same frontend a second time.
+    # Standalone npm run tauri build (dev) leaves the variable unset and
+    # still builds the frontend as before.
+    $env:SDP_FRONTEND_PREBUILT = "1"
+    try {
+      npm run tauri build
+      if ($LASTEXITCODE -ne 0) {
+        throw "Tauri release build failed."
+      }
+    } finally {
+      Remove-Item Env:SDP_FRONTEND_PREBUILT -ErrorAction SilentlyContinue
     }
   } finally {
     Pop-Location
@@ -414,9 +424,9 @@ function Ensure-TauriBuild {
     throw "Desktop EXE not found after Tauri build: $releaseExe"
   }
 
-  # Tauri runs beforeBuildCommand (npm run build), which clears the Vite outDir.
-  # Restore the frontend marker after that nested build and hash the final dist
-  # state so the next release can safely reuse both caches.
+  # The frontend marker is normally written by Ensure-FrontendBuild above; the
+  # release path skips Tauri beforeBuildCommand so dist is untouched. Re-write
+  # the marker and hash the final dist so the next release can reuse both caches.
   $frontendMarker = Join-Path $GuiDir "dist\.build-input.sha256"
   $frontendHash = Get-FrontendInputHash -GuiDir $GuiDir
   Set-Content -LiteralPath $frontendMarker -Value $frontendHash -Encoding ASCII

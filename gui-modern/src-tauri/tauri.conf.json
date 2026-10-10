@@ -5,7 +5,7 @@
   "identifier": "com.trusfort.quicloader",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "node scripts/tauri-prebuild.mjs",
     "devUrl": "http://localhost:5178",
     "frontendDist": "../dist"
   },
