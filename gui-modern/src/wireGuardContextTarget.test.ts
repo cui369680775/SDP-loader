@@ -32,6 +32,17 @@ describe("wireGuardContextTarget", () => {
     expect(picked?.id).toBe("agt-243");
   });
 
+  it("matches the controller host even when that node was filtered out as a Categraf monitor node", () => {
+    // Regression: perftest-243 is both the controller and the Categraf monitor node, so
+    // upstream filtered it out of the pressure-test pool. The controller-host match must
+    // still find it via allAgents, otherwise the job drifts to an unrelated v0.6.7 node.
+    const picked = pickWireGuardContextAgent([otherNode, loadNode], {
+      controllerHost: "192.168.91.243",
+      allAgents: [otherNode, controllerNode, loadNode]
+    });
+    expect(picked?.id).toBe("agt-243");
+  });
+
   it("falls back to a selected WireGuard client node when no node matches the controller host", () => {
     const picked = pickWireGuardContextAgent([otherNode, loadNode], { wireGuardSelectedIds: ["agt-201"] });
     expect(picked?.id).toBe("agt-201");
