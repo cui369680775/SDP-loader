@@ -20,6 +20,7 @@ import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resul
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
+import { collectPendingStopTargets, recordHasPendingJobs, summarizePendingTargets } from "./pendingTasks";
 import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, transientPollingFallback, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
@@ -5074,26 +5075,15 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     message.success("历史任务结果已恢复");
   };
 
-  // 页面刷新/进程重启后，上一会话的任务可能仍在 Agent 侧继续执行，而 GUI 永久
-  // 失联。启动时扫描历史：取最新的、含非终态任务的记录，把对应域的轮询接回去
-  // （activeHistoryIdRef 是单槽，一次只接一个；真实业务的编排循环无法外部续跑，
-  // 只提示到历史页恢复；监控归档不在此路重建）。
-  useEffect(() => {
-    if (interruptedRunResumed) return;
-    interruptedRunResumed = true;
-    const records = listRunHistory();
-    const hasPending = (jobs?: unknown[]) => Boolean(jobs && jobs.some((job) => !isTerminalJobStatus(String((job as any)?.status || ""))));
-    const pending = records.filter((record) => hasPending(record.jobs) || hasPending(record.businessJobs) || hasPending(record.tunnelJobs) || hasPending(record.wireGuardClientsJobs));
-    if (!pending.length) return;
-    const record = pending[0];
-    if (record.domain === "composite") {
-      message.info(`检测到上一会话未结束的真实业务场景任务「${record.name || record.id}」，编排循环不支持自动续跑，请在历史页恢复查看部分结果。`);
-      return;
-    }
+  const hasPendingJobs = (jobs?: unknown[]) => Boolean(jobs && jobs.some((job) => !isTerminalJobStatus(String((job as any)?.status || ""))));
+
+  // 把某条未结束历史记录的轮询接回去（activeHistoryIdRef 是单槽，一次只接一个）。
+  // 真实业务的编排循环无法外部续跑，所以 composite 只提示到历史页恢复。
+  const resumeInterruptedRecord = (record: RunHistoryRecord) => {
     const pullMs = Math.max(1, model.run.remotePullSec) * 1000;
     activeHistoryIdRef.current = record.id;
     setActiveHistoryId(record.id);
-    if (hasPending(record.tunnelJobs)) {
+    if (hasPendingJobs(record.tunnelJobs)) {
       setTunnelJobs((record.tunnelJobs || []) as any);
       tunnelJobsRef.current = (record.tunnelJobs || []) as any;
       setTunnelSummaries((record.tunnelSummaries || []) as any);
@@ -5105,7 +5095,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       const tick = () => { pollTunnelJobs([], "status", token).catch(() => undefined); };
       tick();
       tunnelPollTimerRef.current = window.setInterval(tick, pullMs);
-    } else if (hasPending(record.jobs)) {
+    } else if (hasPendingJobs(record.jobs)) {
       setExecutionJobs((record.jobs || []) as any);
       executionJobsRef.current = (record.jobs || []) as any;
       setRunning(true);
@@ -5115,7 +5105,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       const tick = () => { pollExecutionJobs([], "status").catch(() => undefined); };
       tick();
       pollTimerRef.current = window.setInterval(tick, pullMs);
-    } else if (hasPending(record.businessJobs)) {
+    } else if (hasPendingJobs(record.businessJobs)) {
       setBusinessJobs((record.businessJobs || []) as any);
       businessJobsRef.current = (record.businessJobs || []) as any;
       setBusinessRunning(true);
@@ -5123,7 +5113,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       const tick = () => { pollBusinessJobs([], "status").catch(() => undefined); };
       tick();
       businessPollTimerRef.current = window.setInterval(tick, pullMs);
-    } else if (hasPending(record.wireGuardClientsJobs)) {
+    } else if (hasPendingJobs(record.wireGuardClientsJobs)) {
       setWireGuardClientsJobs((record.wireGuardClientsJobs || []) as any);
       wireGuardClientsJobsRef.current = (record.wireGuardClientsJobs || []) as any;
       setWireGuardClientsRunning(true);
@@ -5132,10 +5122,53 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       tick();
       wireGuardClientsPollTimerRef.current = window.setInterval(tick, pullMs);
     } else {
-      return;
+      return false;
     }
-    message.info(`检测到上一会话未结束的任务「${record.name || record.id}」，已自动接回轮询继续跟踪。`);
     setHistory(listRunHistory());
+    return true;
+  };
+
+  // 页面刷新/进程重启后，上一会话的任务可能仍在 Agent 侧继续执行，而 GUI 永久
+  // 失联。这里不再静默自动续接：启动时扫描历史，发现未结束任务就弹框让使用者
+  // 决定“停止全部并进入 / 继续跟踪 / 知道了”，避免任务失控也留下遗漏。
+  useEffect(() => {
+    if (interruptedRunResumed) return;
+    interruptedRunResumed = true;
+    const records = listRunHistory();
+    const targets = collectPendingStopTargets(records);
+    if (!targets.length) return;
+    const summary = summarizePendingTargets(targets);
+    const firstResumable = records.find((record) => record.domain !== "composite" && recordHasPendingJobs(record));
+    Modal.confirm({
+      title: "检测到上次未结束的任务",
+      width: 520,
+      content: (
+        <div>
+          <Typography.Paragraph style={{ marginBottom: 8 }}>
+            这些任务上次没有正常结束，Agent 侧可能仍在占用被测资源。请选择如何处理：
+          </Typography.Paragraph>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {summary.map((item) => (
+              <li key={item.recordId}>
+                {item.recordName}{item.count > 1 ? `（${item.count} 个执行端任务）` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ),
+      okText: "停止全部并进入",
+      cancelText: firstResumable ? "继续跟踪" : "知道了",
+      onOk: async () => {
+        await Promise.allSettled(targets.map((t) => proxyAgent(t.baseUrl, t.path, "POST")));
+        message.success("已向所有未结束任务发送停止请求");
+      },
+      onCancel: () => {
+        if (!firstResumable) return;
+        if (resumeInterruptedRecord(firstResumable)) {
+          message.info(`已接回任务「${firstResumable.name || firstResumable.id}」继续跟踪。`);
+        }
+      },
+    });
   }, []);
 
   return {

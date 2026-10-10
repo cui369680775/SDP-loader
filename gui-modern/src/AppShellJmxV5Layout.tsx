@@ -1,4 +1,4 @@
-import { startTransition, type ReactNode } from "react";
+import { startTransition, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Dayjs } from "dayjs";
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import type { JmxImportPreview } from "./jmx_import_v2";
@@ -26,6 +26,7 @@ import { LicenseView } from "./LicenseView";
 import { LicenseGate } from "./LicenseGate";
 import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
 import { formatDispatchBytes, useDispatchProgress } from "./dispatchProgress";
+import { collectPendingStopTargets, summarizePendingTargets } from "./pendingTasks";
 
 export function AppShellJmxV5Layout() {
   const dispatchProgress = useDispatchProgress();
@@ -1184,7 +1185,11 @@ export function AppShellJmxV5Layout() {
   const onlineAgentCount = (pressureTestAgents || []).filter((agent) => agent.status === "online").length;
   const isAnyTestRunning = Boolean(tunnelRunning || running || wireGuardClientsRunning || businessRunning || compositeRunning);
 
-  const stopAllActiveTasks = () => {
+  // 停止当前会话在途任务，并补扫历史里所有非终态任务。
+  // 历史扫描覆盖全局停止原先够不着的两类：真实业务场景(composite，续接时
+  // 只弹提示不接轮询)和同会话其它并发任务——它们不在内存 running 标记里，
+  // 但 Agent 侧仍在跑，漏停就变成下次打开时的“未结束任务”。
+  const stopEverything = async () => {
     if (tunnelRunning) void stopTunnelTest();
     if (wireGuardClientsRunning) void stopWireGuardClients();
     // 观测任务此前不在全局停止清单里：停止全部后 observe 定时器仍会继续轮询。
@@ -1192,10 +1197,106 @@ export function AppShellJmxV5Layout() {
     if (businessRunning) void stopBusinessTest();
     if (running) void stopRunMature();
     if (compositeRunning) void stopCompositeScenario();
+    const targets = collectPendingStopTargets(listRunHistory());
+    if (!targets.length) return;
+    await Promise.allSettled(targets.map((t) => proxyAgent(t.baseUrl, t.path, "POST")));
   };
+
+  const stopAllActiveTasks = () => {
+    void stopEverything();
+  };
+
+  // 关闭拦截：Agent 侧的任务不会因 GUI 退出而结束，漏停就会留成孤儿。
+  // 关闭窗口前拦一道，让使用者决定“停干净再关 / 直接关 / 取消”。
+  const [closeGuardOpen, setCloseGuardOpen] = useState(false);
+  const [closeGuardTargets, setCloseGuardTargets] = useState<ReturnType<typeof collectPendingStopTargets>>([]);
+  const [closeGuardStopping, setCloseGuardStopping] = useState(false);
+  const closeGuardBypassRef = useRef(false);
+  // onCloseRequested 注册时只会捕获初值，用 ref 读最新的运行态。
+  const runningFlagsRef = useRef(false);
+  runningFlagsRef.current = Boolean(tunnelRunning || running || wireGuardClientsRunning || businessRunning || compositeRunning || wireGuardObserveRunning);
+  const closeGuardSummary = useMemo(() => summarizePendingTargets(closeGuardTargets), [closeGuardTargets]);
+
+  const closeWindowNow = async () => {
+    closeGuardBypassRef.current = true;
+    if (!(window as any).__TAURI_INTERNALS__) return;
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().close();
+  };
+
+  const handleCloseGuardStopAndExit = async () => {
+    setCloseGuardStopping(true);
+    try {
+      await stopEverything();
+    } finally {
+      setCloseGuardStopping(false);
+      setCloseGuardOpen(false);
+      await closeWindowNow();
+    }
+  };
+
+  const handleCloseGuardForceExit = async () => {
+    setCloseGuardOpen(false);
+    await closeWindowNow();
+  };
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      if (!(window as any).__TAURI_INTERNALS__) return;
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      if (disposed) return;
+      unlisten = await getCurrentWindow().onCloseRequested(async (event) => {
+        if (closeGuardBypassRef.current) return;
+        const targets = collectPendingStopTargets(listRunHistory());
+        if (!runningFlagsRef.current && targets.length === 0) return;
+        event.preventDefault();
+        setCloseGuardTargets(targets);
+        setCloseGuardOpen(true);
+      });
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   return (
     <div className="page">
+      <Modal
+        open={closeGuardOpen}
+        title="仍有未结束的任务"
+        closable={!closeGuardStopping}
+        maskClosable={false}
+        keyboard={!closeGuardStopping}
+        onCancel={() => setCloseGuardOpen(false)}
+        footer={[
+          <Button key="cancel" disabled={closeGuardStopping} onClick={() => setCloseGuardOpen(false)}>
+            取消
+          </Button>,
+          <Button key="force" danger disabled={closeGuardStopping} onClick={handleCloseGuardForceExit}>
+            直接退出（任务继续跑）
+          </Button>,
+          <Button key="stop" type="primary" danger loading={closeGuardStopping} onClick={handleCloseGuardStopAndExit}>
+            停止全部任务并退出
+          </Button>
+        ]}
+      >
+        <Typography.Paragraph style={{ marginBottom: 8 }}>
+          Agent 侧的任务不会随 GUI 退出而结束。如果直接关闭，这些任务会继续占用被测资源，下次打开时又会变成“上次未结束的任务”。
+        </Typography.Paragraph>
+        {closeGuardSummary.length ? (
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {closeGuardSummary.map((item) => (
+              <li key={item.recordId}>
+                {item.recordName}
+                {item.count > 1 ? `（${item.count} 个执行端任务）` : ""}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </Modal>
       <header className="app-command-header">
         <div className="brand-lockup">
           <div className="brand-mark-wrap"><img className="app-brand-logo" src={sdpPerfLogo} alt="SDP性能测试平台" /></div>
