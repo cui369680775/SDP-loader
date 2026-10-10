@@ -1186,3 +1186,12 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 新增 agentSelectionReconcile.test.ts（5 例）
 
 ---
+
+## 2026-10-10 :: 362518b :: fix(Manager): 身份对账加 name 匹配键，消除重装后残留的幽灵 Agent 记录
+
+- reconcileReverseIdentity 原先只按 host 精确匹配，重装后 host 变成隧道 masquerade 地址时旧记录永久残留成幽灵
+- Agent 的 name（hostname 派生）重装后不变，是更稳定的身份键；对账改为优先按 name 匹配、host 兜底
+- 现象：终端管理里同一台机器出现两条（真实在线 + 幽灵离线+构建过旧+安装包不一致）
+- 新增测试 TestReversePollMigratesOfflineAgentWhenHostChangedButNameStable
+
+---
