@@ -1104,3 +1104,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+
+## 2026-10-10 :: 8007598 :: feat(安装): install-agent.sh 前置检测 listen 端口占用并给出换端口指引
+
+- reverse 模式下 Manager 通过 agent 主动外连的反向隧道下发命令，完全不依赖 agent 自身 listen 端口；该端口只服务本机健康探活。因此 18080 被占时换端口(如 --listen :18082)不会影响 Manager 对 Agent 的控制
+- 原来端口被占的表现是启动后探活失败，报 Agent did not become healthy within 20 seconds，定位困难
+- 新增前置检测：SHA256 校验后立即检查 listen 端口，占用时打印占用进程并区分两种情形——占用者是残留 SDP Agent 时提示先 stop/uninstall；是其他进程时给出 --listen 换端口示例并说明 reverse 模式下换端口不影响 Manager 控制
+- 通过 ss/netstat 探测，兼容 :18080 / 127.0.0.1:18082 / 18080 等写法
+
+---
