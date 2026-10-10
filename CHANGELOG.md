@@ -1177,3 +1177,12 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 改为读取 model.tunnel.port 动态显示当前端口，缺省时才回退 10020
 
 ---
+
+## 2026-10-10 :: e8dad7b :: fix(GUI): 修环境默认选中、Agent 下拉显示 agt-xxxx、监控节点显示 node-2
+
+- 环境切换与生效：打开程序默认选中当前生效环境（activeEnvironmentId），不再永远选第一条
+- Agent 下拉显示 agt-xxxx：Agent 重装后 id 变化导致 Select 显示原始 id，新增 agentSelectionReconcile 对账清失效引用并提示重选
+- 监控节点显示 node-2：选 Categraf 采集端时持久化 Agent 名到 display_name，失效绑定显式提示重新选择
+- 新增 agentSelectionReconcile.test.ts（5 例）
+
+---
