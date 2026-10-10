@@ -1210,3 +1210,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 改用 modelRef 读取最新模型,失效 id 清一次后幂等,提示只弹一次
 
 ---
+
+## 2026-10-10 :: 63a5430 :: fix(隧道吞吐图表): 执行过程中按秒划点并修正客户端续存状态显示
+- 隧道吞吐量/丢包率与抖动两张图在采样执行过程中不划点：Agent 侧iperf3 status 处理去掉终态门禁，始终回传 --json-stream 流式日志（逐秒 forceflush 刷盘），GUI 可在执行中读到已产生的 interval。
+- tunnelResult.ts: buildTunnelSampleRows 只要有日志即展开逐秒区间；运行中仅返回区间行（累计行会把吞吐画成爬升折线），终态保留汇总行；新增 mergeTunnelSampleRows 按 key 幂等合并，避免每轮轮询重复累加。
+- AppShellJmxV5ExecutionController.tsx: 采样累积改用 mergeTunnelSampleRows。
+- 最大在线用户数客户端明细 Token 缓存列之前总是展示创建任务结束时冻结的 keepalive 快照（phase=creating，最后一批客户端永远attempts=0），稳态 observe 续存已成功也显示「【创建期】等待首次 refreshToken」。现在按命名空间优先取稳态 observe 条目，创建期兜底；observe 未启动且创建任务已结束时显示「创建期已结束，等待稳态保活启动」。
+---
