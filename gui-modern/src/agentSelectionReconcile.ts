@@ -1,0 +1,80 @@
+import type { Agent } from "./managerClient";
+import type { AppModel } from "./types";
+
+// Agent 重装/重连后 id 会变（agt-xxxx 是每次安装生成的新 id），而 GUI 持久化的配置里
+// 还留着旧 id。Select 找不到匹配 option 时会直接把原始 id 文本显示出来（agt-xxxx），
+// 看起来就像"节点名丢了"。这里在每次拿到最新 agent 列表后，把配置里已经不存在的
+// agent id 清掉，让选择回到占位提示、可以重新挑选，避免展示陈旧 id。
+const AGENT_ID_FIELDS = [
+  "seedData.agentId",
+  "tunnel.serverAgentId"
+] as const;
+
+function readField(model: AppModel, path: string): unknown {
+  return path.split(".").reduce<any>((acc, key) => (acc == null ? acc : acc[key]), model);
+}
+
+function writeField(model: AppModel, path: string, value: unknown): AppModel {
+  const next: any = { ...model };
+  const keys = path.split(".");
+  let cursor = next;
+  for (let i = 0; i < keys.length - 1; i += 1) {
+    cursor[keys[i]] = { ...(cursor[keys[i]] || {}) };
+    cursor = cursor[keys[i]];
+  }
+  cursor[keys[keys.length - 1]] = value;
+  return next;
+}
+
+export function reconcileAgentSelection(model: AppModel, agents: Agent[]): AppModel {
+  // 列表为空多半是拉取失败，此时不动配置，避免误清
+  if (!Array.isArray(agents) || agents.length === 0) return model;
+  const valid = new Set(agents.map((agent) => agent.id).filter(Boolean));
+  let next = model;
+  for (const path of AGENT_ID_FIELDS) {
+    const current = readField(next, path);
+    if (typeof current === "string" && current && !valid.has(current)) {
+      next = writeField(next, path, "");
+    }
+  }
+  const idArrayFields = [
+    "run.selectedAgentIds",
+    "wireguardClientSim.selectedAgentIds",
+    "tunnel.clientAgentIds"
+  ] as const;
+  for (const path of idArrayFields) {
+    const current = readField(next, path);
+    if (!Array.isArray(current)) continue;
+    const kept = current.filter((id) => !id || valid.has(id));
+    if (kept.length !== current.length) {
+      next = writeField(next, path, kept);
+    }
+  }
+  const coordinator = readField(next, "monitoring.coordinatorAgentId");
+  if (typeof coordinator === "string" && coordinator && !valid.has(coordinator)) {
+    next = writeField(next, "monitoring.coordinatorAgentId", "");
+  }
+  const targetAgentIds = readField(next, "monitoring.categrafTargetAgentIds");
+  if (Array.isArray(targetAgentIds)) {
+    const kept = targetAgentIds.filter((id) => !id || valid.has(id));
+    if (kept.length !== targetAgentIds.length) {
+      next = writeField(next, "monitoring.categrafTargetAgentIds", kept);
+    }
+  }
+  const nodes = readField(next, "monitoring.nodes");
+  if (Array.isArray(nodes)) {
+    let nodesChanged = false;
+    const keptNodes = nodes.map((node: any) => {
+      const boundId = String(node?.categraf_agent_id || "").trim();
+      if (boundId && !valid.has(boundId)) {
+        nodesChanged = true;
+        return { ...node, categraf_agent_id: "" };
+      }
+      return node;
+    });
+    if (nodesChanged) {
+      next = writeField(next, "monitoring.nodes", keptNodes);
+    }
+  }
+  return next;
+}

@@ -7,6 +7,7 @@ import { Resizable } from "react-resizable";
 import "react-resizable/css/styles.css";
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import { loadModel, saveModel } from "./storage";
+import { reconcileAgentSelection } from "./agentSelectionReconcile";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
@@ -585,7 +586,19 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       return { ...item, id };
     });
   }, [model.environments, model.environment]);
-  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(() => environmentList[0]?.id || "");
+  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(() => {
+    // 打开程序默认落在当前生效环境，而不是环境列表第一条
+    const activeId = String(model.activeEnvironmentId || "").trim();
+    const matched = activeId ? environmentList.find((item) => item.id === activeId) : undefined;
+    return matched?.id || environmentList[0]?.id || "";
+  });
+  useEffect(() => {
+    // 生效环境变化（例如外部改了持久化配置）时，选中项要跟着生效环境走
+    if (environmentList.some((item) => item.id === selectedEnvironmentId)) return;
+    const activeId = String(model.activeEnvironmentId || "").trim();
+    const matched = activeId ? environmentList.find((item) => item.id === activeId) : undefined;
+    setSelectedEnvironmentId(matched?.id || environmentList[0]?.id || "");
+  }, [environmentList, model.activeEnvironmentId]);
   const selectedEnvironment = environmentList.find((item) => item.id === selectedEnvironmentId) || environmentList[0] || model.environment;
   const selectedEnvironmentIsActive = selectedEnvironment.id === model.activeEnvironmentId;
   const activeEnvironment = model.environment;
@@ -1231,6 +1244,13 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       await refreshAgents(managerBase);
       const latest = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
       setAgents(latest);
+      // Agent 重装后 id 会变，配置里残留的旧 id 会让下拉框直接显示 agt-xxxx 原文，
+      // 这里对账清掉失效引用，让选择回到占位提示、可重新挑选。
+      const reconciled = reconcileAgentSelection(model, latest);
+      if (reconciled !== model) {
+        baseFutureDependencies.current.patchModel(reconciled);
+        message.info("检测到部分 Agent 已重新安装（ID 变化），已清除失效的节点选择，请重新选择需要使用的节点");
+      }
     } catch {
       // ignore
     } finally {
