@@ -28,6 +28,7 @@ type tunnelHandshakeProbeRequest struct {
 
 type tunnelHandshakeProbeResponse struct {
 	OK                  bool     `json:"ok"`
+	Reason              string   `json:"reason,omitempty"`
 	Skipped             bool     `json:"skipped,omitempty"`
 	Namespace           string   `json:"namespace,omitempty"`
 	Interfaces          []string `json:"interfaces,omitempty"`
@@ -40,14 +41,21 @@ type tunnelHandshakeProbeResponse struct {
 }
 
 // handleTunnelHandshakeProbe answers one question before a tunnel throughput
-// run burns its timeout: does the WireGuard client in this namespace actually
-// have a live handshake with its peer? Configuration checks (interface, address,
-// routes, allowed IPs) all pass on a tunnel whose peer never answers, so
-// "ready" alone cannot tell a working link from a dead one -- the handshake can.
+// run burns its timeout: does the WireGuard client pool in this namespace still
+// exist, and does it have a live handshake with its peer? Three distinct
+// failures live behind the original question and each needs its own answer:
+//
+//   - pool gone (TTL cleanup): namespace and interfaces are absent. Blaming the
+//     handshake here would send the reader after the target gateway when the
+//     fix is entirely local -- rebuild the pool.
+//   - pool present, handshake dead: configuration checks all pass yet the peer
+//     never answers; that is the target-side data plane.
+//   - non-WireGuard namespace: nothing to check, skip without blocking.
+//
 // The probe actively stimulates the link (a few ICMP echo packets through the
-// tunnel, which is exactly the traffic that forces a handshake) and then
-// reports what happened, so callers can fail fast with the real cause instead
-// of "unable to connect to server ... Operation timed out".
+// tunnel, exactly the traffic that forces a handshake) so lazy WireGuard
+// handshakes are told apart from dead ones before iperf3 spends its own
+// timeout rediscovering the problem.
 func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Request) {
 	if handleOptions(w, r) {
 		return
@@ -75,7 +83,8 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
 			OK:        false,
 			Namespace: ns,
-			Message:   fmtHandshakeProbeMessage(ns, nil, "", targetIP, false, "命名空间不存在或不可进入: "+err.Error()),
+			Reason:    "pool_missing",
+			Message:   fmtPoolMissingMessage(ns, targetIP, err.Error()),
 		})
 		return
 	}
@@ -84,17 +93,18 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
 			OK:        false,
 			Namespace: ns,
-			Message:   fmtHandshakeProbeMessage(ns, nil, "", targetIP, false, "读取 WireGuard 接口失败: "+err.Error()),
+			Reason:    "probe_error",
+			Message:   "读取 WireGuard 接口失败: " + err.Error(),
 		})
 		return
 	}
 	interfaces := splitNonEmptyLines(out)
 	if len(interfaces) == 0 {
 		writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
-			OK:        true,
-			Skipped:   true,
+			OK:        false,
 			Namespace: ns,
-			Detail:    "命名空间内无 WireGuard 接口，本任务不经虚拟隧道",
+			Reason:    "pool_missing",
+			Message:   fmtPoolMissingMessage(ns, targetIP, "命名空间内已无 WireGuard 接口"),
 		})
 		return
 	}
@@ -175,12 +185,13 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
 		OK:         false,
 		Namespace:  ns,
+		Reason:     "handshake_failed",
 		Interfaces: interfaces,
 		Endpoint:   endpoint,
 		TargetIP:   targetIP,
 		ProbeSent:  probeSent,
 		Detail:     probeDetail,
-		Message:    fmtHandshakeProbeMessage(ns, interfaces, endpoint, targetIP, false, probeDetail),
+		Message:    fmtHandshakeProbeMessage(ns, interfaces, endpoint, targetIP, probeDetail),
 	})
 }
 
@@ -200,10 +211,30 @@ func tailProbeOutput(value string) string {
 	return strings.Join(lines, "; ")
 }
 
-func fmtHandshakeProbeMessage(ns string, interfaces []string, endpoint, targetIP string, established bool, detail string) string {
-	if established {
-		return fmt.Sprintf("WireGuard 握手已建立（命名空间 %s，接口 %s，对端 %s）", ns, strings.Join(interfaces, ","), endpoint)
+// fmtPoolMissingMessage covers the case where the WireGuard client pool is
+// gone -- most often a TTL cleanup, or a pool that was never created. The
+// namespace and its interfaces are gone with it, so there is nothing to
+// handshake with. It deliberately does NOT blame the target-side gateway: the
+// fix lives entirely on this side, because rebuilding the pool recreates the
+// namespace, the interfaces and the peers in a single task.
+func fmtPoolMissingMessage(ns, targetIP, detail string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "WireGuard 客户端池不存在或已失效：命名空间 %s 及其 WireGuard 接口均不存在。", ns)
+	if targetIP != "" {
+		fmt.Fprintf(&b, "目标 %s 无法建立隧道。", targetIP)
 	}
+	b.WriteString("这通常是因为客户端池已被 TTL 清理（或尚未创建），与被测端 SDP 数据面无关。")
+	b.WriteString("请先重新创建客户端池（WireGuard 客户端任务），等待命名空间与握手就绪后再执行隧道验收。")
+	if detail != "" {
+		b.WriteString("检测细节: " + detail)
+	}
+	return b.String()
+}
+
+// fmtHandshakeProbeMessage is reserved for the case where the pool is alive
+// and configured but the handshake with the peer never completes. Here the
+// target-side data plane is the place to look.
+func fmtHandshakeProbeMessage(ns string, interfaces []string, endpoint, targetIP, detail string) string {
 	iface := strings.Join(interfaces, ",")
 	if iface == "" {
 		iface = "（未发现 WireGuard 接口）"
@@ -220,15 +251,15 @@ func fmtHandshakeProbeMessage(ns string, interfaces []string, endpoint, targetIP
 	} else {
 		b.WriteString("；未指定目标地址，仅检查握手状态")
 	}
-	b.WriteString("。控制器 AllowedIPs 放行不代表数据面可达，请排查被测端 SDP 网关/数据面服务是否在运行、UDP 端点端口是否放行、客户端注册是否仍有效")
+	b.WriteString("。控制器 AllowedIPs 放行不代表数据面可达，请排查被测端 SDP 网关/数据面服务是否在运行、UDP 端点端口是否放行、客户端注册是否仍有效。")
 	if detail != "" {
-		b.WriteString("。探测输出: " + detail)
+		b.WriteString("探测输出: " + detail)
 	}
 	return b.String()
 }
 
-// parseWireGuardDumpEndpoint pulls the peer endpoint out of `wg show <if>
-// dump` output. The first line describes the interface itself; every later
+// parseWireGuardDumpEndpoint pulls the peer endpoint out of "wg show iface
+// dump" output. The first line describes the interface itself; every later
 // line starts with the peer public key, and "(none)" means the peer has no
 // learned endpoint yet.
 func parseWireGuardDumpEndpoint(dump string) string {
@@ -250,7 +281,7 @@ func parseWireGuardDumpEndpoint(dump string) string {
 }
 
 // parseWireGuardLatestHandshakes returns the newest handshake unix timestamp
-// from `wg show <if> latest-handshakes` (<peer> TAB <unix>) or from the
+// from "wg show iface latest-handshakes" (peer TAB unix) or from the
 // per-peer rows of a dump. Zero means no handshake has ever completed. The two
 // formats are told apart by column count on purpose: a dump row ends with the
 // persistent-keepalive value, which would otherwise parse as a plausible

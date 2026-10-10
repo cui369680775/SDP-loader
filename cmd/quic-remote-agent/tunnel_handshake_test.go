@@ -44,7 +44,7 @@ func TestParseWireGuardDumpEndpoint(t *testing.T) {
 }
 
 func TestFmtHandshakeProbeMessagePointsAtDataPlane(t *testing.T) {
-	msg := fmtHandshakeProbeMessage("sdp-client-001", []string{"wg-sdp1"}, "192.168.91.243:60002", "192.168.91.243", false, "")
+	msg := fmtHandshakeProbeMessage("sdp-client-001", []string{"wg-sdp1"}, "192.168.91.243:60002", "192.168.91.243", "")
 	for _, want := range []string{"握手未建立", "sdp-client-001", "wg-sdp1", "192.168.91.243:60002", "SDP 网关", "客户端注册"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("message missing %q: %s", want, msg)
@@ -52,6 +52,22 @@ func TestFmtHandshakeProbeMessagePointsAtDataPlane(t *testing.T) {
 	}
 	if strings.Contains(msg, "iperf3") {
 		t.Fatalf("message should not send the reader after iperf3: %s", msg)
+	}
+}
+
+func TestFmtPoolMissingMessagePointsAtLocalRebuildNotGateway(t *testing.T) {
+	msg := fmtPoolMissingMessage("sdp-client-001", "192.168.91.243", "")
+	for _, want := range []string{"客户端池不存在或已失效", "sdp-client-001", "TTL", "重新创建客户端池"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("message missing %q: %s", want, msg)
+		}
+	}
+	// 池没了的根因在本机，重建即可；把人送去查被测端网关是误导。
+	if strings.Contains(msg, "SDP 网关") {
+		t.Fatalf("pool-missing message must not blame the target gateway: %s", msg)
+	}
+	if strings.Contains(msg, "iperf3") {
+		t.Fatalf("pool-missing message must not mention iperf3: %s", msg)
 	}
 }
 

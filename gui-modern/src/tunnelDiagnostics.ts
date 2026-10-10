@@ -9,7 +9,8 @@ export type DiagnosticCategory =
   | "network_unreachable"
   | "stream_socket_error"
   | "invalid_config"
-  | "data_plane_unreachable";
+  | "data_plane_unreachable"
+  | "client_pool_missing";
 
 export interface DiagnosticStep {
   layer: string;
@@ -109,6 +110,38 @@ export function diagnoseTunnelConnectivity({
         `新增应用（如命名为 iperf server），配置协议与地址：${cleanIp}，端口：${port}。`,
         `在【策略授权】中将该应用授权给当前测试账号【${user}】或其所在用户组。`,
         `授权后重新建立虚拟隧道，控制器将动态下发包含 ${cleanIp} 的 AllowedIPs 路由表。`
+      ]
+    };
+  }
+
+  // 3. WireGuard 客户端池不存在或已失效：最常见是客户端池被 TTL 清理
+  // 这一类必须排在握手与超时分支之前：它的根因完全在本机（重建池即可），
+  // 误报成"数据面无响应"会把人送去查被测端网关，方向从一开始就错。
+  if (/客户端池不存在或已失效|命名空间.*(不存在|已无WireGuard)|pool_missing/i.test(err)) {
+    const rbacOk = hasAllowedIpsContext && rbacMatched;
+    return {
+      category: "client_pool_missing",
+      title: "【WireGuard 客户端池不存在或已失效】",
+      summary: `执行端探测发现：WireGuard 客户端池已被 TTL 清理或从未创建，命名空间与接口均不存在，隧道无从建立（${err}）。这不是被测端的问题——客户端池 TTL 到期后会连同命名空间、接口和 peer 一起回收；需要先重建客户端池，再执行隧道验收。`,
+      serverIp: cleanIp,
+      serverPort: port,
+      username: user,
+      rbacPassed: rbacOk,
+      portReachable: false,
+      steps: [
+        { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: `目标地址: ${cleanIp}:${port}` },
+        {
+          layer: "L2 RBAC 授权",
+          name: "AllowedIPs 匹配",
+          status: hasAllowedIpsContext ? (rbacMatched ? "skip" : "skip") : "skip",
+          detail: "客户端池不存在，尚未下发 AllowedIPs，跳过授权核验"
+        },
+        { layer: "L3 隧道链路", name: "WireGuard 客户端池", status: "fail", detail: `客户端池命名空间与接口均不存在，握手无法进行：${err}` }
+      ],
+      actionSuggestions: [
+        `重新创建客户端池：在对应执行端重新下发「WireGuard 客户端任务」，等待命名空间建立且握手就绪后再执行隧道验收。`,
+        `若不确定池为何消失，检查客户端池的 TTL 配置（默认 2 小时）；池到 TTL 后会被自动清理，届时需再次重建。`,
+        `重建池后可用握手探测确认链路：在客户端命名空间内执行 "wg show" 应能看到 latest handshake 时间戳持续更新。`
       ]
     };
   }

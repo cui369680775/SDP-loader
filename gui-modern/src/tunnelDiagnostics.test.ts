@@ -144,5 +144,29 @@ describe("diagnoseTunnelConnectivity", () => {
     expect(res.summary).toContain("iperf3 无关");
   });
 
-});
+  it("identifies client_pool_missing when the pool was TTL-cleaned", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "192.168.91.243",
+      serverPort: 10022,
+      rawError: "WireGuard 客户端池不存在或已失效：命名空间 sdp-client-001 及其 WireGuard 接口均不存在。这通常是因为客户端池已被 TTL 清理（或尚未创建），与被测端 SDP 数据面无关。"
+    });
+    expect(res.category).toBe("client_pool_missing");
+    expect(res.title).toContain("客户端池不存在或已失效");
+    expect(res.steps[2].name).toBe("WireGuard 客户端池");
+    expect(res.steps[2].status).toBe("fail");
+    // 根因在本机：建议重建客户端池，且绝不把人引去查被测端网关
+    expect(res.actionSuggestions[0]).toContain("重新创建客户端池");
+    expect(res.actionSuggestions.join(" ")).not.toContain("SDP 网关");
+  });
 
+  it("prefers client_pool_missing over the data-plane and timeout branches", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "192.168.91.243",
+      serverPort: 10022,
+      allowedIps: ["192.168.91.243/32"],
+      rawError: "WireGuard 客户端池不存在或已失效：命名空间 sdp-client-001 已被 TTL 清理（previous attempt: Connection timed out）"
+    });
+    expect(res.category).toBe("client_pool_missing");
+    expect(res.summary).toContain("不是被测端的问题");
+  });
+});
