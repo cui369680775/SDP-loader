@@ -393,6 +393,8 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 				current.LogTail = readCategrafLogTail(current.RemoteDir)
 			} else if current.Status == "running" {
 				current.Status = "stopped"
+				current.Error = "采集进程已退出（退出码 0，非正常停止）"
+				current.LogTail = readCategrafLogTail(current.RemoteDir)
 			}
 			close(current.done)
 		}
@@ -787,6 +789,9 @@ func refreshCategrafJobState(item *managedCategraf) {
 	}
 	if alive, verified := categrafCollectorAlive(item.PID, item.RemoteDir); verified && !alive {
 		item.Status = "stopped"
+		if strings.TrimSpace(item.Error) == "" {
+			item.Error = "采集进程已不存在（Agent 重启后回收或进程异常退出）"
+		}
 	}
 }
 

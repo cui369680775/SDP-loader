@@ -243,4 +243,16 @@ describe("formatCategrafDeploymentFailures", () => {
   it("falls back to a generic reason when the Agent reported nothing", () => {
     expect(formatCategrafDeploymentFailures([makeDeployment({ id: "dep-1", node_id: "243", status: "failed" })])).toBe("243: 进程已退出");
   });
+
+  it("prefers the caller supplied friendly label over the raw node id", () => {
+    const deployments = [makeDeployment({ id: "dep-1", node_id: "node-2", target_agent_id: "agt-243", status: "stopped", error: "采集进程已退出" })];
+
+    expect(formatCategrafDeploymentFailures(deployments, (deployment) => (deployment.target_agent_id === "agt-243" ? "perftest-243" : ""))).toBe("perftest-243: 采集进程已退出");
+  });
+
+  it("keeps the raw label when the resolver returns nothing", () => {
+    const deployments = [makeDeployment({ id: "dep-1", node_id: "node-2", status: "stopped", error: "boom" })];
+
+    expect(formatCategrafDeploymentFailures(deployments, () => "")).toBe("node-2: boom");
+  });
 });

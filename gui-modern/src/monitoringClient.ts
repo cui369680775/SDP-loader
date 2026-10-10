@@ -139,12 +139,12 @@ export function troubledCategrafDeployments(deployments: CategrafDeployment[]): 
   return (deployments || []).filter((deployment) => isTerminalCategrafDeployment(deployment) && Boolean(String(deployment?.error || "").trim() || String(deployment?.log_tail || "").trim()));
 }
 
-export function formatCategrafDeploymentFailures(deployments: CategrafDeployment[]): string {
-  return (deployments || []).map(formatCategrafDeploymentFailure).filter(Boolean).join("；");
+export function formatCategrafDeploymentFailures(deployments: CategrafDeployment[], resolveLabel?: (deployment: CategrafDeployment) => string): string {
+  return (deployments || []).map((deployment) => formatCategrafDeploymentFailure(deployment, resolveLabel)).filter(Boolean).join("；");
 }
 
-function formatCategrafDeploymentFailure(deployment: CategrafDeployment): string {
-  const label = deployment.node_id || deployment.target_agent_id || deployment.id || "";
+function formatCategrafDeploymentFailure(deployment: CategrafDeployment, resolveLabel?: (deployment: CategrafDeployment) => string): string {
+  const label = (resolveLabel ? resolveLabel(deployment) : "") || deployment.node_id || deployment.target_agent_id || deployment.id || "";
   const error = String(deployment.error || "").trim();
   if (error) return `${label}: ${error}`;
   const lines = String(deployment.log_tail || "").split("\n").map((line) => line.trim()).filter(Boolean);

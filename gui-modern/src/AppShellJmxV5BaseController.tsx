@@ -429,18 +429,34 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   // Deployments whose terminal state was already reported. A collector that is
   // gone must warn on the transition, not on every poll that follows it.
   const categrafTroubleNotifiedRef = useRef<Set<string>>(new Set());
+  // Deployments the GUI is deliberately stopping (verify / finalize teardown).
+  // Their terminal state is expected, so the trouble notifier must skip them.
+  const categrafIntentionalStopRef = useRef<Set<string>>(new Set());
+  const markCategrafIntentionalStop = (ids: Array<string | undefined>) => {
+    ids.forEach((id) => {
+      if (id) categrafIntentionalStopRef.current.add(id);
+    });
+  };
+  const categrafDeploymentLabel = (deployment: CategrafDeployment) => {
+    const agent = agents.find((item) => item.id === deployment.target_agent_id);
+    if (agent) return agentDisplayName(agent);
+    const node = monitoringServiceNodes.find((item) => item.node_id === deployment.node_id);
+    if (node) return monitoringNodeDisplayName(node, agents);
+    return deployment.node_id || deployment.target_agent_id || deployment.id || "";
+  };
   const clearMonitoringRuntime = () => {
     setMonitoringRunId("");
     setMonitoringAgentBaseUrl("");
     monitoringRuntimeRef.current = { runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [] };
     monitoringSawWorkloadRef.current = false;
     categrafTroubleNotifiedRef.current.clear();
+    categrafIntentionalStopRef.current.clear();
   };
   const notifyCategrafDeploymentTrouble = (deployments: CategrafDeployment[]) => {
-    const fresh = deployments.filter((item) => item.id && !categrafTroubleNotifiedRef.current.has(item.id));
+    const fresh = deployments.filter((item) => item.id && !categrafTroubleNotifiedRef.current.has(item.id) && !categrafIntentionalStopRef.current.has(item.id));
     if (!fresh.length) return;
     fresh.forEach((item) => categrafTroubleNotifiedRef.current.add(item.id));
-    message.warning(`Categraf 采集进程异常: ${formatCategrafDeploymentFailures(fresh)}`);
+    message.warning(`Categraf 采集进程异常: ${formatCategrafDeploymentFailures(fresh, categrafDeploymentLabel)}`);
   };
   const tunnelRunTokenRef = useRef(0);
   const tunnelTerminalHandledTokenRef = useRef(0);
@@ -1453,6 +1469,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       // has a usable GUI owner and produce misleading 404 log noise.
       const startedDeploymentIds = deployments.map((item) => item.id).filter(Boolean);
       if (startedDeploymentIds.length) {
+        markCategrafIntentionalStop(startedDeploymentIds);
         await stopOfficialCategraf(managerBase, startedDeploymentIds, model.monitoring.categrafCleanupOnStop).catch(() => undefined);
       }
       const failedRunId = monitoringRuntimeRef.current.runId;
@@ -1653,7 +1670,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         if (stillPending.length) {
           throw new Error(`Categraf 采集端安装未完成（${stillPending.map((item) => item.node_id || item.target_agent_id || item.id).join("、")}）；请检查节点到 Manager 的网络后重试`);
         }
-        const collectorSuffix = troubled.length ? `；采集进程异常：${formatCategrafDeploymentFailures(troubled)}` : "";
+        const collectorSuffix = troubled.length ? `；采集进程异常：${formatCategrafDeploymentFailures(troubled, categrafDeploymentLabel)}` : "";
         const deploymentHint = troubled.map((item) => item.log_tail).filter(Boolean).join("\n");
         const logSuffix = deploymentHint ? `；Categraf 日志：${deploymentHint.slice(-800)}` : "";
         throw new Error(`仅 ${latest?.coverage.reporting || 0}/${latest?.coverage.expected || model.monitoring.nodes.length} 个节点返回样本${collectorSuffix}${logSuffix}`);
@@ -1663,7 +1680,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       setMonitoringVerification({ status: "success", detail, checkedAt: new Date().toISOString() });
       message.success(detail);
       if (!active) {
-        if (started.deployments.length) await stopOfficialCategraf(managerBase, started.deployments.map((item) => item.id), model.monitoring.categrafCleanupOnStop);
+        if (started.deployments.length) {
+          markCategrafIntentionalStop(started.deployments.map((item) => item.id));
+          await stopOfficialCategraf(managerBase, started.deployments.map((item) => item.id), model.monitoring.categrafCleanupOnStop);
+        }
         const stopped = await stopMonitoringAtAgent(agentURL, monitorID);
 		updateMonitoringSnapshot(stopped);
         setCategrafDeployments([]);
@@ -1728,6 +1748,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       return null;
     }
     if (runtime.deployments.some((item) => !["stopped", "failed"].includes(item.status))) {
+      markCategrafIntentionalStop(runtime.deployments.map((item) => item.id));
       const stopped = await stopOfficialCategraf(managerBase, runtime.deployments.map((item) => item.id), model.monitoring.categrafCleanupOnStop);
       if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
       setCategrafDeployments(stopped.deployments || []);

@@ -164,5 +164,13 @@ func (s *Server) findAgentByTarget(targetURL string) (Agent, string, bool) {
 			return agent, requestPath, true
 		}
 	}
+	// A reverse target can only be served through a live command session, and a
+	// session exists only for an Agent the Manager still knows. Once an Agent is
+	// reinstalled its ID changes and the old base URL is gone from the inventory:
+	// fabricating an ID-less Agent here only produced a confusing
+	// "reverse Agent  is not connected" 502, so answer 404 with the real reason.
+	if strings.EqualFold(parsed.Scheme, "reverse") {
+		return Agent{}, "", false
+	}
 	return Agent{BaseURL: parsed.Scheme + "://" + parsed.Host}, requestPath, true
 }
