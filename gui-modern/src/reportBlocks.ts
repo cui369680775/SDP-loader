@@ -53,6 +53,8 @@ export type ReportSectionResult = {
   record_ids?: string[];
   attempts?: number;
   analyzed_at?: string;
+  /** 服务端实际消耗的 token，用于把"慢/贵"归因到具体章节。 */
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
 };
 
 export type SectionStatus = "pending" | "running" | "done" | "error";
@@ -63,6 +65,8 @@ export type SectionState = {
   mode: "replace" | "keep" | "append";
   result?: ReportSectionResult;
   error?: string;
+  /** 用户手工编辑后的块：存在时预览与导出都以它为准，result.blocks 保留 AI 原文。 */
+  editedBlocks?: ReportBlock[];
 };
 
 // ---------------------------------------------------------- data mapping
@@ -123,9 +127,20 @@ export function captionWithNumbers(sections: ReportSectionSpec[], blocksBySectio
       const blocks = (blocksBySection[section.id] || []).map((block) => {
         if (block.type !== "table" && block.type !== "figure" && block.type !== "diagram") return block;
         const caption = (block.caption || "").trim();
-        // 模型自己编过号的不改写，也不占用本章的序号，避免出现 5-1、5-3 这种断号。
-        if (/^(表|图)\s*\d/.test(caption)) return { ...block, caption };
         const isTable = block.type === "table";
+        // 模型自己编过号的不改写，但要把本章计数器推到它的序号：否则紧随其后
+        // 的自动编号块会拿到同一个号，出现两个"图 5-1"。只认同一章的编号。
+        if (/^(表|图)\s*\d/.test(caption)) {
+          const matched = /^(表|图)\s*(\d+)[-–—](\d+)/.exec(caption);
+          if (matched && matched[2] === chapter) {
+            const seq = Number(matched[3]);
+            if (Number.isFinite(seq)) {
+              if (isTable) counter.table = Math.max(counter.table, seq);
+              else counter.figure = Math.max(counter.figure, seq);
+            }
+          }
+          return { ...block, caption };
+        }
         if (isTable) counter.table += 1;
         else counter.figure += 1;
         const prefix = isTable ? `表 ${chapter}-${counter.table}` : `图 ${chapter}-${counter.figure}`;
@@ -139,7 +154,41 @@ export function captionWithNumbers(sections: ReportSectionSpec[], blocksBySectio
 // --------------------------------------------------------- block helpers
 
 export function blocksOf(state?: SectionState): ReportBlock[] {
-  return state?.result?.blocks || [];
+  return dedupeBlocks(state?.editedBlocks ?? state?.result?.blocks ?? []);
+}
+
+/**
+ * dedupeBlocks 折叠一节内完全重复的块：表格/图按 block_id+record_id 去重，
+ * 段落与框图按归一化文本（忽略空白差异）去重，首次出现的保留。后端也会做
+ * 同样的折叠，这里再兜一层，保证预览与导出都不会复读。
+ */
+export function dedupeBlocks(blocks: ReportBlock[]): ReportBlock[] {
+  const seen = new Set<string>();
+  const out: ReportBlock[] = [];
+  for (const block of blocks) {
+    const key = dedupeKey(block);
+    if (key) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    out.push(block);
+  }
+  return out;
+}
+
+function dedupeKey(block: ReportBlock): string {
+  if (block.type === "table" || block.type === "figure") {
+    const id = (block.block_id || "").trim();
+    return id ? `${block.type}:${id}:${(block.record_id || "").trim()}` : "";
+  }
+  if (block.type === "diagram") {
+    return `diagram:${normalizeBlockText(block.text)}:${normalizeBlockText(block.caption)}`;
+  }
+  return `paragraph:${normalizeBlockText(block.text)}`;
+}
+
+function normalizeBlockText(text?: string): string {
+  return (text || "").replace(/\s+/g, "").trim();
 }
 
 export function warningsOf(state?: SectionState): string[] {

@@ -201,10 +201,13 @@ func (c *Client) doOnce(ctx context.Context, url string, body []byte) (string, U
 }
 
 // TestConnection verifies credentials/endpoint. GET /models first; endpoints
-// that do not implement it fall back to a one-token chat completion.
+// that do not implement it fall back to a one-token chat completion. The model
+// name is optional: without one there is nothing to chat with yet, so /models
+// is the only probe and a reachable endpoint that lists no models reports that
+// instead of failing — the operator still has to pick a model.
 func (c *Client) TestConnection(ctx context.Context) (string, error) {
-	if !c.cfg.Usable() {
-		return "", fmt.Errorf("LLM 未配置：base_url 与 model 为必填")
+	if strings.TrimSpace(c.cfg.BaseURL) == "" {
+		return "", fmt.Errorf("LLM 未配置：base_url 为必填")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(c.cfg.BaseURL, "/models"), nil)
 	if err != nil {
@@ -236,6 +239,9 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 			return "", fmt.Errorf("LLM 连接失败: HTTP %d %s", resp.StatusCode, snippet(raw))
 		}
 	}
+	if c.cfg.Model == "" {
+		return "端点可访问，但未提供模型列表（GET /models 不可用）；请先选择模型名称", nil
+	}
 	short := c.cfg
 	short.TimeoutSec = 20
 	short.MaxTokens = 1
@@ -250,10 +256,10 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 
 // ListModels returns model ids advertised by GET /models. Endpoints that do
 // not implement it return an error; callers treat that as "no list available"
-// and fall back to manual model entry.
+// and fall back to manual model entry. Only base_url is required.
 func (c *Client) ListModels(ctx context.Context) ([]string, error) {
-	if !c.cfg.Usable() {
-		return nil, fmt.Errorf("LLM 未配置：base_url 与 model 为必填")
+	if strings.TrimSpace(c.cfg.BaseURL) == "" {
+		return nil, fmt.Errorf("LLM 未配置：base_url 为必填")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(c.cfg.BaseURL, "/models"), nil)
 	if err != nil {

@@ -89,6 +89,10 @@ func TestDiagLoopApproveFlow(t *testing.T) {
 	if pending.Action.Reason == "" || pending.Action.Risk == "" {
 		t.Fatal("authorization popup needs reason and risk text")
 	}
+	// 白名单采集必须显式标记只读：前端据此在首次批准后对本轮后续只读采集免弹框。
+	if !pending.Action.ReadOnly {
+		t.Fatalf("whitelisted collect must be marked read_only: %+v", pending.Action)
+	}
 	if pending.SessionID == "" {
 		t.Fatal("missing session id")
 	}

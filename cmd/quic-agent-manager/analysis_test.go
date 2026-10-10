@@ -315,6 +315,105 @@ func TestAnalysisTestEndpoint(t *testing.T) {
 	}
 }
 
+func TestAnalysisTestWithoutModelListsModels(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen-max"},{"id":"deepseek-v3"}]}`))
+	}))
+	defer llm.Close()
+
+	dir := t.TempDir()
+	s := &Server{llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	// 只保存了 base_url（key 可选），模型名留空——测试连接仍应成功并返回模型列表。
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.handleAnalysisTest(rec, analysisRequest(http.MethodPost, "/api/analysis/test", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK     bool     `json:"ok"`
+		Models []string `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || len(resp.Models) != 2 {
+		t.Fatalf("expected ok with 2 models, got %s", rec.Body.String())
+	}
+}
+
+func TestAnalysisTestTransientConfigDoesNotPersist(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen-max"}]}`))
+	}))
+	defer llm.Close()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "llm-config.json")
+	s := &Server{llmConfigPath: path}
+
+	// 表单里未保存的可用配置：直接测试，应当成功，且测试本身不落盘。
+	rec := httptest.NewRecorder()
+	s.handleAnalysisTest(rec, analysisRequest(http.MethodPost, "/api/analysis/test",
+		strings.NewReader(`{"base_url":"`+llm.URL+`","api_key":"sk-typed","model":""}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("transient config test failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("测试连接不得写入 llm-config.json")
+	}
+
+	// 写错的地址：测试失败，同样不能污染任何已保存配置。
+	rec2 := httptest.NewRecorder()
+	s.handleAnalysisTest(rec2, analysisRequest(http.MethodPost, "/api/analysis/test",
+		strings.NewReader(`{"base_url":"http://127.0.0.1:1/v1"}`)))
+	if rec2.Code == http.StatusOK {
+		t.Fatal("unreachable endpoint must fail the test")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("失败的测试不得写入 llm-config.json")
+	}
+}
+
+func TestAnalysisConfigWarnsWhenRemoteBaseURLKeepsKey(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{llmConfigPath: filepath.Join(dir, "llm-config.json"), analysisRemote: true}
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: "https://old.example/v1", APIKey: "sk-old", Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.handleAnalysisConfig(rec, analysisRequest(http.MethodPost, "/api/analysis/config",
+		strings.NewReader(`{"base_url":"https://new.example/v1","model":"m"}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "warning") {
+		t.Fatalf("远程模式换base_url 沿用旧密钥必须带warning，得到 %d %s", rec.Code, rec.Body.String())
+	}
+	if stored := s.loadLLMConfig(); stored.APIKey != "sk-old" || stored.BaseURL != "https://new.example/v1" {
+		t.Fatalf("配置应被保存（原密钥保留），实际 %+v", stored)
+	}
+
+	// 本机模式不做噪音提示。
+	local := &Server{llmConfigPath: filepath.Join(dir, "local.json")}
+	if err := local.saveLLMConfig(llmclient.Config{BaseURL: "https://old.example/v1", APIKey: "sk-old", Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := httptest.NewRecorder()
+	local.handleAnalysisConfig(rec2, analysisRequest(http.MethodPost, "/api/analysis/config",
+		strings.NewReader(`{"base_url":"https://new.example/v1","model":"m"}`)))
+	if strings.Contains(rec2.Body.String(), "warning") {
+		t.Fatalf("本机模式不应出现warning：%s", rec2.Body.String())
+	}
+}
+
 func TestAnalysisLLMMissingConfig(t *testing.T) {
 	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "missing.json")}
 	rec := httptest.NewRecorder()

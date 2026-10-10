@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -231,6 +233,14 @@ func (s *Server) handleAnalysisConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existing := s.loadLLMConfig()
+		// 远程可达（-analysis-remote）时，改base_url 但沿用已保存的密钥等于把
+		// 密钥发送到新地址。不阻断合法换网关/代理的场景，但必须让用户看见。
+		warning := ""
+		if s.analysisRemote && strings.TrimSpace(incoming.APIKey) == "" && existing.APIKey != "" &&
+			strings.TrimRight(strings.TrimSpace(incoming.BaseURL), "/") != strings.TrimRight(strings.TrimSpace(existing.BaseURL), "/") {
+			warning = "当前 Manager 以 -analysis-remote 运行：更换 Base URL 时沿用了已保存的 API Key，该 Key 将被发送到新地址。请确认新地址可信。"
+			log.Printf("[analysis] WARNING: %s", warning)
+		}
 		if strings.TrimSpace(incoming.APIKey) == "" {
 			incoming.APIKey = existing.APIKey
 		}
@@ -241,12 +251,16 @@ func (s *Server) handleAnalysisConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("[analysis] config saved (base_url=%s model=%s api_key=%s)", cfg.BaseURL, cfg.Model, map[bool]string{true: "updated", false: "empty"}[cfg.APIKey != ""])
-		writeJSON(w, map[string]any{
+		response := map[string]any{
 			"ok":          true,
 			"config":      cfg.Masked(),
 			"api_key_set": cfg.APIKey != "",
 			"configured":  cfg.Usable(),
-		})
+		}
+		if warning != "" {
+			response["warning"] = warning
+		}
+		writeJSON(w, response)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		writeJSON(w, map[string]string{"error": "method not allowed"})
@@ -268,25 +282,60 @@ func (s *Server) handleAnalysisTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": "method not allowed"})
 		return
 	}
+	// 请求体可选：携带 config 时按表单里还没保存的值测试（不落盘），
+	// 测错的 Key/地址不会污染已保存的可用配置；不携带则沿用已保存配置。
+	// 无论哪条路径都不会写盘——只有「保存配置」才会持久化。
+	var incoming llmclient.Config
+	if raw, readErr := io.ReadAll(io.LimitReader(r.Body, 64<<10)); readErr == nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &incoming); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]string{"error": "请求体不是合法 JSON: " + err.Error()})
+			return
+		}
+	}
 	cfg := s.loadLLMConfig()
-	if !cfg.Usable() {
+	if strings.TrimSpace(incoming.BaseURL) != "" {
+		cfg.BaseURL = incoming.BaseURL
+	}
+	if strings.TrimSpace(incoming.APIKey) != "" {
+		cfg.APIKey = incoming.APIKey
+	}
+	if strings.TrimSpace(incoming.Model) != "" {
+		cfg.Model = incoming.Model
+	}
+	cfg = cfg.WithDefaults()
+	// 模型名可以为空：配好 base_url + key 就能先测连通性并拿到可用模型列表，
+	// 由 GUI 下拉选择；只有真的跑分析/生成时才强制要有模型。
+	if strings.TrimSpace(cfg.BaseURL) == "" {
 		w.WriteHeader(http.StatusBadRequest)
-		writeJSON(w, map[string]string{"error": "LLM 未配置：请先填写 base_url 与 model"})
+		writeJSON(w, map[string]string{"error": "LLM 未配置：请先填写 base_url"})
 		return
 	}
-	note, err := llmclient.New(cfg).TestConnection(r.Context())
-	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
-		writeJSON(w, map[string]string{"error": err.Error()})
-		return
-	}
-	// 连通后尽力拉取可用模型列表（GET /models）；不支持的端点返回空列表，
-	// GUI 退回手动输入模型名。
+	// 先拉取可用模型列表（GET /models）：这一步不需要模型名，成功即说明
+	// 端点与密钥可用；端点不支持该接口时退回对话探测。
 	models := []string{}
 	listCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	if ids, listErr := llmclient.New(cfg).ListModels(listCtx); listErr == nil {
+	ids, listErr := llmclient.New(cfg).ListModels(listCtx)
+	note := ""
+	switch {
+	case listErr == nil:
 		models = ids
+		note = fmt.Sprintf("连通正常（/models 返回 %d 个可用模型）", len(models))
+	case cfg.Model != "":
+		connected, err := llmclient.New(cfg).TestConnection(r.Context())
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		note = connected
+	default:
+		// 既没有模型列表也没有默认模型名：把列表接口的错误原样带回，
+		// 让用户知道是端点不支持还是密钥/地址有问题。
+		w.WriteHeader(http.StatusBadGateway)
+		writeJSON(w, map[string]string{"error": listErr.Error()})
+		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "message": note, "model": cfg.Model, "models": models})
 }

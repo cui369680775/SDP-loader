@@ -75,6 +75,14 @@ describe("图题表题编号", () => {
     expect(counters[2].blocks[1].caption).toBe("图 6-1 TPS 趋势");
   });
 
+  it("模型自带的编号不会与后续自动编号撞号", () => {
+    const numbered = captionWithNumbers(
+      [{ id: "5.1", title: "压测结果", level: 2 }],
+      { "5.1": [{ type: "figure", block_id: "figure.a", caption: "图5-2 TPS 趋势" }, { type: "figure", block_id: "figure.b" }] }
+    );
+    expect(numbered[0].blocks.map((block) => block.caption)).toEqual(["图5-2 TPS 趋势", "图 5-3"]);
+  });
+
   it("模型自带的编号不被覆盖，无图题时只留编号", () => {
     const [result] = captionWithNumbers([section("5.1", "控制面")], { "5.1": [numbered, { ...figure, caption: "" }] });
     expect(result.blocks[0].caption).toBe("图 9-9 已编号");
@@ -97,6 +105,31 @@ describe("章节状态读取", () => {
     expect(blocksOf(undefined)).toEqual([]);
     expect(blocksOf({ status: "pending", recordIds: [], mode: "replace" })).toEqual([]);
     expect(warningsOf(undefined)).toEqual([]);
+  });
+
+  it("同节内完全重复的块只保留一份", () => {
+    const state = {
+      status: "done" as const,
+      recordIds: ["r1"],
+      mode: "replace" as const,
+      result: {
+        section_id: "3.1",
+        data_quality: "complete" as const,
+        digest: "",
+        blocks: [
+          { type: "paragraph" as const, text: "延迟随并发升高而抬升。" },
+          { type: "paragraph" as const, text: "延迟随并发升高而抬升。 " },
+          { type: "table" as const, block_id: "table.acceptance" },
+          { type: "table" as const, block_id: "table.acceptance" },
+          { type: "table" as const, block_id: "table.run_matrix" }
+        ]
+      }
+    };
+    expect(blocksOf(state).map((block) => block.block_id || block.text)).toEqual([
+      "延迟随并发升高而抬升。",
+      "table.acceptance",
+      "table.run_matrix"
+    ]);
   });
 
   it("回传生成结果与告警", () => {

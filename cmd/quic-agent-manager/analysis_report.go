@@ -106,7 +106,7 @@ func (s *Server) handleAnalysisReportSection(w http.ResponseWriter, r *http.Requ
 	// Catalog = tables computed from the records + figures the browser can
 	// render. Both sides only ever cite ids that exist here.
 	catalog := mergeBlockCatalog(analysis.BuildBlockCatalog(runs), req.AvailableBlocks)
-	built := analysis.BuildReportContext(runs, catalog, analysis.ReportContextOptions{
+	built := s.reportContextForSection(runs, catalog, analysis.ReportContextOptions{
 		MaxChars:         req.MaxChars,
 		Knowledge:        knowledgeDocs,
 		IncludeKnowledge: includeKnowledge,

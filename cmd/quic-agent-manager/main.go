@@ -160,7 +160,10 @@ type Server struct {
 	// analysisRemote relaxes the AI egress endpoints' loopback-only policy
 	// (see rejectRemoteAnalysis). Default false: an exposed Manager port must
 	// not hand out a way to repoint the LLM base_url or burn API credit.
-	analysisRemote      bool
+	analysisRemote bool
+	// reportCtx 缓存模板报告章节之间不变的证据上下文（见 report_context_cache.go）。
+	reportCtxOnce       sync.Once
+	reportCtx           *reportContextCache
 	diagSessions        map[string]*diagSession
 	diagMu              sync.Mutex
 	historyMu           sync.RWMutex
@@ -350,6 +353,7 @@ func main() {
 	http.HandleFunc("/api/analysis/config", s.handleAnalysisConfig)
 	http.HandleFunc("/api/analysis/test", s.handleAnalysisTest)
 	http.HandleFunc("/api/analysis/report/section", s.handleAnalysisReportSection)
+	http.HandleFunc("/api/analysis/report/export", s.handleAnalysisReportExport)
 	http.HandleFunc("/api/analysis/diag/start", s.handleAnalysisDiagStart)
 	http.HandleFunc("/api/analysis/diag/authorize", s.handleAnalysisDiagAuthorize)
 	http.HandleFunc("/api/local-agent/ensure", s.handleEnsureLocalAgent)

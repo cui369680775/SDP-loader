@@ -210,6 +210,34 @@ func TestSanitizeSectionAnswerDropsIllegalRefsAndUnknownBlocks(t *testing.T) {
 	}
 }
 
+func TestSanitizeSectionAnswerCollapsesDuplicateBlocks(t *testing.T) {
+	runs := reportRuns()
+	built := BuiltContext{EvidenceKeys: []string{"runs[0].data.basic"}}
+	catalog := BuildBlockCatalog(runs)
+	answer := &SectionAnswer{
+		SectionID: "5.1",
+		Blocks: []ReportBlock{
+			{Type: BlockKindParagraph, Text: "并发 200 下 P95 稳定。", EvidenceRefs: []string{"runs[0].data.basic"}},
+			{Type: BlockKindParagraph, Text: "并发 200 下 P95 稳定。\n", EvidenceRefs: []string{"runs[0].data.basic"}},
+			{Type: BlockKindTable, BlockID: BlockRunMatrix},
+			{Type: BlockKindTable, BlockID: BlockRunMatrix, Caption: "换个题图也还是同一张表"},
+		},
+	}
+	result := SanitizeSectionAnswer(answer, testSection(), built, catalog, runs)
+	if len(answer.Blocks) != 2 {
+		t.Fatalf("重复段落与重复表应各折叠为 1 块，实际 %d：%v", len(answer.Blocks), answer.Blocks)
+	}
+	found := false
+	for _, warning := range result.Warnings {
+		if strings.Contains(warning, "完全重复") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("应提示折叠了重复块，实际告警 %v", result.Warnings)
+	}
+}
+
 func TestSanitizeSectionAnswerFillsTableFromMeasuredData(t *testing.T) {
 	runs := reportRuns()
 	built := BuiltContext{EvidenceKeys: []string{"runs[0].data.basic"}}

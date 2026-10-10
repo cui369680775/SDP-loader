@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { authorizeDiagAction, fetchLLMConfig, runAIAnalysis, saveLLMConfig, startDiagAnalysis, testLLMConnection } from "./llmClient";
+import { analysisTimeoutMs, authorizeDiagAction, fetchLLMConfig, runAIAnalysis, saveLLMConfig, startDiagAnalysis, testLLMConnection } from "./llmClient";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -36,6 +36,26 @@ describe("llm client", () => {
   it("surfaces the Manager error payload as the thrown message", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "LLM 未配置：请先填写 base_url 与 model" }), { status: 400, headers: { "Content-Type": "application/json" } })));
     await expect(testLLMConnection("http://manager.test")).rejects.toThrow("LLM 未配置");
+  });
+
+  it("analysisTimeoutMs follows the configured server budget", () => {
+    expect(analysisTimeoutMs(180)).toBe(300_000);
+    expect(analysisTimeoutMs(600)).toBe(720_000);
+    expect(analysisTimeoutMs(900)).toBe(1_020_000);
+    expect(analysisTimeoutMs(5000)).toBe(1_230_000);
+    expect(analysisTimeoutMs(undefined)).toBe(300_000);
+    expect(analysisTimeoutMs(0)).toBe(300_000);
+  });
+
+  it("testLLMConnection carries an unsaved config without touching the save endpoint", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true, models: ["qwen-max"] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    await testLLMConnection("http://manager.test/", { base_url: "http://127.0.0.1:11434/v1", model: "", api_key: "sk-typed" });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("http://manager.test/api/analysis/test");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toMatchObject({ base_url: "http://127.0.0.1:11434/v1", api_key: "sk-typed" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("sends the analysis payload and parses the report", async () => {

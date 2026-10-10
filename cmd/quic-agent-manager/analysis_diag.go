@@ -98,6 +98,10 @@ type diagActionView struct {
 	Reason  string         `json:"reason"`
 	Risk    string         `json:"risk"`
 	Target  string         `json:"target"`
+	// ReadOnly 显式告诉前端"这次采集没有任何增删改"：白名单工具恒为 true，
+	// 前端据此在用户首次确认后对本轮后续只读采集免弹框（只记日志）；一旦
+	// 将来加入会改动系统状态的工具，这里置 false，前端继续逐条询问。
+	ReadOnly bool `json:"read_only"`
 }
 
 type diagResponse struct {
@@ -374,13 +378,14 @@ func (s *Server) runDiagTurn(session *diagSession) (diagResponse, error) {
 		action := parsed.Action
 		session.pendingAction = action
 		view := &diagActionView{
-			Tool:    action.Tool,
-			Summary: diagToolSummaries[action.Tool],
-			Command: diagCommandPreview(action),
-			Args:    action.Args,
-			Reason:  clipDiagText(action.Reason, 600),
-			Risk:    diagRiskText,
-			Target:  session.agentBase,
+			Tool:     action.Tool,
+			Summary:  diagToolSummaries[action.Tool],
+			Command:  diagCommandPreview(action),
+			Args:     action.Args,
+			Reason:   clipDiagText(action.Reason, 600),
+			Risk:     diagRiskText,
+			Target:   session.agentBase,
+			ReadOnly: diagAllowedTools[action.Tool],
 		}
 		if view.Target == "" {
 			view.Target = "（未识别到目标执行端，批准后将尝试从记录中解析）"

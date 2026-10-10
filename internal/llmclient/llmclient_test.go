@@ -205,6 +205,63 @@ func TestListModelsRejectsEmptyAndUnreachable(t *testing.T) {
 	}
 }
 
+func TestListModelsWithoutModelSelected(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen-max"},{"id":"deepseek-v3"}]}`))
+	}))
+	defer server.Close()
+
+	// 只配了 base_url + key、还没选模型时也要能列出可用模型。
+	models, err := New(Config{BaseURL: server.URL, APIKey: "k"}).ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels without a model must work: %v", err)
+	}
+	if strings.Join(models, ",") != "qwen-max,deepseek-v3" {
+		t.Fatalf("unexpected model list %v", models)
+	}
+}
+
+func TestTestConnectionWithoutModelListsModels(t *testing.T) {
+	withModels := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen-max"}]}`))
+	}))
+	defer withModels.Close()
+	note, err := New(Config{BaseURL: withModels.URL}).TestConnection(context.Background())
+	if err != nil {
+		t.Fatalf("TestConnection without a model must succeed via /models: %v", err)
+	}
+	if !strings.Contains(note, "qwen-max") {
+		t.Fatalf("unexpected note: %q", note)
+	}
+
+	// 端点不提供模型列表且尚未选择模型名时不能报错，只能提示手动选择。
+	noModels := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer noModels.Close()
+	note, err = New(Config{BaseURL: noModels.URL}).TestConnection(context.Background())
+	if err != nil {
+		t.Fatalf("reachable endpoint without /models must not fail: %v", err)
+	}
+	if !strings.Contains(note, "未提供模型列表") {
+		t.Fatalf("unexpected note: %q", note)
+	}
+}
+
+func TestListModelsRequiresBaseURL(t *testing.T) {
+	if _, err := New(Config{Model: "m"}).ListModels(context.Background()); err == nil {
+		t.Fatal("missing base_url must be rejected")
+	}
+}
+
 func TestWithDefaults(t *testing.T) {
 	cfg := Config{BaseURL: "http://x/", Model: " m "}.WithDefaults()
 	if cfg.TimeoutSec != 180 || cfg.MaxTokens != 4096 {

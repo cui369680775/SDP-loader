@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, AutoComplete, Button, Card, Empty, Input, message, Modal, Progress, Select, Space, Spin, Switch, Table, Tag, Typography } from "antd";
 import { FileTextOutlined, RobotOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import {
   authorizeDiagAction,
+  bytesToBase64,
+  exportReportDocx,
   fetchLLMConfig,
   runAIAnalysis,
   runReportSection,
@@ -45,6 +47,8 @@ import {
 import { buildReportFigures, type ReportFigure } from "./reportExport";
 import { buildDiagramSvg } from "./reportDiagram";
 import { diagramBlockSpecs, figureBlockSpecs, parsePictureBlockId, rasterizeSvgToPng } from "./reportFigures";
+import { clearReportDraft, loadReportDraft, reportDraftSignature, saveReportDraft } from "./reportDraft";
+import { loadReportConcurrency, saveReportConcurrency } from "./reportPrefs";
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -81,6 +85,9 @@ export function AIAssessmentView() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [testing, setTesting] = useState(false);
   const [selectedId, setSelectedId] = useState("");
+  // 勾选的记录同时服务两处：AI 评估对象（最后勾选的那一条）与模板化报告的
+  // 数据源，因此第 5 步不再放第二个记录选择器。
+  const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [extraNotes, setExtraNotes] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState("");
@@ -95,16 +102,25 @@ export function AIAssessmentView() {
   // ---- 5. 模板化报告生成 ----
   const templateInputRef = useRef<HTMLInputElement>(null);
   const [templateBytes, setTemplateBytes] = useState<Uint8Array | null>(null);
+  const [draftSignature, setDraftSignature] = useState("");
+  const [hasDraft, setHasDraft] = useState(false);
   const [template, setTemplate] = useState<ParsedTemplate | null>(null);
   const [templateError, setTemplateError] = useState("");
-  const [reportRecordIds, setReportRecordIds] = useState<string[]>([]);
   const [sectionStates, setSectionStates] = useState<Record<string, SectionState>>({});
   const [generating, setGenerating] = useState(false);
   const [genProgress, setGenProgress] = useState({ done: 0, total: 0 });
+  const [genTokens, setGenTokens] = useState({ prompt: 0, completion: 0 });
   const [reportError, setReportError] = useState("");
+  const [draftSaveFailed, setDraftSaveFailed] = useState(false);
+  const [reportConcurrency, setReportConcurrencyState] = useState(() => loadReportConcurrency());
   const [exporting, setExporting] = useState(false);
   const [reportNotes, setReportNotes] = useState("");
   const reportAbortRef = useRef<AbortController | null>(null);
+  // Manager 导出失败回退浏览器装配只提示一次，别每次点导出都刷屏。
+  const exportFallbackNotified = useRef(false);
+  // 本轮深度排查里用户是否已批准过只读采集：批准一次后，后续只读采集
+  // 自动执行（只记日志），每次重新发起排查会重置。
+  const diagAutoApprovedRef = useRef(false);
   // 图表渲染结果按记录缓存：同一张图只光栅化一次。
   const figureCacheRef = useRef<Map<string, ReportFigure[]>>(new Map());
   const sectionStatesRef = useRef<Record<string, SectionState>>({});
@@ -141,8 +157,12 @@ export function AIAssessmentView() {
   }, [managerBase]);
 
   useEffect(() => {
-    if (!selectedId && records.length) setSelectedId(records[0].id);
-  }, [records, selectedId]);
+    // 首次进入时默认勾选最近一条：评估对象与报告数据源都有默认值，不会出现"两边都没选"。
+    if (records.length && !checkedIds.length && !selectedId) {
+      setCheckedIds([records[0].id]);
+      setSelectedId(records[0].id);
+    }
+  }, [records, checkedIds, selectedId]);
 
   const handleSaveConfig = async () => {
     setSavingConfig(true);
@@ -151,6 +171,7 @@ export function AIAssessmentView() {
       setConfig(response.config || config);
       setApiKeySet(Boolean(response.api_key_set));
       setApiKeyInput("");
+      if (response.warning) message.warning(response.warning);
       message.success("LLM 配置已保存");
     } catch (error) {
       message.error(`配置保存失败：${error instanceof Error ? error.message : String(error)}`);
@@ -166,39 +187,34 @@ export function AIAssessmentView() {
     }
     setTesting(true);
     try {
-      // /api/analysis/test 走的是服务端已保存的配置：先把手头的 Base URL/Key 存下去，
-      // 否则刚填未保存的值测的还是旧配置（api_key 传空时服务端保留原密钥）。
-      let savedConfig: LLMConfig;
-      try {
-        const saved = await saveLLMConfig(managerBase, { ...config, base_url: config.base_url.trim(), api_key: apiKeyInput });
-        savedConfig = saved.config || { ...config, api_key: "" };
-        setConfig(savedConfig);
-        setApiKeySet(Boolean(saved.api_key_set));
-        setApiKeyInput("");
-      } catch (error) {
-        message.error(`配置保存失败：${error instanceof Error ? error.message : String(error)}`);
-        return;
-      }
-      const response = await testLLMConnection(managerBase);
+      // 用表单里还没保存的值做一次性测试（服务端不落盘）：写错的 Key/地址
+      // 不会覆盖掉原本能用的配置，测通之后才保存。
+      const response = await testLLMConnection(managerBase, {
+        ...config,
+        base_url: config.base_url.trim(),
+        api_key: apiKeyInput || undefined
+      });
       const models = (response.models || []).map((item) => String(item || "").trim()).filter(Boolean);
       setModelOptions(models);
-      if (models.length) {
-        const picked = savedConfig.model || models[0];
-        if (picked && picked !== savedConfig.model) {
-          // 自动补选的模型要落盘，否则服务端仍认为未配置，生成入口照样不可用
-          const saved = await saveLLMConfig(managerBase, { ...savedConfig, model: picked, api_key: "" });
-          const nextConfig = { ...(saved.config || savedConfig), model: picked };
-          setConfig(nextConfig);
-          setApiKeySet(Boolean(saved.api_key_set));
-          message.success(`连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型，已自动选择并保存「${picked}」`);
-        } else {
-          message.success(`连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型，请在下拉中选择`);
-        }
-      } else {
-        message.success(`连接测试通过：${response.message || "连通正常"}（端点未返回模型列表，可手动输入模型名称）`);
-      }
+      const currentModel = (config.model || "").trim();
+      // 已保存/已填的模型仍在列表里就沿用，否则默认选第一个可用模型。
+      const picked = models.length ? (currentModel && models.includes(currentModel) ? currentModel : models[0]) : currentModel;
+      const saved = await saveLLMConfig(managerBase, {
+        ...config,
+        base_url: config.base_url.trim(),
+        model: picked,
+        api_key: apiKeyInput
+      });
+      setConfig({ ...(saved.config || { ...config, model: picked }), model: picked });
+      setApiKeySet(Boolean(saved.api_key_set));
+      setApiKeyInput("");
+      message.success(
+        models.length
+          ? `连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型，已自动选择并保存「${picked}」`
+          : `连接测试通过：${response.message || "连通正常"}（端点未返回模型列表，可手动输入模型名称）`
+      );
     } catch (error) {
-      message.error(`连接测试失败：${error instanceof Error ? error.message : String(error)}`);
+      message.error(`连接测试失败：${error instanceof Error ? error.message : String(error)}（当前填写的内容未保存）`);
     } finally {
       setTesting(false);
     }
@@ -239,7 +255,7 @@ export function AIAssessmentView() {
         record_id: selected.id,
         suspicious_points: points,
         extra_notes: extraNotes.trim()
-      });
+      }, config.timeout_sec);
       finalizeAnalysis(response, points);
     } catch (error) {
       setAnalysisError(error instanceof Error ? error.message : String(error));
@@ -251,6 +267,17 @@ export function AIAssessmentView() {
   const handleDiagResponse = (resp: DiagResponse) => {
     if (resp.status === "pending_authorization" && resp.action && resp.session_id) {
       const action = resp.action;
+      // 用户在本轮首次批准过只读采集后，其余纯只读采集直接放行，只在日志里留痕；
+      // 任何非只读动作（服务端 read_only=false，将来若新增会改动系统的工具）
+      // 仍然逐条弹框。
+      if (action.read_only && diagAutoApprovedRef.current) {
+        setDiagLog((prev) => [
+          ...prev,
+          `第 ${resp.iterations} 轮：按本轮已授权自动执行只读采集【${action.summary}】— ${action.reason}`
+        ]);
+        void runDiagAuthorize(resp.session_id, true);
+        return;
+      }
       setDiagLog((prev) => [...prev, `第 ${resp.iterations} 轮：请求采集【${action.summary}】— ${action.reason}`]);
       setPendingDiag(resp);
       return;
@@ -281,7 +308,8 @@ export function AIAssessmentView() {
     setAnalysisError("");
     setResult(null);
     setResultIssues([]);
-    setDiagLog(["发起深度排查：LLM 可在你逐条授权后于执行端做只读采集…"]);
+    diagAutoApprovedRef.current = false;
+    setDiagLog(["发起深度排查：首次只读采集会弹出风险确认；确认后本轮其余只读采集自动执行并在日志中留痕…"]);
     try {
       const points = extractSuspiciousPoints(selected);
       diagPointsRef.current = points;
@@ -289,7 +317,7 @@ export function AIAssessmentView() {
         record_id: selected.id,
         suspicious_points: points,
         extra_notes: extraNotes.trim()
-      });
+      }, config.timeout_sec);
       handleDiagResponse(resp);
     } catch (error) {
       setAnalysisError(error instanceof Error ? error.message : String(error));
@@ -298,20 +326,29 @@ export function AIAssessmentView() {
     }
   };
 
-  const handleDiagDecision = async (approve: boolean) => {
-    const current = pendingDiag;
-    if (!current?.session_id) return;
-    setPendingDiag(null);
+  /** 提交一次授权/拒绝并接回后续轮次：弹框按钮与只读自动放行共用同一条链路。 */
+  const runDiagAuthorize = async (sessionId: string, approve: boolean) => {
     setDiagBusy(true);
     setDiagLog((prev) => [...prev, approve ? "→ 已授权，执行只读采集…" : "→ 已拒绝该采集请求，模型将基于已有证据继续"]);
     try {
-      const resp = await authorizeDiagAction(managerBase, current.session_id, approve);
+      const resp = await authorizeDiagAction(managerBase, sessionId, approve, config.timeout_sec);
       handleDiagResponse(resp);
     } catch (error) {
       setAnalysisError(error instanceof Error ? error.message : String(error));
     } finally {
       setDiagBusy(false);
     }
+  };
+
+  const handleDiagDecision = (approve: boolean) => {
+    const current = pendingDiag;
+    if (!current?.session_id) return;
+    setPendingDiag(null);
+    if (approve) {
+      // 首次批准即视为本轮"只读采集免弹框"授权。
+      diagAutoApprovedRef.current = true;
+    }
+    void runDiagAuthorize(current.session_id, approve);
   };
 
   const display: { report: AIStoredAnalysis["report"]; meta: AIStoredAnalysis } | null = useMemo(() => {
@@ -346,8 +383,8 @@ export function AIAssessmentView() {
   // ---------------------------------------------------------- 模板化报告
 
   const reportRecords = useMemo(
-    () => reportRecordIds.map((id) => records.find((record) => record.id === id)).filter((record): record is RunHistoryRecord => Boolean(record)),
-    [reportRecordIds, records]
+    () => checkedIds.map((id) => records.find((record) => record.id === id)).filter((record): record is RunHistoryRecord => Boolean(record)),
+    [checkedIds, records]
   );
   const recordOptions = useMemo(
     () => records.map((record) => ({ value: record.id, label: `${record.name || record.id} · ${domainLabel(record.domain)}` })),
@@ -370,6 +407,26 @@ export function AIAssessmentView() {
       return [];
     }
   };
+
+  // 可疑点按记录缓存：同一份记录在每个章节请求里都重算一遍是纯重复功，
+  // 历史记录变化（history 引用改变）时整体失效。
+  const pointsCacheRef = useRef<Map<string, SuspiciousPoint[]>>(new Map());
+  useEffect(() => {
+    pointsCacheRef.current = new Map();
+  }, [history]);
+  const pointsForRecord = useCallback((recordId: string): SuspiciousPoint[] => {
+    const cached = pointsCacheRef.current.get(recordId);
+    if (cached) return cached;
+    const record = records.find((item) => item.id === recordId);
+    const points = record ? extractSuspiciousPoints(record) : [];
+    pointsCacheRef.current.set(recordId, points);
+    return points;
+  }, [records]);
+
+  // 稳定引用的图表查询：章节卡片做了 memo，函数身份每渲染都变会让 memo 失效。
+  const figuresForRecordIdRef = useRef(figuresForRecordId);
+  figuresForRecordIdRef.current = figuresForRecordId;
+  const stableFiguresFor = useCallback((recordId: string) => figuresForRecordIdRef.current(recordId), []);
 
   // 按专项把记录映射到章节；已生成的章节不回改，避免生成结果被后续选择冲掉。
   useEffect(() => {
@@ -397,15 +454,19 @@ export function AIAssessmentView() {
         };
         changed = true;
       }
+      if (changed) sectionStatesRef.current = next;
       return changed ? next : prev;
     });
   }, [template, reportRecords]);
 
   const updateSectionState = (sectionId: string, patch: Partial<SectionState>) => {
-    setSectionStates((prev) => {
-      const defaults: SectionState = { status: "pending", recordIds: [], mode: "replace" };
-      return { ...prev, [sectionId]: { ...defaults, ...prev[sectionId], ...patch } };
-    });
+    const defaults: SectionState = { status: "pending", recordIds: [], mode: "replace" };
+    const next: Record<string, SectionState> = {
+      ...sectionStatesRef.current,
+      [sectionId]: { ...defaults, ...sectionStatesRef.current[sectionId], ...patch }
+    };
+    sectionStatesRef.current = next;
+    setSectionStates(next);
   };
 
   const handleTemplateFile = async (file?: File | null) => {
@@ -418,16 +479,57 @@ export function AIAssessmentView() {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const parsed = await parseTemplate(bytes, file.name);
-      const initial: Record<string, SectionState> = {};
-      for (const section of parsed.sections) {
-        initial[section.id] = { status: "pending", recordIds: [], mode: section.fixed ? "keep" : "replace" };
-      }
+      const signature = reportDraftSignature(file.name, bytes);
+      setDraftSignature(signature);
+      const initial = freshSectionStates(parsed);
       figureCacheRef.current = new Map();
       setTemplateBytes(bytes);
       setTemplate(parsed);
-      setSectionStates(initial);
       setReportError("");
-      message.success(`模板已解析：识别到 ${parsed.sections.length} 个章节`);
+
+      // 上次生成到一半被关掉/崩溃时自动恢复已完成的章节，不必从头再跑一遍。
+      const draft = loadReportDraft(signature);
+      const restoredDone = draft ? Object.values(draft.states || {}).filter((state) => state.status === "done").length : 0;
+      const applyStates = (states: Record<string, SectionState>, restoredNote: boolean) => {
+        sectionStatesRef.current = states;
+        setSectionStates(states);
+        setHasDraft(restoredNote);
+        message.success(
+          restoredNote
+            ? `模板已解析：${parsed.sections.length} 个章节，已恢复上次草稿（${restoredDone} 节已生成）`
+            : `模板已解析：识别到 ${parsed.sections.length} 个章节`
+        );
+      };
+
+      if (!draft || !restoredDone) {
+        clearReportDraft(signature);
+        applyStates(initial, false);
+        return;
+      }
+      // 草稿的记录集/模型与当前选择不一致时，恢复会把不同来源的内容混在一起，
+      // 先问一句而不是悄悄恢复。
+      const drift: string[] = [];
+      if (!sameIdSet(draft.recordIds || [], checkedIds)) {
+        drift.push(`记录集不同（草稿 ${(draft.recordIds || []).length} 条，当前 ${checkedIds.length} 条）`);
+      }
+      if (draft.model && config.model && draft.model !== config.model) {
+        drift.push(`模型不同（草稿 ${draft.model}，当前 ${config.model}）`);
+      }
+      if (!drift.length) {
+        applyStates(draft.states, true);
+        return;
+      }
+      Modal.confirm({
+        title: "检测到上次生成的草稿",
+        content: `草稿基于其他设置生成：${drift.join("；")}。恢复会把不同来源的内容混在一份报告里，建议改为重新生成。`,
+        okText: "仍然恢复",
+        cancelText: "丢弃草稿并重新生成",
+        onOk: () => applyStates(draft.states, true),
+        onCancel: () => {
+          clearReportDraft(signature);
+          applyStates(initial, false);
+        }
+      });
     } catch (error) {
       setTemplate(null);
       setTemplateBytes(null);
@@ -444,74 +546,151 @@ export function AIAssessmentView() {
   const carriesPrior = (section: ReportSectionSpec) =>
     section.level === 1 || /(总结|结论|评估|准出|概述|总述|汇总|改进)/.test(section.title);
 
-  const generateSections = async (targets: string[]) => {
+  // 每完成一节立即落盘：程序崩溃/被关掉后，重新上传同一份模板即可续写。
+  // 写入失败（浏览器存储满）必须让用户知道，否则"有草稿"是假的。
+  const persistDraft = () => {
+    if (!draftSignature) return;
+    const ok = saveReportDraft({
+      signature: draftSignature,
+      fileName: template?.fileName || "",
+      recordIds: checkedIds,
+      model: config.model,
+      states: sectionStatesRef.current
+    });
+    setDraftSaveFailed(!ok);
+    if (ok) setHasDraft(true);
+  };
+  const persistDraftRef = useRef(persistDraft);
+  persistDraftRef.current = persistDraft;
+  useEffect(
+    () => () => {
+      // 离开页面/卸载时中止仍在飞的生成请求：否则循环会继续把剩余章节
+      // 全部跑完，token 白花、状态写进已卸载的组件。已完成的章节先落盘。
+      reportAbortRef.current?.abort();
+      persistDraftRef.current();
+    },
+    []
+  );
+
+  const generateSections = async (targets: string[], options: { skipDone?: boolean } = {}) => {
     if (!template) return;
-    if (!reportRecordIds.length) {
-      message.warning("请先选择参与报告的压测记录");
+    if (!checkedIds.length) {
+      message.warning("请先在「2. 选择压测记录」勾选参与报告的压测记录");
       return;
     }
-    const queue = targets.filter((id) => {
-      const section = template.sections.find((item) => item.id === id);
+    const sectionById = (id: string) => template.sections.find((item) => item.id === id);
+    let queue = targets.filter((id) => {
+      const section = sectionById(id);
       return Boolean(section && isGeneratable(section));
     });
+    if (options.skipDone) {
+      const skipped = queue.filter((id) => sectionStatesRef.current[id]?.status === "done").length;
+      queue = queue.filter((id) => sectionStatesRef.current[id]?.status !== "done");
+      if (skipped) message.info(`已跳过 ${skipped} 个已生成章节（需要重写请在章节表点「生成」）`);
+    }
     if (!queue.length) {
-      message.warning("没有可生成的章节");
+      message.warning(options.skipDone ? "所有章节都已生成" : "没有可生成的章节");
       return;
+    }
+    const edited = queue.filter((id) => sectionStatesRef.current[id]?.editedBlocks?.length);
+    if (edited.length) {
+      const go = await confirmAsync(`重新生成会覆盖 ${edited.length} 个章节的手工修改，是否继续？`);
+      if (!go) return;
     }
     setGenerating(true);
     setReportError("");
     setGenProgress({ done: 0, total: queue.length });
+    setGenTokens({ prompt: 0, completion: 0 });
     const controller = new AbortController();
     reportAbortRef.current = controller;
     const prior: PriorSection[] = [];
+    let done = 0;
 
-    try {
-      for (let index = 0; index < queue.length; index++) {
-        const sectionId = queue[index];
-        const section = template.sections.find((item) => item.id === sectionId)!;
-        const state = sectionStatesRef.current[sectionId];
-        const recordIds = state?.recordIds?.length ? state.recordIds : reportRecordIds;
-        updateSectionState(sectionId, { status: "running", error: undefined });
-        try {
-          const payload: ReportSectionPayload = {
-            record_ids: recordIds,
-            suspicious_points: Object.fromEntries(recordIds.map((id) => [id, extractSuspiciousPoints(records.find((item) => item.id === id) || ({ id } as RunHistoryRecord))])),
-            section: { id: section.id, title: section.title, level: section.level, guidance: section.guidance || "" },
-            prior_sections: carriesPrior(section) && prior.length ? prior : undefined,
-            available_blocks: availableBlocksFor(recordIds),
-            extra_notes: reportNotes.trim() || undefined
-          };
-          const response = await runReportSection(managerBase, payload, controller.signal);
-          updateSectionState(sectionId, { status: "done", result: response, error: undefined });
-          if (response.digest) prior.push({ id: section.id, title: section.title, digest: response.digest });
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          if (controller.signal.aborted) {
-            updateSectionState(sectionId, { status: "pending" });
-            setReportError("已取消本次生成");
-            break;
-          }
+    const runOne = async (sectionId: string) => {
+      const section = sectionById(sectionId)!;
+      const state = sectionStatesRef.current[sectionId];
+      const recordIds = state?.recordIds?.length ? state.recordIds : checkedIds;
+      updateSectionState(sectionId, { status: "running", error: undefined });
+      try {
+        const payload: ReportSectionPayload = {
+          record_ids: recordIds,
+          suspicious_points: Object.fromEntries(recordIds.map((id) => [id, pointsForRecord(id)])),
+          section: { id: section.id, title: section.title, level: section.level, guidance: section.guidance || "" },
+          // 摘要按模板顺序给出，避免并发完成顺序把总结类章节的引用打乱。
+          prior_sections: carriesPrior(section) && prior.length ? sortPriors(prior, template.sections) : undefined,
+          available_blocks: availableBlocksFor(recordIds),
+          extra_notes: reportNotes.trim() || undefined
+        };
+        const response = await runReportSection(managerBase, payload, controller.signal, config.timeout_sec);
+        updateSectionState(sectionId, { status: "done", result: response, error: undefined });
+        if (response.usage) {
+          const { prompt_tokens: prompt = 0, completion_tokens: completion = 0 } = response.usage;
+          setGenTokens((prev) => ({ prompt: prev.prompt + prompt, completion: prev.completion + completion }));
+        }
+        if (response.digest) prior.push({ id: section.id, title: section.title, digest: response.digest });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (controller.signal.aborted) {
+          updateSectionState(sectionId, { status: "pending" });
+          setReportError("已取消本次生成（已完成的章节已保存为草稿）");
+        } else {
           updateSectionState(sectionId, { status: "error", error: detail });
         }
-        setGenProgress((prev) => ({ ...prev, done: index + 1 }));
       }
+      done += 1;
+      setGenProgress((prev) => ({ ...prev, done }));
+      persistDraft();
+    };
+
+    try {
+      // 普通章节互不依赖（不看前文摘要），受限并发跑；总结类章节等摘要齐了再按顺序跑。
+      const plain = queue.filter((id) => !carriesPrior(sectionById(id)!));
+      const summary = queue.filter((id) => carriesPrior(sectionById(id)!));
+      await runLimited(plain, reportConcurrency, controller.signal, runOne);
+      if (!controller.signal.aborted) await runLimited(summary, 1, controller.signal, runOne);
     } finally {
       reportAbortRef.current = null;
       setGenerating(false);
+      persistDraft();
     }
   };
 
   const cancelGenerate = () => reportAbortRef.current?.abort();
 
+  const saveSectionEdits = (sectionId: string, editedBlocks: ReportBlock[]) => {
+    updateSectionState(sectionId, { editedBlocks });
+    message.success("已保存手工修改，预览与导出 Word 均以修改后内容为准");
+  };
+
+  const restoreSectionEdits = (sectionId: string) => {
+    updateSectionState(sectionId, { editedBlocks: undefined });
+    message.info("已还原为 AI 生成内容");
+  };
+
   /**
    * 图/表按模板自身的编号层级（"5.1" → 第 5 章）重新编号，返回值同时是
    * 预览与导出的唯一来源，避免两处编号不一致。
    */
-  const captionedSections = (): CaptionedSection[] =>
-    captionWithNumbers(
-      reportSections,
-      Object.fromEntries(reportSections.map((section) => [section.id, blocksOf(sectionStates[section.id])]))
-    );
+  const captioned = useMemo(
+    () =>
+      captionWithNumbers(
+        reportSections,
+        Object.fromEntries(reportSections.map((section) => [section.id, blocksOf(sectionStates[section.id])]))
+      ),
+    [reportSections, sectionStates]
+  );
+  const captionedSections = (): CaptionedSection[] => captioned;
+
+  // 逐节「数据源」允许选到第 2 步没勾选的记录；报告以章节数据源为准，但要让
+  // 用户看见这个偏差，否则「已选N 条」与实际参与生成的不一致会很难排查。
+  const overselectedSections = useMemo(
+    () =>
+      reportSections.filter(
+        (section) =>
+          !section.fixed && (sectionStates[section.id]?.recordIds || []).some((id) => !checkedIds.includes(id))
+      ),
+    [reportSections, sectionStates, checkedIds]
+  );
 
   const imagesForSections = async (filled: Array<{ section: ReportSectionSpec; blocks: ReportBlock[] }>) => {
     const images: Record<string, string> = {};
@@ -539,6 +718,27 @@ export function AIAssessmentView() {
     return images;
   };
 
+  // Go 侧按节收图片：只把 `${sectionId}#` 前缀的键切给该节。
+  const pickSectionImages = (sectionId: string, images: Record<string, string>) => {
+    const prefix = `${sectionId}#`;
+    const owned: Record<string, string> = {};
+    for (const [key, value] of Object.entries(images)) {
+      if (key.startsWith(prefix)) owned[key] = value;
+    }
+    return owned;
+  };
+
+  /** 丢弃当前草稿：所有章节回到待生成，下一次生成从干净状态开始。 */
+  const discardDraft = () => {
+    if (!template || !draftSignature) return;
+    clearReportDraft(draftSignature);
+    setHasDraft(false);
+    const initial = freshSectionStates(template);
+    sectionStatesRef.current = initial;
+    setSectionStates(initial);
+    message.success("已丢弃草稿，所有章节回到待生成");
+  };
+
   const handleExportWord = async () => {
     if (!template || !templateBytes) {
       message.warning("请先上传报告模板");
@@ -557,9 +757,36 @@ export function AIAssessmentView() {
         mode: sectionStates[section.id]?.mode || "replace",
         blocks
       }));
-      const blob = await fillTemplate(templateBytes, template, payload, images);
+      let blob: Blob;
+      try {
+        // 优先在 Manager 侧装配：模板/图片/zip 都不压 WebView 堆。
+        blob = await exportReportDocx(managerBase, {
+          template_base64: bytesToBase64(templateBytes),
+          file_name: template.fileName,
+          heading_index: template.headingIndex,
+          heading_indexes: template.headingIndexes,
+          default_body_style_id: template.defaultBodyStyleId,
+          sections: payload.map((item) => ({
+            id: item.id,
+            mode: item.mode,
+            blocks: item.blocks,
+            images: pickSectionImages(item.id, images)
+          }))
+        });
+      } catch (managerError) {
+        if (exportFallbackNotified.current) {
+          message.error(`导出失败：${managerError instanceof Error ? managerError.message : String(managerError)}`);
+          return;
+        }
+        exportFallbackNotified.current = true;
+        message.info("Manager 导出不可用，已回退到浏览器装配（大模板仍可能占用较多内存）");
+        blob = await fillTemplate(templateBytes, template, payload, images);
+      }
       const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
       await downloadBlob(`${template.fileName.replace(/\.docx$/i, "")}-生成-${stamp}.docx`, blob);
+      if (draftSignature) clearReportDraft(draftSignature);
+      setHasDraft(false);
+      message.success("Word 已生成，本地草稿已清理");
     } catch (error) {
       message.error(`导出失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -630,19 +857,6 @@ export function AIAssessmentView() {
         record.aiAnalysis ? String(record.aiAnalysis.analyzed_at || "").replace("T", " ").slice(0, 19) : "-"
     }
   ];
-
-  const sectionStatusTag = (state?: SectionState) => {
-    switch (state?.status) {
-      case "running":
-        return <Tag color="blue">生成中</Tag>;
-      case "done":
-        return <Tag color="green">已生成</Tag>;
-      case "error":
-        return <Tag color="red">失败</Tag>;
-      default:
-        return <Tag>待生成</Tag>;
-    }
-  };
 
   const reportSectionColumns = [
     {
@@ -847,7 +1061,7 @@ export function AIAssessmentView() {
           type="info"
           showIcon
           message="勾选要分析的记录（每项分析针对单条记录）"
-          description="勾选框与行点击等效；切换勾选会清空上一次的分析展示。证据列标出该记录可用的结果/监控/规则评估/日志与自动检出的可疑点数量。"
+          description="勾选框与行点击等效：勾选的记录同时作为第 3 步评估对象（最后勾选的那条）与第 5 步模板化报告的数据源，无需再选一次。证据列标出该记录可用的结果/监控/规则评估/日志与自动检出的可疑点数量。"
         />
         <Table
           rowKey="id"
@@ -857,16 +1071,22 @@ export function AIAssessmentView() {
           pagination={{ pageSize: 8, showSizeChanger: false }}
           rowSelection={{
             type: "checkbox",
-            selectedRowKeys: selectedId ? [selectedId] : [],
+            selectedRowKeys: checkedIds,
             onSelect: (record, selected) => {
-              // 单选语义：勾选即切换；取消勾选不释放选择（分析必须有目标记录）。
+              // 勾选=加入报告数据源；最后勾选的一条同时作为 AI 评估对象。
+              // 取消勾选不释放评估对象（分析必须有目标记录）。
+              const id = (record as RunHistoryRecord).id;
+              setCheckedIds((prev) => (selected ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((item) => item !== id)));
               if (selected) selectRecord(record as RunHistoryRecord);
             },
             getCheckboxProps: () => ({ name: "ai-analysis-record" })
           }}
-          rowClassName={(record) => (record.id === selectedId ? "ant-table-row-selected" : "")}
+          rowClassName={(record) => (checkedIds.includes(record.id) ? "ant-table-row-selected" : "")}
           onRow={(record) => ({
-            onClick: () => selectRecord(record)
+            onClick: () => {
+              selectRecord(record);
+              setCheckedIds((prev) => (prev.includes(record.id) ? prev : [...prev, record.id]));
+            }
           })}
           locale={{ emptyText: <Empty description="暂无历史记录，请先完成一次压测" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
         />
@@ -948,7 +1168,7 @@ export function AIAssessmentView() {
             disabled={!selected || !configured || analyzing}
             onClick={handleDiagStart}
           >
-            {diagBusy ? "排查进行中..." : "深度排查（逐条授权）"}
+            {diagBusy ? "排查进行中..." : "深度排查（首次确认后只读自动执行）"}
           </Button>
           {selected && !configured ? <Text type="danger">请先完成 LLM 配置</Text> : null}
           {selected && configured ? <Text type="secondary">将分析「{selected.name || selected.id}」，含 {suspiciousPoints.length} 个可疑点</Text> : null}
@@ -998,6 +1218,12 @@ export function AIAssessmentView() {
             <Text type="secondary" style={{ fontSize: 12 }}>
               拒绝后模型将基于已有证据继续分析，不会重复请求同一工具。采集输出经脱敏后才会发给 LLM。
             </Text>
+            <Alert
+              type="info"
+              showIcon
+              message="批准一次即可"
+              description="本次排查中，后续纯只读采集（不修改任何配置、数据、进程）将自动执行并在日志中留痕，不再逐条弹框；任何非只读操作仍会单独询问。"
+            />
           </Stack>
         ) : null}
       </Modal>
@@ -1097,9 +1323,13 @@ export function AIAssessmentView() {
         extra={
           <Space wrap>
             {template ? <Tag color="green">模板 {template.sections.length} 个章节</Tag> : <Tag>未上传模板</Tag>}
-            <Tag>已选 {reportRecordIds.length} 条记录</Tag>
+            <Tag>已选 {checkedIds.length} 条记录</Tag>
+            {hasDraft ? <Tag color="orange">有本地草稿</Tag> : null}
             <Button size="small" icon={<FileTextOutlined />} onClick={() => templateInputRef.current?.click()}>
               上传报告模板
+            </Button>
+            <Button size="small" danger disabled={!hasDraft || generating} onClick={discardDraft}>
+              丢弃草稿
             </Button>
           </Space>
         }
@@ -1124,14 +1354,15 @@ export function AIAssessmentView() {
           <Alert style={{ marginTop: 12 }} type="error" showIcon message="模板解析失败" description={templateError} />
         ) : null}
         <FieldGrid columns={2}>
-          <Field label="参与报告的压测记录" hint="按专项自动映射到各章节，可在下方逐节改选">
+          <Field label="并发生成章节数" hint="越高整体越快，但本地单并发端点无收益、云端可能触发限流；不影响总结类章节（按顺序收敛全文）">
             <Select
-              mode="multiple"
-              allowClear
-              value={reportRecordIds}
-              options={recordOptions}
-              placeholder="选择要写进报告的压测记录"
-              onChange={(ids: string[]) => setReportRecordIds(ids)}
+              size="small"
+              value={reportConcurrency}
+              options={[1, 2, 3, 4].map((value) => ({ value, label: `${value} 节` }))}
+              onChange={(value: number) => {
+                setReportConcurrencyState(value);
+                saveReportConcurrency(value);
+              }}
             />
           </Field>
           <Field label="贯穿全文的补充要求（可选）">
@@ -1143,7 +1374,20 @@ export function AIAssessmentView() {
             />
           </Field>
         </FieldGrid>
+        <Text type="secondary" style={{ fontSize: 12, display: "block", marginTop: 4 }}>
+          报告数据源即「2. 选择压测记录」中勾选的 {checkedIds.length} 条记录，按专项自动映射到各章节，可在下方表格逐节改选。
+          生成时每完成一节自动存草稿，程序意外关闭后重新上传同一份模板即可续写。
+        </Text>
 
+        {overselectedSections.length ? (
+          <Alert
+            style={{ marginTop: 12 }}
+            type="warning"
+            showIcon
+            message={`${overselectedSections.length} 个章节的数据源包含未勾选的记录`}
+            description={`${overselectedSections.map((section) => section.title).join("、")}：生成与导出以章节自己的数据源为准，与顶部「已选 N 条」不一致。如需统一，请在上表「数据源」列改选。`}
+          />
+        ) : null}
         {reportSections.length ? (
           <Table
             rowKey="id"
@@ -1161,14 +1405,14 @@ export function AIAssessmentView() {
           <Button
             type="primary"
             loading={generating}
-            disabled={!reportSections.length || !configured || !reportRecordIds.length}
-            onClick={() => generateSections(reportSections.map((section) => section.id))}
+            disabled={generating || !reportSections.length || !configured || !checkedIds.length}
+            onClick={() => generateSections(reportSections.map((section) => section.id), { skipDone: true })}
           >
-            逐节生成全部章节
+            生成未完成章节
           </Button>
           <Button
             loading={generating}
-            disabled={!configured || !Object.values(sectionStates).some((state) => state.status === "error")}
+            disabled={generating || !configured || !Object.values(sectionStates).some((state) => state.status === "error")}
             onClick={() => generateSections(Object.entries(sectionStates).filter(([, state]) => state.status === "error").map(([id]) => id))}
           >
             重试失败章节
@@ -1185,7 +1429,7 @@ export function AIAssessmentView() {
             生成 Word
           </Button>
           {!configured ? <Text type="danger">请先完成 LLM 配置</Text> : null}
-          {!reportRecordIds.length ? <Text type="secondary">未选择记录</Text> : null}
+          {!checkedIds.length ? <Text type="secondary">未选择记录</Text> : null}
         </Space>
 
         {generating ? (
@@ -1196,61 +1440,182 @@ export function AIAssessmentView() {
             format={() => `第 ${genProgress.done}/${genProgress.total} 节`}
           />
         ) : null}
+        {genTokens.prompt || genTokens.completion ? (
+          <div>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              本轮累计 token：输入 {genTokens.prompt} / 输出 {genTokens.completion}
+            </Text>
+          </div>
+        ) : null}
         {reportError ? <Alert style={{ marginTop: 12 }} type="warning" showIcon message={reportError} /> : null}
+        {draftSaveFailed ? (
+          <Alert
+            style={{ marginTop: 12 }}
+            type="warning"
+            showIcon
+            message="本地草稿保存失败（浏览器存储空间已满）"
+            description="程序崩溃或被关闭时，已生成章节会丢失。请先「生成 Word」导出，或减少单次参与报告的记录数后重试。"
+          />
+        ) : null}
 
-        {captionedSections()
+        {captioned
           .filter((item) => item.blocks.length || sectionStates[item.section.id]?.status === "error")
-          .map(({ section, blocks }) => {
-            const state = sectionStates[section.id];
-            const warnings = state?.result?.warnings || [];
-            return (
-              <Card
-                key={section.id}
-                size="small"
-                style={{ marginTop: 12 }}
-                title={
-                  <Space size={6} wrap>
-                    <Text strong>{section.title}</Text>
-                    <Tag>{section.id}</Tag>
-                    {sectionStatusTag(state)}
-                  </Space>
-                }
-                extra={
-                  state?.result?.data_quality ? (
-                    <Tag color={state.result.data_quality === "complete" ? "green" : "orange"}>
-                      数据 {AI_DATA_QUALITY_LABEL[state.result.data_quality] || state.result.data_quality}
-                    </Tag>
-                  ) : null
-                }
-              >
-                {state?.error ? (
-                  <Alert style={{ marginBottom: 8 }} type="error" showIcon message="本节生成失败" description={state.error} />
-                ) : null}
-                {warnings.length ? (
-                  <Alert
-                    style={{ marginBottom: 8 }}
-                    type="warning"
-                    showIcon
-                    message={`校验提示（${warnings.length}）`}
-                    description={
-                      <ul style={{ margin: 0, paddingLeft: 18 }}>
-                        {warnings.map((warning, index) => (
-                          <li key={index}>{warning}</li>
-                        ))}
-                      </ul>
-                    }
-                  />
-                ) : null}
-                {blocks.length ? (
-                  <ReportBlocksPreview blocks={blocks} figureSvg={(block) => figureSvgForBlock(block, figuresForRecordId)} />
-                ) : null}
-              </Card>
-            );
-          })}
+          .map(({ section, blocks }) => (
+            <ReportSectionCard
+              key={section.id}
+              section={section}
+              state={sectionStates[section.id]}
+              blocks={blocks}
+              figuresForRecordId={stableFiguresFor}
+              onSaveEdits={saveSectionEdits}
+              onRestoreEdits={restoreSectionEdits}
+            />
+          ))}
       </Section>
     </Stack>
   );
 }
+
+/**
+ * 单节预览卡片。memo + 可收起：生成过程中每完成一节都会触发一次列表更新，
+ * 若整页重渲染，所有已完成章节内联的大图会被反复重建，章节越多页面越卡、
+ * 内存涨得越快（曾经把 WebView 直接撑到关掉）。收起后不再渲染正文与图表。
+ */
+const ReportSectionCard = memo(function ReportSectionCard({
+  section,
+  state,
+  blocks,
+  figuresForRecordId,
+  onSaveEdits,
+  onRestoreEdits
+}: {
+  section: ReportSectionSpec;
+  state?: SectionState;
+  blocks: ReportBlock[];
+  figuresForRecordId: (recordId: string) => ReportFigure[];
+  onSaveEdits: (sectionId: string, blocks: ReportBlock[]) => void;
+  onRestoreEdits: (sectionId: string) => void;
+}) {
+  const [collapsed, setCollapsed] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<ReportBlock[]>(blocks);
+  const warnings = state?.result?.warnings || [];
+  const edited = Boolean(state?.editedBlocks?.length);
+  const hasParagraph = blocks.some((block) => block.type === "paragraph");
+
+  const startEdit = () => {
+    setDraft(blocks.map((block) => ({ ...block })));
+    setCollapsed(false);
+    setEditing(true);
+  };
+  const saveEdit = () => {
+    const cleaned = draft.filter((block) => block.type !== "paragraph" || (block.text || "").trim());
+    if (!cleaned.some((block) => block.type === "paragraph")) {
+      message.warning("至少保留一段正文");
+      return;
+    }
+    onSaveEdits(section.id, cleaned);
+    setEditing(false);
+  };
+  const blockLockedHint = (block: ReportBlock) =>
+    block.type === "table"
+      ? `表格（${block.headers?.length || 0} 列 × ${block.rows?.length || 0} 行，数据由实测生成，不可编辑）`
+      : block.type === "figure"
+        ? "曲线图（由实测数据生成，不可编辑）"
+        : "框图（由实测数据生成，不可编辑）";
+
+  return (
+    <Card
+      size="small"
+      style={{ marginTop: 12 }}
+      title={
+        <Space size={6} wrap>
+          <Text strong>{section.title}</Text>
+          <Tag>{section.id}</Tag>
+          {sectionStatusTag(state)}
+        </Space>
+      }
+      extra={
+        <Space size={6} wrap>
+          {state?.result?.data_quality ? (
+            <Tag color={state.result.data_quality === "complete" ? "green" : "orange"}>
+              数据 {AI_DATA_QUALITY_LABEL[state.result.data_quality] || state.result.data_quality}
+            </Tag>
+          ) : null}
+          {editing ? (
+            <>
+              <Button size="small" type="primary" onClick={saveEdit}>保存</Button>
+              <Button size="small" onClick={() => setEditing(false)}>取消</Button>
+            </>
+          ) : (
+            <>
+              <Button size="small" disabled={!hasParagraph} onClick={startEdit}>
+                {edited ? "继续编辑" : "编辑正文"}
+              </Button>
+              {edited ? (
+                <Button size="small" onClick={() => onRestoreEdits(section.id)}>还原 AI 原文</Button>
+              ) : null}
+            </>
+          )}
+          <Button size="small" type="text" onClick={() => setCollapsed((value) => !value)}>
+            {collapsed ? "展开" : "收起"}
+          </Button>
+        </Space>
+      }
+    >
+      {state?.error ? (
+        <Alert style={{ marginBottom: 8 }} type="error" showIcon message="本节生成失败" description={state.error} />
+      ) : null}
+      {warnings.length && !collapsed && !editing ? (
+        <Alert
+          style={{ marginBottom: 8 }}
+          type="warning"
+          showIcon
+          message={`校验提示（${warnings.length}）`}
+          description={
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {warnings.map((warning, index) => (
+                <li key={index}>{warning}</li>
+              ))}
+            </ul>
+          }
+        />
+      ) : null}
+      {editing ? (
+        <Stack gap="xs">
+          {draft.map((block, index) =>
+            block.type === "paragraph" ? (
+              <div key={index}>
+                <TextArea
+                  rows={3}
+                  value={block.text || ""}
+                  onChange={(event) =>
+                    setDraft((prev) => prev.map((item, position) => (position === index ? { ...item, text: event.target.value } : item)))
+                  }
+                />
+                <div style={{ marginTop: 2 }}>
+                  <Button size="small" type="text" danger onClick={() => setDraft((prev) => prev.filter((_, position) => position !== index))}>
+                    删除本段
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <Text key={index} type="secondary" style={{ fontSize: 12 }}>{blockLockedHint(block)}</Text>
+            )
+          )}
+          <Button size="small" onClick={() => setDraft((prev) => [...prev, { type: "paragraph", text: "" }])}>
+            添加段落
+          </Button>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            表格与图表由实测数据程序生成，不可编辑；如需更正数据请重新生成对应记录。
+          </Text>
+        </Stack>
+      ) : blocks.length && !collapsed ? (
+        <ReportBlocksPreview blocks={blocks} figureSvg={(block) => figureSvgForBlock(block, figuresForRecordId)} />
+      ) : null}
+    </Card>
+  );
+});
 
 function figureSvgForBlock(block: ReportBlock, figuresForRecordId: (recordId: string) => ReportFigure[]): string {
   if (block.type === "diagram") {
@@ -1317,6 +1682,68 @@ function ReportBlocksPreview({ blocks, figureSvg }: { blocks: ReportBlock[]; fig
       })}
     </Stack>
   );
+}
+
+/** 受限并发地执行任务列表：用于互不依赖的章节；失败或取消只影响各自的 worker。 */
+async function runLimited(ids: string[], limit: number, signal: AbortSignal, worker: (id: string) => Promise<void>) {
+  let cursor = 0;
+  const runners = Array.from({ length: Math.max(1, Math.min(limit, ids.length)) }, async () => {
+    while (cursor < ids.length) {
+      if (signal.aborted) return;
+      const id = ids[cursor];
+      cursor += 1;
+      await worker(id);
+    }
+  });
+  await Promise.all(runners);
+}
+
+/** 摘要按章节在模板中的先后排序，保证总结类章节看到的是有先后的上下文。 */
+function sortPriors(prior: PriorSection[], sections: ReportSectionSpec[]): PriorSection[] {
+  const order = new Map(sections.map((section, index) => [section.id, index]));
+  return [...prior].sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+}
+
+/** Promise 化的 Modal.confirm：重新生成覆盖手工修改等场景要先等用户拍板。 */
+function confirmAsync(content: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    Modal.confirm({
+      title: "确认",
+      content,
+      okText: "继续",
+      cancelText: "取消",
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false)
+    });
+  });
+}
+
+function freshSectionStates(template: ParsedTemplate): Record<string, SectionState> {
+  const initial: Record<string, SectionState> = {};
+  for (const section of template.sections) {
+    initial[section.id] = { status: "pending", recordIds: [], mode: section.fixed ? "keep" : "replace" };
+  }
+  return initial;
+}
+
+function sameIdSet(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((id, index) => id === b[index]);
+}
+
+function sectionStatusTag(state?: SectionState) {
+  switch (state?.status) {
+    case "running":
+      return <Tag color="blue">生成中</Tag>;
+    case "done":
+      return state?.editedBlocks?.length ? <Tag color="gold">已编辑</Tag> : <Tag color="green">已生成</Tag>;
+    case "error":
+      return <Tag color="red">失败</Tag>;
+    default:
+      return <Tag>待生成</Tag>;
+  }
 }
 
 function chunkFindings(lines: string[]): string[][] {

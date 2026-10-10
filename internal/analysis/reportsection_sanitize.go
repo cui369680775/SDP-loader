@@ -139,9 +139,9 @@ func SanitizeSectionAnswer(answer *SectionAnswer, section ReportSection, built B
 		}
 		kept = append(kept, block)
 	}
-	answer.Blocks = kept
+	answer.Blocks = dedupeBlocks(kept, warnf)
 
-	if len(kept) == 0 {
+	if len(answer.Blocks) == 0 {
 		result.Structural = append(result.Structural, "没有任何通过校验的内容块（至少需要 1 段带合法引用的文字）")
 		return result
 	}
@@ -238,6 +238,53 @@ func sanitizeDiagram(nodes []DiagramNode, edges []DiagramEdge, layers []string) 
 		}
 	}
 	return keptNodes, keptEdges, keptLayers
+}
+
+// dedupeBlocks 折叠一节内重复出现的内容块：模型偶尔会把同一段文字或同一张表
+// 重复输出多次，直接拼接会在报告里成段复读。表格/图按 block_id 去重，段落与
+// 框图按归一化后的文本去重（忽略空白差异），首次出现的保留。
+func dedupeBlocks(blocks []ReportBlock, warnf func(format string, args ...any)) []ReportBlock {
+	seen := make(map[string]bool, len(blocks))
+	out := make([]ReportBlock, 0, len(blocks))
+	dropped := 0
+	for _, block := range blocks {
+		key := dedupeKey(block)
+		if key != "" && seen[key] {
+			dropped++
+			continue
+		}
+		if key != "" {
+			seen[key] = true
+		}
+		out = append(out, block)
+	}
+	if dropped > 0 {
+		warnf("本节有 %d 个内容块与前面的块完全重复，已合并", dropped)
+	}
+	return out
+}
+
+func dedupeKey(block ReportBlock) string {
+	switch block.Type {
+	case BlockKindParagraph:
+		return "p:" + normalizeBlockText(block.Text)
+	case BlockKindTable, BlockKindFigure:
+		id := strings.TrimSpace(block.BlockID)
+		if id == "" {
+			return ""
+		}
+		return block.Type + ":" + id + ":" + strings.TrimSpace(block.RecordID)
+	case BlockKindDiagram:
+		return "d:" + normalizeBlockText(block.Text) + ":" + normalizeBlockText(block.Caption)
+	default:
+		return ""
+	}
+}
+
+// normalizeBlockText 抹掉空白差异后再比对，让仅有缩进/换行不同的重复段落
+// 也能被识别为同一块。
+func normalizeBlockText(text string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(text)), "")
 }
 
 // sectionVerdictPhrase scans paragraph text for acceptance verdict wording.

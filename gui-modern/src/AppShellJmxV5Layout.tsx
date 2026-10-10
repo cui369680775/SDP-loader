@@ -1405,7 +1405,9 @@ export function AppShellJmxV5Layout() {
           <Menu
             mode="inline"
             inlineIndent={14}
-            defaultOpenKeys={["prepare", "assets", "performance", "acceptance", "outputs"]}
+            // 五个分组默认全部展开会把「历史对比/专项报告/AI智能评估」挤到视口之外，
+            // 用户必须逐个收起才看得见。默认全部收起，选中项的父级由 rc-menu 自动展开。
+            defaultOpenKeys={[]}
             selectedKeys={[selectedNavKey]}
             items={[
               {
