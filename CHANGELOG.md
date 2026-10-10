@@ -1094,3 +1094,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+
+## 2026-10-10 :: da4e4c4 :: fix(构建): 构建前自动停止本仓库运行时，便携目录删除失败自动重试
+
+- 新增 Stop-RepoLocalRuntime 步骤，在重负载构建前按端口(18080/18081)和进程名清理属于本仓库的 quic-agent-manager/quic-remote-agent/sdp_perfload 等孤儿进程——上一次构建中途退出正是残留运行时锁住便携目录所致
+- Remove-PortableDirectory 改为最多 5 次重试(每次重停运行时+递增退避)，刚被杀掉的运行时或杀软/索引扫描短暂占用句柄时不再中断整个发布
+- 构建脚本无外部依赖，语法校验通过，本地完整跑通一次(Go runtime/Linux bundle/前端/Tauri/便携目录)
+
+---
+
