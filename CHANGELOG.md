@@ -1203,3 +1203,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 轮询等待就绪时若任务报 Agent 未连接类错误立即中止，不再空等超时
 
 ---
+
+## 2026-10-10 :: 2072e8f :: fix(GUI): Agent 对账改用最新 model,修复失效选择提示反复弹出
+
+- fetchAgents 闭包 model 是旧快照,每轮 reconcile 都判定有变化 → 反复弹提示 + 覆盖用户修改
+- 改用 modelRef 读取最新模型,失效 id 清一次后幂等,提示只弹一次
+
+---
