@@ -1083,3 +1083,14 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ---
 
+
+
+## 2026-10-10 :: cc386d5 :: fix(客户端上下文): 生成上下文锁定测试环境控制器节点，不再从在线节点漂移
+
+- 根因：原 isContextGenerationNode 把被测服务端（serverHost）排除在候选外，pickWireGuardContextAgent 随后从剩余在线节点按排序任意挑选，目标节点漂移到与本环境无关的在线节点（本例为 10.19.240.28）
+- 修复：改为优先选择 host 等于测试环境配置的控制器地址（activeEnvironment.controllerHost）的节点——只有它在同一网络内、能访问该环境的 SDP 控制器；显式选中的 WireGuard 节点和其他在线节点退为次级/兜底
+- 调用点传入 controllerHost，回归用例覆盖「无关在线节点不得抢占控制器节点」
+- 门禁：rtk npx tsc --noEmit 无错 / rtk npm test 48 文件 408 通过 / rtk npm run build 通过 / rtk git diff --check 干净
+
+---
+
