@@ -58,6 +58,7 @@ type CapacityTask = {
   businessSeen?: boolean;
   observeStartedAt?: number;
   observeRemainingSec?: number;
+  observeStartFailed?: boolean;
   finalReadyCount?: number;
   historyId?: string;
 };
@@ -833,7 +834,17 @@ export function AcceptanceTaskView() {
 			const holdSec = capacityTask.durationSec || 60;
 			onlineMinReadyRef.current = wireGuardClientReadyCount;
 			if (startWireGuardObserve) {
-				void startWireGuardObserve().catch(() => {});
+				void startWireGuardObserve()
+					.then((observeStarted) => {
+						if (observeStarted) return;
+						// 观测没起来时 Token 续存/在线用户数都不会有证据，别让列表一直停在
+						// 「创建期已结束，等待稳态保活启动」而没有任何解释。
+						message.error("稳态在线观测未能启动：没有就绪的客户端池任务或上一次观测仍在运行，Token 续存与在线用户数不会有有效证据。");
+						setCapacityTask((previous) => previous ? { ...previous, observeStartFailed: true } : previous);
+					})
+					.catch(() => {
+						setCapacityTask((previous) => previous ? { ...previous, observeStartFailed: true } : previous);
+					});
 			}
 			setCapacityTask((previous) => previous ? {
 				...previous,
@@ -873,7 +884,9 @@ export function AcceptanceTaskView() {
 					...prev.slice(-199),
 					{ time: new Date().toLocaleTimeString(), online: wireGuardClientReadyCount, target: capacityTask.target }
 				]);
-				if (isPassed) {
+				if (capacityTask.observeStartFailed) {
+					message.error(`稳态在线观测未启动，Token 续存与在线用户数均无有效证据，本次验收无法判定（不代表被测节点未达标）：稳态期内最低就绪 ${minReady}/${capacityTask.target} 个客户端。`);
+				} else if (isPassed) {
 					message.success(`最大在线用户数验收达标！在 ${totalHoldSec} 秒稳态保持期内，最低就绪保持 ${minReady}/${capacityTask.target} 个客户端在线且 Token 续存正常。`);
 				} else {
 					message.error(`最大在线用户数未达标：稳态保持期内最低就绪 ${minReady}/${capacityTask.target} 个客户端在线（要求 >= 目标值 ${capacityTask.target}）。`);

@@ -2257,9 +2257,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     return refreshWireGuardObserveTokens(jobs);
   };
 
-  const startWireGuardObserve = async (options?: { quiet?: boolean }) => {
+  const startWireGuardObserve = async (options?: { quiet?: boolean }): Promise<boolean> => {
     const clients = wireGuardClientsJobsRef.current.filter((job) => job.status === "done" || job.status === "running");
-    if (!clients.length || wireGuardObserveRunning) return;
+    // 原先这里静默 return，调用方（在线用户数验收）无从判断观测到底有没有起来，
+    // 列表就会一直停在「创建期已结束，等待稳态保活启动」。返回布尔值让调用方能给出解释。
+    if (!clients.length || wireGuardObserveRunning) return false;
 	const { refreshIntervalSec, pollIntervalSec, healthIntervalSec } = wireGuardObserveIntervals(model.wireguardClientSim.tokenRefreshSec, model.run.remotePullSec);
     setWireGuardObserveRunning(true);
     try {
@@ -2280,9 +2282,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       wireGuardObservePollTimerRef.current = window.setInterval(() => {
         refreshWireGuardObserveTokens(wireGuardObserveJobs.length ? wireGuardObserveJobs : jobs).catch(() => undefined);
       }, pollIntervalSec * 1000);
+      return true;
     } catch (error) {
       if (options?.quiet) throw error;
       message.error(`启动在线观测失败: ${String(error)}`);
+      return false;
     } finally {
       setWireGuardObserveRunning(false);
     }
@@ -2549,11 +2553,21 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         setBusinessJobId(allJobs.map((job) => `${job.label}:${job.jobId}`).join(" | "));
         setBusinessPhase("running");
         if (!await pollBusinessJobs(allJobs, `business-phase-${phase.name}-start`, runGeneration)) return false;
+        const phaseWatchdogMs = (capacity
+          ? Math.max(5, Number(capacity.durationSec || 0))
+          : Math.max(5, Number(model.wireguardClientSim.loadDurationSec || 60))) * 1000 + 180000;
+        const phaseStartedAtMs = Date.now();
         while (!businessStopRequestedRef.current) {
           await sleep(Math.max(1000, Number(model.run.remotePullSec || 1) * 1000));
           if (!await pollBusinessJobs(businessJobsRef.current, `business-phase-${phase.name}`, runGeneration)) return false;
           const currentByID = new Map(businessJobsRef.current.map((job) => [job.jobId, job]));
           if (phaseJobs.every((job) => isTerminalJobStatus(currentByID.get(job.jobId)?.status || job.status))) break;
+          if (Date.now() - phaseStartedAtMs > phaseWatchdogMs) {
+            // Agent 未在预期时长内回报终态：不再无限轮询，按现有采样收敛判定，
+            // 避免页面一直停在「正在通过虚拟隧道向目标服务发起连接与业务测量」。
+            setBusinessLog((prev) => [...prev, `[ERR] 阶段「${phase.name}」超过 ${Math.round(phaseWatchdogMs / 1000)}s 仍未收到全部 namespace 终态，已按现有采样收敛判定，请检查 Agent 端 netns 业务进程状态。`].slice(-240));
+            break;
+          }
         }
         allJobs = businessJobsRef.current;
       }
