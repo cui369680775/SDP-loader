@@ -1195,3 +1195,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 新增测试 TestReversePollMigratesOfflineAgentWhenHostChangedButNameStable
 
 ---
+
+## 2026-10-10 :: 8942532 :: fix(目标验收): 客户端隧道优先选在线 Agent，Agent 掉线/失效时快速失败而非干等超时
+
+- 阶段4 用 clientIds[0](配置原始 id)派发，Agent 重装后 id 失效仍照派发 → is not connected → 隧道永不就绪 → 25 秒超时
+- 改为优先用在线 Agent，配置 id 失效/离线时回退并给出可读报错
+- 轮询等待就绪时若任务报 Agent 未连接类错误立即中止，不再空等超时
+
+---
