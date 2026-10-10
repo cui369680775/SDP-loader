@@ -1232,3 +1232,14 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Agent：采集进程消失/异常退出路径补上明确原因，不再返回空 reason
 - Manager：未知 reverse:// 目标返回 404，不再伪造空 Agent 报 "reverse Agent is not connected"
 ---
+
+## 2026-10-10 :: 72f5b87 :: fix(目标验收): 修正并发连接闸门口径、就绪标签与隧道采样接收侧补齐
+
+- 隧道吞吐图表运行中无接收侧数据：pollTunnelJobs 每轮轮询到的 iperf3 服务端 console 区间只补到了累计汇总（applyServerConsoleToSummary），从未进入逐秒采样行，而接收速率/丢包/Jitter 只存在于服务端 console，导致运行中「接收 Mbps/丢包率/Jitter」恒为空。现将 serverConsoleIntervals 透传进 buildTunnelSampleRows → parseIperf3ClientLogSamples → normalizeInterval：精确键匹配不到时用 matchServerInterval（0.06s 容差）回退匹配。
+- 最大并发连接数「已上线就绪: N / target」把客户端数与连接目标混在一处：分母改为 capacityTask.clientCount（客户端池口径），并新增单测覆盖。
+- 并发/新建连接指标被误判「Agent 触顶」：Agent 建议容量 suggested_max_online_users 是用户/命名空间口径，却拿去与连接/CPS 目标比较（10000 连接 vs 1433 用户 → 余量 -8567），withGate 把 fail 降级成无法判定。闸门改为按 clientCount（隧道客户端数）比较，online_users 行为不变（clientCount===target）；峰值探测档位闸门同步改用客户端数。
+- Token 续存阶段标签：observe 任务存在时，阶段取 observe keepalive 快照（phase=steady），不再回落到创建任务冻结快照的 phase=creating，避免稳态期仍显示「【创建期】等待首次 refreshToken」。
+- Token 续存率卡片：稳态观测期尚无任何续存样本时不再显示 100%（把「没有证据」画成「全部成功」），改为「等待首轮续存」。
+- 连接类验收无法判定/未达标时，横幅描述附上首个业务失败样本，便于区分隧道未建连、目标不可达与被测节点拒绝。
+
+---
