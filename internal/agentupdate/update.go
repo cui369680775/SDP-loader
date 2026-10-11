@@ -209,6 +209,15 @@ exit "$rc"
 `, installURL, installArgs, ShellQuote(installURL), installArgs, ShellQuote(logPath))
 }
 
+// systemdRunArgs builds the systemd-run invocation for the detached update
+// unit. LimitNOFILE is pinned rather than inherited: a hardened PID1 with a
+// multi-billion NOFILE makes any inheriting transient unit die with 205/LIMITS
+// before the script runs. --collect is omitted on purpose so a unit that
+// failed to start is still there for systemctl status to explain.
+func systemdRunArgs(unit, scriptPath string) []string {
+	return []string{"--unit", unit, "-p", "LimitNOFILE=1048576", "/bin/bash", scriptPath}
+}
+
 func ScheduleLinuxSelfUpdate(job *jobrunner.Job, installURL, outputDir string, install SelfUpdateInstall) (string, error) {
 	logPath := filepath.Join(outputDir, "self-update.log")
 	scriptPath := filepath.Join(outputDir, "self-update.sh")
@@ -227,7 +236,17 @@ func ScheduleLinuxSelfUpdate(job *jobrunner.Job, installURL, outputDir string, i
 	}
 	unit := strings.NewReplacer(":", "-", ".", "-", "_", "-").Replace(job.ID)
 	jobrunner.AppendJobLog(job, "scheduling detached systemd update unit: "+unit)
-	cmd := exec.Command("systemd-run", "--unit", unit, "--collect", "/bin/bash", scriptPath)
+	// Hardened images in the field (Kylin and friends) run PID1 with an
+	// RLIMIT_NOFILE above 10^9. A transient unit inherits that value and then
+	// dies instantly with 205/LIMITS -- "Failed to adjust resource limit
+	// RLIMIT_NOFILE: Operation not permitted" at step LIMITS -- before the
+	// script ever runs, which is why verification 20s later sees no log at all.
+	// 1048576 is the same ceiling the Agent unit file itself pins, so it is
+	// provably settable wherever the Agent already runs. --collect is
+	// deliberately NOT passed: a reaped failed unit would leave the GUI with no
+	// diagnosis, while a kept one still shows the LIMITS failure in
+	// systemctl status.
+	cmd := exec.Command("systemd-run", systemdRunArgs(unit, scriptPath)...)
 	out, err := cmd.CombinedOutput()
 	if len(out) > 0 {
 		for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
@@ -280,12 +299,75 @@ func scheduleUserModeSelfUpdate(job *jobrunner.Job, scriptPath, logPath string) 
 	// The install script stops and replaces this very process, so it may still
 	// be running when the Agent goes away. Releasing the handle keeps it out of
 	// Go's wait bookkeeping instead of leaving a zombie behind.
+	// A systemd-managed Agent runs with KillMode=control-group, so a script
+	// still inside the unit cgroup is killed by the very "systemctl stop" the
+	// installer performs -- the fallback would take the Agent down and never
+	// bring it back. Moving the fresh session into a sibling cgroup first makes
+	// it survive the restart. Where there is no cgroup tree to move into (a
+	// user-mode node has no unit that could stop it), leaving it alone is
+	// correct.
+	moveProcessOutOfUnitCgroup(job, cmd.Process.Pid)
 	_ = cmd.Process.Release()
 	jobrunner.AppendJobLog(job, "self update has been scheduled; quic-remote-agent may restart shortly")
 	jobrunner.AppendJobLog(job, "detached update log: "+logPath)
 	// No unit name: nothing on this node has one, so the verification step must
 	// not go hunting for a systemd unit that cannot exist.
 	return "", nil
+}
+
+// selfUpdateCgroupName is the sibling cgroup a detached update session is
+// moved into so the installer can restart the Agent without the restart
+// taking the installer with it.
+const selfUpdateCgroupName = "sdp-self-update"
+
+// moveProcessOutOfUnitCgroup re-parents a freshly detached process under its
+// own cgroup. cgroup v2 is the unified hierarchy at the root; v1 mounts one
+// hierarchy per controller and the move has to happen in each of them, with
+// "systemd" being the one systemd itself kills from.
+func moveProcessOutOfUnitCgroup(job *jobrunner.Job, pid int) {
+	const root = "/sys/fs/cgroup"
+	if _, err := os.Stat(filepath.Join(root, "cgroup.procs")); err == nil {
+		if moveProcessToCgroup(job, root, selfUpdateCgroupName+".scope", pid) {
+			jobrunner.AppendJobLog(job, "detached update session moved out of the Agent cgroup ("+selfUpdateCgroupName+") so the Agent can be restarted underneath it")
+		}
+		return
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	moved := false
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		base := filepath.Join(root, entry.Name())
+		if _, err := os.Stat(filepath.Join(base, "cgroup.procs")); err != nil {
+			continue
+		}
+		if moveProcessToCgroup(job, base, selfUpdateCgroupName, pid) {
+			moved = true
+		}
+	}
+	if moved {
+		jobrunner.AppendJobLog(job, "detached update session moved out of the Agent cgroup ("+selfUpdateCgroupName+") so the Agent can be restarted underneath it")
+	}
+	if !moved {
+		jobrunner.AppendJobLog(job, "could not move the detached update session out of the Agent cgroup; a unit restart may take it down with the Agent")
+	}
+}
+
+func moveProcessToCgroup(job *jobrunner.Job, base, name string, pid int) bool {
+	dir := filepath.Join(base, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		jobrunner.AppendJobLog(job, "cannot create cgroup "+dir+": "+err.Error())
+		return false
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
+		jobrunner.AppendJobLog(job, "cannot move the detached update session into "+dir+": "+err.Error())
+		return false
+	}
+	return true
 }
 
 // DetachedSelfUpdateStartGrace is how long we wait for the detached update unit
@@ -331,10 +413,16 @@ func VerifyDetachedSelfUpdateStart(job *jobrunner.Job, unit, logPath string, gra
 		// user-mode 节点上根本没有 unit 可查，systemctl 的输出只会是噪音，
 		// 真正该看的是脚本路径本身。
 		detail += " [no systemd unit on this node; the update runs as a detached user-mode session]"
-	} else if out, err := exec.Command("systemctl", "status", unit, "--no-pager", "-l", "-n", "20").CombinedOutput(); err != nil {
+	} else if out, err := exec.Command("systemctl", "status", unit, "--no-pager", "-l", "-n", "20").CombinedOutput(); strings.TrimSpace(string(out)) != "" {
+		// systemctl status exits non-zero for a failed unit and its output is the
+		// only place the LIMITS/startup reason lives, so the text is what matters,
+		// not the exit code.
+		detail += "\n" + strings.TrimSpace(string(out))
+		if err != nil {
+			detail += fmt.Sprintf(" [systemctl status exit: %v]", err)
+		}
+	} else if err != nil {
 		detail += fmt.Sprintf(" [systemctl status failed: %v]", err)
-	} else if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
-		detail += "\n" + trimmed
 	} else {
 		detail += " [systemctl status returned nothing; unit is gone or was never started]"
 	}

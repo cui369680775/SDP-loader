@@ -282,6 +282,23 @@ func TestRetrySelfUpdateAsUserModeRestartsTheJobAndDetachesScript(t *testing.T) 
 	}
 }
 
+// 201 的 PID1 把 RLIMIT_NOFILE 顶到 10 亿以上，继承该值的瞬态单元会在
+// LIMITS 步直接EPERM 退出（205/LIMITS），脚本一行都跑不到。参数里必须显式
+// 钉住和 Agent unit 同一个 NOFILE 上限，且不能带 --collect 把失败现场回收掉。
+func TestSystemdRunArgsPinNoFileLimitAndKeepFailedUnit(t *testing.T) {
+	args := systemdRunArgs("self-update-x", "/tmp/self-update.sh")
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-p LimitNOFILE=1048576") {
+		t.Fatalf("transient unit must pin LimitNOFILE, got %q", joined)
+	}
+	if strings.Contains(joined, "--collect") {
+		t.Fatalf("a reaped failed unit hides the 205/LIMITS reason from the GUI, got %q", joined)
+	}
+	if args[len(args)-1] != "/tmp/self-update.sh" || args[len(args)-2] != "/bin/bash" {
+		t.Fatalf("the install script must be the systemd-run payload, got %q", args)
+	}
+}
+
 func TestRetrySelfUpdateAsUserModeFailsWhenScriptIsGone(t *testing.T) {
 	outputDir := t.TempDir()
 	job := &jobrunner.Job{ID: "self-update-noscript", Status: "failed", ExitCode: 1, LogMode: "debug", LogLines: []string{}}
