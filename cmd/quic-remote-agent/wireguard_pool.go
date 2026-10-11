@@ -545,6 +545,12 @@ func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Reques
 		job.FinishedAt = time.Now()
 		job.Mu.Unlock()
 		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, nil, nil, "", "manual")
+		// cleanup 删光了命名空间，这个池已经不存在了；不移除 pool_meta.json
+		// 的话 /api/wireguard/pools 会一直把它当成可复用池报出来，页面就会
+		// 看到一个“还在”但其实全空的死池。
+		if cleanup.Failed == 0 {
+			_ = os.Remove(wireGuardPoolMetaPath(job.OutputDir))
+		}
 		response := map[string]any{
 			"ok":             cleanup.Failed == 0,
 			"status":         "cleanup_done",

@@ -651,6 +651,12 @@ func TestWireGuardClientsCleanupRecoversJobFromDisk(t *testing.T) {
 		Address:    "10.11.112.136/32",
 		AllowedIPs: "10.255.255.1/32",
 	}})
+	// 先登记一个池：cleanup 删完命名空间后它必须一起消失，否则页面上会一直
+	// 看到一个“还在”的死池。
+	writeWireGuardClientPoolMeta(outputDir, "wg-clients-cleanup", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client"}, 1, 1)
+	if _, err := readWireGuardPoolMeta(outputDir); err != nil {
+		t.Fatalf("pool meta should exist before cleanup: %v", err)
+	}
 	server := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
 	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-cleanup/cleanup", nil)
 	rec := httptest.NewRecorder()
@@ -677,6 +683,9 @@ func TestWireGuardClientsCleanupRecoversJobFromDisk(t *testing.T) {
 	}
 	if job.Status != "done" || job.ExitCode != 0 || job.Error != "" {
 		t.Fatalf("cleanup should mark job done: %+v", job)
+	}
+	if _, err := readWireGuardPoolMeta(outputDir); err == nil {
+		t.Fatalf("cleanup must remove pool_meta.json so the dead pool stops being advertised")
 	}
 }
 
