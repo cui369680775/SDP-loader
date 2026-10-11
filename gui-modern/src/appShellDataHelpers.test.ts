@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode } from "./appShellDataHelpers";
+import { buildStreamingOnboardingCsv, isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolvePoolTopUpPlan, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode } from "./appShellDataHelpers";
 import type { Agent } from "./managerClient";
 import type { ScenarioModel, ScenarioStep } from "./types";
 
@@ -158,5 +158,53 @@ describe("resolveTrackedAgent", () => {
 	it("refuses to guess without a unique host and name", () => {
 		expect(resolveTrackedAgent(agent({}), [agent({ id: "agt-2", base_url: "reverse://agt-2", display_name: "load-202" })])).toBeUndefined();
 		expect(resolveTrackedAgent(agent({ host: "" }), [agent({ id: "agt-2", base_url: "reverse://agt-2" })])).toBeUndefined();
+	});
+});
+
+describe("resolvePoolTopUpPlan", () => {
+	it("reuses a pool that already covers the target without touching it", () => {
+		expect(resolvePoolTopUpPlan({ reuseExistingPool: true, poolJobCount: 1, existingClients: 500, readyClients: 500, targetClients: 500 })).toEqual({ mode: "reuse", existingClients: 500, missingClients: 0 });
+	});
+
+	it("tops up only the difference when the live pool is smaller than the target", () => {
+		expect(resolvePoolTopUpPlan({ reuseExistingPool: true, poolJobCount: 1, existingClients: 500, readyClients: 500, targetClients: 800 })).toEqual({ mode: "topup", existingClients: 500, missingClients: 300 });
+	});
+
+	it("rebuilds when there is no pool at all", () => {
+		expect(resolvePoolTopUpPlan({ reuseExistingPool: true, poolJobCount: 0, existingClients: 0, readyClients: 0, targetClients: 500 })).toEqual({ mode: "rebuild", existingClients: 0, missingClients: 500 });
+	});
+
+	it("rebuilds when the pool has no ready client left", () => {
+		expect(resolvePoolTopUpPlan({ reuseExistingPool: true, poolJobCount: 1, existingClients: 500, readyClients: 0, targetClients: 800 })).toEqual({ mode: "rebuild", existingClients: 500, missingClients: 800 });
+	});
+
+	it("rebuilds when reuse is unchecked", () => {
+		expect(resolvePoolTopUpPlan({ reuseExistingPool: false, poolJobCount: 1, existingClients: 500, readyClients: 500, targetClients: 800 })).toEqual({ mode: "rebuild", existingClients: 500, missingClients: 800 });
+	});
+
+	it("tops up even when some pool clients are not ready, as long as one is alive", () => {
+		expect(resolvePoolTopUpPlan({ reuseExistingPool: true, poolJobCount: 1, existingClients: 500, readyClients: 420, targetClients: 500 })).toEqual({ mode: "reuse", existingClients: 500, missingClients: 0 });
+		expect(resolvePoolTopUpPlan({ reuseExistingPool: true, poolJobCount: 1, existingClients: 500, readyClients: 420, targetClients: 600 })).toEqual({ mode: "topup", existingClients: 500, missingClients: 100 });
+	});
+});
+
+describe("buildStreamingOnboardingCsv", () => {
+	it("leaves a csv untouched when it already has enough users", () => {
+		const csv = "username,password\nu1,p\nu2,p\n";
+		expect(buildStreamingOnboardingCsv(csv, 2)).toBe(csv);
+	});
+
+	it("cycles users and suffixes devId deterministically so a top-up row matches the creation row", () => {
+		const padded = buildStreamingOnboardingCsv("username,password\nu1,p\n", 3);
+		const lines = padded.trim().split(/\r?\n/);
+		expect(lines[0]).toBe("username,password,devId");
+		expect(lines.slice(1)).toEqual(["u1,p,dev_1", "u1,p,dev_2", "u1,p,dev_3"]);
+		// Row N of a bigger pad is the same user as row N of a smaller pad.
+		expect(buildStreamingOnboardingCsv("username,password\nu1,p\n", 5).trim().split(/\r?\n/)[3]).toBe(lines[3]);
+	});
+
+	it("suffixes an existing devId column instead of adding one", () => {
+		const padded = buildStreamingOnboardingCsv("username,password,devId\nu1,p,dev-1\n", 2);
+		expect(padded.trim().split(/\r?\n/)).toEqual(["username,password,devId", "u1,p,dev-1_1", "u1,p,dev-1_2"]);
 	});
 });

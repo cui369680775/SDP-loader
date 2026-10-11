@@ -1022,6 +1022,7 @@ export function AppShellJmxV5Layout() {
     startSeedDataJob,
     startTunnelTest,
     startWireGuardClients,
+    topUpWireGuardClients,
     startWireGuardClientsBusiness,
     startWireGuardObserve,
     stepConfigOpen,

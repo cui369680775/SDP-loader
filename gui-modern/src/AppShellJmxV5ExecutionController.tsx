@@ -47,7 +47,7 @@ import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { semanticVersionAtLeast } from "./version";
 import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
-import { isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolveWireGuardStartMode } from "./appShellDataHelpers";
+import { buildStreamingOnboardingCsv, isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolveWireGuardStartMode } from "./appShellDataHelpers";
 
 import {
   WIREGUARD_CONTEXT_MAX_AGE_MS,
@@ -1850,30 +1850,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         message.error("流式流水上线缺少场景内容或 CSV 用户，无法启动 WireGuard 客户端池。请先配置控制层场景与 CSV。");
         return false;
       }
-      const csvLines = streamingCsv.split(/\r?\n/).filter((l) => l.trim());
-      const headerLine = csvLines[0] || "username,password";
-      const dataLines = csvLines.slice(1);
-      if (dataLines.length > 0 && dataLines.length < effectiveClientCount) {
-        const headers = headerLine.split(",").map((h) => h.trim());
-        let devIdIdx = headers.indexOf("devId");
-        if (devIdIdx === -1) devIdIdx = headers.indexOf("dev_id");
-        const newLines: string[] = [];
-        for (let i = 0; i < effectiveClientCount; i++) {
-          const rawLine = dataLines[i % dataLines.length];
-          const cols = rawLine.split(",");
-          if (devIdIdx !== -1) {
-            cols[devIdIdx] = `${cols[devIdIdx] || "dev"}_${i + 1}`;
-            newLines.push(cols.join(","));
-          } else {
-            newLines.push(cols.join(","));
-          }
-        }
-        if (devIdIdx === -1) {
-          streamingCsv = `${headerLine},devId\n` + newLines.map((line, idx) => `${line},dev_${idx + 1}`).join("\n") + "\n";
-        } else {
-          streamingCsv = `${headerLine}\n` + newLines.join("\n") + "\n";
-        }
-      }
+      streamingCsv = buildStreamingOnboardingCsv(streamingCsv, effectiveClientCount);
       csvShards = buildCsvContentShards(streamingCsv, activeTargets.map((t, idx) => effectiveWeights[idx]));
     }
 
@@ -2092,6 +2069,169 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
     } finally {
       wireGuardClientsStartInFlight = false;
+    }
+  };
+
+  // 增量扩容：池子已经活着但规模不够时，只把差额补进同一个池任务，
+  // 已在线的客户端一个都不动（不重建、不重新登录）。pool 任务复用原
+  // jobId，GUI 的轮询/观测/Token 续存都继续挂在同一个任务上。
+  const topUpWireGuardClients = async (override?: {
+    clientCount?: number;
+    streaming?: boolean;
+    scenarioId?: string;
+    tokenRefreshSec?: number;
+    historyId?: string;
+  }): Promise<boolean> => {
+    const jobs = wireGuardClientsJobsRef.current.slice();
+    if (!jobs.length) {
+      message.error("没有可扩容的客户端池任务，请先创建客户端池");
+      return false;
+    }
+    if (wireGuardClientsRunning || wireGuardClientsStartInFlight) {
+      message.warning("客户端池任务正在运行中，请等待本轮结束再扩容");
+      return false;
+    }
+    const targetClients = Math.max(1, Number(override?.clientCount || model.wireguardClientSim.clientCount || 1));
+    // 每个池任务按它当初的分配比例补齐：多 Agent 下保证补完差量后各节点
+    // 仍然是同一套权重，不会把差额全堆到第一个节点。
+    const weights = jobs.map((job) => Math.max(1, Number(job.plannedClients || 0) || 1));
+    const targets = splitConcurrency(targetClients, weights);
+    const poolClientsOf = (job: WireGuardClientsExecutionJob) => {
+      const fromSummary = Array.isArray(job.summary?.clients) ? job.summary.clients.length : 0;
+      return Math.max(fromSummary, Number(job.summary?.created_clients || 0) || 0, Number(job.plannedClients || 0) || 0);
+    };
+    const active = jobs
+      .map((job, index) => ({ job, target: targets[index] || 0, existing: poolClientsOf(job) }))
+      .map((item) => ({ ...item, missing: Math.max(0, item.target - item.existing) }))
+      .filter((item) => item.missing > 0);
+    if (!active.length) {
+      message.info("客户端池规模已满足，无需扩容");
+      return true;
+    }
+    // 新客户端接在所有旧客户端之后：contextEnd 是该任务已消耗的全局行数
+    //（1-based 闭区间末位），新行从它的下一行开始，Agent 侧再按同一偏移
+    // 决定命名空间序号，避免和在线客户端撞名。
+    const requiredRows = active.reduce((max, item) => Math.max(max, Number(item.job.contextEnd || 0) + item.missing), 0);
+    const contextContent = normalizeWireGuardContextContentInput(model.business.contextContent);
+    const useStreaming = override?.streaming === true || !isWireGuardContextUsable({
+      content: contextContent,
+      updatedAt: model.business.contextUpdatedAt,
+      requiredRows
+    });
+    let scenarioContent = "";
+    let streamingCsv = "";
+    if (useStreaming) {
+      const scenarioId = String(override?.scenarioId || model.wireguardClientSim.contextControlScenarioId || "").trim();
+      const scenario = model.scenarios.find((item) => item.id === scenarioId);
+      if (!scenario) {
+        message.error("增量扩容缺少上线编排场景，请先选择控制层登录/策略场景");
+        return false;
+      }
+      scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true }, { includePhases: false }).trim();
+      if (!scenarioContent) {
+        message.error("上线编排场景内容为空，已阻止扩容");
+        return false;
+      }
+      const csvInput = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath);
+      streamingCsv = buildStreamingOnboardingCsv(String(csvInput.content || ""), requiredRows);
+      if (!streamingCsv.trim()) {
+        message.error("增量扩容缺少 CSV 用户，无法补齐客户端池");
+        return false;
+      }
+    } else {
+      const contextRows = splitWireGuardContextLines(contextContent).length;
+      if (contextRows < requiredRows) {
+        message.error(`缓存上下文只有 ${contextRows} 行，不足以把池扩到 ${targetClients}（需要 ${requiredRows} 行）。请重新生成上下文，或改用流式上线补齐。`);
+        return false;
+      }
+    }
+    setWireGuardClientsLog((prev) => [
+      ...prev,
+      `===== 客户端池增量扩容 ${new Date().toLocaleString()} =====`,
+      ...active.map((item) => `${item.job.label}: ${item.existing} -> ${item.target}（补 ${item.missing}，上下文第 ${Number(item.job.contextEnd || 0) + 1}-${Number(item.job.contextEnd || 0) + item.missing} 行）`),
+    ]);
+    try {
+      const updated = new Map<string, number>();
+      let addedTotal = 0;
+      for (let i = 0; i < active.length; i++) {
+        const item = active[i];
+        const payload: any = {
+          client_count: item.target,
+          cleanup_policy: "manual",
+          cleanup_existing: false,
+          token_refresh_sec: Math.max(0, Number(override?.tokenRefreshSec ?? model.wireguardClientSim.tokenRefreshSec ?? 0)),
+          insecure_tls: Boolean(wireGuardClientBusiness.insecureTLS),
+          pool_ttl_hours: Math.min(24, Math.max(0.25, Number(model.wireguardClientSim.poolTTLHours || 2)))
+        };
+        if (useStreaming) {
+          payload.scenario_content = scenarioContent;
+          const csvInput = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath);
+          // 与建池同一口径：Agent 已持有这份用户池（SHA 匹配）就只发路径 +
+          // 起始行号，不把几十 MB 的 CSV 再推一遍反向隧道。
+          const dispatch = await resolveCsvDispatch({
+            proxyAgent,
+            baseUrl: item.job.baseUrl,
+            content: streamingCsv,
+            path: csvPathForAgentTarget(csvInput.path || model.environment.csvPath || model.run.csvPath, item.job.baseUrl)
+          });
+          if (dispatch.content) {
+            payload.csv_content = dispatch.content;
+            payload.csv_name = csvInput.displayName || "users.csv";
+          } else {
+            payload.csv_path = dispatch.path;
+          }
+          payload.csv_start_row = Number(item.job.contextEnd || 0);
+          payload.ramp_up_sec = 30;
+          payload.control_host = model.run.host;
+          payload.control_port = Number(model.run.port || 60001);
+          payload.control_public_key = model.run.publicKey;
+          payload.control_peer_public_key = model.run.wireGuardPeerPublicKey;
+          payload.control_endpoint = model.run.wireGuardEndpoint;
+          payload.control_key_strategy = model.run.wireGuardKeyStrategy || "per_user";
+          payload.control_insecure_tls = Boolean(model.run.insecure);
+          payload.control_timeout_sec = 15;
+        } else {
+          payload.context_content = sliceWireGuardContextContent(contextContent, Number(item.job.contextEnd || 0), item.missing);
+          payload.context_name = `user_contexts-topup-${i + 1}.jsonl`;
+          payload.context_path = "";
+        }
+        const data = await proxyAgent(item.job.baseUrl, `/api/wireguard/clients/${item.job.jobId}/topup`, "POST", payload) as RemoteStartResponse;
+        if (!data.job_id) throw new Error(`${item.job.label} 增量扩容未返回任务ID`);
+        updated.set(item.job.jobId, item.target);
+        addedTotal += item.missing;
+      }
+      const nextJobs = jobs.map((job) => {
+        const planned = updated.get(job.jobId);
+        return planned ? { ...job, plannedClients: planned, status: "running" } : job;
+      });
+      wireGuardClientsJobsRef.current = nextJobs;
+      setWireGuardClientsJobs(nextJobs);
+      setWireGuardClientsRunning(true);
+      setWireGuardClientsPhase("running");
+      lastWireGuardClientsLogKeyRef.current = {};
+      wireGuardObserveAutoStartedRef.current = false;
+      if (wireGuardClientsPollTimerRef.current) window.clearInterval(wireGuardClientsPollTimerRef.current);
+      wireGuardClientsPollTimerRef.current = window.setInterval(() => {
+        pollWireGuardClientsJobs(wireGuardClientsJobsRef.current).catch((error) => {
+          setWireGuardClientsLog((prev) => [...prev, `[ERR] ${(error as Error).message}`].slice(-240));
+        });
+      }, Math.max(1, model.run.remotePullSec) * 1000);
+      await pollWireGuardClientsJobs(nextJobs, "topup");
+      const historyId = override?.historyId || activeHistoryIdRef.current;
+      if (historyId) {
+        updateRunHistory(historyId, {
+          status: "running",
+          updatedAt: new Date().toISOString(),
+          wireGuardClientsJobs: nextJobs
+        });
+      }
+      message.success(`客户端池增量扩容已启动：新增 ${addedTotal} 个客户端，池规模 ${targetClients}`);
+      return true;
+    } catch (error) {
+      setWireGuardClientsRunning(false);
+      setWireGuardClientsLog((prev) => [...prev, `[ERR] ${(error as Error).message}`].slice(-240));
+      message.error(`客户端池增量扩容失败: ${(error as Error).message}`);
+      return false;
     }
   };
 
@@ -5217,7 +5357,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     autoLoadControlContextContent, evaluateBusinessAutoStop, showCompletionNotice, pollExecutionJobs, pollTunnelJobs,
     pollBusinessJobs, startBusinessTest, stopBusinessTest, wireGuardContextSourcePath, wireGuardContextAgeMs,
     wireGuardContextAgeMinutes, wireGuardContextStats, wireGuardClientAgentPlan, wireGuardBusinessConfiguredPlanSec, currentResultTaskLabel,
-    pollWireGuardClientsJobs, startWireGuardClients, stopWireGuardClients, fetchWireGuardPoolAssets, touchWireGuardPoolAsset,
+    pollWireGuardClientsJobs, startWireGuardClients, topUpWireGuardClients, stopWireGuardClients, fetchWireGuardPoolAssets, touchWireGuardPoolAsset,
     wireGuardStormRunning, setWireGuardStormRunning,
     wireGuardStormResult, setWireGuardStormResult, triggerWireGuardReconnectStorm, cleanupWireGuardClients, pollWireGuardObserveJobs,
     startWireGuardObserve, stopWireGuardObserve, startWireGuardClientsBusiness, patchMixedScenario, patchMixedThresholds,

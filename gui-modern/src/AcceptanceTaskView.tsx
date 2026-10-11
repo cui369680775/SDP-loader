@@ -30,7 +30,7 @@ import type { ScenarioModel, TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
 import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
-import { isWireGuardContextUsable, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
+import { isWireGuardContextUsable, resolvePoolTopUpPlan, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
@@ -52,7 +52,7 @@ type CapacityTask = {
   clientCount: number;
   connectionsPerClient: number;
   durationSec: number;
-  stage: "generating_context" | "launching_pool" | "waiting_pool" | "observing_online" | "launching_business" | "waiting_business" | "complete" | "failed";
+  stage: "generating_context" | "launching_pool" | "topping_up_pool" | "waiting_pool" | "observing_online" | "launching_business" | "waiting_business" | "complete" | "failed";
   contextGenStartedAt?: number;
   poolSeen?: boolean;
   businessSeen?: boolean;
@@ -158,6 +158,7 @@ export function AcceptanceTaskView() {
 	wireGuardClientsJobs,
 	cleanupWireGuardClients,
 	startWireGuardClients,
+	topUpWireGuardClients,
 	stopWireGuardClients,
 	fetchWireGuardPoolAssets,
 	touchWireGuardPoolAsset,
@@ -809,6 +810,42 @@ export function AcceptanceTaskView() {
 			});
 		})();
 			}, [capacityTask, model.wireguardClientSim.selectedAgentIds, startWireGuardClients, reuseExistingPool, wireGuardClientReadyCount, cleanupWireGuardClients, wireGuardContextScenario, streamingFallbackScenario, model.wireguardClientSim.contextControlScenarioId, model.business.contextContent, model.business.contextUpdatedAt]);
+
+	// 阶段：增量扩容。池子还活着但规模不够时，只把差额补进同一个池任务，
+	// 已在线的客户端不重建、不重新登录；扩容结束后回到 waiting_pool，
+	// 由既有的就绪判定与稳态观测流程接手。
+	const poolTopUpStartedRef = useRef("");
+	useEffect(() => {
+		if (!capacityTask || capacityTask.stage !== "topping_up_pool") {
+			poolTopUpStartedRef.current = "";
+			return;
+		}
+		const attemptKey = capacityTask.historyId || "current";
+		if (poolTopUpStartedRef.current === attemptKey) return;
+		poolTopUpStartedRef.current = attemptKey;
+		void (async () => {
+			const streaming = capacityTask.metric === "online_users";
+			const scenarioId = streaming
+				? String(wireGuardContextScenario?.id || model.wireguardClientSim.contextControlScenarioId || "").trim()
+				: "";
+			if (streaming && !scenarioId) {
+				message.error("增量扩容缺少客户端上线编排场景，请先选择控制层登录/策略场景。");
+				setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
+				return;
+			}
+			const started = await topUpWireGuardClients({
+				clientCount: capacityTask.clientCount,
+				streaming,
+				scenarioId,
+				tokenRefreshSec: 20,
+				historyId: capacityTask.historyId
+			});
+			setCapacityTask((previous) => {
+				if (!previous || previous.stage !== "topping_up_pool") return previous;
+				return started ? { ...previous, stage: "waiting_pool", poolSeen: false } : { ...previous, stage: "failed" };
+			});
+		})();
+	}, [capacityTask, topUpWireGuardClients, wireGuardContextScenario, model.wireguardClientSim.contextControlScenarioId]);
 
 	useEffect(() => {
 		if (!capacityTask || capacityTask.stage !== "waiting_pool") return;
@@ -1821,13 +1858,31 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
 		const isOnlineUsers = selectedCapacityMetric === "online_users";
 		const needsContextGen = !isOnlineUsers && (contextStats?.rows || 0) < clientCount;
-		const canReusePool = reuseExistingPool && wireGuardClientReadyCount >= clientCount;
-		const needsPoolCreate = !canReusePool;
+		// 池子是独立可配的复用资源：够大直接复用，不够只补差额（增量扩容），
+		// 池子不可用才整池重建。验收目标不再决定要不要重建池子。
+		const poolJobs = wireGuardClientsJobsRef?.current || [];
+		const existingPoolClients = poolJobs.reduce((sum, job) => sum + Math.max(
+			Array.isArray(job.summary?.clients) ? job.summary.clients.length : 0,
+			Number(job.summary?.created_clients || 0) || 0,
+			Number(job.plannedClients || 0) || 0
+		), 0);
+		const poolTopUpPlan = resolvePoolTopUpPlan({
+			reuseExistingPool,
+			poolJobCount: poolJobs.length,
+			existingClients: existingPoolClients,
+			readyClients: wireGuardClientReadyCount,
+			targetClients: clientCount
+		});
+		const canReusePool = poolTopUpPlan.mode === "reuse";
+		const needsPoolCreate = poolTopUpPlan.mode === "rebuild";
+		const needsPoolTopUp = poolTopUpPlan.mode === "topup";
 		const initialStage: CapacityTask["stage"] = needsContextGen
 			? "generating_context"
 			: needsPoolCreate
 				? "launching_pool"
-				: (isOnlineUsers ? "waiting_pool" : "launching_business");
+				: needsPoolTopUp
+					? "topping_up_pool"
+					: (isOnlineUsers ? "waiting_pool" : "launching_business");
 
 		if (selectedCapacityMetric === "online_users") {
 			setOnlineUsersPoints([
@@ -3041,18 +3096,22 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                       <Typography.Text strong style={{ color: "#237804" }}>
                         <SyncOutlined spin style={{ marginRight: 6 }} />
-                        {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool"
+                        {capacityTask?.stage === "topping_up_pool"
+                          ? "正在向现有客户端池增量扩容（只补差额，已在线客户端不重建）..."
+                          : capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool"
                           ? (acceptanceMetric === "online_users" ? "客户端正按编排场景流水上线并建立隧道..." : "正在拉起 WireGuard 隧道客户端池并接入网关...")
                           : "正在通过虚拟隧道向目标服务发起连接与业务测量..."}
                       </Typography.Text>
-                      {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" ? (
+                      {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" || capacityTask?.stage === "topping_up_pool" ? (
                         <Tag color="green">已上线就绪: {wireGuardClientReadyCount} / {capacityTask.clientCount}</Tag>
                       ) : null}
                     </div>
-                    {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" ? (
+                    {capacityTask?.stage === "launching_pool" || capacityTask?.stage === "waiting_pool" || capacityTask?.stage === "topping_up_pool" ? (
                       <>
                         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          {acceptanceMetric === "online_users"
+                          {capacityTask?.stage === "topping_up_pool"
+                              ? `池内已有 ${wireGuardClientReadyCount} 个客户端在线，本次只新增差额补齐到 ${capacityTask.clientCount}，已有客户端不重建、不重新登录。`
+                              : acceptanceMetric === "online_users"
                             ? `正在依次执行场景认证、获取访问策略并建立 WireGuard 加密隧道，已上线 ${wireGuardClientReadyCount} 个客户端并进入在线保活。`
                             : "正在为每个虚拟客户端创建网络命名空间、配置 WireGuard 接口与密钥对，并建立加密隧道。"}
                         </Typography.Text>

@@ -446,6 +446,62 @@ export type WireGuardPoolStartMode = "context" | "streaming" | "blocked";
 // Acceptance pool start source: keep the batch-generated context path while it
 // still works, otherwise fall back to streaming onboarding through a control
 // scenario, and only report blocked when neither source can create the pool.
+// 客户端池是独立可配的复用资源：验收的在线目标/连接目标只决定"要多少就绪",
+// 不决定池子多大。池子比目标小时只补差额(增量扩容),已有客户端一个都不动;
+// 池子够大时直接复用;池子不可用(没勾复用/没有就绪客户端)才整池重建。
+export type PoolTopUpPlan = {
+	mode: "reuse" | "topup" | "rebuild";
+	existingClients: number;
+	missingClients: number;
+};
+export function resolvePoolTopUpPlan(options: {
+	reuseExistingPool: boolean;
+	poolJobCount: number;
+	existingClients: number;
+	readyClients: number;
+	targetClients: number;
+}): PoolTopUpPlan {
+	const target = Math.max(1, Math.floor(Number(options.targetClients) || 1));
+	const existing = Math.max(0, Math.floor(Number(options.existingClients) || 0));
+	const ready = Math.max(0, Math.floor(Number(options.readyClients) || 0));
+	const hasPool = options.poolJobCount > 0 && existing > 0;
+	// 池子规模够就直接复用：个别客户端掉线是验收口径要判定的事，不该触发重建。
+	if (options.reuseExistingPool && hasPool && existing >= target) {
+		return { mode: "reuse", existingClients: existing, missingClients: 0 };
+	}
+	// 池子还活着但不够大时只补差额;全灭的池子重建比往里补更干净。
+	if (options.reuseExistingPool && hasPool && ready > 0 && existing < target) {
+		return { mode: "topup", existingClients: existing, missingClients: target - existing };
+	}
+	return { mode: "rebuild", existingClients: existing, missingClients: target };
+}
+
+// buildStreamingOnboardingCsv pads the onboarding CSV up to requiredRows by
+// cycling the available users and suffixing devId with the row ordinal, so a
+// top-up that needs more rows than the pool consumed stays deterministic:
+// row N of the padded CSV is the same user no matter which round built it.
+export function buildStreamingOnboardingCsv(csv: string, requiredRows: number): string {
+	const lines = String(csv || "").split(/\r?\n/).filter((line) => line.trim());
+	const headerLine = lines[0] || "username,password";
+	const dataLines = lines.slice(1);
+	if (dataLines.length === 0 || dataLines.length >= requiredRows) return String(csv || "");
+	const headers = headerLine.split(",").map((h) => h.trim());
+	let devIdIdx = headers.indexOf("devId");
+	if (devIdIdx === -1) devIdIdx = headers.indexOf("dev_id");
+	const newLines: string[] = [];
+	for (let i = 0; i < requiredRows; i++) {
+		const cols = dataLines[i % dataLines.length].split(",");
+		if (devIdIdx !== -1) {
+			cols[devIdIdx] = `${cols[devIdIdx] || "dev"}_${i + 1}`;
+		}
+		newLines.push(cols.join(","));
+	}
+	if (devIdIdx === -1) {
+		return `${headerLine},devId\n` + newLines.map((line, idx) => `${line},dev_${idx + 1}`).join("\n") + "\n";
+	}
+	return `${headerLine}\n` + newLines.join("\n") + "\n";
+}
+
 export function resolveWireGuardPoolStartMode(options: {
   contextUsable: boolean;
   streamingScenarioId?: string;

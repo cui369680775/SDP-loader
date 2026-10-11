@@ -1016,6 +1016,7 @@ export function AppShellJmxV5ContentA() {
     startSeedDataJob,
     startTunnelTest,
     startWireGuardClients,
+    topUpWireGuardClients,
     startWireGuardClientsBusiness,
     startWireGuardObserve,
     stepConfigOpen,

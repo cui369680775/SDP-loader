@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1894,5 +1895,84 @@ func TestEnsureWireGuardUnderlayMasqueradeSkipsWhenRulePresent(t *testing.T) {
 	}
 	if addCalls != 0 {
 		t.Fatalf("must not append when the rule is present, got %d add attempts", addCalls)
+	}
+}
+
+func TestBuildWireGuardClientInstancesContinuesIndexOffset(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	content := `{"username":"carol","wireguard":{"private_key":"priv-c","peer_public_key":"peer1","endpoint":"192.168.91.249:60002","address":"10.11.112.140","allowed_ips":"10.255.255.1/32"}}` + "\n" +
+		`{"username":"dave","wireguard":{"private_key":"priv-d","peer_public_key":"peer1","endpoint":"192.168.91.249:60002","address":"10.11.112.141","allowed_ips":"10.255.255.1/32"}}` + "\n"
+	if err := os.WriteFile(contextPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A top-up continues the pool numbering: restarting at 1 would hand the new
+	// clients namespaces that are already online.
+	req := WireGuardClientsStartRequest{
+		ClientCount:              2,
+		NamespacePrefix:          "sdp-client",
+		WireGuardInterfacePrefix: "wg-sdp",
+		CleanupPolicy:            "manual",
+		IndexOffset:              500,
+	}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		t.Fatal(err)
+	}
+	instances, err := buildWireGuardClientInstances(contexts, req, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instances) != 2 {
+		t.Fatalf("expected 2 instances, got %d", len(instances))
+	}
+	if instances[0].Index != 501 || instances[0].Namespace != "sdp-client-501" || instances[0].Interface != "wg-sdp501" {
+		t.Fatalf("first appended instance must continue the sequence, got %+v", instances[0])
+	}
+	if instances[1].Index != 502 || instances[1].Namespace != "sdp-client-502" {
+		t.Fatalf("second appended instance must follow the first, got %+v", instances[1])
+	}
+}
+
+func TestDeriveWireGuardTopUpPrefixes(t *testing.T) {
+	ns, iface := deriveWireGuardTopUpPrefixes([]WireGuardClientInstance{
+		{Index: 1, Namespace: "sdp-client-001", Interface: "wg-sdp1"},
+		{Index: 12, Namespace: "pool-a-012", Interface: "wg-pa12"},
+		{Index: 3, Namespace: "pool-a-003", Interface: "wg-pa3"},
+	})
+	if ns != "pool-a" || iface != "wg-pa" {
+		t.Fatalf("unexpected derived prefixes: ns=%q iface=%q", ns, iface)
+	}
+}
+
+func TestSliceCSVForTopUp(t *testing.T) {
+	csv := "username,password\ntest1,a\ntest2,b\ntest3,c\ntest4,d\n"
+	out, err := sliceCSVForTopUp([]byte(csv), 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "username,password\ntest3,c\ntest4,d\n" {
+		t.Fatalf("unexpected slice: %q", string(out))
+	}
+	if _, err := sliceCSVForTopUp([]byte(csv), 3, 2); err == nil {
+		t.Fatal("expected an error when the csv cannot cover the requested rows")
+	}
+}
+
+func TestWriteWireGuardClientContextsFileKeepsPoolOrder(t *testing.T) {
+	dir := t.TempDir()
+	writeWireGuardClientContextsFile(dir, []json.RawMessage{json.RawMessage(`{"username":"a"}`), json.RawMessage(`{"username":"b"}`)})
+	raw, err := loadWireGuardClientRawContexts(filepath.Join(dir, "user_contexts.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("expected 2 contexts, got %d", len(raw))
+	}
+	if !bytes.Contains(raw[0], []byte(`"a"`)) || !bytes.Contains(raw[1], []byte(`"b"`)) {
+		t.Fatalf("context order must be preserved for positional pairing, got %s / %s", raw[0], raw[1])
 	}
 }

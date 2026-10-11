@@ -43,6 +43,14 @@ type WireGuardClientsStartRequest struct {
 	CSVPath                  string  `json:"csv_path,omitempty"`
 	CSVName                  string  `json:"csv_name,omitempty"`
 	RampUpSec                int     `json:"ramp_up_sec,omitempty"`
+	// IndexOffset continues the per-job instance numbering from an existing pool
+	// (incremental top-up). Namespaces are named after the index, so a top-up
+	// that restarted at 1 would collide with the clients already online.
+	IndexOffset int `json:"index_offset,omitempty"`
+	// CSVStartRow skips the already-consumed user rows when a streaming top-up
+	// reuses the CSV the Agent already holds (csv_path): the new clients must
+	// authenticate as users that are not already in the pool.
+	CSVStartRow int `json:"csv_start_row,omitempty"`
 	ControlHost              string  `json:"control_host,omitempty"`
 	ControlPort              int     `json:"control_port,omitempty"`
 	ControlPublicKey         string  `json:"control_public_key,omitempty"`
@@ -393,7 +401,7 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 		s.order = append(s.order, jobID)
 		s.mu.Unlock()
 
-		go s.runStreamingWireGuardClientsPipeline(job, req)
+		go s.runStreamingWireGuardClientsPipeline(job, req, nil)
 		writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command, StartedAt: job.StartedAt.Format(time.RFC3339Nano)})
 		return
 	}
@@ -459,6 +467,17 @@ func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		s.handleWireGuardClientsBusinessStart(w, r, job)
+	case "topup":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		job, err := s.resolveWireGuardClientsJob(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		s.handleWireGuardClientsTopUp(w, r, job)
 	case "observe/start":
 		job, err := s.resolveWireGuardClientsJob(id)
 		if err != nil {
@@ -1251,8 +1270,9 @@ func buildSingleWireGuardClientInstance(ctx WireGuardClientContext, index int, r
 func buildWireGuardClientInstances(contexts []WireGuardClientContext, req WireGuardClientsStartRequest, outputDir string) ([]WireGuardClientInstance, error) {
 	instances := make([]WireGuardClientInstance, 0, len(contexts))
 	seenPrivateKeys := map[string]int{}
+	indexOffset := maxInt(0, req.IndexOffset)
 	for i, ctx := range contexts {
-		inst, err := buildSingleWireGuardClientInstance(ctx, i+1, req, outputDir, seenPrivateKeys)
+		inst, err := buildSingleWireGuardClientInstance(ctx, indexOffset+i+1, req, outputDir, seenPrivateKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -1286,9 +1306,15 @@ func readLinesFromOffset(path string, skipLines int) []string {
 	return out
 }
 
-func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req WireGuardClientsStartRequest) {
+func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req WireGuardClientsStartRequest, base *wireGuardStreamingAppendBase) {
 	outputDir := job.OutputDir
 	jobDir := filepath.Dir(outputDir)
+	indexOffset := 0
+	if base != nil {
+		// The added clients continue the pool's numbering: namespaces are named
+		// after the index, so restarting at 1 would collide with the online ones.
+		indexOffset = maxWireGuardClientIndex(base.instances)
+	}
 
 	scenarioPath := filepath.Join(jobDir, "streaming-scenario.json")
 	if err := os.WriteFile(scenarioPath, []byte(req.ScenarioContent), 0o644); err != nil {
@@ -1321,6 +1347,21 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 		csvBytes = b
 		jobrunner.AppendJobLog(job, fmt.Sprintf("[INFO] streaming pool csv loaded from path %s (%d bytes), no inline push needed", req.CSVPath, len(b)))
 	}
+	if req.CSVStartRow > 0 {
+		sliced, sliceErr := sliceCSVForTopUp(csvBytes, req.CSVStartRow, req.ClientCount)
+		if sliceErr != nil {
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] top-up csv slice failed: %v", sliceErr))
+			job.Mu.Lock()
+			job.Status = "failed"
+			job.ExitCode = 1
+			job.Error = "csv_start_row slice failed: " + sliceErr.Error()
+			job.FinishedAt = time.Now()
+			job.Mu.Unlock()
+			return
+		}
+		csvBytes = sliced
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[INFO] top-up csv sliced from user row %d, %d new users", req.CSVStartRow+1, req.ClientCount))
+	}
 	if err := os.WriteFile(csvPath, csvBytes, 0o644); err != nil {
 		jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] failed to write csv: %v", err))
 		job.Mu.Lock()
@@ -1333,6 +1374,11 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 	}
 
 	contextOut := filepath.Join(outputDir, "user_contexts.jsonl")
+	if base != nil {
+		// The loader only knows about the new users; the pool's context file is
+		// rewritten from base+new once the added clients are known.
+		contextOut = filepath.Join(jobDir, "user_contexts_topup.jsonl")
+	}
 	controlDuration := "60s"
 	if req.RampUpSec > 0 {
 		controlDuration = fmt.Sprintf("%ds", req.RampUpSec)
@@ -1392,11 +1438,36 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 	}()
 
 	created := make([]WireGuardClientInstance, 0, req.ClientCount)
+	appendedRaw := make([]json.RawMessage, 0, req.ClientCount)
 	seenPrivateKeys := map[string]int{}
+	if base != nil {
+		// A top-up that re-authenticates an already-online user would fight the
+		// live namespace for the same control-plane session; fail loudly instead.
+		for _, inst := range base.instances {
+			if b, readErr := os.ReadFile(inst.PrivateKeyFile); readErr == nil {
+				key := strings.TrimSpace(string(b))
+				if key != "" {
+					seenPrivateKeys[key] = inst.Index
+				}
+			}
+		}
+	}
 	failedCount := 0
 	failureMessages := make([]string, 0, 5)
 	lastLiveWrite := time.Time{}
 	processedLines := 0
+	plannedTotal := req.ClientCount
+	if base != nil {
+		plannedTotal = len(base.instances) + req.ClientCount
+	}
+	// While a top-up runs, progress must show the whole pool: the online
+	// clients are still part of it and the GUI counts ready_clients as the pool.
+	published := func() []WireGuardClientInstance {
+		if base == nil {
+			return created
+		}
+		return append(append([]WireGuardClientInstance{}, base.instances...), created...)
+	}
 
 	var keepaliveStop chan struct{}
 	var keepaliveWG sync.WaitGroup
@@ -1411,8 +1482,8 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 				var c WireGuardClientContext
 				if jsonErr := json.Unmarshal(raw, &c); jsonErr == nil {
 					mergeWireGuardContextAliases(raw, &c)
-					ns := fmt.Sprintf("%s-%03d", req.NamespacePrefix, i+1)
-					instances = append(instances, WireGuardClientInstance{Index: i + 1, Namespace: ns})
+					ns := fmt.Sprintf("%s-%03d", req.NamespacePrefix, indexOffset+i+1)
+					instances = append(instances, WireGuardClientInstance{Index: indexOffset + i + 1, Namespace: ns})
 				}
 			}
 			keepalive = startWireGuardTokenKeepaliveDeferred(
@@ -1467,7 +1538,7 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 				continue
 			}
 			mergeWireGuardContextAliases([]byte(line), &c)
-			inst, buildErr := buildSingleWireGuardClientInstance(c, len(created)+1, req, outputDir, seenPrivateKeys)
+			inst, buildErr := buildSingleWireGuardClientInstance(c, indexOffset+len(created)+1, req, outputDir, seenPrivateKeys)
 			if buildErr != nil {
 				failedCount++
 				if len(failureMessages) < 5 {
@@ -1477,6 +1548,12 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 			}
 			if provErr := createWireGuardClientInstance(job, inst, req.CleanupExisting); provErr == nil {
 				created = append(created, inst)
+				if base != nil {
+					// Contexts and clients.json stay positionally paired: only
+					// clients that made it into created contribute a context,
+					// otherwise one failed build shifts every later pairing.
+					appendedRaw = append(appendedRaw, json.RawMessage(line))
+				}
 				if keepalive != nil {
 					keepalive.activate(inst.Index)
 					// Streaming keepalive tasks are snapshotted from contexts seen
@@ -1497,14 +1574,28 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 				}
 			}
 			if time.Since(lastLiveWrite) >= time.Second || len(created)+failedCount >= req.ClientCount {
-				writeWireGuardClientProgress(outputDir, req.ClientCount, created, failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
+				writeWireGuardClientProgress(outputDir, plannedTotal, published(), failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
 				lastLiveWrite = time.Now()
 			}
 		}
 	}
 
 pipelineFinished:
-	writeWireGuardClientInstances(outputDir, created)
+	if base != nil {
+		mergedRaw := make([]json.RawMessage, 0, len(base.contexts)+len(appendedRaw))
+		mergedRaw = append(mergedRaw, base.contexts...)
+		mergedRaw = append(mergedRaw, appendedRaw...)
+		writeWireGuardClientContextsFile(outputDir, mergedRaw)
+		merged := make([]WireGuardClientInstance, 0, len(base.instances)+len(created))
+		merged = append(merged, base.instances...)
+		merged = append(merged, created...)
+		sort.Slice(merged, func(i, j int) bool { return merged[i].Index < merged[j].Index })
+		writeWireGuardClientInstances(outputDir, merged)
+		created = merged
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[INFO] top-up merged pool: %d clients total", len(merged)))
+	} else {
+		writeWireGuardClientInstances(outputDir, created)
+	}
 	if loaderErr := func() error {
 		select {
 		case err := <-loaderDone:
@@ -1516,7 +1607,7 @@ pipelineFinished:
 		streamError = loaderErr
 		jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] authentication pipeline loader exited: %v", loaderErr))
 	}
-	writeWireGuardClientProgress(outputDir, req.ClientCount, created, failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
+	writeWireGuardClientProgress(outputDir, plannedTotal, created, failedCount, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
 	// Terminal health verification covers every client: status polls are
 	// served by other goroutines and the worker pool keeps a 1000+ client pass
 	// to a few seconds. Fabricated ready flags for an unsampled tail would
@@ -1531,6 +1622,292 @@ pipelineFinished:
 	writeWireGuardClientSummaryWithHealth(outputDir, created, created, health, finalError, req.CleanupPolicy)
 	_ = os.Remove(filepath.Join(outputDir, "live_summary.json"))
 
+	job.Mu.Lock()
+	job.FinishedAt = time.Now()
+	if finalError != "" {
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = finalError
+	} else {
+		job.Status = "done"
+		job.ExitCode = 0
+	}
+	job.Mu.Unlock()
+}
+
+// wireGuardStreamingAppendBase carries the pool an incremental top-up appends
+// to: the clients already online and their contexts in clients.json order.
+// Observe and the token keepalive pair instances with contexts positionally,
+// so both lists must keep the same order once the new clients are merged in.
+type wireGuardStreamingAppendBase struct {
+	instances []WireGuardClientInstance
+	contexts  []json.RawMessage
+}
+
+func maxWireGuardClientIndex(instances []WireGuardClientInstance) int {
+	top := 0
+	for _, inst := range instances {
+		if inst.Index > top {
+			top = inst.Index
+		}
+	}
+	return top
+}
+
+// deriveWireGuardTopUpPrefixes keeps the naming scheme of the pool being
+// extended: new clients must continue the existing -001..N sequence instead of
+// restarting it, which would collide with the namespaces already online.
+func deriveWireGuardTopUpPrefixes(instances []WireGuardClientInstance) (string, string) {
+	top := instances[0]
+	for _, inst := range instances[1:] {
+		if inst.Index > top.Index {
+			top = inst
+		}
+	}
+	nsPrefix := strings.TrimSpace(top.Namespace)
+	if idx := strings.LastIndex(nsPrefix, "-"); idx > 0 {
+		nsPrefix = nsPrefix[:idx]
+	}
+	ifacePrefix := strings.TrimRight(strings.TrimSpace(top.Interface), "0123456789")
+	return nsPrefix, ifacePrefix
+}
+
+func writeWireGuardClientContextsFile(outputDir string, contexts []json.RawMessage) {
+	var buf bytes.Buffer
+	for _, raw := range contexts {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
+			continue
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	writeFileAtomic(filepath.Join(outputDir, "user_contexts.jsonl"), buf.Bytes(), 0o644)
+}
+
+// sliceCSVForTopUp takes the next rows user rows after the ones the pool has
+// already consumed. A streaming top-up authenticates brand new clients, so
+// replaying the pools own users would fight the live namespaces for the same
+// control-plane session.
+func sliceCSVForTopUp(csvBytes []byte, startRow, rows int) ([]byte, error) {
+	lines := strings.Split(strings.ReplaceAll(string(csvBytes), "\r\n", "\n"), "\n")
+	header := ""
+	data := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if header == "" {
+			header = line
+			continue
+		}
+		data = append(data, line)
+	}
+	if header == "" {
+		return nil, errors.New("csv has no header row")
+	}
+	if startRow < 0 {
+		startRow = 0
+	}
+	if startRow+rows > len(data) {
+		return nil, fmt.Errorf("csv has %d user rows, top-up needs rows %d-%d", len(data), startRow+1, startRow+rows)
+	}
+	out := make([]string, 0, rows+1)
+	out = append(out, header)
+	out = append(out, data[startRow:startRow+rows]...)
+	return []byte(strings.Join(out, "\n") + "\n"), nil
+}
+
+// handleWireGuardClientsTopUp grows an existing pool in place: only the
+// missing clients are created, the ones already online are never touched.
+// client_count is the desired total pool size, not the number of additions.
+func (s *Server) handleWireGuardClientsTopUp(w http.ResponseWriter, r *http.Request, parent *jobrunner.Job) {
+	var req WireGuardClientsStartRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if req.ClientCount <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "client_count must be the desired total pool size"})
+		return
+	}
+	job := parent
+	job.Mu.Lock()
+	if job.Status == "running" || job.Status == "starting" || job.Status == "stopping" {
+		status := job.Status
+		job.Mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "pool job is still " + status})
+		return
+	}
+	instances, err := readWireGuardClientInstances(job.OutputDir)
+	if err != nil {
+		job.Mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no pool to top up: " + err.Error()})
+		return
+	}
+	existingCount := len(instances)
+	missing := req.ClientCount - existingCount
+	if missing <= 0 {
+		status := job.Status
+		job.Mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job_id": job.ID, "status": status, "existing_clients": existingCount, "added_clients": 0})
+		return
+	}
+	baseContexts, ctxErr := loadWireGuardClientRawContexts(filepath.Join(job.OutputDir, "user_contexts.jsonl"))
+	if ctxErr != nil {
+		job.Mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pool contexts unavailable: " + ctxErr.Error()})
+		return
+	}
+	// The pool scheme always wins for the prefixes: the payload may omit them,
+	// and honoring a different prefix could collide with the live namespaces.
+	nsPrefix, ifacePrefix := deriveWireGuardTopUpPrefixes(instances)
+	req.NamespacePrefix = nsPrefix
+	req.WireGuardInterfacePrefix = ifacePrefix
+	if strings.TrimSpace(req.CleanupPolicy) == "" {
+		// Never "always": a top-up that fails halfway must not wipe the clients
+		// that were already online when it started.
+		req.CleanupPolicy = "manual"
+	}
+	if err := validateWireGuardClientsRequest(&req); err != nil {
+		job.Mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	mode, classifyErr := classifyWireGuardClientsStartInput(&req)
+	if classifyErr != nil {
+		job.Mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": classifyErr.Error()})
+		return
+	}
+	targetTotal := req.ClientCount
+	addRequest := req
+	addRequest.ClientCount = missing
+	addRequest.IndexOffset = maxWireGuardClientIndex(instances)
+	addRequest.CleanupExisting = false
+	command := fmt.Sprintf("topup %d wireguard namespace clients onto %s (pool %d -> %d)", missing, job.ID, existingCount, targetTotal)
+	job.Status = "running"
+	job.Error = ""
+	job.StopReason = ""
+	job.ExitCode = -1
+	job.FinishedAt = time.Time{}
+	job.Command = command
+	job.LogLines = append(job.LogLines, fmt.Sprintf("[INFO] incremental pool top-up started: %s", command))
+	startedAt := time.Now()
+	job.Mu.Unlock()
+	base := &wireGuardStreamingAppendBase{instances: instances, contexts: baseContexts}
+	if mode == "streaming" {
+		go s.runStreamingWireGuardClientsPipeline(job, addRequest, base)
+	} else {
+		go s.runWireGuardClientsTopUpBatch(job, addRequest, base)
+	}
+	writeJSON(w, http.StatusOK, StartResponse{JobID: job.ID, Status: "running", Command: command, StartedAt: startedAt.Format(time.RFC3339Nano)})
+}
+
+// runWireGuardClientsTopUpBatch adds pre-generated contexts to a live pool. It
+// mirrors runWireGuardClientsJob but merges into the existing clients.json /
+// user_contexts.jsonl instead of overwriting them.
+func (s *Server) runWireGuardClientsTopUpBatch(job *jobrunner.Job, req WireGuardClientsStartRequest, base *wireGuardStreamingAppendBase) {
+	outputDir := job.OutputDir
+	jobDir := filepath.Dir(outputDir)
+	failTopUp := func(format string, args ...any) {
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] "+format, args...))
+		job.Mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = fmt.Sprintf(format, args...)
+		job.FinishedAt = time.Now()
+		job.Mu.Unlock()
+	}
+	contextPath, err := materializeJobInput(jobDir, req.ContextName, "user_contexts_topup.jsonl", req.ContextContent, req.ContextPath)
+	if err != nil {
+		failTopUp("context input failed: %v", err)
+		return
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, req.ClientCount)
+	if err != nil {
+		failTopUp("%v", err)
+		return
+	}
+	instances, err := buildWireGuardClientInstances(contexts, req, outputDir)
+	if err != nil {
+		failTopUp("%v", err)
+		return
+	}
+	mergedContexts := make([]json.RawMessage, 0, len(base.contexts)+len(contexts))
+	mergedContexts = append(mergedContexts, base.contexts...)
+	if newRaw, rawErr := loadWireGuardClientRawContexts(contextPath); rawErr == nil {
+		mergedContexts = append(mergedContexts, newRaw...)
+	}
+	writeWireGuardClientContextsFile(outputDir, mergedContexts)
+	planned := make([]WireGuardClientInstance, 0, len(base.instances)+len(instances))
+	planned = append(planned, base.instances...)
+	planned = append(planned, instances...)
+	sort.Slice(planned, func(i, j int) bool { return planned[i].Index < planned[j].Index })
+	// Written up front so a crashed top-up still leaves the added namespaces
+	// listed in clients.json and therefore cleanable.
+	writeWireGuardClientInstances(outputDir, planned)
+
+	var keepaliveStop chan struct{}
+	var keepaliveWG sync.WaitGroup
+	var keepalive *wireGuardTokenKeepaliveStats
+	if req.TokenRefreshSec > 0 {
+		keepaliveStop = make(chan struct{})
+		keepalive = startWireGuardTokenKeepaliveDeferred(job, planned, mergedContexts, req.TokenRefreshSec, req.InsecureTLS, true, keepaliveStop, &keepaliveWG, nil)
+		if keepalive != nil {
+			writeJSONFile(filepath.Join(outputDir, "token_keepalive_runtime.json"), keepalive.snapshot())
+		}
+		defer func() {
+			if keepaliveStop != nil {
+				close(keepaliveStop)
+				keepaliveWG.Wait()
+			}
+		}()
+	}
+	activateCreated := func(batch []WireGuardClientInstance) {
+		if keepalive == nil {
+			return
+		}
+		for _, inst := range batch {
+			keepalive.activate(inst.Index)
+		}
+	}
+	jobrunner.AppendJobLog(job, fmt.Sprintf("top-up creating %d new clients on top of %d online ones (index offset %d)", len(instances), len(base.instances), req.IndexOffset))
+	var failedCount int
+	var failureMessages []string
+	// failedCount/failureMessages are pre-declared because the progress
+	// callback below runs before createWireGuardClientBatch returns.
+	created, failedCount, failureMessages := createWireGuardClientBatch(job, instances, req, func(batchCreated []WireGuardClientInstance, batchFailed int, batchMessages []string) {
+		activateCreated(batchCreated)
+		visible := make([]WireGuardClientInstance, 0, len(base.instances)+len(batchCreated))
+		visible = append(visible, base.instances...)
+		visible = append(visible, batchCreated...)
+		writeWireGuardClientProgress(outputDir, len(planned), visible, failedCount+batchFailed, strings.Join(failureMessages, "; "), req.CleanupPolicy, nil)
+	})
+	activateCreated(created)
+	merged := make([]WireGuardClientInstance, 0, len(base.instances)+len(created))
+	merged = append(merged, base.instances...)
+	merged = append(merged, created...)
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Index < merged[j].Index })
+	writeWireGuardClientInstances(outputDir, merged)
+	health := collectWireGuardClientHealth(job, merged)
+	ready := countReadyWireGuardClients(health)
+	finalError := strings.Join(failureMessages, "; ")
+	if failedCount > len(failureMessages) {
+		finalError = fmt.Sprintf("%s; plus %d additional client failures", finalError, failedCount-len(failureMessages))
+	}
+	writeWireGuardClientSummaryWithHealth(outputDir, planned, merged, health, finalError, req.CleanupPolicy)
+	_ = os.Remove(filepath.Join(outputDir, "live_summary.json"))
+	if meta, metaErr := readWireGuardPoolMeta(outputDir); metaErr == nil && meta != nil {
+		// The pool grew: refresh size/ready/last-used so asset listings and the
+		// TTL sweeper see the pool that is actually online.
+		meta.ClientCount = len(merged)
+		meta.ReadyClients = ready
+		meta.LastUsedAt = time.Now()
+		writeWireGuardPoolMeta(outputDir, meta)
+	}
+	jobrunner.AppendJobLog(job, fmt.Sprintf("top-up done: pool %d clients, ready %d", len(merged), ready))
 	job.Mu.Lock()
 	job.FinishedAt = time.Now()
 	if finalError != "" {

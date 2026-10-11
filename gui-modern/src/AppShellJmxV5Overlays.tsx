@@ -1010,6 +1010,7 @@ export function AppShellJmxV5Overlays() {
     startSeedDataJob,
     startTunnelTest,
     startWireGuardClients,
+    topUpWireGuardClients,
     startWireGuardClientsBusiness,
     startWireGuardObserve,
     stepConfigOpen,
