@@ -1386,3 +1386,9 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 详见 .tmp-e2e/findings.md
 
 ---
+## 2026-10-12 :: 批次 6 F7-3 池命名空间隔离
+
+- fix(客户端池) F7-3（可信度）：建池时命名空间前缀按池 ID 取哈希隔离（sdp-client-<8hex>-NNN）。此前所有池共用 sdp-client-001..N，第二个池创建会删掉第一个池的命名空间，/api/wireguard/pools 却把两个池都报成 20/20 ready（同一批客户端被重复计数），销毁任一池会打断另一池，在线/并发判定因此虚高。真机复验：新池命名空间 sdp-client-90397bf6-001..020，20 客户端全部就绪、Token 续存 41/41。
+- 补 4 个 Go 单测（poolScopedNamespacePrefix 隔离性 + shortfall 原因提取）。
+
+---
