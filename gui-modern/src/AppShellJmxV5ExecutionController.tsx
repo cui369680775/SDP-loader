@@ -2135,8 +2135,10 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       }
       const csvInput = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath);
       streamingCsv = buildStreamingOnboardingCsv(String(csvInput.content || ""), requiredRows);
-      if (!streamingCsv.trim()) {
-        message.error("增量扩容缺少 CSV 用户，无法补齐客户端池");
+      // 路径模式：内容在 Agent 侧，payload 本来就支持 csv_path + csv_start_row，
+      // 不能因为 GUI 没有内容就断言“缺少 CSV 用户”。
+      if (!streamingCsv.trim() && !String(csvInput.path || "").trim()) {
+        message.error("增量扩容缺少 CSV 用户（既无 CSV 内容也无执行端可读路径），无法补齐客户端池");
         return false;
       }
     } else {
