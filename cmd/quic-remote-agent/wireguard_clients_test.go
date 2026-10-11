@@ -689,6 +689,45 @@ func TestWireGuardClientsCleanupRecoversJobFromDisk(t *testing.T) {
 	}
 }
 
+// namespace 名不带池标识，清掉一个已经清理过的旧 job 时如果还按名字删，
+// 会把后来新建的池的同名 namespace 一起删掉。meta 已经不在 = 这个池早就清理过，
+// cleanup 必须是 no-op。
+func TestWireGuardClientsCleanupSkipsStaleJobWithoutPoolMeta(t *testing.T) {
+	workDir := t.TempDir()
+	outputDir := filepath.Join(workDir, "wg-clients-stale", "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeWireGuardClientInstances(outputDir, []WireGuardClientInstance{{
+		Index:      1,
+		Namespace:  "sdp-client-001",
+		Interface:  "wg-sdp1",
+		Address:    "10.11.112.136/32",
+		AllowedIPs: "10.255.255.1/32",
+	}})
+	server := &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-stale/cleanup", nil)
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		OK       bool   `json:"ok"`
+		StaleJob bool   `json:"stale_job"`
+		Deleted  int    `json:"deleted"`
+		Failures []string `json:"failures"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.OK || !response.StaleJob || response.Deleted != 0 || len(response.Failures) != 0 {
+		t.Fatalf("stale cleanup must be a no-op, got: %s", rec.Body.String())
+	}
+}
+
 func TestWireGuardClientsBusinessStartRecoversJobFromDisk(t *testing.T) {
 	workDir := t.TempDir()
 	outputDir := filepath.Join(workDir, "wg-clients-business", "output")
@@ -2117,6 +2156,42 @@ func TestWireGuardClientsTopUpRejectsPoolWithoutClients(t *testing.T) {
 
 // 每条建池路径收尾都必须写下 pool_meta.json，否则池在
 // /api/wireguard/pools 里不可见，后续任务无法复用或增量扩容。
+// 跨会话 discover 出来的池要能接着往下补用户，必须知道这个池已经消耗到 CSV
+// 的第几行：context_start/end 记的就是这个，topup 后还要把它往后推。
+func TestWireGuardPoolMetaTracksConsumedContextRows(t *testing.T) {
+	dir := t.TempDir()
+	writeWireGuardClientPoolMeta(dir, "job-a", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: 0}, 500, 500)
+	meta, err := readWireGuardPoolMeta(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.ContextStart != 0 || meta.ContextEnd != 500 {
+		t.Fatalf("fresh pool consumed rows [0,500), got [%d,%d)", meta.ContextStart, meta.ContextEnd)
+	}
+
+	// topup 从第 500 行接着补 200 行，池现在消耗到第 700 行。
+	meta.ContextEnd = 500 + 200
+	writeWireGuardPoolMeta(dir, meta)
+	reloaded, err := readWireGuardPoolMeta(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ContextEnd != 700 {
+		t.Fatalf("top-up must advance the consumed row cursor, got %d", reloaded.ContextEnd)
+	}
+
+	// 一个从中间起步的池（模拟复用时 csv_start_row 非 0）也要如实记录。
+	dir2 := t.TempDir()
+	writeWireGuardClientPoolMeta(dir2, "job-b", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: 500}, 200, 200)
+	meta2, err := readWireGuardPoolMeta(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta2.ContextStart != 500 || meta2.ContextEnd != 700 {
+		t.Fatalf("resumed pool must keep its absolute row window, got [%d,%d)", meta2.ContextStart, meta2.ContextEnd)
+	}
+}
+
 func TestWriteWireGuardClientPoolMetaRegistersPoolForReuse(t *testing.T) {
 	dir := t.TempDir()
 	req := WireGuardClientsStartRequest{NamespacePrefix: "sdp-onboard", TokenRefreshSec: 20}

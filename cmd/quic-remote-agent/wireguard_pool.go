@@ -120,6 +120,11 @@ type WireGuardClientPoolMeta struct {
 	TTLHours        float64   `json:"ttl_hours"`
 	OwnerHistory    string    `json:"owner_history,omitempty"`
 	KeepaliveOn     bool      `json:"keepalive_on"`
+	// ContextStart/ContextEnd record how many CSV rows this pool has consumed,
+	// so a later session can top the pool up from the correct next user row
+	// instead of restarting at the top of the file.
+	ContextStart int `json:"context_start"`
+	ContextEnd   int `json:"context_end"`
 }
 
 func normalizeWireGuardPoolTTLHours(hours float64) float64 {
@@ -526,6 +531,25 @@ func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
 		}
+		// namespace 名（sdp-client-001）是池无关的，两个池会撞同名。成功 cleanup
+		// 时 pool_meta.json 已被移除；再对同一个旧 job 跑一次 cleanup，如果还按
+		// 名字删 namespace，删掉的可能是后来新建的池的同名 namespace（真机上已经
+		// 发生过：清旧池把新池 300 个 namespace 全删了）。meta 不在 = 这个池早就
+		// 清理过了，直接报已清理，不再碰 namespace。
+		if _, metaErr := readWireGuardPoolMeta(job.OutputDir); metaErr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":             true,
+				"status":         "cleanup_done",
+				"clients":        0,
+				"requested":      0,
+				"deleted":        0,
+				"already_absent": 0,
+				"failed":         0,
+				"failures":       nil,
+				"stale_job":      true,
+			})
+			return
+		}
 		instances, err := readWireGuardClientInstances(job.OutputDir)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -617,6 +641,8 @@ func (s *Server) listWireGuardClientPools() []map[string]any {
 			"created_at":       meta.CreatedAt,
 			"last_used_at":     meta.LastUsedAt,
 			"ttl_hours":        meta.TTLHours,
+		"context_start":    meta.ContextStart,
+		"context_end":      meta.ContextEnd,
 			"expired":          meta.expired(now),
 			"owner_history":    meta.OwnerHistory,
 			"keepalive_on":     meta.KeepaliveOn,
@@ -1917,6 +1943,9 @@ func (s *Server) runWireGuardClientsTopUpBatch(job *jobrunner.Job, req WireGuard
 		meta.ClientCount = len(merged)
 		meta.ReadyClients = ready
 		meta.LastUsedAt = time.Now()
+		// The top-up consumed the next slice of user rows; a later session that
+		// discovers this pool must continue after them, not rewind.
+		meta.ContextEnd = req.CSVStartRow + len(created)
 		writeWireGuardPoolMeta(outputDir, meta)
 	}
 	jobrunner.AppendJobLog(job, fmt.Sprintf("top-up done: pool %d clients, ready %d", len(merged), ready))
@@ -4314,6 +4343,8 @@ func writeWireGuardClientPoolMeta(outputDir, jobID string, req WireGuardClientsS
 		LastUsedAt:      now,
 		TTLHours:        normalizeWireGuardPoolTTLHours(req.PoolTTLHours),
 		KeepaliveOn:     req.TokenRefreshSec > 0,
+		ContextStart:    req.CSVStartRow,
+		ContextEnd:      req.CSVStartRow + clientCount,
 	})
 }
 
