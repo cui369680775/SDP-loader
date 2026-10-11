@@ -471,6 +471,21 @@ export function useAppShellJmxV5Controller() {
   } = executionState;
   setupFutureDependencies.current = { sleep, fetchControlContextContent };
 
+  // 每个新会话都应看得见 Agent 上仍存活的客户端池：只有验收页会触发发现，普通用户新开客户端专项页会误以为池不存在，进而重建。
+  const wireGuardPoolDiscoveryRanRef = useRef(false);
+  useEffect(() => {
+    if (wireGuardPoolDiscoveryRanRef.current) return;
+    if (!model.wireguardClientSim?.enabled) return;
+    if (!agents.length || agents.some((agent) => agent.status !== "online")) return;
+    wireGuardPoolDiscoveryRanRef.current = true;
+    Promise.resolve(executionState.discoverWireGuardPoolJobs?.())
+      .then((recovered) => {
+        if (typeof recovered === "number" && recovered > 0) {
+          message.info(`已从 Agent 恢复 ${recovered} 个存活的客户端池，将优先复用而非重建`);
+        }
+      })
+      .catch(() => undefined);
+  }, [agents, model.wireguardClientSim?.enabled, executionState]);
   const resultState = useAppShellJmxV5ResultController({
     model, setWireGuardClientPagination, setView, view, acceptanceSubMetric, setAcceptanceSubMetric, runDomain,
     setRunDomain, setControlWorkStep, setBusinessWorkStep, setClientWorkStep, setTunnelWorkStep,
