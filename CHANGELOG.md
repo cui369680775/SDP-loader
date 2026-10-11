@@ -1280,3 +1280,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - GUI 侧验收流式回退分支改用 resolveCsvDispatch 先做 SHA 比对，命中 Agent 副本则只发 csv_path，改写或换池后 SHA 不同仍内联推送
 - 验证：go 705 pass / npm 442 pass / build ok
 ---
+## 2026-10-11 :: 6d67b94 :: 客户端池规模与在线目标解耦，取消上下文 20 分钟过期
+
+- clientCount 一律取独立的「参与隧道用户数」，online_users 不再用在线目标反推池大小
+- 在线指标新增独立「客户端池规模」输入项；改在线目标不再连带改池规模
+- isWireGuardContextUsable 的 maxAgeMs 改为可选：客户端在线续存即证明凭据可用，不再按固定时间窗判废
+- 三处调用点移除 20 分钟限制；npm 443 pass / build ok
+---
