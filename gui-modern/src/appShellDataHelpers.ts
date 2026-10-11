@@ -514,6 +514,56 @@ export function buildStreamingOnboardingCsv(csv: string, requiredRows: number): 
 	return `${headerLine}\n` + newLines.join("\n") + "\n";
 }
 
+export type WireGuardContextCsvInput = {
+  content: string;
+  path: string;
+  displayName: string;
+  source: "uploaded" | "path" | "fallback";
+  rows: number;
+};
+
+// 客户端上下文生成需要少量账号登录控制层。以前路径模式下 content 为空就直接
+// 丢弃路径、改用「环境默认账号」合成两列 CSV，并以原 CSV 名内联下发——Agent 会把
+// 这份合成数据按同名写回共享 cache，覆盖真实的设备 CSV（且同账号多行只靠 devId
+// 区分）。这里改为：路径模式按路径下发，只有既无内容又无路径时才用默认账号兜底。
+export function resolveWireGuardContextCsvInput(options: {
+  overrideCsv?: string;
+  content: string;
+  path: string;
+  displayName: string;
+  target: number;
+  fallbackUser: string;
+  fallbackPass: string;
+}): WireGuardContextCsvInput {
+  const override = String(options.overrideCsv || "").trim();
+  if (override) {
+    const rows = override.split(/\r?\n/).filter((line) => line.trim()).length - 1;
+    return { content: override, path: "", displayName: "acceptance_account.csv", source: "uploaded", rows: Math.max(0, rows) };
+  }
+  const content = String(options.content || "");
+  const path = String(options.path || "").trim();
+  const displayName = String(options.displayName || "").trim();
+  const target = Math.max(1, options.target);
+  if (!content.trim() && !path) {
+    const generated = "username,password\n" + options.fallbackUser + "," + options.fallbackPass + "\n";
+    const padded = buildStreamingOnboardingCsv(generated, target);
+    const rows = padded.split(/\r?\n/).filter((line) => line.trim()).length - 1;
+    return { content: padded, path: "", displayName: "auto_user.csv", source: "fallback", rows: Math.max(0, rows) };
+  }
+  if (!content.trim()) {
+    // Path mode: the Agent reads and slices the file itself. Never inline
+    // synthetic content under the device CSV name.
+    return { content: "", path, displayName, source: "path", rows: 0 };
+  }
+  const dataLines = content.split(/\r?\n/).filter((line) => line.trim()).slice(1);
+  if (dataLines.length > 0 && dataLines.length < target) {
+    const padded = buildStreamingOnboardingCsv(content, target);
+    const rows = padded.split(/\r?\n/).filter((line) => line.trim()).length - 1;
+    return { content: padded, path: "", displayName, source: "uploaded", rows: Math.max(0, rows) };
+  }
+  return { content, path: "", displayName, source: "uploaded", rows: Math.max(0, dataLines.length) };
+}
+
 export function resolveWireGuardPoolStartMode(options: {
   contextUsable: boolean;
   streamingScenarioId?: string;

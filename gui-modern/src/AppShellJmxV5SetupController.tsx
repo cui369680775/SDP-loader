@@ -11,6 +11,7 @@ import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import type { CsvDispatch } from "./csvDispatch";
 import { pickWireGuardContextAgent, sliceContextCsvContent } from "./wireGuardContextTarget";
+import { resolveWireGuardContextCsvInput } from "./appShellDataHelpers";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
@@ -2091,59 +2092,32 @@ const generateWireGuardContexts = async (targetOverride?: number | unknown, opti
       return { ok: false, error: err };
     }
 const overrideCsv = String(options?.csvOverride || "").trim();
-let effectiveCsv = overrideCsv
-      ? { content: overrideCsv, name: "acceptance_account.csv", path: "", displayName: "acceptance_account.csv", source: "uploaded" as const }
-      : getEffectiveCsvInput();
-    if (!effectiveCsv.content.trim()) {
-      const fallbackUser = model.tunnel?.username?.trim() || model.environment?.defaultUsername?.trim() || "test_user_01";
-      const fallbackPass = model.tunnel?.password?.trim() || model.environment?.defaultPassword?.trim() || "123456";
-      const generatedCsv = `username,password\n${fallbackUser},${fallbackPass}\n`;
-      setCsvContent(generatedCsv);
-      effectiveCsv = { content: generatedCsv, name: "auto_user.csv", path: "", displayName: "auto_user.csv", source: "uploaded" };
-    }
-    const explicitTarget = typeof targetOverride === "number" && !Number.isNaN(targetOverride) && targetOverride > 0 ? Math.floor(targetOverride) : undefined;
-    const target = Math.max(1, explicitTarget ?? Math.floor(Number(wireGuardContextTarget) || 1));
-    const lines = effectiveCsv.content.split(/\r?\n/).filter((line) => line.trim());
-    const headerLine = lines[0] || "username,password";
-    const dataLines = lines.slice(1);
-    let csvRows = dataLines.length;
-
-    if (csvRows < target && csvRows > 0) {
-      // 自动循环补齐 CSV 数据行，并附加独立 devId 以确保 per_user 策略生成唯一 WireGuard 秘钥
-      const headers = headerLine.split(",").map((h) => h.trim());
-      let devIdIdx = headers.indexOf("devId");
-      if (devIdIdx === -1) devIdIdx = headers.indexOf("dev_id");
-
-      const newLines: string[] = [];
-      for (let i = 0; i < target; i++) {
-        const rawLine = dataLines[i % dataLines.length];
-        const cols = rawLine.split(",");
-        if (devIdIdx !== -1) {
-          cols[devIdIdx] = `${cols[devIdIdx] || "dev"}_${i + 1}`;
-          newLines.push(cols.join(","));
-        } else {
-          newLines.push(cols.join(","));
-        }
-      }
-      let expandedContent = "";
-      if (devIdIdx === -1) {
-        expandedContent = `${headerLine},devId\n` + newLines.map((line, idx) => `${line},dev_${idx + 1}`).join("\n") + "\n";
-      } else {
-        expandedContent = `${headerLine}\n` + newLines.join("\n") + "\n";
-      }
-      setCsvContent(expandedContent);
-      effectiveCsv = { ...effectiveCsv, content: expandedContent };
-      csvRows = target;
-    }
-
-    if (csvRows < target) {
-      const err = `CSV 只有 ${csvRows} 条数据，不足以生成 ${target} 个客户端上下文。`;
+    const baseCsv = getEffectiveCsvInput();
+    const explicitTarget0 = typeof targetOverride === "number" && !Number.isNaN(targetOverride) && targetOverride > 0 ? Math.floor(targetOverride) : undefined;
+    const target0 = Math.max(1, explicitTarget0 ?? Math.floor(Number(wireGuardContextTarget) || 1));
+    const contextCsvInput = resolveWireGuardContextCsvInput({
+      overrideCsv,
+      content: baseCsv.content,
+      path: baseCsv.path || model.run.csvPath || activeEnvironment.csvPath || "",
+      displayName: baseCsv.displayName || baseCsv.name || "",
+      target: target0,
+      fallbackUser: model.tunnel?.username?.trim() || model.environment?.defaultUsername?.trim() || "test_user_01",
+      fallbackPass: model.tunnel?.password?.trim() || model.environment?.defaultPassword?.trim() || "123456"
+    });
+    if (contextCsvInput.source === "uploaded") setCsvContent(contextCsvInput.content);
+    const explicitTarget = explicitTarget0;
+    const target = target0;
+    if (contextCsvInput.source === "path" && contextCsvInput.rows === 0) {
+      // Row count lives on the Agent; it slices the file for this run.
+    } else if (contextCsvInput.rows > 0 && contextCsvInput.rows < target) {
+      const err = `CSV 只有 ${contextCsvInput.rows} 条数据，不足以生成 ${target} 个客户端上下文。`;
       message.error(err);
       return { ok: false, error: err };
     }
-// 只带 target 行账号：上下文生成只需要少量账号登录，内联整份用户池
-    // 会把控制层任务的 payload 放大到 20MB 级别。
-    const contextCsvContent = sliceContextCsvContent(effectiveCsv.content, target);
+    // 只带 target 行账号：上下文生成只需要少量账号登录，内联整份用户池
+    // 会把控制层任务的 payload 放大到 20MB 级别。路径模式不内联任何内容，
+    // Agent 直接按 csv_path 读取，避免合成 CSV 覆盖同名缓存文件。
+    const contextCsvContent = contextCsvInput.content ? sliceContextCsvContent(contextCsvInput.content, target) : "";
     wireGuardContextGeneratingRef.current = true;
     setWireGuardContextGenerating(true);
     try {
@@ -2166,6 +2140,9 @@ let effectiveCsv = overrideCsv
       const started = await proxyAgent(executionBaseUrl, "/api/run/start", "POST", {
         ...payload,
         csv_content: contextCsvContent,
+        // Path mode: keep the Agent-side pool; never persist synthetic rows under
+        // the device CSV name (that overwrote the real shared CSV in cache).
+        ...(contextCsvInput.source === "path" ? { csv_name: "", csv_path: csvPathForAgentTarget(contextCsvInput.path, executionBaseUrl) } : { csv_name: contextCsvInput.displayName }),
         duration: "1s",
         iterations: target,
         concurrency: generationConcurrency,
