@@ -1841,18 +1841,29 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 
     if (isStreamingOnboarding && selectedScenario) {
       scenarioContent = String(explicitScenarioContent || buildScenarioContent(model, [selectedScenario.id], { [selectedScenario.id]: true }, { includePhases: false })).trim();
-      streamingCsv = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath).content;
-      if (!streamingCsv.trim()) {
+      const streamingCsvInput = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath);
+      // 路径模式：CSV 内容在 Agent 侧，GUI 拿不到内容是预期行为。此时绝不能像以前
+      // 那样用「环境默认账号」合成两列 CSV 内联下发——那会把 Agent 上真实的用户池
+      // 替换成默认账号，所有登录被风控拒绝（biz_1112B0201），池子建出来 0 客户端，
+      // 而任务还会被标成成功。口径与增量扩容（F6-1）保持一致：路径模式只发
+      // csv_path，让 Agent 读自己那份真实用户池。
+      const streamingCsvPath = String(streamingCsvInput.path || model.environment.csvPath || model.run.csvPath || "").trim();
+      streamingCsv = String(streamingCsvInput.content || "");
+      if (!streamingCsv.trim() && !streamingCsvPath) {
+        // 只有既没有内容也没有执行端路径时，才允许用默认账号兜底（未配置 CSV 的
+        // 临时调试场景）；一旦配置了 CSV 路径，就以 Agent 上的用户池为准。
         const fallbackUser = model.tunnel?.username?.trim() || model.environment?.defaultUsername?.trim() || "test_user_01";
         const fallbackPass = model.tunnel?.password?.trim() || model.environment?.defaultPassword?.trim() || "123456";
         streamingCsv = `username,password\n${fallbackUser},${fallbackPass}\n`;
       }
-      if (!scenarioContent || !streamingCsv.trim()) {
+      if (!scenarioContent || (!streamingCsv.trim() && !streamingCsvPath)) {
         message.error("流式流水上线缺少场景内容或 CSV 用户，无法启动 WireGuard 客户端池。请先配置控制层场景与 CSV。");
         return false;
       }
-      streamingCsv = buildStreamingOnboardingCsv(streamingCsv, effectiveClientCount);
-      csvShards = buildCsvContentShards(streamingCsv, activeTargets.map((t, idx) => effectiveWeights[idx]));
+      if (streamingCsv.trim()) {
+        streamingCsv = buildStreamingOnboardingCsv(streamingCsv, effectiveClientCount);
+        csvShards = buildCsvContentShards(streamingCsv, activeTargets.map((t, idx) => effectiveWeights[idx]));
+      }
     }
 
     const contextPath = wireGuardContextSourcePath();
@@ -1961,20 +1972,21 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           const shardCsv = String(csvShards[i]?.content || streamingCsv || "").trim()
             ? (csvShards[i]?.content || streamingCsv)
             : streamingCsv;
-          if (!scenarioContent.trim() || !String(shardCsv || "").trim()) {
-            message.error("流式流水上线 payload 缺少 scenario_content 或 csv_content，已阻止发送。请检查场景与 CSV 配置。");
-            return false;
-          }
-          payload.scenario_content = scenarioContent;
           // 与控制层下发同一套口径：先问 Agent 是否已经持有这份用户池（SHA 比对），
           // 命中就只发 csv_path，不再把几十 MB 的 CSV 重新推一遍反向隧道；改写过
           // （补行/追加 devId）或用户换了池导致 SHA 不同，仍然照旧内联推送。
           const streamingCsvInput = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath);
+          const streamingCsvPath = csvPathForAgentTarget(streamingCsvInput.path || model.environment.csvPath || model.run.csvPath, target.base_url);
+          if (!scenarioContent.trim() || (!String(shardCsv || "").trim() && !String(streamingCsvPath || "").trim())) {
+            message.error("流式流水上线 payload 缺少 scenario_content，且既无 csv_content 也无执行端可读 csv_path，已阻止发送。请检查场景与 CSV 配置。");
+            return false;
+          }
+          payload.scenario_content = scenarioContent;
           const streamingDispatch = await resolveCsvDispatch({
             proxyAgent,
             baseUrl: target.base_url,
             content: shardCsv,
-            path: csvPathForAgentTarget(streamingCsvInput.path || model.environment.csvPath || model.run.csvPath, target.base_url)
+            path: streamingCsvPath
           });
           if (streamingDispatch.content) {
             payload.csv_content = streamingDispatch.content;

@@ -19,6 +19,54 @@ import (
 	"quic-loader/internal/jobrunner"
 )
 
+func TestWireGuardPipelineShortfallReasonNamesControlFailure(t *testing.T) {
+	dir := t.TempDir()
+	controlDir := filepath.Join(dir, "control")
+	if err := os.MkdirAll(controlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	summary := map[string]any{
+		"total_steps":      20,
+		"successful_steps": 0,
+		"failed_steps":     20,
+		"error_msg_counter": map[string]int{
+			"business code 1112B0201: msg=请求参数校验错误": 20,
+		},
+		"failure_samples": []map[string]any{
+			{"user": "test1", "step": "authInfo (authInfo)", "error_type": "biz_1112b0201", "error_msg": "business code 1112B0201: msg=请求参数校验错误"},
+		},
+	}
+	b, _ := json.Marshal(summary)
+	if err := os.WriteFile(filepath.Join(controlDir, "summary.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reason := wireGuardPipelineShortfallReason(dir, 0, 20, nil)
+	for _, want := range []string{"0/20", "0/20 步成功", "1112B0201"} {
+		if !strings.Contains(reason, want) {
+			t.Fatalf("reason=%q missing %q", reason, want)
+		}
+	}
+}
+
+func TestWireGuardPipelineShortfallReasonWithoutSummary(t *testing.T) {
+	dir := t.TempDir()
+	if reason := wireGuardPipelineShortfallReason(dir, 3, 20, nil); !strings.Contains(reason, "3/20") || !strings.Contains(reason, "未产出任何用户上下文") {
+		t.Fatalf("reason=%q", reason)
+	}
+	if reason := wireGuardPipelineShortfallReason(dir, 3, 20, errors.New("boom")); !strings.Contains(reason, "boom") {
+		t.Fatalf("reason=%q", reason)
+	}
+}
+
+func TestTopWireGuardPipelineErrorPicksMostFrequent(t *testing.T) {
+	if msg := topWireGuardPipelineError(map[string]int{"a": 1, "b": 5, "c": 3}); msg != "b" {
+		t.Fatalf("msg=%q", msg)
+	}
+	if msg := topWireGuardPipelineError(map[string]int{}); msg != "" {
+		t.Fatalf("msg=%q", msg)
+	}
+}
+
 func TestClassifyWireGuardClientsStartInput(t *testing.T) {
 	t.Run("streaming when both scenario and csv are present", func(t *testing.T) {
 		mode, err := classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{

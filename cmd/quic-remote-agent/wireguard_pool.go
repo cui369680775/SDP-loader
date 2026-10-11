@@ -1648,8 +1648,13 @@ pipelineFinished:
 	health := collectWireGuardClientHealth(job, created)
 	jobrunner.AppendJobLog(job, fmt.Sprintf("terminal health sampling mode=full sample=%d total=%d", len(health), len(created)))
 	finalError := strings.Join(failureMessages, "; ")
-	if finalError == "" && streamError != nil && len(created) < req.ClientCount {
-		finalError = fmt.Sprintf("authentication pipeline loader exited before producing %d contexts: %v", req.ClientCount, streamError)
+	if finalError == "" && !wireGuardJobStopped(job) && len(created) < plannedTotal {
+		// 登录/建命名空间全部失败时 failureMessages 可能为空（一个客户端都没走到创建
+		// 阶段），而 loader 退出码又可能仍是 0。以前这里会判成成功：池子 0 客户端、
+		// status=done、还写进 pool_meta 污染 /api/wireguard/pools，页面只能靠
+		// "observe 启动失败" 侧写猜原因。建池数量不足本身就是失败，必须把控制层
+		// summary 里的真实错误（风控/参数校验等）带出去。
+		finalError = wireGuardPipelineShortfallReason(outputDir, len(created), plannedTotal, streamError)
 	}
 	writeWireGuardClientSummaryWithHealth(outputDir, created, created, health, finalError, req.CleanupPolicy)
 	_ = os.Remove(filepath.Join(outputDir, "live_summary.json"))
@@ -1671,6 +1676,76 @@ pipelineFinished:
 		job.ExitCode = 0
 	}
 	job.Mu.Unlock()
+}
+
+// wireGuardPipelineControlSummary mirrors the loader control summary fields that
+// explain why an onboarding pipeline produced fewer client contexts than asked.
+type wireGuardPipelineControlSummary struct {
+	TotalSteps       int `json:"total_steps"`
+	SuccessfulSteps  int `json:"successful_steps"`
+	FailedSteps      int `json:"failed_steps"`
+	ErrorMsgCounter  map[string]int `json:"error_msg_counter"`
+	ErrorTypeCounter map[string]int `json:"error_type_counter"`
+	FailureSamples   []struct {
+		User      string `json:"user"`
+		Step      string `json:"step"`
+		ErrorType string `json:"error_type"`
+		ErrorMsg  string `json:"error_msg"`
+	} `json:"failure_samples"`
+}
+
+// topWireGuardPipelineError picks the most frequent control-layer error message so
+// the pool job error names the real cause (e.g. risk-control rejections) instead of
+// a bare client count.
+func topWireGuardPipelineError(counter map[string]int) string {
+	bestMsg := ""
+	bestCount := 0
+	for msg, count := range counter {
+		msg = strings.TrimSpace(msg)
+		if msg == "" {
+			continue
+		}
+		if count > bestCount || (count == bestCount && bestMsg != "" && msg < bestMsg) {
+			bestMsg = msg
+			bestCount = count
+		}
+	}
+	return bestMsg
+}
+
+func truncateWireGuardPipelineError(msg string) string {
+	msg = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(msg, "\n", " "), "\r", " "))
+	if len(msg) > 240 {
+		return msg[:240] + "..."
+	}
+	return msg
+}
+
+// wireGuardPipelineShortfallReason explains a streaming pool that produced fewer
+// clients than requested. The loader writes control/summary.json with per-step
+// errors; without it a fully rejected onboarding run looks like a successful job.
+func wireGuardPipelineShortfallReason(outputDir string, created, planned int, streamErr error) string {
+	reason := fmt.Sprintf("客户端上线管线只创建了 %d/%d 个客户端", created, planned)
+	b, err := os.ReadFile(filepath.Join(outputDir, "control", "summary.json"))
+	if err == nil {
+		var summary wireGuardPipelineControlSummary
+		if json.Unmarshal(b, &summary) == nil && (summary.FailedSteps > 0 || len(summary.ErrorMsgCounter) > 0 || len(summary.FailureSamples) > 0) {
+			reason += fmt.Sprintf("：控制层 %d/%d 步成功", summary.SuccessfulSteps, summary.TotalSteps)
+			if msg := topWireGuardPipelineError(summary.ErrorMsgCounter); msg != "" {
+				reason += "，主要错误 " + truncateWireGuardPipelineError(msg)
+			} else if len(summary.FailureSamples) > 0 {
+				sample := summary.FailureSamples[0]
+				if sample.ErrorType != "" || sample.ErrorMsg != "" {
+					reason += fmt.Sprintf("，首个失败样本 user=%s step=%s %s", sample.User, sample.Step, truncateWireGuardPipelineError(sample.ErrorType+" "+sample.ErrorMsg))
+				}
+			}
+			return reason
+		}
+	}
+	if streamErr != nil {
+		return reason + fmt.Sprintf("：登录管线异常退出 %v", streamErr)
+	}
+	return reason + "：登录管线未产出任何用户上下文（请检查控制层登录是否全部被拒绝）"
 }
 
 // wireGuardStreamingAppendBase carries the pool an incremental top-up appends
