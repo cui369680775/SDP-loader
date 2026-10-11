@@ -61,6 +61,7 @@ import {
   type AcceptanceVerdictRecord,
   type AcceptanceVerdictState
 } from "./acceptanceReport";
+import { shouldOverrideContextAccount } from "./appShellDataHelpers";
 
 type AcceptanceMode = "guarantee" | "peak";
 type AcceptanceMetric = "tunnel" | CapacityAcceptanceMetric;
@@ -1466,8 +1467,8 @@ export function AcceptanceTaskView() {
       setPipelineStage("阶段 2/4: 重新请求控制层接口登录并拉取最新 AllowedIPs 策略...");
 let contextCsvOverride: string | undefined;
       if (effectiveUsername) {
-        const effectiveCsv = getEffectiveCsvInput ? getEffectiveCsvInput() : { content: "" };
-        if (!effectiveCsv.content.trim() || !effectiveCsv.content.includes(effectiveUsername)) {
+        const effectiveCsv = getEffectiveCsvInput ? getEffectiveCsvInput() : { content: "", path: "" };
+        if (shouldOverrideContextAccount({ effectiveUsername, content: effectiveCsv.content, path: effectiveCsv.path })) {
           // 账号不在用户池里：只给本次上下文生成临时补一行账号，不再替换全局 CSV 缓存。
           contextCsvOverride = `username,password\n${effectiveUsername},${effectivePassword || "123456"}\n`;
         }

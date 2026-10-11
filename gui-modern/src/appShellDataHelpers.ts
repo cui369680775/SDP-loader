@@ -564,6 +564,21 @@ export function resolveWireGuardContextCsvInput(options: {
   return { content, path: "", displayName, source: "uploaded", rows: Math.max(0, dataLines.length) };
 }
 
+// 验收路径在「账号不在池里」时会补一行账号覆盖上下文生成 CSV。但路径模式下
+// GUI 侧本来就没有 CSV 内容，不能据此认为账号缺失——否则会用只有两列的合成
+// CSV 覆盖真实设备数据，登录被风控拒绝（biz_1112B0201 请求参数校验错误）。
+export function shouldOverrideContextAccount(options: {
+  effectiveUsername?: string;
+  content?: string;
+  path?: string;
+}): boolean {
+  const user = String(options.effectiveUsername || "").trim();
+  if (!user) return false;
+  if (String(options.path || "").trim()) return false;
+  const content = String(options.content || "");
+  return !content.trim() || !content.includes(user);
+}
+
 export function resolveWireGuardPoolStartMode(options: {
   contextUsable: boolean;
   streamingScenarioId?: string;
