@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
-import { Alert, Button, Checkbox, Collapse, Input, InputNumber, message, Popconfirm, Progress, Radio, Select, Segmented, Space, Steps, Table, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Checkbox, Collapse, Dropdown, Input, InputNumber, message, Popconfirm, Progress, Radio, Select, Segmented, Space, Steps, Table, Tag, Tooltip, Typography } from "antd";
 import {
   BarChartOutlined,
+  DownloadOutlined,
   CheckCircleOutlined,
   ClearOutlined,
   CloseCircleOutlined,
@@ -43,6 +44,23 @@ import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/L
 import { effectiveControlScenarioSteps } from "./scenarioBuilder";
 import { jobsTimingTile, formatDurationSec } from "./AppShellJmxV5Shared";
 import { isTerminalJobStatus, summarizeJobTiming } from "./runJob";
+import { downloadText } from "./download";
+import {
+  acceptanceMetricLabel,
+  buildAcceptanceCsvReport,
+  buildAcceptanceHtmlReport,
+  buildAcceptanceJsonReport,
+  buildAcceptanceMarkdownReport,
+  getAcceptanceVerdicts,
+  isTerminalAcceptanceState,
+  recordAcceptanceVerdict,
+  subscribeAcceptanceVerdicts,
+  type AcceptanceMetricKey,
+  type AcceptanceProbeRow,
+  type AcceptanceSeriesPoint,
+  type AcceptanceVerdictRecord,
+  type AcceptanceVerdictState
+} from "./acceptanceReport";
 
 type AcceptanceMode = "guarantee" | "peak";
 type AcceptanceMetric = "tunnel" | CapacityAcceptanceMetric;
@@ -619,6 +637,45 @@ export function AcceptanceTaskView() {
 		}
 	};
 
+	// 验收结论落定后存进全局仓库：导出按钮直接读它，总报告（Markdown/HTML/CSV/JSON）
+	// 也从同一个仓库取数，页面与报告不会出现两套结论。
+	const [, setAcceptanceVerdictVersion] = useState(0);
+	useEffect(() => subscribeAcceptanceVerdicts(() => setAcceptanceVerdictVersion((value) => value + 1)), []);
+	const acceptanceVerdictRef = useRef<AcceptanceVerdictRecord | null>(null);
+	const pendingVerdict = acceptanceVerdictRef.current;
+	const pendingVerdictKey = pendingVerdict
+		? `${pendingVerdict.metric}:${pendingVerdict.state}:${pendingVerdict.judgedAt}:${pendingVerdict.headline}`
+		: "";
+	useEffect(() => {
+		const record = acceptanceVerdictRef.current;
+		if (record && isTerminalAcceptanceState(record.state)) {
+			recordAcceptanceVerdict(record);
+		}
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [pendingVerdictKey]);
+
+	const exportAcceptanceReport = async (format: "md" | "html" | "csv" | "json") => {
+		const records = getAcceptanceVerdicts();
+		if (!records.length) {
+			message.info("还没有已完成的验收结论：先在验收页把任意一项跑到达标/未达标/无法判定再导出。");
+			return;
+		}
+		const stem = `验收结论-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}`;
+		if (format === "md") {
+			await downloadText(`${stem}.md`, buildAcceptanceMarkdownReport(records), "text/markdown;charset=utf-8");
+			return;
+		}
+		if (format === "html") {
+			await downloadText(`${stem}.html`, buildAcceptanceHtmlReport(records), "text/html;charset=utf-8");
+			return;
+		}
+		if (format === "csv") {
+			await downloadText(`${stem}.csv`, buildAcceptanceCsvReport(records), "text/csv;charset=utf-8");
+			return;
+		}
+		await downloadText(`${stem}.json`, buildAcceptanceJsonReport(records), "application/json;charset=utf-8");
+	};
+
 	const handleManualRefresh = async () => {
 		setTableRefreshing(true);
 		try {
@@ -853,19 +910,23 @@ export function AcceptanceTaskView() {
 		const jobs = wireGuardClientsJobs || [];
 		const stillCreating = jobs.some((job) => !isTerminalJobStatus(job.status));
 		const transientSync = jobs.some((job) => String(job.error || "").includes("状态同步暂时中断"));
-		if (wireGuardClientsRunning || stillCreating || transientSync || ["starting", "running", "stopping"].includes(wireGuardClientsPhase)) {
+		// 复用/历史恢复的池不会经过 startWireGuardClients 的 phase 流转（phase 停在
+		// idle），只看 phase 会把"池已就绪"误判成"创建未完成"：任务全部终态即视为
+		// 池任务已结束。
+		const settledPhase = jobs.length > 0 && !stillCreating ? "done" : wireGuardClientsPhase;
+		if (wireGuardClientsRunning || stillCreating || transientSync || ["starting", "running", "stopping"].includes(settledPhase)) {
 			if (!capacityTask.poolSeen) setCapacityTask((previous) => previous ? { ...previous, poolSeen: true } : previous);
 			return;
 		}
 		if (!capacityTask.poolSeen) {
 			// 尚未观测到本轮创建/运行，不把上一轮遗留的 phase=done 当作启动完成，
 			// 否则就绪数不足时会在 startWireGuardClients 仍执行时立刻弹错失败。
-			if (wireGuardClientReadyCount >= capacityTask.clientCount && wireGuardClientsPhase === "done") {
+			if (wireGuardClientReadyCount >= capacityTask.clientCount && settledPhase === "done") {
 				setCapacityTask((previous) => previous ? { ...previous, poolSeen: true } : previous);
 			}
 			return;
 		}
-		if (wireGuardClientsPhase !== "done" || wireGuardClientReadyCount < capacityTask.clientCount) {
+		if (settledPhase !== "done" || wireGuardClientReadyCount < capacityTask.clientCount) {
 			const reason = jobs.find((job) => job.error)?.error || `就绪 ${wireGuardClientReadyCount}/${capacityTask.clientCount}`;
 			message.error(`客户端池创建未完成：${reason}`);
 			setCapacityTask((previous) => previous ? { ...previous, stage: "failed" } : previous);
@@ -3321,6 +3382,19 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       查看原始证据
                     </Button>
                   )}
+                  <Dropdown
+                    menu={{
+                      items: [
+                        { key: "md", label: "Markdown 报告（结论 + 趋势图）" },
+                        { key: "html", label: "HTML 报告（结论 + 趋势图）" },
+                        { key: "csv", label: "CSV 数据（结论 + 采样明细）" },
+                        { key: "json", label: "JSON 数据（含 SVG 图）" }
+                      ],
+                      onClick: ({ key }) => { void exportAcceptanceReport(key as "md" | "html" | "csv" | "json"); }
+                    }}
+                  >
+                    <Button size="small" icon={<DownloadOutlined />}>导出验收报告</Button>
+                  </Dropdown>
                 </Space>
                 <Button size="small" type="link" onClick={() => setView("run")}>
                   进入专项诊断 →
@@ -3350,6 +3424,12 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
             let titleText = "";
             let descText = "";
             let rateText = "";
+            let verdictState: AcceptanceVerdictState | "" = "";
+            let verdictMetric: AcceptanceMetricKey = isTunnel ? "tunnel" : "online_users";
+            let verdictTarget = 0;
+            let verdictActual: number | null = null;
+            let verdictUnit = "";
+            let verdictProbeRows: AcceptanceProbeRow[] | undefined;
 
             if (isTunnel) {
               if (taskResult.state === "pass") {
@@ -3357,10 +3437,18 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
                 titleText = `最大隧道吞吐量：达标 (${taskResult.actualMbps?.toFixed(1)} / ${activeTargetMbps} Mbps)`;
                 rateText = `达成率 ${((Number(taskResult.actualMbps || 0) / activeTargetMbps) * 100).toFixed(1)}%`;
+                verdictState = "pass";
+                verdictTarget = activeTargetMbps;
+                verdictActual = taskResult.actualMbps === undefined ? null : Number(taskResult.actualMbps);
+                verdictUnit = "Mbps";
               } else if (taskResult.state === "fail") {
                 bannerClass = "fail";
                 verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
                 titleText = `最大隧道吞吐量：未达标 (${taskResult.actualMbps === undefined ? "-" : taskResult.actualMbps.toFixed(1)} / ${activeTargetMbps} Mbps)`;
+                verdictState = "fail";
+                verdictTarget = activeTargetMbps;
+                verdictActual = taskResult.actualMbps === undefined ? null : Number(taskResult.actualMbps);
+                verdictUnit = "Mbps";
                 rateText = taskResult.actualMbps ? `达成率 ${((Number(taskResult.actualMbps) / activeTargetMbps) * 100).toFixed(1)}%` : "未测得有效吞吐";
               } else if (tunnelRunning || pipelineRunning || peakProbeActive) {
                 bannerClass = "running";
@@ -3392,6 +3480,21 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                   : `峰值已收敛：${verifiedPeak} ${unit} (共 ${capacityPeakProbe.records.length} 档)`;
               rateText = agentLimited ? `发压端建议上限 ${agentGate.suggested ?? "-"} 用户` : `已完成 ${capacityPeakProbe.records.length} 档`;
               descText = capacityPeakProbe.explanation;
+              verdictMetric = selectedCapacityMetric === "concurrent_connections"
+                ? "concurrent_connections"
+                : selectedCapacityMetric === "new_connections"
+                  ? "new_connections"
+                  : "online_users";
+              verdictState = capacityPeakProbe.status === "complete" ? "pass" : "inconclusive";
+              verdictTarget = verifiedPeak;
+              verdictActual = verifiedPeak;
+              verdictUnit = unit;
+              verdictProbeRows = capacityPeakProbe.records.map((record) => ({
+                target: record.target,
+                actual: record.actual,
+                state: record.state,
+                explanation: record.explanation
+              }));
             } else if (acceptanceMetric === "online_users") {
               const target = capacityTask?.target || onlineUsersTarget;
               const verdict = capacityBannerVerdict({ stage: capacityTask?.stage, busy: capacityTaskBusy, resultState: capacityResult?.state });
@@ -3401,12 +3504,20 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
                 titleText = `最大在线用户数：达标 (${judgedReadyCount} / ${target} 用户)`;
                 rateText = `在线率 ${((judgedReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
+                verdictState = "pass";
+                verdictTarget = target;
+                verdictActual = judgedReadyCount;
+                verdictUnit = "用户";
                 descText = `在 ${capacityTask?.durationSec || 60} 秒稳态保持期内，最低就绪保持 ${judgedReadyCount}/${target} 个客户端在线且 Token 续存正常。`;
               } else if (verdict === "fail") {
                 bannerClass = "fail";
                 verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
                 titleText = `最大在线用户数：未达标 (${judgedReadyCount} / ${target} 用户)`;
                 rateText = `在线率 ${((judgedReadyCount / Math.max(1, target)) * 100).toFixed(1)}%`;
+                verdictState = "fail";
+                verdictTarget = target;
+                verdictActual = judgedReadyCount;
+                verdictUnit = "用户";
                 descText = capacityResult?.state === "inconclusive"
                   ? capacityResult.explanation
                   : `稳态保持期内最低就绪 ${judgedReadyCount}/${target} 个客户端在线（要求 >= 目标值 ${target}）。`;
@@ -3416,6 +3527,10 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 titleText = `最大在线用户数：无法判定 (${judgedReadyCount} / ${target} 用户)`;
                 rateText = `已就绪 ${judgedReadyCount} 人`;
                 descText = capacityResult.explanation;
+                verdictState = "inconclusive";
+                verdictTarget = target;
+                verdictActual = judgedReadyCount;
+                verdictUnit = "用户";
                 } else if (capacityTask?.stage === "generating_context") {
                   bannerClass = "running";
                   verdictTag = <Tag color="processing" icon={<SyncOutlined spin />}>预生成阶段（旧模式）</Tag>;
@@ -3450,11 +3565,19 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 bannerClass = "pass";
                 verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
                 titleText = `最大并发连接数：达标 (${maxConn} / ${target} 连接)`;
+                verdictState = "pass";
+                verdictTarget = target;
+                verdictActual = maxConn;
+                verdictUnit = "连接";
                 rateText = `达成率 ${((maxConn / Math.max(1, target)) * 100).toFixed(1)}%`;
               } else if (isFail) {
                 bannerClass = "fail";
                 verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
                 titleText = `最大并发连接数：未达标 (${maxConn} / ${target} 连接)`;
+                verdictState = "fail";
+                verdictTarget = target;
+                verdictActual = maxConn;
+                verdictUnit = "连接";
                 rateText = `达成率 ${((maxConn / Math.max(1, target)) * 100).toFixed(1)}%`;
               } else if (capacityTaskBusy) {
                 bannerClass = "running";
@@ -3465,6 +3588,10 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 bannerClass = "idle";
                 verdictTag = <Tag color="warning" icon={<InfoCircleOutlined />}>无法判定</Tag>;
                 titleText = `最大并发连接数：无法判定 (${maxConn} / ${target} 连接)`;
+                verdictState = "inconclusive";
+                verdictTarget = target;
+                verdictActual = maxConn;
+                verdictUnit = "连接";
                 rateText = `实测维持 ${maxConn}`;
               } else {
                 titleText = `最大并发连接数：准备就绪 (目标: ${target} 连接)`;
@@ -3480,11 +3607,19 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 bannerClass = "pass";
                 verdictTag = <Tag color="success" icon={<CheckCircleOutlined />}>达标 PASS</Tag>;
                 titleText = `新建连接数/秒：达标 (稳态 ${Number(capacityResult?.actual ?? cpsPeak).toFixed(0)} / ${target} CPS)`;
+                verdictState = "pass";
+                verdictTarget = target;
+                verdictActual = Number(capacityResult?.actual ?? cpsPeak);
+                verdictUnit = "CPS";
                 rateText = `达成率 ${((Number(capacityResult?.actual ?? cpsPeak) / Math.max(1, target)) * 100).toFixed(1)}%`;
               } else if (isFail) {
                 bannerClass = "fail";
                 verdictTag = <Tag color="error" icon={<CloseCircleOutlined />}>未达标 FAIL</Tag>;
                 titleText = `新建连接数/秒：未达标 (稳态 ${Number(capacityResult?.actual ?? cpsPeak).toFixed(0)} / ${target} CPS，峰值 ${cpsPeak.toFixed(0)})`;
+                verdictState = "fail";
+                verdictTarget = target;
+                verdictActual = Number(capacityResult?.actual ?? cpsPeak);
+                verdictUnit = "CPS";
                 rateText = `达成率 ${((Number(capacityResult?.actual ?? cpsPeak) / Math.max(1, target)) * 100).toFixed(1)}%`;
               } else if (capacityTaskBusy) {
                 bannerClass = "running";
@@ -3495,6 +3630,10 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 bannerClass = "idle";
                 verdictTag = <Tag color="warning" icon={<InfoCircleOutlined />}>无法判定</Tag>;
                 titleText = `新建连接数/秒：无法判定 (目标 ${target} CPS)`;
+                verdictState = "inconclusive";
+                verdictTarget = target;
+                verdictActual = cpsPeak;
+                verdictUnit = "CPS";
                 rateText = `启动峰值 ${cpsPeak.toFixed(0)} CPS`;
               } else {
                 titleText = `新建连接数/秒：准备就绪 (目标: ${target} CPS)`;
@@ -3502,6 +3641,37 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
               }
               descText = [capacityResult?.explanation || `将在 ${capacityClientCount} 个隧道客户端内关闭连接复用发起持续新建请求，评估网关 CPS 极限。`, firstBusinessFailure].filter(Boolean).join("。");
             }
+
+            acceptanceVerdictRef.current = verdictState
+              ? {
+                metric: verdictMetric,
+                metricLabel: acceptanceMetricLabel(verdictMetric),
+                state: verdictState,
+                target: verdictTarget,
+                actual: verdictActual,
+                unit: verdictUnit,
+                headline: titleText,
+                rateText,
+                description: descText,
+                firstFailure: firstBusinessFailure || undefined,
+                judgedAt: new Date().toLocaleString(),
+                agents: onlineClients.map((agent) => agentName(agent)),
+                targetEndpoint: verdictMetric === "tunnel"
+                  ? `${model.tunnel.server}:${model.tunnel.port}`
+                  : model.environment?.businessBaseUrl || model.business.interfaces?.[0]?.url || undefined,
+                seriesTitle: verdictMetric === "tunnel" ? "隧道接收速率" : "就绪客户端数",
+                series: verdictMetric === "tunnel"
+                  ? tunnelRows.map((row, index) => ({
+                    time: String((row as { sampledAt?: string }).sampledAt || `#${index + 1}`),
+                    value: Number((row as { receivedMbps?: unknown; sentMbps?: unknown }).receivedMbps
+                      ?? (row as { sentMbps?: unknown }).sentMbps) || 0
+                  }))
+                  : verdictMetric === "online_users"
+                    ? onlineUsersPoints.map((point) => ({ time: point.time, value: Number(point.online) || 0 }))
+                    : [],
+                probeRows: verdictProbeRows,
+              }
+              : null;
 
             return (
               <div className={`acceptance-kpi-banner ${bannerClass}`}>

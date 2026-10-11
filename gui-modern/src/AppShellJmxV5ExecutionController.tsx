@@ -14,6 +14,7 @@ import { resolveCsvDispatch } from "./csvDispatch";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
+import { getAcceptanceVerdicts } from "./acceptanceReport";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
 import { constrainMonitoringSnapshot, mergeMonitoringSnapshot } from "./monitoringClient";
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
@@ -2304,6 +2305,17 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
     wireGuardClientsJobsRef.current = merged;
     setWireGuardClientsJobs(merged);
+    // 复用路径不会走 startWireGuardClients，phase 没人翻；按池任务实际状态
+    // 摆成终态，否则等待池就绪判定会把"已就绪的池"误报成"创建未完成"。
+    setWireGuardClientsPhase(phaseFromJobs(merged as any));
+    setWireGuardClientsRunning(false);
+    // 复用路径也要有状态轮询：稳态观测期间就绪数必须持续刷新，不能停在
+    // discover 那一刻的快照上。
+    if (!wireGuardClientsPollTimerRef.current) {
+      wireGuardClientsPollTimerRef.current = window.setInterval(() => {
+        pollWireGuardClientsJobs(wireGuardClientsJobsRef.current, "status").catch(() => undefined);
+      }, Math.max(1, model.run.remotePullSec) * 1000);
+    }
     return discovered.length;
   };
 
@@ -4961,6 +4973,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     .map((step) => wireGuardClientBusiness.interfaces.find((item) => item.id === step.interface_id)?.url || "")
     .find(Boolean) || model.wireguardClientSim.businessProbeUrl;
   const buildCurrentReportMeta = (): ReportMeta => ({
+    // 验收页落定的目标对照结论：报告的“验收目标对照”章节直接用它，
+    // 页面与导出报告不会出现两套结论。
+    acceptance: getAcceptanceVerdicts(),
     jobId: remoteJobId || activeHistoryId || "-",
     status: remoteStatus || runPhase,
     source: resultSource || (remoteJobId ? "执行任务" : "当前页面"),
