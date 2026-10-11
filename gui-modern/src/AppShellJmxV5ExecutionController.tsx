@@ -2261,7 +2261,13 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     const clients = wireGuardClientsJobsRef.current.filter((job) => job.status === "done" || job.status === "running");
     // 原先这里静默 return，调用方（在线用户数验收）无从判断观测到底有没有起来，
     // 列表就会一直停在「创建期已结束，等待稳态保活启动」。返回布尔值让调用方能给出解释。
-    if (!clients.length || wireGuardObserveRunning) return false;
+    if (!clients.length) return false;
+    if (wireGuardObserveRunning) {
+      // 客户端池轮询在池完成时已经自动拉起观测（wireGuardObserveRunning 只在
+      // start 在途期间为 true），此时并发调用不是"观测未启动"：证据会由在途那一次
+      // 补齐。返回 false 会把明明有保活/Token 续存的在线验收打成"无法判定"。
+      return true;
+    }
 	const { refreshIntervalSec, pollIntervalSec, healthIntervalSec } = wireGuardObserveIntervals(model.wireguardClientSim.tokenRefreshSec, model.run.remotePullSec);
     setWireGuardObserveRunning(true);
     try {
@@ -2277,7 +2283,14 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         return { agentId: clientJob.agentId, parentJobId: clientJob.jobId, label: clientJob.label, baseUrl: clientJob.baseUrl, jobId: data.job_id, status: data.status || "running" };
       }));
       setWireGuardObserveJobs(jobs);
-      await refreshWireGuardObserveTokens(jobs);
+      // 观测任务已经起来了：随后的首次 token 轮询瞬时失败（Agent 状态抖动、网络
+      // 超时）不能推翻"已启动"这个事实，否则调用方会把它当成"观测未启动"，
+      // 白白把一整档在线验收打成"无法判定"。后台 interval 会继续补齐证据。
+      try {
+        await refreshWireGuardObserveTokens(jobs);
+      } catch {
+        // ignore：轮询失败交给下一次 interval 重试
+      }
       if (wireGuardObservePollTimerRef.current) window.clearInterval(wireGuardObservePollTimerRef.current);
       wireGuardObservePollTimerRef.current = window.setInterval(() => {
         refreshWireGuardObserveTokens(wireGuardObserveJobs.length ? wireGuardObserveJobs : jobs).catch(() => undefined);

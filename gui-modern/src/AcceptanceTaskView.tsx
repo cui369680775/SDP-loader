@@ -588,6 +588,11 @@ export function AcceptanceTaskView() {
 	// 在线保持期（observing_online）内记录最低就绪数：期末按区间最小值判定，
 	// 而不是只看最后一秒的快照，中途掉线再恢复不会被掩盖。
 	const onlineMinReadyRef = useRef(Number.POSITIVE_INFINITY);
+	// 稳态观测只能发起一次：waiting_pool → observing_online 的 stage 变化会让上面
+	// 的 effect 重跑，第二次撞上 startWireGuardObserve 里进行中的 wireGuardObserveRunning
+	// 会拿到假阴性，把明明已经起来（Agent 侧 observe 任务在跑、token 也在续存）的
+	// 观测判成「未能启动」。
+	const observeStartAttemptedRef = useRef("");
 	capacityTaskRef.current = capacityTask;
 	const onlineUsersTargetRef = useRef(onlineUsersTarget);
 	onlineUsersTargetRef.current = onlineUsersTarget;
@@ -834,7 +839,9 @@ export function AcceptanceTaskView() {
 			// 自动拉起 Observe（保活与 20s refreshToken 调度）并进入稳态保持期
 			const holdSec = capacityTask.durationSec || 60;
 			onlineMinReadyRef.current = wireGuardClientReadyCount;
-			if (startWireGuardObserve) {
+			const observeAttemptKey = capacityTask.historyId || "current";
+			if (startWireGuardObserve && observeStartAttemptedRef.current !== observeAttemptKey) {
+				observeStartAttemptedRef.current = observeAttemptKey;
 				void startWireGuardObserve()
 					.then((observeStarted) => {
 						if (observeStarted) return;
@@ -884,7 +891,7 @@ export function AcceptanceTaskView() {
 				const isPassed = finalHasEvidence && !capacityTask.observeStartFailed && minReady >= capacityTask.target;
 				setCapacityTask((prev) => prev ? {
 					...prev,
-					stage: isPassed || !finalHasEvidence ? "complete" : "failed",
+					stage: isPassed || !finalHasEvidence || capacityTask.observeStartFailed ? "complete" : "failed",
 					observeRemainingSec: 0,
 					finalReadyCount: finalHasEvidence ? minReady : undefined
 				} : prev);
