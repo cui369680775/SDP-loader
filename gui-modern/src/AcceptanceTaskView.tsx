@@ -1311,8 +1311,12 @@ export function AcceptanceTaskView() {
       const effectivePort = model.tunnel.port || 10020;
 
       // 阶段一：给 Agent 下发指令启动 iperf server 服务（容错 409 already leased / already running）
-      setPipelineStage("阶段 1/4: 检查并启动 iperf server 服务...");
-      if (model.tunnel.autoServerEnabled || !serverRunningInfo) {
+      // 自定义 Server 模式下 iperf3 server 是外部已存在的服务（如被测端 192.168.91.243:10022），
+      // 不是平台纳管的 Agent。此时绝不能再去“找 Agent 启动 server”，否则必然因匹配不到
+      // 注册 Agent 而报“未找到与 <ip> 匹配的在线 Agent”。可达性已由 probeServerConnectivity 预检负责。
+      const shouldStartServer = model.tunnel.autoServerEnabled && !serverRunningInfo;
+      setPipelineStage(shouldStartServer ? "阶段 1/4: 检查并启动 iperf server 服务..." : "阶段 1/4: 复用已运行的 iperf server 服务...");
+      if (shouldStartServer) {
         let serverTarget = model.tunnel.autoServerEnabled
           ? availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId && a.status === "online")
           : undefined;
