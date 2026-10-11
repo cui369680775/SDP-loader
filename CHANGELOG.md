@@ -1287,3 +1287,16 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - isWireGuardContextUsable 的 maxAgeMs 改为可选：客户端在线续存即证明凭据可用，不再按固定时间窗判废
 - 三处调用点移除 20 分钟限制；npm 443 pass / build ok
 ---
+
+## 2026-10-11 :: 7724e44 :: feat(验收/客户端池): 池不够用时增量扩容，只补差额不重建
+
+- Agent 新增 `POST /api/wireguard/clients/{id}/topup`：把缺失的客户端补进同一个池任务，已在线的命名空间一个都不动（cleanup_existing=false，cleanup_policy 缺省锁定 manual，失败半途也不回卷在线客户端）。
+- 命名空间序号从池内最大序号继续（`index_offset`），不会和 `sdp-client-001..N` 撞名；界面/接口前缀以池内既有命名方案为准。
+- 流式补量用 `csv_start_row` 只登录新用户（并把池内已在线用户的 private key 预置去重，防止同一账号抢同一控制层会话），Agent 侧先把 loader 输出写到 `user_contexts_topup.jsonl`，成功后按 clients.json 顺序合并 `user_contexts.jsonl`，观测与 Token 续存的位置配对不打乱。
+- 批量（缓存上下文）补量走 `runWireGuardClientsTopUpBatch`：先合并上下文文件与 clients.json 再建，partial 失败也可清理；`pool_meta.json` 随扩容刷新 ClientCount/ReadyClients/LastUsedAt，资产列表与 TTL 清扫看到真实在线池。
+- GUI 新增 `topUpWireGuardClients` 与 `topping_up_pool` 阶段：验收时池子够大直接复用、池子活着但不够只补差额（按各 job 原分配权重分摊，上下文行从该 job 的 contextEnd 之后接续）、池子不可用才整池重建；横幅显示“增量扩容（只补差额）”。
+- 复用/扩容判定从“就绪数 ≥ 目标”改为“池规模 ≥ 目标”（`resolvePoolTopUpPlan`）：个别客户端掉线是验收口径要判定的事，不再触发重建。
+- CSV 补行抽成 `buildStreamingOnboardingCsv` 并被建池与扩容共用：第 N 行用户与建池时逐行一致，扩容时行号错位不会让老用户重复上线，且仍能命中 Agent 已有 CSV 的 SHA 复用（只发 csv_path + csv_start_row）。
+- 测试：Agent 补 IndexOffset 连续编号/前缀派生/CSV 切片/上下文合并顺序 4 个用例；GUI 补 `resolvePoolTopUpPlan` 6 个用例与 `buildStreamingOnboardingCsv` 3 个用例。go test 709 通过、gui-modern 452 通过、build 通过。
+
+---
