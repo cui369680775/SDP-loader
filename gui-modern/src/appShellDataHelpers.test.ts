@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildStreamingOnboardingCsv, isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolvePoolTopUpPlan, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode } from "./appShellDataHelpers";
+import { buildStreamingOnboardingCsv, isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, resolvePoolTopUpPlan, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode, validateEnvironmentForApply } from "./appShellDataHelpers";
 import type { Agent } from "./managerClient";
 import type { ScenarioModel, ScenarioStep } from "./types";
 
@@ -207,4 +207,32 @@ describe("buildStreamingOnboardingCsv", () => {
 		const padded = buildStreamingOnboardingCsv("username,password,devId\nu1,p,dev-1\n", 2);
 		expect(padded.trim().split(/\r?\n/)).toEqual(["username,password,devId", "u1,p,dev-1_1", "u1,p,dev-1_2"]);
 	});
+});
+
+
+describe("validateEnvironmentForApply", () => {
+  const base = { name: "默认测试环境", controllerHost: "192.168.91.243", controllerPort: 60001 };
+
+  it("环境完整时通过", () => {
+    expect(validateEnvironmentForApply(base)).toBe("");
+  });
+
+  it("名称为空时拒绝", () => {
+    expect(validateEnvironmentForApply({ ...base, name: "  " })).toContain("环境名称");
+  });
+
+  it("控制层地址为空时拒绝", () => {
+    expect(validateEnvironmentForApply({ ...base, controllerHost: "" })).toContain("控制层地址");
+  });
+
+  it("端口越界/非法时拒绝（70000 这类值以前能一路写进执行配置）", () => {
+    expect(validateEnvironmentForApply({ ...base, controllerPort: 70000 })).toContain("1-65535");
+    expect(validateEnvironmentForApply({ ...base, controllerPort: 0 })).toContain("1-65535");
+    expect(validateEnvironmentForApply({ ...base, controllerPort: Number.NaN })).toContain("1-65535");
+  });
+
+  it("边界端口合法", () => {
+    expect(validateEnvironmentForApply({ ...base, controllerPort: 1 })).toBe("");
+    expect(validateEnvironmentForApply({ ...base, controllerPort: 65535 })).toBe("");
+  });
 });

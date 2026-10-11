@@ -480,6 +480,18 @@ export function resolvePoolTopUpPlan(options: {
 // cycling the available users and suffixing devId with the row ordinal, so a
 // top-up that needs more rows than the pool consumed stays deterministic:
 // row N of the padded CSV is the same user no matter which round built it.
+/**
+ * 「应用到执行配置」前的环境校验：名称/地址不能为空，端口必须落在 1-65535。
+ * 以前 70000 这类非法端口能一路写进执行配置，压测启动后才失败，页面全程无提示。
+ */
+export function validateEnvironmentForApply(env: { name?: string; controllerHost?: string; controllerPort?: number }): string {
+  if (!String(env.name || "").trim()) return "环境名称不能为空";
+  if (!String(env.controllerHost || "").trim()) return "控制层地址（IP 或域名）不能为空";
+  const port = Number(env.controllerPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return `控制层端口必须在 1-65535 之间（当前 ${Number.isFinite(port) ? port : "空"}）`;
+  return "";
+}
+
 export function buildStreamingOnboardingCsv(csv: string, requiredRows: number): string {
 	const lines = String(csv || "").split(/\r?\n/).filter((line) => line.trim());
 	const headerLine = lines[0] || "username,password";

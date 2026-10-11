@@ -1587,6 +1587,8 @@ export function AppShellJmxV5ContentA() {
                         <InputNumber
                           style={{ width: 110 }}
                           prefix="端口"
+                          min={1}
+                          max={65535}
                           value={selectedEnvironment.controllerPort}
                           onChange={(v) => patchEnvironment({ controllerPort: Number(v) || 0 })}
                         />

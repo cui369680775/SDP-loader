@@ -8,6 +8,7 @@ import "react-resizable/css/styles.css";
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import { loadModel, saveModel } from "./storage";
 import { reconcileAgentSelection } from "./agentSelectionReconcile";
+import { validateEnvironmentForApply } from "./appShellDataHelpers";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
@@ -709,6 +710,11 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     return csvPath;
   };
   const applyEnvironmentToExecution = () => {
+    const invalid = validateEnvironmentForApply(selectedEnvironment);
+    if (invalid) {
+      message.error(`当前环境不可应用：${invalid}`);
+      return;
+    }
     const next = {
       ...selectedEnvironment,
       variables: {
