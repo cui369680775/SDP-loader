@@ -41,7 +41,7 @@ import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
 import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
 import { effectiveControlScenarioSteps } from "./scenarioBuilder";
-import { jobsTimingTile, formatDurationSec, WIREGUARD_CONTEXT_MAX_AGE_MS } from "./AppShellJmxV5Shared";
+import { jobsTimingTile, formatDurationSec } from "./AppShellJmxV5Shared";
 import { isTerminalJobStatus, summarizeJobTiming } from "./runJob";
 
 type AcceptanceMode = "guarantee" | "peak";
@@ -428,7 +428,6 @@ export function AcceptanceTaskView() {
       content: model.business.contextContent,
       updatedAt: model.business.contextUpdatedAt,
       requiredRows: capacityClientCount,
-      maxAgeMs: WIREGUARD_CONTEXT_MAX_AGE_MS
     }),
     streamingScenarioId: streamingFallbackScenarioId
   }), [capacityClientCount, model.business.contextContent, model.business.contextUpdatedAt, streamingFallbackScenarioId]);
@@ -768,7 +767,6 @@ export function AcceptanceTaskView() {
 				content: model.business.contextContent,
 				updatedAt: model.business.contextUpdatedAt,
 				requiredRows: capacityTask.clientCount,
-				maxAgeMs: WIREGUARD_CONTEXT_MAX_AGE_MS
 			}),
 			streamingScenarioId: streamingFallbackScenarioId
 		});
@@ -1475,8 +1473,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
             content: latestContextContent,
             updatedAt: latestContextUpdatedAt,
             requiredRows: 1,
-            maxAgeMs: WIREGUARD_CONTEXT_MAX_AGE_MS
-          }),
+                }),
           streamingScenarioId: streamingFallbackScenarioId
         });
         if (tunnelPoolMode === "blocked") {
@@ -1777,9 +1774,10 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
 		// 峰值探测每一档用自己的目标值，其余情况仍取输入框的保证线。
 		const target = Math.max(1, Number(override?.target ?? capacityInputTarget) || 1);
-		const clientCount = selectedCapacityMetric === "online_users"
-			? target
-			: Math.max(1, Number(capacityClientCount) || 1);
+		// 池规模与在线/连接目标彻底解耦：在线目标只管稳态观测的判定，
+		// 客户端池大小一律取"参与隧道用户数"，避免"要 N 在线就先建 N 个客户端、
+		// CSV 也必须 N 行"把承载手段和验收口径绑死。
+		const clientCount = Math.max(1, Number(capacityClientCount) || 1);
 		const connectionsPerClient = Math.max(1, Math.ceil(target / clientCount));
 		const connectionMode = model.wireguardClientSim.clientBusiness?.connectionMode || (selectedCapacityMetric === "concurrent_connections" ? "hold_open" : "request");
 		const selectedCapacityScenarioIds = selectedCapacityMetric === "online_users"
@@ -2159,6 +2157,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                   ) : null}
                 </>
               ) : acceptanceMetric === "online_users" ? (
+                <>
                 <Field label="最大在线用户数" span={2} help={<HelpTip text="自动批量创建独立的 WireGuard 客户端隧道，并进行稳态保持与 20s refreshToken 续存。" />}>
                   <InputNumber
                     min={1}
@@ -2170,12 +2169,27 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     onChange={(value) => {
                       const target = Math.max(1, Number(value) || 1);
                       resetCapacityTask();
+                      // 在线目标只改观测口径，不再顺带改客户端池规模。
                       setOnlineUsersTarget(target);
-                      setCapacityClientCount(target);
                       patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, onlineUsersTarget: target } });
                     }}
                   />
                 </Field>
+                <Field label="客户端池规模" help={<HelpTip text="独立于在线目标：要保持多少个虚拟客户端在线。池可跨任务复用，不足时只补差额。" />}>
+                  <InputNumber
+                    min={1}
+                    max={100000}
+                    addonAfter="用户"
+                    disabled={capacityTaskBusy}
+                    style={{ width: "100%" }}
+                    value={capacityClientCount}
+                    onChange={(value) => {
+                      resetCapacityTask();
+                      setCapacityClientCount(Math.max(1, Number(value) || 1));
+                    }}
+                  />
+                </Field>
+                </>
               ) : acceptanceMetric === "concurrent_connections" ? (
                 <>
                   <Field label="目标并发连接数" help={<HelpTip text="在所有隧道客户端内保持的长连接总数。" />}>

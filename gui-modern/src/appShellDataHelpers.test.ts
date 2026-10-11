@@ -29,6 +29,13 @@ describe("isWireGuardContextUsable", () => {
 		expect(isWireGuardContextUsable({ content: contextRows(1), updatedAt: "2026-09-25T09:30:00.000Z", requiredRows: 1, maxAgeMs: MAX_AGE_MS, nowMs })).toBe(false);
 		expect(isWireGuardContextUsable({ content: contextRows(1), updatedAt: "2026-09-25T10:05:00.000Z", requiredRows: 1, maxAgeMs: MAX_AGE_MS, nowMs })).toBe(false);
 	});
+
+	// 不传 maxAgeMs 时不再按固定时间窗判废：上下文带 refreshToken 与
+	// accessPolicy 密钥材料，客户端持续在线续存即证明凭据仍然可用。
+	it("keeps an old context usable when no freshness window is given", () => {
+		const ancient = "2020-01-01T00:00:00.000Z";
+		expect(isWireGuardContextUsable({ content: contextRows(3), updatedAt: ancient, requiredRows: 3, nowMs })).toBe(true);
+	});
 });
 
 describe("resolveWireGuardPoolStartMode", () => {

@@ -418,23 +418,27 @@ export function normalizeWireGuardContextContentInput(content: unknown): string 
   return text.trim() ? text : "";
 }
 
-// Cached user_contexts.jsonl only works for the pool start when it is present,
-// fresh enough for the login token and long enough for the requested clients.
+// Cached user_contexts.jsonl works for the pool start when it is present and long
+// enough for the requested clients. Freshness is opt-in (maxAgeMs): the context
+// carries the refreshToken plus the accessPolicy key material, so an online client
+// that keeps renewing its token proves the credentials are still usable even when
+// the cache itself is older than any fixed window.
 export function isWireGuardContextUsable(options: {
   content: unknown;
   updatedAt?: string;
   requiredRows: number;
-  maxAgeMs: number;
+  maxAgeMs?: number;
   nowMs?: number;
 }): boolean {
   const content = normalizeWireGuardContextContentInput(options.content);
   if (!content) return false;
   const requiredRows = Math.max(1, Math.floor(Number(options.requiredRows) || 0));
   if (summarizeWireGuardContextContent(content).rows < requiredRows) return false;
+  if (options.maxAgeMs === undefined || !Number.isFinite(Number(options.maxAgeMs))) return true;
   const updatedAtMs = Date.parse(String(options.updatedAt || "").trim());
   if (!Number.isFinite(updatedAtMs)) return false;
   const ageMs = (options.nowMs ?? Date.now()) - updatedAtMs;
-  return ageMs >= 0 && ageMs <= options.maxAgeMs;
+  return ageMs >= 0 && ageMs <= Number(options.maxAgeMs);
 }
 
 export type WireGuardPoolStartMode = "context" | "streaming" | "blocked";
