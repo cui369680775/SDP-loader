@@ -1,3 +1,10 @@
+## 2026-10-11 :: f678bc5 :: cleanup 移除池元数据
+
+- 客户端池 cleanup 只删命名空间不删 pool_meta.json，清空后死池仍被 pools 接口报出，页面出现「还在」但全空的池
+- cleanup 成功后同步移除池元数据，扩展 cleanup 恢复测试覆盖
+
+---
+
 ## 2026-10-11 :: 9e3d2f1 :: 流式上线补写 pool_meta
 
 - 真机发现流式上线收尾不写 pool_meta.json，池在 pools 接口不可见，topup 增量扩容在真实页面无法触发
