@@ -2253,6 +2253,60 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
   };
 
+  // Cross-session pool discovery: the pool assets live on the Agent (pool_meta.json),
+  // so a freshly opened page can recover them instead of rebuilding. Discovered
+  // pools become normal job entries (status done, summary from the asset) so the
+  // existing reuse/top-up planning works unchanged.
+  const discoverWireGuardPoolJobs = async (): Promise<number> => {
+    const agentIds = model.wireguardClientSim?.selectedAgentIds?.length
+      ? model.wireguardClientSim.selectedAgentIds
+      : model.run?.selectedAgentIds || [];
+    const targets = (pressureTestAgents || []).filter((a) => agentIds.includes(a.id) && a.status === "online" && a.base_url);
+    if (!targets.length) return 0;
+    const discovered: WireGuardClientsExecutionJob[] = [];
+    for (const agent of targets) {
+      const pools = await fetchWireGuardPoolAssets(agent.base_url);
+      for (const pool of pools) {
+        if (pool.expired || Number(pool.alive_clients || 0) <= 0) continue;
+        const jobId = String(pool.clients_job_id || "").trim();
+        if (!jobId) continue;
+        const clientCount = Number(pool.client_count || 0);
+        if (clientCount <= 0) continue;
+        const readyClients = Number(pool.ready_clients || 0);
+        const contextEnd = Number((pool as any).context_end || 0);
+        discovered.push({
+          kind: "wireguard_clients",
+          agentId: agent.id,
+          label: `${agent.name || agent.host || agent.id} 客户端池`,
+          baseUrl: agent.base_url,
+          jobId,
+          status: "done",
+          plannedClients: clientCount,
+          contextStart: Number((pool as any).context_start || 0) + 1,
+          contextEnd: contextEnd > 0 ? contextEnd : clientCount,
+          summary: {
+            created_clients: clientCount,
+            ready_clients: readyClients,
+            pool_id: pool.pool_id,
+            discovered: true,
+          },
+        });
+      }
+    }
+    if (!discovered.length) return 0;
+    const known = new Set(wireGuardClientsJobsRef.current.map((job) => `${job.baseUrl}::${job.jobId}`));
+    const merged = [...wireGuardClientsJobsRef.current];
+    for (const job of discovered) {
+      const key = `${job.baseUrl}::${job.jobId}`;
+      if (known.has(key)) continue;
+      known.add(key);
+      merged.push(job);
+    }
+    wireGuardClientsJobsRef.current = merged;
+    setWireGuardClientsJobs(merged);
+    return discovered.length;
+  };
+
   const touchWireGuardPoolAsset = async (baseUrl: string, clientsJobId: string): Promise<boolean> => {
     try {
       const ttlHours = Math.min(24, Math.max(0.25, Number(model.wireguardClientSim.poolTTLHours || 2)));
@@ -5357,7 +5411,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     autoLoadControlContextContent, evaluateBusinessAutoStop, showCompletionNotice, pollExecutionJobs, pollTunnelJobs,
     pollBusinessJobs, startBusinessTest, stopBusinessTest, wireGuardContextSourcePath, wireGuardContextAgeMs,
     wireGuardContextAgeMinutes, wireGuardContextStats, wireGuardClientAgentPlan, wireGuardBusinessConfiguredPlanSec, currentResultTaskLabel,
-    pollWireGuardClientsJobs, startWireGuardClients, topUpWireGuardClients, stopWireGuardClients, fetchWireGuardPoolAssets, touchWireGuardPoolAsset,
+    pollWireGuardClientsJobs, startWireGuardClients, topUpWireGuardClients, stopWireGuardClients, fetchWireGuardPoolAssets, discoverWireGuardPoolJobs, touchWireGuardPoolAsset,
     wireGuardStormRunning, setWireGuardStormRunning,
     wireGuardStormResult, setWireGuardStormResult, triggerWireGuardReconnectStorm, cleanupWireGuardClients, pollWireGuardObserveJobs,
     startWireGuardObserve, stopWireGuardObserve, startWireGuardClientsBusiness, patchMixedScenario, patchMixedThresholds,

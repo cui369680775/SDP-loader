@@ -161,6 +161,7 @@ export function AcceptanceTaskView() {
 	topUpWireGuardClients,
 	stopWireGuardClients,
 	fetchWireGuardPoolAssets,
+	discoverWireGuardPoolJobs,
 	touchWireGuardPoolAsset,
 	generateWireGuardContexts,
 	startWireGuardObserve,
@@ -1695,6 +1696,20 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 			return;
 		}
 
+		// 池子是 Agent 侧持久化的资产：换一个会话/刷新页面后，本页内存里没有
+		// 池任务，若不先从 Agent 把还活着的池 discover 回来，复用/增量扩容
+		// 判定就会误以为「没有池」而整池重建。
+		if (reuseExistingPool && (!wireGuardClientsJobsRef?.current || wireGuardClientsJobsRef.current.length === 0)) {
+			try {
+				const recovered = await discoverWireGuardPoolJobs?.();
+				if (recovered > 0) {
+					message.info(`已从 Agent 恢复 ${recovered} 个存活的客户端池，将优先复用而非重建`);
+				}
+			} catch {
+				// discover 失败不应阻断验收：拿不到就按没有池处理，走整池重建。
+			}
+		}
+
 		const mockScenarioId = "capacity-mock-scenario";
 		const mockIfaceId = "capacity-mock-iface";
 		let currentInterfaces = [...model.business.interfaces];
@@ -1866,11 +1881,16 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 			Number(job.summary?.created_clients || 0) || 0,
 			Number(job.plannedClients || 0) || 0
 		), 0);
+		// wireGuardClientReadyCount 来自 React state 的 useMemo，discover 刚同步
+		// 回填的 job 还没触发重渲染，同一执行流里读到的仍是旧值 0，会把
+		// "池活着但不够大" 误判成 rebuild 而整池重建。就绪数改从 ref 同步取
+		// （与 poolJobs 同一个快照），再与页面展示值取大者。
+		const readyFromPoolJobs = poolJobs.reduce((sum, job) => sum + (Number(job.summary?.ready_clients || 0) || 0), 0);
 		const poolTopUpPlan = resolvePoolTopUpPlan({
 			reuseExistingPool,
 			poolJobCount: poolJobs.length,
 			existingClients: existingPoolClients,
-			readyClients: wireGuardClientReadyCount,
+			readyClients: Math.max(wireGuardClientReadyCount, readyFromPoolJobs),
 			targetClients: clientCount
 		});
 		const canReusePool = poolTopUpPlan.mode === "reuse";
