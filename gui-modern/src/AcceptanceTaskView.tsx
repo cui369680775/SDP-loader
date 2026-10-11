@@ -919,6 +919,18 @@ export function AcceptanceTaskView() {
 			if (!capacityTask.poolSeen) setCapacityTask((previous) => previous ? { ...previous, poolSeen: true } : previous);
 			return;
 		}
+		// 池任务已终态失败（topup 行数不足、namespace 冲突等）时立即收口：
+		// 否则就绪数永远达不到目标，poolSeen 分支会一直等下去，页面停在
+		// 「稳态保持状态：执行中」且没有任何失败提示。
+		if (!stillCreating) {
+			const failedJob = jobs.find((job) => isTerminalJobStatus(job.status) && (String(job.status) === "failed" || String(job.error || "").trim()));
+			if (failedJob && wireGuardClientReadyCount < capacityTask.clientCount) {
+				const reason = String(failedJob.error || "").trim() || `就绪 ${wireGuardClientReadyCount}/${capacityTask.clientCount}`;
+				message.error(`客户端池创建未完成：${reason}`);
+				setCapacityTask((previous) => previous ? { ...previous, stage: "failed", poolSeen: true } : previous);
+				return;
+			}
+		}
 		if (!capacityTask.poolSeen) {
 			// 尚未观测到本轮创建/运行，不把上一轮遗留的 phase=done 当作启动完成，
 			// 否则就绪数不足时会在 startWireGuardClients 仍执行时立刻弹错失败。
