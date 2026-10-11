@@ -2756,14 +2756,15 @@ type wireGuardTokenClientKeepaliveStats struct {
 
 // wireGuardTokenKeepaliveStats reports aggregate capacity information as well
 // as per-namespace counters. Token values are deliberately never persisted.
-// Phase distinguishes creation-time refresh (creating) from steady-state
-// observe refresh (steady) so the UI never mixes the two counters.
+// The snapshot exposes a derived phase that distinguishes creation-time
+// refresh (creating) from steady-state refresh (steady) so the UI never
+// mixes the two counters or gets stuck in "creating" after every client
+// has come online.
 type wireGuardTokenKeepaliveStats struct {
 	Workers   int
 	Clients   int
 	Interval  time.Duration
 	StartedAt time.Time
-	Phase     string
 	Attempts  int64
 	Succeeded int64
 	Failed    int64
@@ -2785,6 +2786,22 @@ func wireGuardTokenKeepaliveWorkers(clientCount int) int {
 	// One worker per 200 clients keeps a 20-second refresh cadence practical,
 	// while the cap prevents a large client pool from exhausting Agent threads.
 	return minInt(64, maxInt(8, (clientCount+199)/200))
+}
+
+// currentPhase derives the lifecycle phase from whether every registered
+// refresh task has been activated. Deferred keepalives start as "creating" and
+// flip each task to active as its client finishes coming online; deriving the
+// phase instead of storing it means the UI can never be stuck showing
+// "创建期已结束，等待稳态保活启动" after every client is actually live.
+func (s *wireGuardTokenKeepaliveStats) currentPhase() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, task := range s.byIndex {
+		if task != nil && !task.active.Load() {
+			return "creating"
+		}
+	}
+	return "steady"
 }
 
 func (s *wireGuardTokenKeepaliveStats) snapshot() map[string]any {
@@ -2813,7 +2830,7 @@ func (s *wireGuardTokenKeepaliveStats) snapshot() map[string]any {
 		"workers":               s.Workers,
 		"interval_sec":          int(s.Interval.Seconds()),
 		"started_at":            s.StartedAt,
-		"phase":                 s.Phase,
+		"phase":                 s.currentPhase(),
 		"attempts":              attempts,
 		"succeeded":             atomic.LoadInt64(&s.Succeeded),
 		"failed":                atomic.LoadInt64(&s.Failed),
@@ -3027,11 +3044,6 @@ func startWireGuardTokenKeepaliveDeferred(job *jobrunner.Job, instances []WireGu
 		return nil
 	}
 	stats := &wireGuardTokenKeepaliveStats{Workers: wireGuardTokenKeepaliveWorkers(len(tasks)), Clients: len(tasks), Interval: interval, StartedAt: time.Now(), byNS: make(map[string]*wireGuardTokenClientKeepaliveStats, len(tasks)), byIndex: make(map[int]*wireGuardTokenRefreshTask, len(tasks))}
-	if deferred {
-		stats.Phase = "creating"
-	} else {
-		stats.Phase = "steady"
-	}
 	for _, task := range tasks {
 		stats.byNS[task.instance.Namespace] = &wireGuardTokenClientKeepaliveStats{}
 		stats.byIndex[task.instance.Index] = task

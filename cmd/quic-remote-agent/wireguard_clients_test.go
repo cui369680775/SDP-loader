@@ -1331,6 +1331,44 @@ func TestKeepaliveTaskIndexUsesInstanceIndex(t *testing.T) {
 	}
 }
 
+// 页面上的 Token 续存状态直接读 snapshot 里的 phase。真机上 500 个客户端
+// 全部激活、续存全部成功，phase 却卡在 "creating"，页面就一直显示"创建期
+// 已结束，等待稳态保活启动"。phase 必须由所有任务是否激活派生：全部激活即
+// steady，否则 creating。
+func TestKeepalivePhaseDerivesFromTaskActivation(t *testing.T) {
+	job := &jobrunner.Job{ID: "keepalive-phase", LogMode: "quiet"}
+	instances := []WireGuardClientInstance{
+		{Index: 1, Namespace: "sdp-client-001"},
+		{Index: 2, Namespace: "sdp-client-002"},
+	}
+	contexts := []json.RawMessage{
+		json.RawMessage(`{"username":"u1","token":"t1","controller":"10.0.0.1:443"}`),
+		json.RawMessage(`{"username":"u2","token":"t2","controller":"10.0.0.1:443"}`),
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	stats := startWireGuardTokenKeepaliveDeferred(job, instances, contexts, 20, false, true, stop, &wg, nil)
+	if stats == nil {
+		t.Fatal("keepalive stats must not be nil")
+	}
+	defer func() { close(stop); wg.Wait() }()
+
+	if phase := stats.currentPhase(); phase != "creating" {
+		t.Fatalf("deferred keepalive with unactivated tasks must read creating, got %q", phase)
+	}
+	stats.activate(1)
+	if phase := stats.currentPhase(); phase != "creating" {
+		t.Fatalf("one task still pending, phase must stay creating, got %q", phase)
+	}
+	stats.activate(2)
+	if phase := stats.currentPhase(); phase != "steady" {
+		t.Fatalf("all tasks active must flip phase to steady, got %q", phase)
+	}
+	if phase, _ := stats.snapshot()["phase"].(string); phase != "steady" {
+		t.Fatalf("snapshot must expose the derived phase, got %v", stats.snapshot()["phase"])
+	}
+}
+
 func TestCreationKeepaliveForwardsInsecureTLS(t *testing.T) {
 	originalRefresh := refreshWireGuardTokenInNamespaceFn
 	defer func() { refreshWireGuardTokenInNamespaceFn = originalRefresh }()
@@ -1420,8 +1458,10 @@ func TestDeferredKeepaliveActivatesIndependentOfProgressThrottle(t *testing.T) {
 	if len(byNS) != 2 {
 		t.Fatalf("by_namespace size = %d, want 2", len(byNS))
 	}
-	if stringFromAny(snapshot["phase"]) != "creating" {
-		t.Fatalf("phase = %v, want creating", snapshot["phase"])
+	// 全部客户端都激活了，phase 必须已经是 steady：否则页面会在所有客户端
+	// 实际上线后仍然显示"创建期已结束，等待稳态保活启动"。
+	if stringFromAny(snapshot["phase"]) != "steady" {
+		t.Fatalf("phase = %v, want steady once every client is activated", snapshot["phase"])
 	}
 }
 
