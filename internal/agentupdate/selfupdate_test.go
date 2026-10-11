@@ -1,6 +1,7 @@
 package agentupdate
 
 import (
+	"runtime"
 	"os"
 	"path/filepath"
 	"quic-loader/internal/jobrunner"
@@ -246,5 +247,52 @@ func TestRunningUnderSystemdFollowsInvocationID(t *testing.T) {
 	t.Setenv("INVOCATION_ID", "5f3a1b2c4d5e6f")
 	if !RunningUnderSystemd() {
 		t.Fatal("systemd exports INVOCATION_ID into every unit it starts")
+	}
+}
+
+// 201 这类节点上 systemd-run 会「接受」瞬态单元却从不真正执行，脚本连第一行
+// 都没写进日志。systemd 路径失败后必须自动回退到 setsid 分离会话，节点才不是
+// 永久更新不了；这里覆盖回退把 failed 复位并真的把脚本拉起来。
+func TestRetrySelfUpdateAsUserModeRestartsTheJobAndDetachesScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("detached user-mode session needs a POSIX shell and setsid/nohup")
+	}
+	outputDir := t.TempDir()
+	scriptPath := filepath.Join(outputDir, "self-update.sh")
+	logPath := filepath.Join(outputDir, "self-update.log")
+	// 脚本一启动就往日志写一行：VerifyDetachedSelfUpdateStart 靠的正是这个信号。
+	script := "#!/usr/bin/env bash\necho \"self update started\" >> " + logPath + "\nsleep 5\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	job := &jobrunner.Job{ID: "self-update-fallback", Status: "failed", ExitCode: 1, Error: "detached self update did not start within 20s", LogMode: "debug", LogLines: []string{}}
+
+	if !RetrySelfUpdateAsUserMode(job, scriptPath, logPath, 10*time.Second) {
+		t.Fatalf("fallback should have detached the script and seen its log; job=%+v", job)
+	}
+
+	job.Mu.Lock()
+	status, jobErr, logs := job.Status, job.Error, strings.Join(job.LogLines, "\n")
+	job.Mu.Unlock()
+	if status == "failed" || jobErr != "" {
+		t.Fatalf("fallback must clear the previous failure, got status=%q err=%q", status, jobErr)
+	}
+	if !strings.Contains(logs, "retrying the update as a detached user-mode session") {
+		t.Fatalf("the fallback decision must be visible in the job log:\n%s", logs)
+	}
+}
+
+func TestRetrySelfUpdateAsUserModeFailsWhenScriptIsGone(t *testing.T) {
+	outputDir := t.TempDir()
+	job := &jobrunner.Job{ID: "self-update-noscript", Status: "failed", ExitCode: 1, LogMode: "debug", LogLines: []string{}}
+
+	if RetrySelfUpdateAsUserMode(job, filepath.Join(outputDir, "missing.sh"), filepath.Join(outputDir, "self-update.log"), 100*time.Millisecond) {
+		t.Fatal("fallback must not report success when the install script is missing")
+	}
+
+	job.Mu.Lock()
+	defer job.Mu.Unlock()
+	if job.Status != "failed" || !strings.Contains(job.Error, "install script missing") {
+		t.Fatalf("expected a clear missing-script failure, got status=%q err=%q", job.Status, job.Error)
 	}
 }

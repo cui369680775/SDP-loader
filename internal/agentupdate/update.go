@@ -99,13 +99,21 @@ func RunSelfUpdateJob(job *jobrunner.Job, workDir string, install SelfUpdateInst
 		// 收工，后台静默失败时 GUI 只能空等 2 分钟然后报一个没有原因的超时。这里等
 		// 一下日志落盘，拿不到就把 systemd 的现场（status/journal）抓回来写进任务，
 		// 让失败立刻可见、可诊断。
-		if !VerifyDetachedSelfUpdateStart(job, unit, filepath.Join(outputDir, "self-update.log"), DetachedSelfUpdateStartGrace) {
+		logPath := filepath.Join(outputDir, "self-update.log")
+		if !VerifyDetachedSelfUpdateStart(job, unit, logPath, DetachedSelfUpdateStartGrace) {
+			// A systemd transient unit that never ran must not strand the node:
+			// fall back to the detached user-mode session so the very same install
+			// script still gets a chance to run. When the systemd path was not used
+			// (unit == "", already the user-mode path) there is nothing left to try.
+			if unit != "" && RetrySelfUpdateAsUserMode(job, filepath.Join(outputDir, "self-update.sh"), logPath, DetachedSelfUpdateStartGrace) {
+				WatchDetachedSelfUpdateResult(job, logPath, DetachedSelfUpdateWatchTimeout, DetachedSelfUpdateRestartGrace)
+			}
 			return
 		}
 		// 脚本跑起来之后还要继续盯到它收尾：日志一旦开始写，任何后续失败
 		// （curl 失败、脚本退出码非 0、服务没被重启）都不会再被 systemd-run 反馈
 		// 回来，任务会永久停在 done，GUI 只能等满窗口报一个没有原因的超时。
-		WatchDetachedSelfUpdateResult(job, filepath.Join(outputDir, "self-update.log"), DetachedSelfUpdateWatchTimeout, DetachedSelfUpdateRestartGrace)
+		WatchDetachedSelfUpdateResult(job, logPath, DetachedSelfUpdateWatchTimeout, DetachedSelfUpdateRestartGrace)
 		return
 	}
 	shell := "sh"
@@ -414,6 +422,45 @@ func FinishDetachedSelfUpdate(job *jobrunner.Job, logPath, outcome string, resta
 	jobrunner.AppendJobLog(job, "detached self update finished but this Agent process survived; the service was not restarted")
 	jobrunner.AppendJobLog(job, "detached update log tail: "+TailLines(ReadTextFile(logPath), 40))
 	log.Printf("[self-update] %s: detached self update finished but the Agent process was not restarted", job.ID)
+}
+
+// RetrySelfUpdateAsUserMode re-runs a self-update whose systemd transient unit
+// was accepted but never actually executed. Hosts that accept systemd-run and
+// then silently drop the unit (containers, nested virtualization, locked-down
+// systemd) used to leave the node permanently un-updatable: every attempt died
+// in VerifyDetachedSelfUpdateStart against an empty log. Re-running the exact
+// same install script as a detached user-mode session sidesteps the broken unit
+// machinery, and the script's own restart logic still applies on success.
+//
+// It reports whether the detached session actually started writing its log.
+func RetrySelfUpdateAsUserMode(job *jobrunner.Job, scriptPath, logPath string, grace time.Duration) bool {
+	if _, err := os.Stat(scriptPath); err != nil {
+		job.Mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = "self update fallback unavailable: install script missing: " + err.Error()
+		job.Mu.Unlock()
+		return false
+	}
+	jobrunner.AppendJobLog(job, "systemd transient unit did not start; retrying the update as a detached user-mode session")
+	// Clear the failure VerifyDetachedSelfUpdateStart just recorded: the job is
+	// running again, not failed.
+	job.Mu.Lock()
+	job.Status = "running"
+	job.ExitCode = -1
+	job.Error = ""
+	job.FinishedAt = time.Time{}
+	job.Mu.Unlock()
+	if _, err := scheduleUserModeSelfUpdate(job, scriptPath, logPath); err != nil {
+		job.Mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = err.Error()
+		job.FinishedAt = time.Now()
+		job.Mu.Unlock()
+		return false
+	}
+	return VerifyDetachedSelfUpdateStart(job, "", logPath, grace)
 }
 
 func ReadTextFile(path string) string {
