@@ -1273,3 +1273,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - waiting_pool → observing_online 的 stage 变化导致 effect 二次发起观测：每轮只发起一次
 - 实测 500/500 达标，Token 续存 1401/1401；并发 10000/10000；新建连接稳态 998/1000 CPS
 ---
+## 2026-10-11 :: 2d27f33 :: 验收流式上线的 CSV 按路径复用
+
+- Agent 侧 WireGuardClientsStartRequest 新增 csv_path，流式上线在 csv_content 为空时按路径读磁盘用户池，与 /api/run/start 契约一致
+- classifyWireGuardClientsStartInput 将 csv_path 视为有效 CSV 输入，错误提示同步更新
+- GUI 侧验收流式回退分支改用 resolveCsvDispatch 先做 SHA 比对，命中 Agent 副本则只发 csv_path，改写或换池后 SHA 不同仍内联推送
+- 验证：go 705 pass / npm 442 pass / build ok
+---
