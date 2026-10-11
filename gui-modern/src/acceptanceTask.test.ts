@@ -64,6 +64,22 @@ describe("tunnel acceptance task", () => {
 		expect(evaluateCapacityAcceptance({ metric: "online_users", target: 1000, phase: "done", readyClients: 999, healthRows: 1000 }).state).toBe("fail");
 	});
 
+	// 稳态观测没启动时，即便 500/500 就绪也不能宣称达标：没有 Token 续存证据，
+	// 横幅必须停在"无法判定"而不是"达标"。
+	it("keeps the online verdict inconclusive when the steady observation never started", () => {
+		const result = evaluateCapacityAcceptance({ metric: "online_users", target: 500, phase: "done", readyClients: 500, healthRows: 500, observationFailed: true });
+		expect(result.state).toBe("inconclusive");
+		expect(result.explanation).toContain("稳态在线观测未能启动");
+		expect(capacityBannerVerdict({ stage: "complete", resultState: result.state })).toBe("none");
+	});
+
+	// 观测正常启动时，达标结论不受影响。
+	it("still passes when the observation started normally", () => {
+		const result = evaluateCapacityAcceptance({ metric: "online_users", target: 500, phase: "done", readyClients: 500, healthRows: 500, observationFailed: false });
+		expect(result.state).toBe("pass");
+		expect(capacityBannerVerdict({ stage: "complete", resultState: result.state })).toBe("pass");
+	});
+
 	it("requires hold-open evidence for concurrent connections", () => {
 		expect(evaluateCapacityAcceptance({ metric: "concurrent_connections", target: 50000, phase: "done", capacity: { connection_mode: "hold_open", connection_peak_basis: "overlapping_hold_open_windows", max_business_tcp_tls_connections: 50000, hold_open_connection_windows: [{ started_at_unix_ms: 100, ended_at_unix_ms: 200, connections: 50000 }] } }).state).toBe("pass");
 		expect(evaluateCapacityAcceptance({ metric: "concurrent_connections", target: 50000, phase: "done", capacity: { connection_mode: "hold_open", connection_peak_basis: "overlapping_hold_open_windows", max_business_tcp_tls_connections: 0 } }).state).toBe("fail");

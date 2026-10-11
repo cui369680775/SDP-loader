@@ -372,7 +372,8 @@ export function AcceptanceTaskView() {
 		healthRows: wireGuardClientHealthRows.length,
 		capacity: businessSummaryRaw?.capacity,
 		agentValidity: capacityAgentSnapshots,
-		clientCount: capacityTask?.clientCount
+		clientCount: capacityTask?.clientCount,
+		observationFailed: capacityTask?.observeStartFailed
 	}) : null, [businessPhase, businessSummaryRaw, capacityAgentSnapshots, capacityInputTarget, capacityTask, capacityTaskBusy, capacityTaskMetric, wireGuardClientHealthRows.length, wireGuardClientReadyCount, wireGuardClientsPhase]);
 	const wireGuardClientCreatedCount = useMemo(() => {
 		const fromJobs = (wireGuardClientsJobs || []).reduce((sum, job) => {
@@ -878,7 +879,9 @@ export function AcceptanceTaskView() {
 				// 只有拿得到明细且低于目标才判未达标。
 				const finalHasEvidence = onlineMinReadyRef.current !== Number.POSITIVE_INFINITY;
 				const minReady = finalHasEvidence ? Math.min(onlineMinReadyRef.current, wireGuardClientReadyCount) : wireGuardClientReadyCount;
-				const isPassed = finalHasEvidence && minReady >= capacityTask.target;
+				// 观测没启动就没有 Token 续存证据，不能凭建池期快照判达标——
+				// 否则横幅会盖过上面的 error toast，把「无法判定」显示成「达标」。
+				const isPassed = finalHasEvidence && !capacityTask.observeStartFailed && minReady >= capacityTask.target;
 				setCapacityTask((prev) => prev ? {
 					...prev,
 					stage: isPassed || !finalHasEvidence ? "complete" : "failed",

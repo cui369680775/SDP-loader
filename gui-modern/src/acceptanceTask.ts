@@ -223,6 +223,9 @@ export function evaluateCapacityAcceptance(input: {
   capacity?: any;
   agentValidity?: AgentValiditySnapshot | AgentValiditySnapshot[] | null;
   clientCount?: number;
+  // 稳态观测（保活 + refreshToken）没起来时，Token 续存与在线用户数都没有
+  // 有效证据；此时即便客户端池 500/500 就绪也不能宣称达标。
+  observationFailed?: boolean;
 }): CapacityAcceptanceResult {
   // 建议容量是用户/命名空间口径：连接数与 CPS 目标不能直接去比，否则并发连接
   // 指标会被误判成 Agent 触顶。
@@ -244,8 +247,10 @@ export function evaluateCapacityAcceptance(input: {
       phase: input.phase,
       unit: "users",
       measured: Number(input.healthRows || 0) > 0,
-      valid: true,
-      validExplanation: "客户端池任务结束，但没有取得 WireGuard 客户端就绪明细，无法判断。",
+      valid: !input.observationFailed,
+      validExplanation: input.observationFailed
+        ? "稳态在线观测未能启动（没有就绪的客户端池任务，或上一次观测仍在运行），Token 续存与在线用户数均无有效证据，本次验收无法判定（不代表被测节点未达标）。"
+        : "客户端池任务结束，但没有取得 WireGuard 客户端就绪明细，无法判断。",
       passExplanation: "已就绪的 WireGuard 隧道客户端达到任务目标。",
       failExplanation: "已就绪的 WireGuard 隧道客户端低于任务目标。"
     }));
