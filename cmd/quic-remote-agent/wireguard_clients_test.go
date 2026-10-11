@@ -19,6 +19,25 @@ import (
 	"quic-loader/internal/jobrunner"
 )
 
+func TestPoolScopedNamespacePrefixIsolatesPools(t *testing.T) {
+	a := poolScopedNamespacePrefix("sdp-client", "wg-clients-req-7c41382634153cdf")
+	b := poolScopedNamespacePrefix("sdp-client", "wg-clients-req-c81b713212d13535")
+	if a == b {
+		t.Fatalf("pools share prefix %q", a)
+	}
+	for _, prefix := range []string{a, b} {
+		if !strings.HasPrefix(prefix, "sdp-client-") {
+			t.Fatalf("prefix=%q lost base name", prefix)
+		}
+		if len(prefix) > 40 {
+			t.Fatalf("prefix=%q too long", prefix)
+		}
+	}
+	if got := poolScopedNamespacePrefix("", "wg-clients-req-7c41382634153cdf"); !strings.HasPrefix(got, "sdp-client-") {
+		t.Fatalf("empty base prefix=%q", got)
+	}
+}
+
 func TestWireGuardPipelineShortfallReasonNamesControlFailure(t *testing.T) {
 	dir := t.TempDir()
 	controlDir := filepath.Join(dir, "control")

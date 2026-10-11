@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"math"
 	"net"
@@ -387,6 +388,7 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": classifyErr.Error()})
 		return
 	}
+	req.NamespacePrefix = poolScopedNamespacePrefix(req.NamespacePrefix, jobID)
 	if mode == "streaming" {
 		command := fmt.Sprintf("stream create %d wireguard namespace clients from scenario prefix=%s", req.ClientCount, req.NamespacePrefix)
 		job := &jobrunner.Job{
@@ -1092,6 +1094,25 @@ func stopJob(w http.ResponseWriter, job *jobrunner.Job) {
 
 // classifyWireGuardClientsStartInput decides streaming vs context start and rejects
 // incomplete streaming payloads before falling through to empty context materialize.
+// poolScopedNamespacePrefix gives every pool job its own namespace prefix.
+// Without it two live pools share sdp-client-001..N: the second pool deletes and
+// recreates the first pool's namespaces, yet /api/wireguard/pools still reports
+// both as ready_clients=20, so online/concurrency verdicts count the same 20
+// clients several times and destroying one pool breaks the other.
+func poolScopedNamespacePrefix(prefix, jobID string) string {
+	prefix = sanitizeLinuxName(prefix, "sdp-client")
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(jobID))
+	suffix := fmt.Sprintf("%08x", h.Sum32())
+	scoped := prefix + "-" + suffix
+	// netns names may be long, but keep the namespace prefix itself modest so the
+	// -NNN suffix and any derived tooling stay readable.
+	if len(scoped) > 40 {
+		scoped = scoped[:40]
+	}
+	return scoped
+}
+
 func classifyWireGuardClientsStartInput(req *WireGuardClientsStartRequest) (string, error) {
 	scenarioEmpty := strings.TrimSpace(req.ScenarioContent) == ""
 	csvEmpty := strings.TrimSpace(req.CSVContent) == "" && strings.TrimSpace(req.CSVPath) == ""
