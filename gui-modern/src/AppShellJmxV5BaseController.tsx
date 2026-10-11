@@ -1532,7 +1532,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     }
     const workloadNodeIds = [...requestedNodeIds];
     if (!workloadNodeIds.length) {
-      message.error("资源监控已启用，请在本专项执行前选择至少一个需要启动监控的被测服务");
+      message.error("资源监控已启用但未选择监控节点：请勾选至少一个被测服务节点，或勾选「监控失败仍继续压测」后再启动。");
       return Boolean(model.monitoring.continueOnFailure);
     }
     const startDelaySec = Math.max(0, Number(model.monitoring.startDelaySec) || 0);

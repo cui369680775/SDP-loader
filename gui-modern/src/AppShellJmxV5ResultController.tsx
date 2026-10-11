@@ -1,3 +1,4 @@
+import { monitoringReadiness } from "./monitoringReadiness";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Button, Card, Checkbox, Collapse, DatePicker, Dropdown, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Radio, Segmented, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Tree, Typography, message } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
@@ -284,6 +285,7 @@ type AppShellJmxV5ResultControllerDependencies = Pick<
   | "runAssessment"
   | "mixedLogDetailMode"
   | "resultSource"
+  | "selectedMonitoringNodeIds"
   | "csvContent"
   | "csvName"
   | "liveClockTick"
@@ -361,7 +363,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     setRunDomain, setControlWorkStep, setBusinessWorkStep, setClientWorkStep, setTunnelWorkStep,
     assetMode, controlVariableFlowScenarioId, businessVariableFlowScenarioId, runOrder, runEnabled,
     executedControlScenarioIds, rows, summaryRaw, runAssessment, mixedLogDetailMode,
-    resultSource, csvContent, csvName, liveClockTick, resultFocusLabel,
+    resultSource, csvContent, csvName, selectedMonitoringNodeIds, liveClockTick, resultFocusLabel,
     setResultFocusLabel, agents, executionJobs, tunnelJobs, tunnelSummaries,
     tunnelSamples, tunnelPhase, businessJobs, businessSummaryRaw, businessTrendPoints,
     wireGuardClientsJobs, wireGuardClientEvidenceRows, setWireGuardClientEvidenceRows, wireGuardObserveJobs, setHistory,
@@ -1028,6 +1030,12 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     } else {
       add("ok", "Agent", "执行模式", "本次使用本地托管 Agent。");
     }
+    const monitoringRow = monitoringReadiness(
+      Boolean(model.monitoring.enabled),
+      Boolean(model.monitoring.continueOnFailure),
+      selectedMonitoringNodeIds.length
+    );
+    if (monitoringRow) add(monitoringRow.level, monitoringRow.domain, monitoringRow.item, monitoringRow.detail, monitoringRow.action);
     if (wantsControl) {
       const selectedControl = controlSelectedScenarioIds;
       const effectiveControl = selectedControl;
@@ -1116,7 +1124,10 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     agentWeights,
     wireGuardAgentWeights,
     wireGuardSelectedAgents,
-    wireGuardClientHealthRows
+    wireGuardClientHealthRows,
+    model.monitoring.enabled,
+    model.monitoring.continueOnFailure,
+    selectedMonitoringNodeIds.length
   ]);
   const realBusinessReadinessRows = useMemo(() => {
     const rows: ReadinessRow[] = [];
@@ -1163,6 +1174,12 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     } else {
       add("ok", "Agent", "执行模式", "本次使用本地托管 Agent。");
     }
+    const monitoringRow = monitoringReadiness(
+      Boolean(model.monitoring.enabled),
+      Boolean(model.monitoring.continueOnFailure),
+      selectedMonitoringNodeIds.length
+    );
+    if (monitoringRow) add(monitoringRow.level, monitoringRow.domain, monitoringRow.item, monitoringRow.detail, monitoringRow.action);
     if (!enabledRealBusinessScenarios.length) {
       add("block", "真实业务场景", "业务场景", "至少启用一个真实业务场景。", "在真实业务场景中新增或启用场景。");
     } else {
@@ -1225,12 +1242,19 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     realBusinessDependencyIssues,
     realBusinessAgentPlanRows,
     selectedAgents,
-    selectedWeightTotal
+    selectedWeightTotal,
+    model.monitoring.enabled,
+    model.monitoring.continueOnFailure,
+    selectedMonitoringNodeIds.length
   ]);
 
   const jumpToReadinessTarget = (row: ReadinessRow) => {
     if (row.domain === "测试环境") {
       setView("environment");
+      return;
+    }
+    if (row.domain === "资源监控") {
+      setView("run");
       return;
     }
     if (row.domain === "Agent") {

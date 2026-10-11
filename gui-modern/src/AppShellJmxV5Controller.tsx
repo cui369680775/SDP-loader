@@ -475,7 +475,7 @@ export function useAppShellJmxV5Controller() {
     model, setWireGuardClientPagination, setView, view, acceptanceSubMetric, setAcceptanceSubMetric, runDomain,
     setRunDomain, setControlWorkStep, setBusinessWorkStep, setClientWorkStep, setTunnelWorkStep,
     assetMode, controlVariableFlowScenarioId, businessVariableFlowScenarioId, runOrder, runEnabled,
-    executedControlScenarioIds, rows, summaryRaw, runAssessment, mixedLogDetailMode,
+    executedControlScenarioIds, rows, summaryRaw, runAssessment, mixedLogDetailMode, selectedMonitoringNodeIds,
     resultSource, csvContent, csvName, liveClockTick, resultFocusLabel,
     setResultFocusLabel, agents, executionJobs, tunnelJobs, tunnelSummaries,
     tunnelSamples, tunnelPhase, businessJobs, businessSummaryRaw, businessTrendPoints,
