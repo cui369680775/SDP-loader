@@ -1,3 +1,10 @@
+## 2026-10-11 :: 9e3d2f1 :: 流式上线补写 pool_meta
+
+- 真机发现流式上线收尾不写 pool_meta.json，池在 pools 接口不可见，topup 增量扩容在真实页面无法触发
+- 建池登记抽成 writeWireGuardClientPoolMeta 供普通/流式两条路径共用，并补回归测试
+
+---
+
 ## 2026-10-11 :: 5a236d2 :: 自更新钉住 NOFILE 上限并脱离服务 cgroup
 
 - 201 实测 205/LIMITS：systemd-run 瞬态单元继承 PID1 的 10 亿 NOFILE 直接 EPERM 退出，改为 -p LimitNOFILE=1048576 并保留失败单元现场
