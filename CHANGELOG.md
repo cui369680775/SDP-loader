@@ -1,3 +1,10 @@
+## 2026-10-11 :: 53514e7 :: Token 续存 phase 派生
+
+- deferred keepalive 只翻单个任务 active、从不把 phase 翻回 steady，500 客户端全部在线后仍显示「创建期已结束，等待稳态保活启动」
+- phase 改为按所有任务激活状态派生，新增/纠正测试覆盖
+
+---
+
 ## 2026-10-11 :: f678bc5 :: cleanup 移除池元数据
 
 - 客户端池 cleanup 只删命名空间不删 pool_meta.json，清空后死池仍被 pools 接口报出，页面出现「还在」但全空的池
