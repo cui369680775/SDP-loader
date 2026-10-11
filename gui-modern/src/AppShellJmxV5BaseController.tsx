@@ -1532,8 +1532,13 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     }
     const workloadNodeIds = [...requestedNodeIds];
     if (!workloadNodeIds.length) {
+      // 已勾选「监控失败仍继续压测」时是明确的降级，不能再报错误并误导用户去勾选。
+      if (model.monitoring.continueOnFailure) {
+        message.warning("资源监控已启用但未选择监控节点：本次压测不会启动资源监控。");
+        return true;
+      }
       message.error("资源监控已启用但未选择监控节点：请勾选至少一个被测服务节点，或勾选「监控失败仍继续压测」后再启动。");
-      return Boolean(model.monitoring.continueOnFailure);
+      return false;
     }
     const startDelaySec = Math.max(0, Number(model.monitoring.startDelaySec) || 0);
     monitoringWorkloadActiveRef.current = true;
