@@ -45,6 +45,25 @@ func TestClassifyWireGuardClientsStartInput(t *testing.T) {
 		}
 	})
 
+	t.Run("streaming when scenario plus csv_path is present without inline content", func(t *testing.T) {
+		mode, err := classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{
+			ScenarioContent: `{"interfaces":[],"scenarios":[]}`,
+			CSVPath:         "samples/users_base_info.csv",
+		})
+		if err != nil || mode != "streaming" {
+			t.Fatalf("mode=%q err=%v", mode, err)
+		}
+	})
+
+	t.Run("still rejects streaming when neither csv content nor path is present", func(t *testing.T) {
+		_, err := classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{
+			ScenarioContent: `{"interfaces":[],"scenarios":[]}`,
+		})
+		if err == nil || !strings.Contains(err.Error(), "csv_content/csv_path") {
+			t.Fatalf("expected missing csv_content/csv_path error, got %v", err)
+		}
+	})
+
 	t.Run("context mode when only context fields are set", func(t *testing.T) {
 		mode, err := classifyWireGuardClientsStartInput(&WireGuardClientsStartRequest{
 			ContextContent: "{\"username\":\"alice\"}\n",

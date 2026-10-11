@@ -37,6 +37,10 @@ type WireGuardClientsStartRequest struct {
 	InsecureTLS              bool    `json:"insecure_tls,omitempty"`
 	ScenarioContent          string  `json:"scenario_content,omitempty"`
 	CSVContent               string  `json:"csv_content,omitempty"`
+	// CSVPath lets the GUI hand over a pool the Agent already holds on disk
+	// instead of re-pushing tens of MB through the reverse tunnel on every
+	// start. An empty CSVContent keeps the classic inline route.
+	CSVPath                  string  `json:"csv_path,omitempty"`
 	CSVName                  string  `json:"csv_name,omitempty"`
 	RampUpSec                int     `json:"ramp_up_sec,omitempty"`
 	ControlHost              string  `json:"control_host,omitempty"`
@@ -1039,7 +1043,7 @@ func stopJob(w http.ResponseWriter, job *jobrunner.Job) {
 // incomplete streaming payloads before falling through to empty context materialize.
 func classifyWireGuardClientsStartInput(req *WireGuardClientsStartRequest) (string, error) {
 	scenarioEmpty := strings.TrimSpace(req.ScenarioContent) == ""
-	csvEmpty := strings.TrimSpace(req.CSVContent) == ""
+	csvEmpty := strings.TrimSpace(req.CSVContent) == "" && strings.TrimSpace(req.CSVPath) == ""
 	if !scenarioEmpty && !csvEmpty {
 		return "streaming", nil
 	}
@@ -1049,12 +1053,12 @@ func classifyWireGuardClientsStartInput(req *WireGuardClientsStartRequest) (stri
 			missing = append(missing, "scenario_content")
 		}
 		if csvEmpty {
-			missing = append(missing, "csv_content")
+			missing = append(missing, "csv_content/csv_path")
 		}
-		return "", fmt.Errorf("streaming onboarding payload incomplete: missing %s; provide both scenario_content and csv_content, or send context_content/context_path", strings.Join(missing, ", "))
+		return "", fmt.Errorf("streaming onboarding payload incomplete: missing %s; provide both scenario_content and csv_content (or csv_path), or send context_content/context_path", strings.Join(missing, ", "))
 	}
 	if strings.TrimSpace(req.ContextContent) == "" && strings.TrimSpace(req.ContextPath) == "" {
-		return "", errors.New("context input failed: empty input (need context_content or context_path, or streaming scenario_content+csv_content)")
+		return "", errors.New("context input failed: empty input (need context_content or context_path, or streaming scenario_content+csv_content/csv_path)")
 	}
 	return "context", nil
 }
@@ -1299,7 +1303,25 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 	}
 
 	csvPath := filepath.Join(jobDir, "users.csv")
-	if err := os.WriteFile(csvPath, []byte(req.CSVContent), 0o644); err != nil {
+	csvBytes := []byte(req.CSVContent)
+	if len(bytes.TrimSpace(csvBytes)) == 0 && strings.TrimSpace(req.CSVPath) != "" {
+		// 复用 Agent 已有的用户池：csv_content 为空时按路径读，避免每次下发都把
+		// 几十 MB 的 CSV 重新推一遍反向隧道。与 /api/run/start 的契约一致。
+		b, _, err := readCSVPathForJob(req.CSVPath, s.workDir)
+		if err != nil {
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] failed to read csv_path: %v", err))
+			job.Mu.Lock()
+			job.Status = "failed"
+			job.ExitCode = 1
+			job.Error = "csv_path read failed: " + err.Error()
+			job.FinishedAt = time.Now()
+			job.Mu.Unlock()
+			return
+		}
+		csvBytes = b
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[INFO] streaming pool csv loaded from path %s (%d bytes), no inline push needed", req.CSVPath, len(b)))
+	}
+	if err := os.WriteFile(csvPath, csvBytes, 0o644); err != nil {
 		jobrunner.AppendJobLog(job, fmt.Sprintf("[ERR] failed to write csv: %v", err))
 		job.Mu.Lock()
 		job.Status = "failed"

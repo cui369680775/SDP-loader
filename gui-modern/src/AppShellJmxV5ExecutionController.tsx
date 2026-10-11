@@ -1988,7 +1988,22 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
             return false;
           }
           payload.scenario_content = scenarioContent;
-          payload.csv_content = shardCsv;
+          // 与控制层下发同一套口径：先问 Agent 是否已经持有这份用户池（SHA 比对），
+          // 命中就只发 csv_path，不再把几十 MB 的 CSV 重新推一遍反向隧道；改写过
+          // （补行/追加 devId）或用户换了池导致 SHA 不同，仍然照旧内联推送。
+          const streamingCsvInput = getEffectiveCsvInput(model.environment.csvPath || model.run.csvPath);
+          const streamingDispatch = await resolveCsvDispatch({
+            proxyAgent,
+            baseUrl: target.base_url,
+            content: shardCsv,
+            path: csvPathForAgentTarget(streamingCsvInput.path || model.environment.csvPath || model.run.csvPath, target.base_url)
+          });
+          if (streamingDispatch.content) {
+            payload.csv_content = streamingDispatch.content;
+            payload.csv_name = streamingCsvInput.displayName || csvName || "users.csv";
+          } else {
+            payload.csv_path = streamingDispatch.path;
+          }
           payload.ramp_up_sec = override?.rampUpSec ?? 30;
           payload.control_host = model.run.host;
           payload.control_port = Number(model.run.port || 60001);
