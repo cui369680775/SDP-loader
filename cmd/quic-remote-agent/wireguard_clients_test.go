@@ -2065,3 +2065,38 @@ func TestWireGuardClientsTopUpRejectsPoolWithoutClients(t *testing.T) {
 		t.Fatalf("expected bad request when there is no pool to extend, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+// 每条建池路径收尾都必须写下 pool_meta.json，否则池在
+// /api/wireguard/pools 里不可见，后续任务无法复用或增量扩容。
+func TestWriteWireGuardClientPoolMetaRegistersPoolForReuse(t *testing.T) {
+	dir := t.TempDir()
+	req := WireGuardClientsStartRequest{NamespacePrefix: "sdp-onboard", TokenRefreshSec: 20}
+	writeWireGuardClientPoolMeta(dir, "wg-clients-req-abc", req, 500, 498)
+
+	meta, err := readWireGuardPoolMeta(dir)
+	if err != nil {
+		t.Fatalf("pool meta must be readable after a finished creation run: %v", err)
+	}
+	if meta.PoolID != "pool-wg-clients-req-abc" || meta.ClientsJobID != "wg-clients-req-abc" {
+		t.Fatalf("pool identity mismatch: %+v", meta)
+	}
+	if meta.ClientCount != 500 || meta.ReadyClients != 498 {
+		t.Fatalf("pool size must record what was created: %+v", meta)
+	}
+	if meta.NamespacePrefix != "sdp-onboard" {
+		t.Fatalf("namespace prefix mismatch: %+v", meta)
+	}
+	if meta.TTLHours != defaultWireGuardPoolTTLHours {
+		t.Fatalf("ttl must fall back to the default: %+v", meta)
+	}
+	if !meta.KeepaliveOn {
+		t.Fatalf("keepalive-onboarding pools must record keepalive: %+v", meta)
+	}
+
+	explicit := t.TempDir()
+	writeWireGuardClientPoolMeta(explicit, "job-2", WireGuardClientsStartRequest{PoolID: "pool-online-700", PoolTTLHours: 6}, 700, 700)
+	meta2, err := readWireGuardPoolMeta(explicit)
+	if err != nil || meta2.PoolID != "pool-online-700" || meta2.TTLHours != 6 {
+		t.Fatalf("explicit pool id/ttl must survive: %+v err=%v", meta2, err)
+	}
+}

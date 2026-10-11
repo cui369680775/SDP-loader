@@ -1621,6 +1621,12 @@ pipelineFinished:
 	}
 	writeWireGuardClientSummaryWithHealth(outputDir, created, created, health, finalError, req.CleanupPolicy)
 	_ = os.Remove(filepath.Join(outputDir, "live_summary.json"))
+	if finalError == "" {
+		// 流式上线是验收页面真正走的管线，它和普通管线一样必须把池登记成
+		// 可复用资产：漏写 pool_meta.json 会让 /api/wireguard/pools 看不到
+		// 这个池，后续任务既不能复用也不能增量扩容，只能整池重建。
+		writeWireGuardClientPoolMeta(outputDir, job.ID, req, len(created), countReadyWireGuardClients(health))
+	}
 
 	job.Mu.Lock()
 	job.FinishedAt = time.Now()
@@ -2109,22 +2115,7 @@ func (s *Server) runWireGuardClientsJob(job *jobrunner.Job, instances []WireGuar
 	jobrunner.AppendJobLog(job, fmt.Sprintf("created %d wireguard namespace clients, ready=%d", len(created), ready))
 	writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, created, health, "", req.CleanupPolicy)
 	_ = os.Remove(filepath.Join(job.OutputDir, "live_summary.json"))
-	now := time.Now()
-	poolID := strings.TrimSpace(req.PoolID)
-	if poolID == "" {
-		poolID = "pool-" + job.ID
-	}
-	writeWireGuardPoolMeta(job.OutputDir, &WireGuardClientPoolMeta{
-		PoolID:          poolID,
-		ClientsJobID:    job.ID,
-		NamespacePrefix: req.NamespacePrefix,
-		ClientCount:     len(created),
-		ReadyClients:    ready,
-		CreatedAt:       now,
-		LastUsedAt:      now,
-		TTLHours:        normalizeWireGuardPoolTTLHours(req.PoolTTLHours),
-		KeepaliveOn:     req.TokenRefreshSec > 0,
-	})
+	writeWireGuardClientPoolMeta(job.OutputDir, job.ID, req, len(created), ready)
 	if req.CleanupPolicy == "on_success" || req.CleanupPolicy == "always" {
 		cleanupWireGuardClientInstances(job, created)
 	}
@@ -4283,6 +4274,29 @@ func writeWireGuardClientInstances(outputDir string, instances []WireGuardClient
 
 func wireGuardPoolMetaPath(outputDir string) string {
 	return filepath.Join(outputDir, "pool_meta.json")
+}
+
+// writeWireGuardClientPoolMeta registers a finished client pool as a reusable
+// asset. Every creation path must go through here: a pool without
+// pool_meta.json is invisible to /api/wireguard/pools, so later tasks can
+// neither reuse it nor top it up.
+func writeWireGuardClientPoolMeta(outputDir, jobID string, req WireGuardClientsStartRequest, clientCount, ready int) {
+	poolID := strings.TrimSpace(req.PoolID)
+	if poolID == "" {
+		poolID = "pool-" + jobID
+	}
+	now := time.Now()
+	writeWireGuardPoolMeta(outputDir, &WireGuardClientPoolMeta{
+		PoolID:          poolID,
+		ClientsJobID:    jobID,
+		NamespacePrefix: req.NamespacePrefix,
+		ClientCount:     clientCount,
+		ReadyClients:    ready,
+		CreatedAt:       now,
+		LastUsedAt:      now,
+		TTLHours:        normalizeWireGuardPoolTTLHours(req.PoolTTLHours),
+		KeepaliveOn:     req.TokenRefreshSec > 0,
+	})
 }
 
 func writeWireGuardPoolMeta(outputDir string, meta *WireGuardClientPoolMeta) {
