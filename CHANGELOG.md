@@ -1,3 +1,10 @@
+## 2026-10-11 :: 5a236d2 :: 自更新钉住 NOFILE 上限并脱离服务 cgroup
+
+- 201 实测 205/LIMITS：systemd-run 瞬态单元继承 PID1 的 10 亿 NOFILE 直接 EPERM 退出，改为 -p LimitNOFILE=1048576 并保留失败单元现场
+- setsid 回退把安装脚本移出 Agent 服务 cgroup，避免 systemctl stop 连坐杀掉脚本导致节点 down
+
+---
+
 ## 2026-10-11 :: 0c9d03e :: 自更新回退 setsid 分离会话
 
 - 201 上实测 systemd-run 接受瞬态单元却从不执行，自更新永久失败：校验失败后自动复位 job 并用 setsid 重新拉起安装脚本
