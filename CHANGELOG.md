@@ -1300,3 +1300,9 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 测试：Agent 补 IndexOffset 连续编号/前缀派生/CSV 切片/上下文合并顺序 4 个用例；GUI 补 `resolvePoolTopUpPlan` 6 个用例与 `buildStreamingOnboardingCsv` 3 个用例。go test 709 通过、gui-modern 452 通过、build 通过。
 
 ---
+
+## 2026-10-11 :: ac56077 :: test(验收/客户端池): 覆盖 topup 端点的并发/幂等/非法入参护栏
+
+- 补 4 个不依赖 netns 的 HTTP 层用例：池任务仍在运行时拒绝(409)、目标不大于现有规模时幂等空操作且不重开已结束任务、`client_count<=0` 与无池可扩时报 400。
+
+---
