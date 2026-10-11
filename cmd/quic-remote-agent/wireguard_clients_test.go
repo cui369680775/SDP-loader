@@ -1976,3 +1976,92 @@ func TestWriteWireGuardClientContextsFileKeepsPoolOrder(t *testing.T) {
 		t.Fatalf("context order must be preserved for positional pairing, got %s / %s", raw[0], raw[1])
 	}
 }
+
+func writeTestPoolClients(t *testing.T, outputDir string, indexes []int) {
+	t.Helper()
+	instances := make([]WireGuardClientInstance, 0, len(indexes))
+	for _, idx := range indexes {
+		instances = append(instances, WireGuardClientInstance{
+			Index:     idx,
+			Namespace: fmt.Sprintf("sdp-client-%03d", idx),
+			Interface: fmt.Sprintf("wg-sdp%d", idx),
+			Username:  fmt.Sprintf("user%d", idx),
+		})
+	}
+	writeWireGuardClientInstances(outputDir, instances)
+}
+
+func TestWireGuardClientsTopUpRejectsRunningPool(t *testing.T) {
+	dir := t.TempDir()
+	writeTestPoolClients(t, dir, []int{1, 2})
+	job := &jobrunner.Job{ID: "wg-clients-1", Kind: "wireguard_clients", OutputDir: dir, Status: "running"}
+	server := &Server{jobs: map[string]*jobrunner.Job{job.ID: job}}
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-1/topup", strings.NewReader(`{"client_count":5}`))
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected conflict while the pool job is still running, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWireGuardClientsTopUpNoopWhenPoolAlreadyCoversTarget(t *testing.T) {
+	dir := t.TempDir()
+	writeTestPoolClients(t, dir, []int{1, 2, 3})
+	if err := os.WriteFile(filepath.Join(dir, "user_contexts.jsonl"), []byte("{\"username\":\"u\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	job := &jobrunner.Job{ID: "wg-clients-1", Kind: "wireguard_clients", OutputDir: dir, Status: "done", ExitCode: 0}
+	server := &Server{jobs: map[string]*jobrunner.Job{job.ID: job}}
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-1/topup", strings.NewReader(`{"client_count":2}`))
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a top-up at or below the current size must be a no-op, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if job.Status != "done" {
+		t.Fatalf("no-op top-up must not re-open the finished job, status=%s", job.Status)
+	}
+	var resp struct {
+		OK           bool `json:"ok"`
+		AddedClients int  `json:"added_clients"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.AddedClients != 0 {
+		t.Fatalf("unexpected no-op response: %s", rec.Body.String())
+	}
+}
+
+func TestWireGuardClientsTopUpRejectsNonPositiveTotal(t *testing.T) {
+	dir := t.TempDir()
+	writeTestPoolClients(t, dir, []int{1})
+	job := &jobrunner.Job{ID: "wg-clients-1", Kind: "wireguard_clients", OutputDir: dir, Status: "done"}
+	server := &Server{jobs: map[string]*jobrunner.Job{job.ID: job}}
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-1/topup", strings.NewReader(`{"client_count":0}`))
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected bad request for client_count<=0, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWireGuardClientsTopUpRejectsPoolWithoutClients(t *testing.T) {
+	dir := t.TempDir()
+	job := &jobrunner.Job{ID: "wg-clients-1", Kind: "wireguard_clients", OutputDir: dir, Status: "done"}
+	server := &Server{jobs: map[string]*jobrunner.Job{job.ID: job}}
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-1/topup", strings.NewReader(`{"client_count":10}`))
+	rec := httptest.NewRecorder()
+
+	server.handleWireGuardClientsRun(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected bad request when there is no pool to extend, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
