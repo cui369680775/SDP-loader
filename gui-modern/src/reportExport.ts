@@ -8,7 +8,12 @@ export type FailureDetail = { label: string; errorType: string; errorMsg: string
 export type ReportScope = "specialty" | "composite";
 export type ReportDomain = "control" | "business" | "wireguard" | "tunnel" | "realBusiness" | "composite";
 
+import { acceptanceRate, acceptanceStateLabel, type AcceptanceVerdictRecord } from "./acceptanceReport";
+
 export type ReportMeta = {
+  // acceptance 是验收页落定的目标对照结论（目标/实测/达标与否），
+  // 与专项报告的容量结论是两层：这一层回答“验收目标达成了吗”。
+  acceptance?: AcceptanceVerdictRecord[];
   jobId?: string;
   status?: string;
   source?: string;
@@ -1377,6 +1382,7 @@ export function buildMarkdownReport(
     ""
   ]).join("\n").trim();
 
+  const acceptanceVerdicts = meta.acceptance || [];
   const reportTitle = meta.scope === "composite" ? "SDP 综合性能评估报告" : `SDP ${meta.domainLabel || "专项"}性能报告`;
   const sections: string[] = [
     `# ${reportTitle}`,
@@ -1385,6 +1391,31 @@ export function buildMarkdownReport(
     "## 容量结论",
     mdList(capacityConclusion(rows, tunnels, business, wireguard, meta)),
     "",
+    ...(acceptanceVerdicts.length
+      ? [
+        "## 验收目标对照",
+        mdTable(
+          ["验收项", "目标", "实测", "结论", "达成率", "判定说明"],
+          acceptanceVerdicts.map((record) => [
+            record.metricLabel,
+            `${record.target} ${record.unit}`,
+            record.actual === null ? "-" : `${record.actual} ${record.unit}`,
+            acceptanceStateLabel(record.state),
+            acceptanceRate(record),
+            record.description || "-"
+          ])
+        ),
+        ...acceptanceVerdicts.flatMap((record) => [
+          `- **${record.metricLabel}**：${record.headline}`,
+          ...(record.firstFailure ? [`- 首个失败样本：${record.firstFailure}`] : []),
+          ...(record.probeRows?.length
+            ? [`- 探测档位：${record.probeRows.map((row) => `${row.target}(${row.actual === undefined ? "-" : row.actual}${row.state === "pass" ? " 达标" : row.state === "fail" ? " 未达标" : " 无法判定"})`).join("；")}`]
+            : []),
+          `- 判定时间：${record.judgedAt}`
+        ]),
+        ""
+      ]
+      : []),
     "## 诊断建议",
     diagnosticMarkdown,
     "",
@@ -1699,6 +1730,40 @@ export function buildCsvReport(
   const includeRealBusinessDetails = meta.scope !== "specialty" || meta.domain === "realBusiness";
   const diagnosticSections = reportDiagnosticSections(meta, rows, failures, business, wireguard, tunnels);
   sections.push(["section,key,value", ...metaRows(meta).map(([k, v]) => ["meta", csvCell(k), csvCell(v)].join(","))].join("\n"));
+  if ((meta.acceptance || []).length) {
+    sections.push([
+      "acceptance_verdict,metric,target,target_unit,actual,state,rate,judged_at,agents,target_endpoint,headline,description,first_failure",
+      ...meta.acceptance!.map((record) => [
+        "acceptance_verdict",
+        csvCell(record.metricLabel),
+        csvCell(record.target),
+        csvCell(record.unit),
+        csvCell(record.actual === null ? "" : record.actual),
+        csvCell(acceptanceStateLabel(record.state)),
+        csvCell(acceptanceRate(record)),
+        csvCell(record.judgedAt),
+        csvCell((record.agents || []).join("/")),
+        csvCell(record.targetEndpoint || ""),
+        csvCell(record.headline),
+        csvCell(record.description),
+        csvCell(record.firstFailure || "")
+      ].join(","))
+    ].join("\n"));
+    meta.acceptance!.forEach((record) => {
+      if (!record.series?.length) return;
+      sections.push([
+        "acceptance_series,metric,series_title,time,value,unit",
+        ...record.series.map((point) => [
+          "acceptance_series",
+          csvCell(record.metricLabel),
+          csvCell(record.seriesTitle || record.metricLabel),
+          csvCell(point.time),
+          csvCell(point.value),
+          csvCell(record.unit)
+        ].join(","))
+      ].join("\n"));
+    });
+  }
   if (includeRealBusinessDetails && realBusinessAcceptance.title) {
     sections.push([
       "real_business_acceptance,key,value",
@@ -1954,6 +2019,13 @@ export function buildHtmlReport(
   const conclusionRows = capacityConclusion(rows, tunnels, business, wireguard, meta).map((line) => `<li>${htmlCell(line)}</li>`).join("");
   const diagnosticSections = reportDiagnosticSections(meta, rows, failures, business, wireguard, tunnels);
   const diagnosticHtml = diagnosticSections.map((section) => `<h2>${htmlCell(section.title)}</h2><ul class="conclusion">${section.lines.map((line) => `<li>${htmlCell(line)}</li>`).join("")}</ul>`).join("");
+  const acceptanceVerdicts = meta.acceptance || [];
+  const acceptanceOverviewRows = acceptanceVerdicts.map((record) =>
+    `<tr><td>${htmlCell(record.metricLabel)}</td><td>${htmlCell(`${record.target} ${record.unit}`)}</td><td>${htmlCell(record.actual === null ? "-" : `${record.actual} ${record.unit}`)}</td><td>${htmlCell(acceptanceStateLabel(record.state))}</td><td>${htmlCell(acceptanceRate(record))}</td><td>${htmlCell(record.description || "-")}</td></tr>`
+  ).join("");
+  const acceptanceDetailHtml = acceptanceVerdicts.map((record) =>
+    `<h3>${htmlCell(record.metricLabel)}</h3><ul class="conclusion"><li>${htmlCell(record.headline)}</li><li>目标 ${htmlCell(`${record.target} ${record.unit}`)}，实测 ${htmlCell(record.actual === null ? "-" : `${record.actual} ${record.unit}`)}，达成率 ${htmlCell(acceptanceRate(record))}</li><li>${htmlCell(record.description || "-")}</li>${record.firstFailure ? `<li>首个失败样本：${htmlCell(record.firstFailure)}</li>` : ""}<li>判定时间：${htmlCell(record.judgedAt)}</li></ul>`
+  ).join("");
   const reportCaveats = meta.caveats?.length ? meta.caveats : buildReportCaveats(meta, tunnels);
   const caveatsHtml = reportCaveats.length
     ? `<h2>本次运行的测量限定</h2><ul class="conclusion">${reportCaveats.map((item) => `<li>${htmlCell(item)}</li>`).join("")}</ul>`
@@ -2057,6 +2129,7 @@ export function buildHtmlReport(
   <div class="meta">报告生成时间：${htmlCell(meta.generatedAt || new Date().toLocaleString())}</div>
   <h2>容量结论</h2>
   <ul class="conclusion">${conclusionRows}</ul>
+  ${acceptanceVerdicts.length ? `<h2>验收目标对照</h2><table><thead><tr><th>验收项</th><th>目标</th><th>实测</th><th>结论</th><th>达成率</th><th>判定说明</th></tr></thead><tbody>${acceptanceOverviewRows}</tbody></table>${acceptanceDetailHtml}` : ""}
   ${caveatsHtml}
   ${diagnosticHtml}
   <h2>测试信息</h2>
