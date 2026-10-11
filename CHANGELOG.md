@@ -1257,3 +1257,12 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 修复：没有就绪明细的轮次不参与最低值采样；整档都没采到过任何就绪明细时按缺证据处理（无法判定并提示检查轮询），只有拿得到明细且低于目标才判未达标（AGENTS.md：有效证据低于目标即 fail）。
 
 ---
+
+## 2026-10-11 :: 52261ba :: fix(目标验收): 自定义 Server 模式跳过 iperf3 server 启动
+
+- 阶段一启动逻辑原本为 `autoServerEnabled || !serverRunningInfo`，在自定义 Server 模式下（autoServerEnabled=false 且无本地 serverRunningInfo）也会进入分支，去“找 Agent 启动 iperf3 server”。
+- 被测端 iperf3（如 192.168.91.243:10022）是外部已存在服务、不是平台纳管 Agent，必然报“未找到与 <ip> 匹配的在线 Agent”并阻断隧道验收。
+- 改为仅在“使用已有 Agent”模式下才尝试启动 server；自定义模式复用外部已运行服务，可达性仍由 probeServerConnectivity 预检把关。
+- 真实环境验证：Agent=201（wireguard 命名空间 sdp-client-001）、被测端 192.168.91.243:10022、目标 1000 Mbps，隧道收发双线逐秒曲线正常，接收实测 975.3 Mbps（判定未达标），server 侧连接源为 SDP 虚拟 IP 10.11.99.23，确认走隧道。
+
+---
