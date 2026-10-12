@@ -2259,9 +2259,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 
   // Pool assets live on the Agent (pool_meta.json), keyed by clients job id.
   // Reuse touches the pool to refresh LastUsedAt so the TTL sweeper keeps it.
-  const fetchWireGuardPoolAssets = async (baseUrl: string): Promise<Array<{ pool_id?: string; clients_job_id?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number }>> => {
+  const fetchWireGuardPoolAssets = async (baseUrl: string): Promise<Array<{ pool_id?: string; clients_job_id?: string; namespace_prefix?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number }>> => {
     try {
-      const data = await proxyAgent(baseUrl, "/api/wireguard/pools", "GET") as { pools?: Array<{ pool_id?: string; clients_job_id?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number }> };
+      const data = await proxyAgent(baseUrl, "/api/wireguard/pools", "GET") as { pools?: Array<{ pool_id?: string; clients_job_id?: string; namespace_prefix?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number }> };
       return Array.isArray(data?.pools) ? data.pools : [];
     } catch {
       return [];
@@ -2289,6 +2289,26 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         if (clientCount <= 0) continue;
         const readyClients = Number(pool.ready_clients || 0);
         const contextEnd = Number((pool as any).context_end || 0);
+        // 恢复的池必须按 Agent 上真实存在的命名空间前缀合成客户端行（Agent 的
+        // poolScopedNamespacePrefix 会给每个池加 jobID 哈希后缀）。否则新会话里
+        // 健康行是空的，隧道/在线验收会退回过时的 `${namespacePrefix}-001` 兜底，
+        // 拼出一个并不存在的命名空间，任务直接失败。
+        const nsPrefix = String(pool.namespace_prefix || "").trim();
+        const discoveredClients = nsPrefix
+          ? Array.from({ length: clientCount }, (_, i) => {
+              const index = i + 1;
+              const namespace = `${nsPrefix}-${String(index).padStart(3, "0")}`;
+              const alive = index <= Number(pool.alive_clients || 0);
+              return {
+                index,
+                namespace,
+                interface: `wg-sdp${index}`,
+                ready: alive && index <= readyClients,
+                namespace_exists: alive,
+                interface_exists: alive,
+              };
+            })
+          : [];
         discovered.push({
           kind: "wireguard_clients",
           agentId: agent.id,
@@ -2303,6 +2323,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
             created_clients: clientCount,
             ready_clients: readyClients,
             pool_id: pool.pool_id,
+            namespace_prefix: nsPrefix,
+            clients: discoveredClients,
             discovered: true,
           },
         });
@@ -4113,7 +4135,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       let clientTargets = targets;
       let serverHostOverride: string | undefined = undefined;
 
-      const resolveTargetNamespace = (target?: { id: string; label: string }) => {
+      const resolveTargetNamespace = async (target?: { id: string; label: string }) => {
         if (tunnelConfig.namespace?.trim()) {
           return tunnelConfig.namespace.trim();
         }
@@ -4132,13 +4154,25 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         if (firstReady) {
           return firstReady;
         }
-        // 不再静默兜底猜名：猜出的 ns 若不存在，Agent 侧 ip netns exec 会以难懂的
-        // 错误失败；未找到就绪命名空间时给出可诊断的阻断信息。
+        // 健康行可能因页面闭包/异步轮询尚未刷新而暂时为空，但 Agent 上池是真实
+        // 存活的。直接向 Agent 查存活池的真实命名空间（poolScopedNamespacePrefix
+        // 会给每池加 jobID 哈希后缀，绝不能猜 `${prefix}-001`），权威且不受陈旧
+        // 闭包影响。查不到才给出可诊断的阻断信息。
+        try {
+          const probeUrl = (target ? targets.find((item) => item.id === target.id)?.baseUrl : "") || targets[0]?.baseUrl || "";
+          const pools = await fetchWireGuardPoolAssets(probeUrl);
+          const alive = pools.find((pool) => !pool.expired && Number(pool.alive_clients || 0) > 0 && String(pool.namespace_prefix || "").trim());
+          if (alive?.namespace_prefix) {
+            return `${alive.namespace_prefix}-001`;
+          }
+        } catch {
+          // 查询失败按未找到处理
+        }
         const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
-        throw new Error(`远程模式未找到就绪的 WireGuard 客户端命名空间（客户端健康明细为空或无 Ready 项）。请先在「客户端专项」创建客户端池并等待 Ready 后再启动网络链路专项（默认前缀 ${prefix}）。`);
+        throw new Error(`远程模式未找到就绪的 WireGuard 客户端命名空间（客户端健康明细为空或无 Ready 项，且 Agent 上没有存活池）。请先在「客户端专项」创建客户端池并等待 Ready 后再启动网络链路专项（默认前缀 ${prefix}）。`);
       };
 
-      const buildPayload = (serverOverride?: string, target?: { id: string; label: string }) => ({
+      const buildPayload = async (serverOverride?: string, target?: { id: string; label: string }) => ({
         server: (serverOverride || tunnelConfig.server).trim(),
         port: tunnelConfig.port,
         protocol: tunnelConfig.protocol,
@@ -4146,10 +4180,10 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         parallel: tunnelConfig.protocol === "udp" ? 1 : tunnelConfig.parallel,
         bandwidth: tunnelConfig.protocol === "udp" ? ((tunnelConfig.bandwidth || "").trim() || "100M") : "",
         reverse: tunnelConfig.protocol === "udp" ? false : Boolean(tunnelConfig.reverse),
-        namespace: resolveTargetNamespace(target),
+        namespace: await resolveTargetNamespace(target),
         custom_args: tunnelConfig.customArgs?.trim() || undefined
       });
-      let payload = buildPayload();
+      let payload = await buildPayload();
       let topologyLine = `iperf3 Server: ${payload.server}`;
       if (tunnelConfig.autoServerEnabled) {
         const serverTarget = model.run.remoteEnabled
@@ -4198,7 +4232,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           throw new Error(`${serverTarget.label} 未上报可作为 iperf3 Server 的网络地址，请更新该 Agent 后刷新终端状态`);
         }
         serverHostOverride = serverHost;
-        payload = buildPayload(serverHost);
+        payload = await buildPayload(serverHost);
         topologyLine = `自动 Server: ${serverTarget.label} (${serverHost}:${tunnelConfig.port})`;
         const nonServerTargets = targets.filter((target) => target.id !== serverTarget.id);
         clientTargets = nonServerTargets.length ? nonServerTargets : targets;
@@ -4211,7 +4245,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       }
       const jobs: TunnelExecutionJob[] = [];
       for (const target of clientTargets) {
-        const targetPayload = buildPayload(serverHostOverride, target);
+        const targetPayload = await buildPayload(serverHostOverride, target);
         if (model.run.remoteEnabled && options.completionBehavior === "stay" && !targetPayload.namespace) {
           throw new Error("隧道吞吐量验收必须在 WireGuard 客户端网络命名空间中执行，未检测到可用命名空间，已终止执行以防物理机直连假达标。");
         }

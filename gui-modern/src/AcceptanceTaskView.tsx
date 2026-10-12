@@ -1107,7 +1107,8 @@ export function AcceptanceTaskView() {
     const proto = protocol;
     const bw = proto === "udp" ? `${udpOfferMbps(perAgentTargetMbps)}M` : "";
     const extra = (model.tunnel.customArgs || "").trim();
-    const activeNs = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
+    // 预览也不猜命名空间：真实 ns 由执行时按 Agent 存活池解析，取不到时显示占位符。
+    const activeNs = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || "<就绪命名空间>";
     const base = `iperf3 -c ${s} -p ${p} -t ${d}${proto === "udp" ? ` -u -b ${bw}` : ""}${par > 1 && proto !== "udp" ? ` -P ${par}` : ""}${model.tunnel.reverse && proto !== "udp" ? " -R" : ""}${extra ? ` ${extra}` : ""}`;
     return remote ? `ip netns exec ${activeNs} ${base}` : base;
   }, [model.tunnel.server, model.tunnel.port, durationSec, parallel, protocol, perAgentTargetMbps, model.tunnel.customArgs, model.tunnel.reverse, remote, wireGuardClientHealthRows, model.wireguardClientSim.namespacePrefix]);
@@ -1408,10 +1409,13 @@ export function AcceptanceTaskView() {
 
   const buildTunnelConfig = useCallback((totalTargetMbps: number, namespaceOverride?: string): TunnelTestConfig => {
     const isAuto = Boolean(model.tunnel.autoServerEnabled);
+    // 不猜命名空间：poolScopedNamespacePrefix 给每池加了 jobID 哈希后缀，
+    // `${prefix}-001` 几乎必然指向不存在的 ns 且会作为 namespace 下发压过
+    // startTunnelTest 内按 Agent 存活池解析的正确路径。取不到就留空，交给下游查。
     const activeNamespace = namespaceOverride
       || wireGuardClientHealthRows.find((r) => r.ready)?.namespace
       || wireGuardClientHealthRows[0]?.namespace
-      || (remote ? `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001` : undefined);
+      || undefined;
     let customArgs = model.tunnel.customArgs?.trim() || "";
     if (protocol === "udp" && !customArgs.includes("-l") && !customArgs.includes("--length")) {
       customArgs = customArgs ? `${customArgs} -l 1280` : "-l 1280";
@@ -1650,7 +1654,11 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           return { ok: false, error: `WireGuard 客户端隧道未在 ${Math.round(maxWaitMs / 1000)} 秒内就绪，请查看客户端专项日志确认登录与策略是否下发成功` };
         }
 
-        activeNamespace = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || `${model.wireguardClientSim.namespacePrefix || "sdp-client"}-001`;
+        // 只传真实存在的就绪命名空间。旧的 `${prefix}-001` 猜名兜底在
+        // poolScopedNamespacePrefix（每池加 jobID 哈希后缀）之后必然指向不存在的
+        // 命名空间，且会作为 override 压过 startTunnelTest 内按 target 的正确解析。
+        // 取不到就留空，由下游按执行端匹配真实命名空间，或给出可诊断的阻断提示。
+        activeNamespace = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || "";
 
         // 启动/确保 Token 续存机制运行 (每 20s 请求 refreshToken)
         try {
