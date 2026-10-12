@@ -11,6 +11,29 @@ import (
 	"time"
 )
 
+
+func TestMixedStageWaitBudgetCoversPlannedDuration(t *testing.T) {
+	if got := mixedStageWaitBudget("45s"); got < 45*time.Second {
+		t.Fatalf("budget=%v must cover the planned duration", got)
+	}
+	if got := mixedStageWaitBudget(""); got < 30*time.Second {
+		t.Fatalf("budget=%v for empty duration should keep a sane floor", got)
+	}
+	if got := mixedStageWaitBudget("garbage"); got <= 0 {
+		t.Fatalf("budget=%v for unparsable duration", got)
+	}
+}
+
+func TestReadMixedBusinessStageSummaryNeverReturnsNil(t *testing.T) {
+	// A business stage that just started has no summary file yet; writing into
+	// the nil map used to panic the whole Agent mid-journey.
+	summary := readMixedBusinessStageSummary(t.TempDir())
+	if summary == nil {
+		t.Fatal("summary must never be nil")
+	}
+	summary["configured_business_work"] = true
+}
+
 func TestMixedObservationModeDefaultsToFormal(t *testing.T) {
 	req := MixedStartRequest{RealBusiness: map[string]any{"enabled": true}}
 	mode := mixedObservationMode(req)

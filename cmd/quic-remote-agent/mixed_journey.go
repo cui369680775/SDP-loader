@@ -2471,6 +2471,58 @@ func (s *Server) runMixedBusinessStage(job *jobrunner.Job, req MixedStartRequest
 	return s.runMixedBusinessStageWithStartHook(job, req, contextPath, limit, nil)
 }
 
+// readMixedBusinessStageSummary always returns a usable map. A business stage
+// that just started has not written any summary yet, and writing into the nil
+// map used to panic the whole Agent ("assignment to entry in nil map"), which
+// also tore down the reverse tunnel and left the page reporting "timed out
+// waiting for reverse Agent" instead of the real failure.
+// waitMixedBusinessStageDone blocks until the asynchronous business stage reaches a
+// terminal state. Without it the caller judged the still-"running" job as failed.
+func waitMixedBusinessStageDone(parentJob, businessJob *jobrunner.Job, duration string) {
+	deadline := time.Now().Add(mixedStageWaitBudget(duration))
+	for {
+		businessJob.Mu.Lock()
+		status := businessJob.Status
+		businessJob.Mu.Unlock()
+		if status != "running" && status != "starting" && status != "stopping" {
+			return
+		}
+		if mixedJobStopping(parentJob) {
+			return
+		}
+		if time.Now().After(deadline) {
+			jobrunner.AppendJobLog(parentJob, fmt.Sprintf("[WARN] business stage wait budget exhausted, status=%s", status))
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+// mixedStageWaitBudget derives how long the business stage may run: its own
+// planned duration (e.g. "45s") plus generous slack for slow targets, with a
+// sane floor so a zero/absent duration still waits a little.
+func mixedStageWaitBudget(duration string) time.Duration {
+	budget := 90 * time.Second
+	parsed, err := time.ParseDuration(strings.TrimSpace(duration))
+	if err != nil || parsed <= 0 {
+		return budget
+	}
+	return parsed + 60*time.Second
+}
+
+func readMixedBusinessStageSummary(outputDir string) map[string]any {
+	summary, _ := readSummaryPreferLive(outputDir, false)
+	if len(summary) == 0 {
+		if b, err := os.ReadFile(filepath.Join(outputDir, "business_summary.json")); err == nil {
+			_ = json.Unmarshal(b, &summary)
+		}
+	}
+	if summary == nil {
+		return map[string]any{}
+	}
+	return summary
+}
+
 func (s *Server) runMixedBusinessStageWithStartHook(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, onStart func(*jobrunner.Job)) (map[string]any, int, int, error) {
 	if strings.TrimSpace(s.businessLoaderBin) == "" {
 		return nil, 0, limit, errors.New("business-loader unavailable")
@@ -2551,15 +2603,16 @@ func (s *Server) runMixedBusinessStageWithStartHook(job *jobrunner.Job, req Mixe
 	} else {
 		go s.runNamespaceWorkerPoolBusinessJob(businessJob, scenarioPath, instances[:limit], contexts[:limit], businessReq)
 	}
+	// The business stage runs in its own goroutine: reading the status right
+	// after start always sees "running", which used to fail every mixed journey
+	// with "business stage failed" even though the requests all succeeded.
+	// Wait for the terminal state (bounded by the planned duration plus slack,
+	// and abortable via stop) before judging the stage.
+	waitMixedBusinessStageDone(job, businessJob, businessReq.Duration)
 	for _, line := range businessJob.LogLines {
 		jobrunner.AppendJobLog(job, "[business] "+line)
 	}
-	summary, _ := readSummaryPreferLive(businessJob.OutputDir, false)
-	if len(summary) == 0 {
-		if b, err := os.ReadFile(filepath.Join(businessJob.OutputDir, "business_summary.json")); err == nil {
-			_ = json.Unmarshal(b, &summary)
-		}
-	}
+	summary := readMixedBusinessStageSummary(businessJob.OutputDir)
 	if businessScenarioContentHasWork(scenarioContent) {
 		summary["configured_business_work"] = true
 	}
