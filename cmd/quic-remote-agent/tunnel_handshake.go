@@ -213,6 +213,27 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 		time.Sleep(time.Second)
 	}
 	if handshake > freshFloor {
+		// 同样是「需要主动刺激才刷新握手」的高风险命名空间（空闲/陈旧会话），不能只凭
+		// 握手刷新就放行：单向隧道（只发不收）握手照样会刷新，iperf3 控制连接仍会超时。
+		// 必须和上面 fresh 分支一样实拨目标端口，两条路径判据保持一致，避免放行黑洞命名
+		// 空间后又让 iperf3 去撞 Operation timed out。
+		freshAgeSec := int64(time.Since(time.Unix(handshake, 0)).Seconds())
+		if reachable, dialDetail := probeTunnelTargetReachable(ns, targetIP, req.ServerPort); !reachable {
+			writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
+				OK:                    false,
+				Namespace:             ns,
+				Reason:                "target_unreachable",
+				Interfaces:            interfaces,
+				Endpoint:              endpoint,
+				TargetIP:              targetIP,
+				LatestHandshakeUnix:   handshake,
+				LatestHandshakeAgeSec: freshAgeSec,
+				ProbeSent:             probeSent,
+				Detail:                dialDetail,
+				Message:               fmtTargetUnreachableMessage(ns, targetIP, req.ServerPort, freshAgeSec, dialDetail),
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
 			OK:                    true,
 			Namespace:             ns,
@@ -220,9 +241,9 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 			Endpoint:              endpoint,
 			TargetIP:              targetIP,
 			LatestHandshakeUnix:   handshake,
-			LatestHandshakeAgeSec: int64(time.Since(time.Unix(handshake, 0)).Seconds()),
+			LatestHandshakeAgeSec: freshAgeSec,
 			ProbeSent:             probeSent,
-			Detail:                "主动探测后握手已刷新，隧道链路可用",
+			Detail:                "主动探测后握手已刷新且目标端口可达，隧道链路可用",
 		})
 		return
 	}
