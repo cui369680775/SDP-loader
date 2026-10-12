@@ -805,7 +805,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
     if (mergedContexts.duplicatePrivateKeys || mergedContexts.duplicatePublicKeys) {
       appendExecLog([
-        `[WARN] 合并多 Agent 上下文时已跳过 ${mergedContexts.skippedRows} 条重复身份记录（private_key: ${mergedContexts.duplicatePrivateKeys}，public_key: ${mergedContexts.duplicatePublicKeys}）。客户端专项将使用去重后的上下文。`
+        `[WARN] 合并多 Agent 上下文时已探测 ${mergedContexts.skippedRows} 条重复身份记录（private_key: ${mergedContexts.duplicatePrivateKeys}，public_key: ${mergedContexts.duplicatePublicKeys}）。客户端专项将使用去重后的上下文。`
       ]);
     }
   };
@@ -4225,7 +4225,18 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 		  const alivePools = pools
 			.filter((pool) => !pool.expired && Number(pool.alive_clients || 0) > 0 && String(pool.namespace_prefix || "").trim())
 			.sort((a, b) => String(b.last_used_at || b.created_at || "").localeCompare(String(a.last_used_at || a.created_at || "")));
-		  alivePools.forEach((pool) => pushCandidate(String(pool.namespace_prefix) + "-001"));
+		  // 一个池里有多个客户端命名空间：只探 -001 的话，一个坏 peer 就会把整个
+		  // 100 客户端池毙掉（实测同池 -001 握手陈旧而 -050 目标端口可达）。按序号
+		  // 抽样前几个命名空间逐一探测，探到第一个数据面可用的就用它。
+		  alivePools.forEach((pool) => {
+		    const prefix = String(pool.namespace_prefix || "").trim();
+		    if (!prefix) return;
+		    const alive = Math.max(1, Number(pool.alive_clients || pool.client_count || 1));
+		    const samples = Math.min(3, alive);
+		    for (let index = 1; index <= samples; index += 1) {
+		      pushCandidate(prefix + "-" + String(index).padStart(3, "0"));
+		    }
+		  });
 		} catch {
 		  // 查询失败按未找到处理
 		}
@@ -4238,10 +4249,10 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 		  const res = await probeNamespaceDataPlane(probeBaseUrl, ns);
 		  if (res.ok) return ns;
 		  failures.push(ns + "：" + res.message);
-		  if (failures.length >= 3) break;
+		  if (failures.length >= 6) break;
 		}
 		throw new Error(
-		  "所有候选 WireGuard 客户端池的隧道数据面都不可用（已跳过 " + failures.length + " 个失效池，避免得出假结论）："
+		  "所有候选 WireGuard 客户端池的隧道数据面都不可用（已跳过 " + failures.length + " 个候选命名空间仍全部失败，避免得出假结论）："
 		  + failures.map((item, idx) => (idx + 1) + ". " + item).join("") 
 		  + "请在「客户端专项」重建或清理这些客户端池后重试：握手刷新不出来的池，其隧道会话已经死了（iperf3 在这种池上只会报 Operation timed out）；这不是被测业务侧的问题。"
 		);
