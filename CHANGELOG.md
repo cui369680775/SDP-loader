@@ -1392,3 +1392,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 补 4 个 Go 单测（poolScopedNamespacePrefix 隔离性 + shortfall 原因提取）。
 
 ---
+
+## 2026-10-12 :: 批次 7 真实业务场景 + 验收结论持久化
+
+- fix(混合旅程) F8-2（P0）：runMixedBusinessStage 同步读取 `go` 异步启动的业务任务状态，status 恒为 running，每个混合旅程都误报 business stage failed，而后台请求实际全部成功（真机：per-user timeline 8 次全 success、failed_count=0，旅程层却判 0/10 完成）。改为启动后等待终态（计划时长+60s 预算、可被停止打断）
+- fix(混合旅程) F8-1（P0）：业务阶段刚启动还没写 summary 时向 nil map 赋值，panic 掉整个 Agent（连带反向隧道），页面只见 timed out waiting for reverse Agent。抽出 readMixedBusinessStageSummary 保证非 nil
+- feat(验收报告) F9-1：验收结论此前只活在模块内存，刷新/换会话全丢、历史记录不带验收层，恢复历史导出的报告静默缺失「验收目标对照」。结论落盘 localStorage + 随 run history 写入 + 恢复历史回填；补单测，真机复验四种格式导出均含结论
+- 真机复验：真实业务场景执行（10 并发、在线有效峰值 10、业务请求 67、成功率 100%、完成 9/10），结果页容量结论/证据链/硬件规划器/内核建议完整
+- 详见 .tmp-e2e/findings.md
+
+---
