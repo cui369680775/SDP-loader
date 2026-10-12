@@ -14,7 +14,7 @@ import { resolveCsvDispatch } from "./csvDispatch";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
-import { getAcceptanceVerdicts } from "./acceptanceReport";
+import { getAcceptanceVerdicts, restoreAcceptanceVerdicts } from "./acceptanceReport";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
 import { constrainMonitoringSnapshot, mergeMonitoringSnapshot } from "./monitoringClient";
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
@@ -5311,6 +5311,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setResultSource(`历史任务 ${record.id}`);
     setActiveHistoryId(record.id);
     activeHistoryIdRef.current = record.id;
+    // 历史记录里的验收结论要回填到结论仓库：否则从历史恢复后导出报告会缺失
+    // 「验收目标对照」，用户看到的是一份没有验收结论的报告。
+    restoreAcceptanceVerdicts(record.acceptanceVerdicts);
     // 日志在门禁切到本记录之后回写（setter 会落历史，此时写回自身=无害幂等）。
     setTunnelLog((record.tunnelLog || []).slice(-200));
     setBusinessLog((record.businessLog || []).slice(-240));

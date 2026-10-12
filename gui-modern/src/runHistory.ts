@@ -4,6 +4,7 @@ import type { BusinessTrendPoint } from "./businessResult";
 import type { TunnelSummary } from "./tunnelResult";
 import type { MonitoringSnapshot } from "./monitoringTypes";
 import type { AIStoredAnalysis } from "./analysisReport";
+import type { AcceptanceVerdictRecord } from "./acceptanceReport";
 
 const HISTORY_KEY = "quic-loader.run-history.v1";
 const MAX_HISTORY = 50;
@@ -63,6 +64,8 @@ export type RunHistoryRecord = {
   businessLog?: string[];
   wireGuardClientsLog?: string[];
   aiAnalysis?: AIStoredAnalysis;
+  /** 验收结论快照：历史恢复与报告导出需要它还原「验收目标对照」。 */
+  acceptanceVerdicts?: AcceptanceVerdictRecord[];
 };
 
 export function historySampleCount(record: RunHistoryRecord): number {

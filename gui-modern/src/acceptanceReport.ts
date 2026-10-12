@@ -70,8 +70,34 @@ export function acceptanceRate(record: Pick<AcceptanceVerdictRecord, "target" | 
 
 /* ---------------- 结论仓库：每个验收项只保留最近一条终态结论 ---------------- */
 
-let store: AcceptanceVerdictRecord[] = [];
+const STORE_KEY = "quic-loader-acceptance-verdicts-v1";
+let store: AcceptanceVerdictRecord[] = loadPersistedVerdicts();
 const listeners = new Set<() => void>();
+
+// Verdicts used to live only in this module's memory: refreshing the page or
+// opening a new session lost every 验收 conclusion, and the history record kept
+// no acceptance layer either, so reports exported from a restored history entry
+// silently had no 验收目标对照. Persist them next to the model and let the run
+// history carry a copy so restoring a record repopulates the report.
+function loadPersistedVerdicts(): AcceptanceVerdictRecord[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(STORE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item) => item && typeof item.metric === "string" && typeof item.state === "string");
+  } catch {
+    return [];
+  }
+}
+
+function persistVerdicts(): void {
+  try {
+    globalThis.localStorage?.setItem(STORE_KEY, JSON.stringify(store));
+  } catch {
+    // 存储不可用（隐私模式/配额）时结论只留在内存，导出仍可在本会话使用。
+  }
+}
 
 export function getAcceptanceVerdicts(): AcceptanceVerdictRecord[] {
   return [...store];
@@ -88,12 +114,29 @@ export function recordAcceptanceVerdict(record: AcceptanceVerdictRecord): void {
   next.sort((a, b) => ACCEPTANCE_METRIC_ORDER.indexOf(a.metric) - ACCEPTANCE_METRIC_ORDER.indexOf(b.metric));
   if (JSON.stringify(next) === JSON.stringify(store)) return;
   store = next;
+  persistVerdicts();
+  listeners.forEach((listener) => listener());
+}
+
+/** Restore verdicts captured in a run-history record (history 恢复/报告导出场景). */
+export function restoreAcceptanceVerdicts(records: AcceptanceVerdictRecord[] | undefined | null): void {
+  if (!Array.isArray(records) || !records.length) return;
+  const valid = records.filter((item) => item && typeof item.metric === "string" && typeof item.state === "string");
+  if (!valid.length) return;
+  const byMetric = new Map(store.map((item) => [item.metric, item] as const));
+  for (const item of valid) byMetric.set(item.metric, item);
+  const next = [...byMetric.values()].sort(
+    (a, b) => ACCEPTANCE_METRIC_ORDER.indexOf(a.metric) - ACCEPTANCE_METRIC_ORDER.indexOf(b.metric)
+  );
+  store = next;
+  persistVerdicts();
   listeners.forEach((listener) => listener());
 }
 
 export function clearAcceptanceVerdicts(): void {
   if (!store.length) return;
   store = [];
+  persistVerdicts();
   listeners.forEach((listener) => listener());
 }
 

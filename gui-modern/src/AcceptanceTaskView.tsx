@@ -30,6 +30,8 @@ import type { Agent } from "./managerClient";
 import type { ScenarioModel, TunnelTestConfig } from "./types";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
+import { updateRunHistory } from "./runHistory";
+import { upsertManagerHistory } from "./managerClient";
 import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { isWireGuardContextUsable, resolvePoolTopUpPlan, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
@@ -651,6 +653,16 @@ export function AcceptanceTaskView() {
 		const record = acceptanceVerdictRef.current;
 		if (record && isTerminalAcceptanceState(record.state)) {
 			recordAcceptanceVerdict(record);
+			// 结论同步写进本次历史记录：只落在内存仓库里时，刷新页面或从历史
+			// 恢复后导出的报告会缺失整层「验收目标对照」。
+			const historyId = capacityTask?.historyId || activeHistoryIdRef.current;
+			if (historyId) {
+				const updated = updateRunHistory(historyId, { acceptanceVerdicts: getAcceptanceVerdicts() });
+				if (updated) {
+					const base = (model?.run?.remoteUrl || "http://127.0.0.1:18081").replace(/\/+$/, "");
+					upsertManagerHistory(base, updated).catch(() => undefined);
+				}
+			}
 		}
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [pendingVerdictKey]);

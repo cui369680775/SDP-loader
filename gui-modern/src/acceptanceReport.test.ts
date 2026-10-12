@@ -12,6 +12,7 @@ import {
   getAcceptanceVerdicts,
   isTerminalAcceptanceState,
   recordAcceptanceVerdict,
+  restoreAcceptanceVerdicts,
   subscribeAcceptanceVerdicts,
   type AcceptanceVerdictRecord
 } from "./acceptanceReport";
@@ -118,5 +119,34 @@ describe("acceptanceReport", () => {
     expect(figure.svg).toContain("polyline");
     expect(figure.svg).toContain("目标 300 用户");
     expect(acceptanceFigureDataUri(figure.svg).startsWith("data:image/svg+xml;base64,")).toBe(true);
+  });
+
+  it("结论持久化到本地存储并可从历史记录恢复", () => {
+    const original = (globalThis as any).localStorage;
+    const map = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); }
+    };
+    try {
+      recordAcceptanceVerdict(record({ metric: "tunnel", metricLabel: "最大隧道吞吐量", unit: "Mbps" }));
+      recordAcceptanceVerdict(record());
+      // 模拟刷新页面：模块状态丢失，只剩 localStorage
+      const raw = map.get("quic-loader-acceptance-verdicts-v1");
+      expect(raw).toBeTruthy();
+      const saved = JSON.parse(raw as string);
+      expect(saved.map((item: AcceptanceVerdictRecord) => item.metric)).toEqual(["tunnel", "online_users"]);
+
+      clearAcceptanceVerdicts();
+      expect(getAcceptanceVerdicts()).toEqual([]);
+
+      restoreAcceptanceVerdicts(saved);
+      expect(getAcceptanceVerdicts().map((item) => item.metric)).toEqual(["tunnel", "online_users"]);
+      restoreAcceptanceVerdicts(undefined);
+      expect(getAcceptanceVerdicts()).toHaveLength(2);
+    } finally {
+      (globalThis as any).localStorage = original;
+      clearAcceptanceVerdicts();
+    }
   });
 });
