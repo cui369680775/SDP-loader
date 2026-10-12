@@ -2259,9 +2259,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 
   // Pool assets live on the Agent (pool_meta.json), keyed by clients job id.
   // Reuse touches the pool to refresh LastUsedAt so the TTL sweeper keeps it.
-  const fetchWireGuardPoolAssets = async (baseUrl: string): Promise<Array<{ pool_id?: string; clients_job_id?: string; namespace_prefix?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number }>> => {
+  const fetchWireGuardPoolAssets = async (baseUrl: string): Promise<Array<{ pool_id?: string; clients_job_id?: string; namespace_prefix?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number; last_used_at?: string; created_at?: string }>> => {
     try {
-      const data = await proxyAgent(baseUrl, "/api/wireguard/pools", "GET") as { pools?: Array<{ pool_id?: string; clients_job_id?: string; namespace_prefix?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number }> };
+      const data = await proxyAgent(baseUrl, "/api/wireguard/pools", "GET") as { pools?: Array<{ pool_id?: string; clients_job_id?: string; namespace_prefix?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; ttl_hours?: number; last_used_at?: string; created_at?: string }> };
       return Array.isArray(data?.pools) ? data.pools : [];
     } catch {
       return [];
@@ -4135,43 +4135,84 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       let clientTargets = targets;
       let serverHostOverride: string | undefined = undefined;
 
-      const resolveTargetNamespace = async (target?: { id: string; label: string }) => {
-        if (tunnelConfig.namespace?.trim()) {
-          return tunnelConfig.namespace.trim();
-        }
-        if (!model.run.remoteEnabled) {
-          return undefined;
-        }
-        const healthRows = executionFutureDependencies.current.wireGuardClientHealthRows || [];
-        if (target) {
-          const matchRow = healthRows.find((r) => r.ready && (r.agent === target.label || r.agent === target.id))
-            || healthRows.find((r) => r.agent === target.label || r.agent === target.id);
-          if (matchRow?.namespace) {
-            return matchRow.namespace;
-          }
-        }
-        const firstReady = healthRows.find((r) => r.ready)?.namespace || healthRows[0]?.namespace;
-        if (firstReady) {
-          return firstReady;
-        }
-        // 健康行可能因页面闭包/异步轮询尚未刷新而暂时为空，但 Agent 上池是真实
-        // 存活的。直接向 Agent 查存活池的真实命名空间（poolScopedNamespacePrefix
-        // 会给每池加 jobID 哈希后缀，绝不能猜 `${prefix}-001`），权威且不受陈旧
-        // 闭包影响。查不到才给出可诊断的阻断信息。
-        try {
-          const probeUrl = (target ? targets.find((item) => item.id === target.id)?.baseUrl : "") || targets[0]?.baseUrl || "";
-          const pools = await fetchWireGuardPoolAssets(probeUrl);
-          const alive = pools.find((pool) => !pool.expired && Number(pool.alive_clients || 0) > 0 && String(pool.namespace_prefix || "").trim());
-          if (alive?.namespace_prefix) {
-            return `${alive.namespace_prefix}-001`;
-          }
-        } catch {
-          // 查询失败按未找到处理
-        }
-        const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
-        throw new Error(`远程模式未找到就绪的 WireGuard 客户端命名空间（客户端健康明细为空或无 Ready 项，且 Agent 上没有存活池）。请先在「客户端专项」创建客户端池并等待 Ready 后再启动网络链路专项（默认前缀 ${prefix}）。`);
-      };
+            // 池级活性探针：陈旧握手（保活已停、对端不再应答）的池若被选中，iperf3
+      // 只会耗尽超时后报 Operation timed out，页面永远拿不到根因。这里在选定
+      // 命名空间前用 Agent 的握手探针逐池验证（要求刷新出新鲜握手），死池
+      // 直接跳过；全部候选都死时把每个池的具体原因一起抛给页面，并指向
+      // 「重建客户端池」这一本地动作，而不是含糊地怪被测端。
+      const probeNamespaceDataPlane = async (baseUrl: string, namespace: string) => {
+		try {
+		  const hs = await proxyAgent(
+			baseUrl,
+			"/api/tunnel/handshake/probe",
+			"POST",
+			{ namespace, server_ip: (tunnelConfig.server || "").trim() },
+			20000,
+			"tunnel-hs-" + (options.historyId || activeHistoryIdRef.current || "adhoc") + "" + baseUrl + "-" + namespace
+		  ) as { ok?: boolean; message?: string };
+		  if (hs?.ok === false) {
+			return { ok: false, message: hs.message || ("命名空间 " + namespace + " 隧道数据面不可用") };
+		  }
+		  return { ok: true, message: "" };
+		} catch (probeErr) {
+		  const msg = String((probeErr as Error)?.message || "");
+		  // 旧版本 Agent 没有握手探测接口（404）：降级为不拦截，保持原执行路径。
+		  if (msg.includes("404")) return { ok: true, message: "" };
+		  return { ok: false, message: msg || ("命名空间 " + namespace + " 握手探测失败") };
+		}
+	  };
 
+      const resolveTargetNamespace = async (target?: { id: string; label: string }) => {
+		if (tunnelConfig.namespace?.trim()) {
+		  return tunnelConfig.namespace.trim();
+		}
+		if (!model.run.remoteEnabled) {
+		  return undefined;
+		}
+		const healthRows = executionFutureDependencies.current.wireGuardClientHealthRows || [];
+		const candidates: string[] = [];
+		const pushCandidate = (ns?: string) => {
+		  const value = String(ns || "").trim();
+		  if (value && !candidates.includes(value)) candidates.push(value);
+		};
+		if (target) {
+		  const matchRow = healthRows.find((r) => r.ready && (r.agent === target.label || r.agent === target.id))
+			|| healthRows.find((r) => r.agent === target.label || r.agent === target.id);
+		  pushCandidate(matchRow?.namespace);
+		}
+		pushCandidate(healthRows.find((r) => r.ready)?.namespace || healthRows[0]?.namespace);
+		const probeBaseUrl = (target ? targets.find((item) => item.id === target.id)?.baseUrl : "") || targets[0]?.baseUrl || "";
+		try {
+		  // 健康行可能因页面闭包/异步轮询尚未刷新而暂时为空，但 Agent 上池是真实
+		  // 存的。直接向 Agent 查存活池的真实命名空间（poolScopedNamespacePrefix
+		  // 会给每池加 jobID 哈希后缀，绝不能猜 -001），权威且不受陈旧
+		  // 闭包影响。多个池并存时按最近使用时间倒序，优先命中刚跑过、握手最新的池。
+		  const pools = await fetchWireGuardPoolAssets(probeBaseUrl);
+		  const alivePools = pools
+			.filter((pool) => !pool.expired && Number(pool.alive_clients || 0) > 0 && String(pool.namespace_prefix || "").trim())
+			.sort((a, b) => String(b.last_used_at || b.created_at || "").localeCompare(String(a.last_used_at || a.created_at || "")));
+		  alivePools.forEach((pool) => pushCandidate(String(pool.namespace_prefix) + "-001"));
+		} catch {
+		  // 查询失败按未找到处理
+		}
+		if (!candidates.length) {
+		  const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
+		  throw new Error("远程模式未找到就绪的 WireGuard 客户端命名空间（客户端健康明细为空或无 Ready 项，且 Agent 上没有存活池）。请先在「客户端专项」创建客户端池并等待 Ready 后再启动网络链路专项（默认前缀 " + prefix + "）。");
+		}
+		const failures: string[] = [];
+		for (const ns of candidates) {
+		  const res = await probeNamespaceDataPlane(probeBaseUrl, ns);
+		  if (res.ok) return ns;
+		  failures.push(ns + "：" + res.message);
+		  if (failures.length >= 3) break;
+		}
+		throw new Error(
+		  "所有候选 WireGuard 客户端池的隧道数据面都不可用（已跳过 " + failures.length + " 个失效池，避免得出假结论）："
+		  + failures.map((item, idx) => (idx + 1) + ". " + item).join("") 
+		  + "请在「客户端专项」重建或清理这些客户端池后重试：握手刷新不出来的池，其隧道会话已经死了（iperf3 在这种池上只会报 Operation timed out）；这不是被测业务侧的问题。"
+		);
+
+      };
       const buildPayload = async (serverOverride?: string, target?: { id: string; label: string }) => ({
         server: (serverOverride || tunnelConfig.server).trim(),
         port: tunnelConfig.port,
