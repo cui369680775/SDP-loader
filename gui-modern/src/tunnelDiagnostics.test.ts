@@ -169,4 +169,30 @@ describe("diagnoseTunnelConnectivity", () => {
     expect(res.category).toBe("client_pool_missing");
     expect(res.summary).toContain("不是被测端的问题");
   });
+
+  it("identifies data_plane_blackhole when iperf3 connect times out inside the namespace", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "192.168.91.243",
+      serverPort: 10022,
+      allowedIps: ["192.168.91.243/32"],
+      username: "test_user_01",
+      rawError: "exit status 1: unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: Operation timed out"
+    });
+    expect(res.category).toBe("data_plane_blackhole");
+    expect(res.title).toContain("数据面黑洞");
+    expect(res.summary).toContain("换池");
+    expect(res.steps[2].status).toBe("fail");
+    // 根因在隧道数据面，不能把人引去查目标端口的 iperf3 服务
+    expect(res.actionSuggestions.join(" ")).not.toContain("iperf3 -s -p");
+  });
+
+  it("still classifies connection refused as server_not_listening, not blackhole", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "192.168.91.243",
+      serverPort: 10022,
+      allowedIps: ["192.168.91.243/32"],
+      rawError: "exit status 1: unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: Connection refused"
+    });
+    expect(res.category).toBe("server_not_listening");
+  });
 });

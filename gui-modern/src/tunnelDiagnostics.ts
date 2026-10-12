@@ -10,6 +10,7 @@ export type DiagnosticCategory =
   | "stream_socket_error"
   | "invalid_config"
   | "data_plane_unreachable"
+  | "data_plane_blackhole"
   | "client_pool_missing";
 
 export interface DiagnosticStep {
@@ -38,6 +39,15 @@ export interface DiagnoseParams {
   allowedIps?: unknown;
   username?: string;
   rawError?: string;
+}
+
+// iperf3 报 "unable to connect to server ...: Operation timed out" 是命名空间内
+// TCP SYN 发出后无应答：SYN 进了隧道却被数据面丢弃（黑洞）。它和 "Connection refused"
+// （目标端口没有服务在监听）是两种根因，页面文案与自动重试都必须区分开。
+export function isTunnelConnectBlackholeError(raw?: string): boolean {
+  const err = String(raw || "");
+  // Network unreachable 是内核无路由（连 SYN 都没发出去），必须留在 network_unreachable；// 这里只认「SYN 发出后无应答」的 timeout。
+return /unable to connect to server/i.test(err) && /(timed out|timeout)/i.test(err);
 }
 
 export function diagnoseTunnelConnectivity({
@@ -182,6 +192,42 @@ export function diagnoseTunnelConnectivity({
   }
 
   // 3. 第二层判断：网络不可达 / 路由不可达 / 超时判定 (优先匹配具体的内核网络错误，如 netns 内无路由)
+  // 3.1 iperf3 在命名空间内 connect 超时：握手可以新鲜、控制器策略也已放行，
+  // SYN 却进了隧道数据面被丢弃（243 侧 SDP 网关对个别 peer 的业务转发黑洞）。
+  // 根因不在目标端口的 iperf3 进程，程序侧正确反应是换池重跑，连续换池失败才找被测端。
+  if (isTunnelConnectBlackholeError(err)) {
+    const rbacOk = hasAllowedIpsContext && rbacMatched;
+    return {
+      category: "data_plane_blackhole",
+      title: "【隧道数据面黑洞：命名空间内的连接被丢弃】",
+      summary: rbacOk
+        ? "控制器 AllowedIPs 已放行目标 IP (" + cleanIp + ")，WireGuard 握手也能刷新，但 iperf3 在命名空间内向 " + cleanIp + ":" + port + " 发起连接时 SYN 始终无应答（" + err + "）。这不是目标端口没起 iperf3（那会立即返回 Connection refused），而是 SYN 进入隧道后被数据面丢弃——实测同一执行端的其他命名空间此刻往往仍能正常连通。请先按换池重试处理：程序会自动把该命名空间加入本轮排除名单并换池重跑；连续换池仍失败，再到被测端 SDP 网关排查该 peer 的业务转发。"
+        : "iperf3 在命名空间内向 " + cleanIp + ":" + port + " 连接超时（" + err + "），且控制器 AllowedIPs 未确认放行该 IP：先确认策略已下发放行；策略已放行则按数据面黑洞处理（换池重试 / 被测端 SDP 网关排查）。",
+      serverIp: cleanIp,
+      serverPort: port,
+      username: user,
+      rbacPassed: rbacOk,
+      portReachable: false,
+      steps: [
+        { layer: "L1 配置检查", name: "Server 地址有效性", status: "pass", detail: "目标地址: " + cleanIp + ":" + port },
+        {
+          layer: "L2 RBAC 授权",
+          name: "AllowedIPs 匹配",
+          status: hasAllowedIpsContext ? (rbacMatched ? "pass" : "fail") : "warn",
+          detail: hasAllowedIpsContext
+            ? (rbacMatched ? "AllowedIPs 策略匹配通过（已放行 " + cleanIp + "）" : "接口返回报文未包含该目标网段")
+            : "尚未请求接口获取 AllowedIPs 策略路由（建链阶段动态核验）"
+        },
+        { layer: "L3 隧道链路", name: "命名空间内目标端口可达性", status: "fail", detail: "命名空间内 iperf3 发起 TCP 连接，SYN 无应答：目标服务未监听会立刻 refused，此处是超时，属隧道数据面黑洞" }
+      ],
+      actionSuggestions: [
+        "程序会自动把该命名空间加入本轮排除名单并换池重跑（最多 3 次尝试）；若仍失败，在「客户端专项」重建该客户端池。",
+        "在被测端 SDP 网关检查该客户端 peer 的业务流量转发（目标端口 " + port + "）是否被丢弃或策略未下发；握手正常不能排除业务转发黑洞。",
+        "在执行端对比验证：ip netns exec <命名空间> bash -c 'exec 3<>/dev/tcp/" + cleanIp + "/" + port + "'，逐个命名空间执行，只有个别命名空间超时即定位到黑洞池。",
+      ]
+    };
+  }
+
   const isTimeoutOrUnreachable = /network (is )?unreachable|no route to host|timed out|timeout/i.test(err);
   if (isTimeoutOrUnreachable) {
     const rbacOk = hasAllowedIpsContext && rbacMatched;

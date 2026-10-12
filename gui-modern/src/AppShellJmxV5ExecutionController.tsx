@@ -28,6 +28,7 @@ import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBi
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
 import { compileRealBusinessJourneySteps, defaultRealBusinessJourney, journeyModeFor, normalizeRealBusinessJourney, realBusinessJourneyFor } from "./realBusinessJourney";
 import { aggregateTunnelTransfer, applyServerConsoleToSummary, buildTunnelSampleRows, mergeTunnelSampleRows, normalizeTunnelSummary, parseServerOutputIntervalList, type ServerIntervalStats, type TunnelSampleRecord, type TunnelSummary } from "./tunnelResult";
+import { isTunnelConnectBlackholeError } from "./tunnelDiagnostics";
 import { LoadPlanEditor } from "./loadPlanEditor";
 import { validateBusinessConfiguration, validateBusinessInterfaceUrl } from "./businessValidation";
 import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadPlan, type UnifiedLoadStage } from "./loadModel";
@@ -1031,6 +1032,12 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
   };
 
+  // 隧道内 TCP SYN 被丢弃（243 侧 SDP 网关对个别 peer 的数据面黑洞）时，握手探针
+  // 与目标端口探测都可能恰好赶在黑洞翻转前后而通过，iperf3 连接却仍然超时。命中这种
+  // 失败就排除当前命名空间换池重跑本档，而不是让整轮探测（尤其峰值探测要连跑十几档）断掉。
+  const tunnelBlackholeNamespacesRef = useRef<string[]>([]);
+  const tunnelBlackholeRetryRef = useRef<null | { attempt: number; run: (failedNamespace: string) => Promise<boolean> }>(null);
+
   const pollTunnelJobs = async (jobs: TunnelExecutionJob[], source = "status", runToken = tunnelRunTokenRef.current) => {
     if (runToken !== tunnelRunTokenRef.current) return;
     const currentJobs = tunnelJobsRef.current.length ? tunnelJobsRef.current : jobs;
@@ -1159,6 +1166,27 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
     if (nextJobs.every((job) => isTerminalJobStatus(job.status))) {
       if (tunnelTerminalHandledTokenRef.current === runToken) return;
+      const blackholeFailed = nextJobs.find((job) => job.status === "failed" && isTunnelConnectBlackholeError(job.error) && String(job.namespace || "").trim());
+      if (blackholeFailed && tunnelBlackholeRetryRef.current) {
+        // 本档整体作废并换池重跑：数据面黑洞不是「链路不可达」的定论——同一执行端的其他池
+        // 此刻往往是通的。不换池的话，一次黑洞就会把整轮峰值探测/吞吐验收打断成不可判定。
+        tunnelTerminalHandledTokenRef.current = runToken;
+        if (tunnelPollTimerRef.current) {
+          window.clearInterval(tunnelPollTimerRef.current);
+          tunnelPollTimerRef.current = null;
+        }
+        setTunnelRunning(false);
+        const failedNamespace = String(blackholeFailed.namespace || "").trim();
+        setTunnelLog((prev) => [...prev, "[RETRY] 命名空间 " + failedNamespace + " 隧道内连接被丢弃（SYN 无应答），已排除该池换池重跑本档：" + String(blackholeFailed.error || "").trim()].slice(-200));
+        tunnelBlackholeRetryRef.current.run(failedNamespace).then((ok) => {
+          if (!ok) {
+            message.error("命名空间 " + failedNamespace + " 隧道内连接被丢弃，且换池重跑未能启动。请在「客户端专项」重建客户端池后再试。");
+          }
+        }).catch((error) => {
+          message.error("隧道任务换池重跑失败：" + (error as Error).message);
+        });
+        return;
+      }
       tunnelTerminalHandledTokenRef.current = runToken;
       setTunnelRunning(false);
       if (!tunnelHoldMonitoringRef.current) {
@@ -4067,8 +4095,14 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setResultSource("mixed");
   }, [executionJobs, summaryRaw]);
 
-  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay"; historyId?: string; holdMonitoring?: boolean } = {}) => {
+  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay"; historyId?: string; holdMonitoring?: boolean; blackholeRetryAttempt?: number } = {}) => {
     const tunnelConfig: TunnelTestConfig = { ...model.tunnel, ...overrides };
+    const blackholeAttempt = options.blackholeRetryAttempt || 0;
+    if (blackholeAttempt === 0) {
+      // 用户主动发起的新一轮：清空上一轮因数据面黑洞排除掉的命名空间。
+      tunnelBlackholeNamespacesRef.current = [];
+      tunnelBlackholeRetryRef.current = null;
+    }
     if (tunnelRunning) return false;
     if (warnOtherSpecialtyBusy(otherSpecialtyRunning("tunnel"))) return false;
     if (!tunnelConfig.enabled) {
@@ -4173,7 +4207,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 		const candidates: string[] = [];
 		const pushCandidate = (ns?: string) => {
 		  const value = String(ns || "").trim();
-		  if (value && !candidates.includes(value)) candidates.push(value);
+		  if (value && !candidates.includes(value) && !tunnelBlackholeNamespacesRef.current.includes(value)) candidates.push(value);
 		};
 		if (target) {
 		  const matchRow = healthRows.find((r) => r.ready && (r.agent === target.label || r.agent === target.id))
@@ -4327,6 +4361,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           label: target.label,
           baseUrl: target.baseUrl,
           jobId: data.job_id,
+          namespace: targetPayload.namespace,
           status: data.status || "running",
 			startedAt: new Date().toISOString(),
           localStartedAtMs: Date.now(),
@@ -4377,6 +4412,23 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       }, Math.max(1, model.run.remotePullSec) * 1000);
       await pollTunnelJobs(jobs, "status", runToken);
       message.success("已启动网络链路专项");
+      // 数据面黑洞换池重试句柄：整轮最多 3 次尝试（首发 + 2 次换池）。
+      if (blackholeAttempt < 2) {
+        tunnelBlackholeRetryRef.current = {
+          attempt: blackholeAttempt,
+          run: (failedNamespace: string) => {
+            tunnelBlackholeNamespacesRef.current = Array.from(new Set([...tunnelBlackholeNamespacesRef.current, failedNamespace]));
+            // 换池必须让命名空间重新走握手 + 端口双检，不能沿用这一档 override 里的命名空间。
+            const { namespace: _blackholed, ...retryConfig } = tunnelConfig;
+            return startTunnelTest(retryConfig, {
+              completionBehavior: options.completionBehavior,
+              historyId: options.historyId,
+              holdMonitoring: true,
+              blackholeRetryAttempt: blackholeAttempt + 1
+            });
+          }
+        };
+      }
       return true;
     } catch (error) {
       if (runToken !== tunnelRunTokenRef.current) return false;

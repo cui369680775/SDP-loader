@@ -4224,8 +4224,8 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                   <Space direction="vertical" size={4} style={{ flex: 1 }}>
                     <Space size={8}>
-                      <Tag color={diag.category === "server_not_listening" ? "warning" : "error"}>
-                        {diag.category === "server_not_listening" ? "服务进程未监听" : diag.category === "rbac_unauthorized" ? "RBAC 未授权" : diag.category === "stream_socket_error" ? "UDP 传输异常" : "异常中断"}
+                      <Tag color={diag.category === "server_not_listening" || diag.category === "data_plane_blackhole" ? "warning" : "error"}>
+                        {diag.category === "server_not_listening" ? "服务进程未监听" : diag.category === "rbac_unauthorized" ? "RBAC 未授权" : diag.category === "stream_socket_error" ? "UDP 传输异常" : diag.category === "data_plane_blackhole" ? "数据面黑洞" : "异常中断"}
                       </Tag>
                       <Typography.Text strong style={{ fontSize: 14 }}>{diag.title}</Typography.Text>
                     </Space>

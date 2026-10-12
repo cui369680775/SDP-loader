@@ -26,6 +26,7 @@ export type TunnelExecutionJob = {
   label: string;
   baseUrl: string;
   jobId: string;
+  namespace?: string;
   status: string;
   startedAt?: string;
   localStartedAtMs?: number;
