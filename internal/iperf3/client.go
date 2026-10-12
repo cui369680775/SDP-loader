@@ -65,6 +65,28 @@ func WaitForTCPListener(port int, timeout time.Duration) error {
 	return fmt.Errorf("listener %s unavailable: %w", address, lastErr)
 }
 
+// WaitForPortFree blocks until nothing is listening on the given TCP port, so a
+// freshly started server can bind it. Binding is the reliable check: a Dial to a
+// closed port can be reset by a firewall, whereas a successful Listen proves the
+// port is actually free.
+func WaitForPortFree(port int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	address := net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
+	var lastErr error
+	for {
+		listener, err := net.Listen("tcp", address)
+		if err == nil {
+			_ = listener.Close()
+			return nil
+		}
+		lastErr = err
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("port %d still in use: %w", port, lastErr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 type Iperf3Info struct {
 	Available bool
 	Path      string

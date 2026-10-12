@@ -100,3 +100,18 @@ func TestReadSummaryPreferLiveTerminalPrefersSummary(t *testing.T) {
 		t.Fatalf("terminal fallback = (%q, %v), want live_summary.json", source, summary)
 	}
 }
+
+func TestTunnelServerPortFromCommand(t *testing.T) {
+	cases := map[string]int{
+		"iperf3 -s -p 10022 --forceflush":           10022,
+		"\"C:/iperf3.exe\" -s -p 5201 --forceflush": 5201,
+		"iperf3 -s --forceflush":                    -1,
+		"iperf3 -s -p abc":                          -1,
+		"":                                          -1,
+	}
+	for command, want := range cases {
+		if got := tunnelServerPortFromCommand(command); got != want {
+			t.Fatalf("tunnelServerPortFromCommand(%q) = %d, want %d", command, got, want)
+		}
+	}
+}

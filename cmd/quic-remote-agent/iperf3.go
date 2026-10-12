@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"quic-loader/internal/iperf3"
 	"quic-loader/internal/jobrunner"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -133,6 +135,72 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// tunnelServerPortFromCommand extracts the listening port from an iperf3 server
+// command line ("iperf3 -s -p 10022 --forceflush"). Returns -1 when the command
+// does not carry an explicit -p, so callers never confuse "unknown" with a real
+// port and stop an unrelated server.
+func tunnelServerPortFromCommand(command string) int {
+	args := iperf3.SplitCommandLineArgs(command)
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "-p" {
+			continue
+		}
+		if port, err := strconv.Atoi(args[i+1]); err == nil {
+			return port
+		}
+	}
+	return -1
+}
+
+// reclaimTunnelServerPort stops a leftover iperf3 -s that is still holding the
+// requested port and waits for the socket to be released.
+//
+// Without this, a server job left behind by an earlier run keeps the port busy:
+// the freshly started job dies immediately with "Address in use", the GUI polls
+// a dead job, and the receive-side console (the only source of throughput/loss/
+// jitter while a run is in flight) never arrives. The charts would then stay
+// empty until the run finished and --get-server-output back-filled everything.
+// Reclaiming the port hands the GUI a live, readable server job instead.
+func (s *Server) reclaimTunnelServerPort(port int) {
+	s.mu.Lock()
+	var stale []*jobrunner.Job
+	for _, id := range s.order {
+		job := s.jobs[id]
+		if job == nil || job.Kind != "tunnel_iperf3_server" {
+			continue
+		}
+		job.Mu.Lock()
+		status, command, proc := job.Status, job.Command, job.Process
+		job.Mu.Unlock()
+		if jobrunner.IsTerminalStatus(status) || proc == nil {
+			continue
+		}
+		if tunnelServerPortFromCommand(command) != port {
+			continue
+		}
+		stale = append(stale, job)
+	}
+	s.mu.Unlock()
+
+	if len(stale) == 0 {
+		return
+	}
+	for _, job := range stale {
+		job.Mu.Lock()
+		proc := job.Process
+		job.Status = "stopping"
+		job.StopReason = "reclaimed iperf3 server port before restart"
+		job.Mu.Unlock()
+		if proc != nil {
+			_ = proc.Kill()
+		}
+		log.Printf("reclaimTunnelServerPort: stopped leftover iperf3 server %s on port %d", job.ID, port)
+	}
+	if err := iperf3.WaitForPortFree(port, 5*time.Second); err != nil {
+		log.Printf("reclaimTunnelServerPort: port %d not free yet: %v", port, err)
+	}
+}
+
 func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Request) {
 	if handleOptions(w, r) {
 		return
@@ -161,6 +229,7 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		return
 	}
 	defer s.releaseStartReservation(jobID)
+	s.reclaimTunnelServerPort(req.Port)
 	jobDir := filepath.Join(s.workDir, jobID)
 	outputDir := filepath.Join(jobDir, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
