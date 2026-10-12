@@ -1335,6 +1335,15 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     }
   };
 
+  // 监控启动失败时把具体原因留给验证结果卡片：toast 会消失，
+  // 但排障需要可回看的证据（否则页面只剩「监控启动失败」的泛化文案）。
+  const monitoringStartFailureRef = useRef("");
+  const failMonitoringStart = (reason: string): false => {
+    monitoringStartFailureRef.current = reason;
+    message.error(reason);
+    return false;
+  };
+
   const startMonitoringRun = async (nodeIds?: string[], historyId = activeHistoryIdRef.current) => {
     if (!model.monitoring.enabled) {
       message.warning("请先在资源监控配置中启用监控");
@@ -1346,23 +1355,19 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     const requestedNodeIdSet = new Set(requestedNodeIds);
     const monitoringNodes = boundCategraf.nodes.filter((node) => requestedNodeIdSet.has(node.node_id));
     if (!monitoringNodes.length) {
-      message.error("请至少配置一个被测服务节点");
-      return false;
+      return failMonitoringStart("请至少配置一个被测服务节点");
     }
     const prometheusNodes = monitoringNodes.filter((node) => node.source === "prometheus");
     const categrafNodes = monitoringNodes.filter((node) => node.source === "categraf");
     const coordinator = monitoringCoordinator(categrafNodes.map((node) => node.categraf_agent_id?.trim()).filter(Boolean) as string[]);
     if (!coordinator) {
-      message.error(`没有可用的监控执行 Agent，请在终端管理中确保至少一个 Agent 在线并升级到 ${EXPECTED_AGENT_VERSION}`);
-      return false;
+      return failMonitoringStart(`没有可用的监控执行 Agent，请在终端管理中确保至少一个 Agent 在线并升级到 ${EXPECTED_AGENT_VERSION}`);
     }
     if (coordinator.status !== "online") {
-      message.error(`监控协调 Agent ${agentDisplayName(coordinator)} 当前不在线，请刷新终端状态并确认 Agent 服务已启动`);
-      return false;
+      return failMonitoringStart(`监控协调 Agent ${agentDisplayName(coordinator)} 当前不在线，请刷新终端状态并确认 Agent 服务已启动`);
     }
     if (!agentVersionAtLeast(coordinator.version || "", EXPECTED_AGENT_VERSION)) {
-      message.error(`资源监控协调 Agent 必须更新到 ${EXPECTED_AGENT_VERSION}；当前 ${agentDisplayName(coordinator)} 为 ${coordinator.version || "未知"}。旧版仍使用范围查询，可能产生错误曲线和采集缺口。`);
-      return false;
+      return failMonitoringStart(`资源监控协调 Agent 必须更新到 ${EXPECTED_AGENT_VERSION}；当前 ${agentDisplayName(coordinator)} 为 ${coordinator.version || "未知"}。旧版仍使用范围查询，可能产生错误曲线和采集缺口。`);
     }
     const coordinatorAgentIdChanged = (model.monitoring.coordinatorAgentId || "") !== coordinator.id;
     if (boundCategraf.changed || coordinatorAgentIdChanged) {
@@ -1387,44 +1392,37 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     const runSource = monitoringRunSource(monitoringNodes, model.monitoring.source);
     const nodesWithoutPrometheusUrl = prometheusNodes.filter((node) => !node.prometheus_url?.trim());
     if (prometheusNodes.length && !model.monitoring.prometheusUrl.trim() && nodesWithoutPrometheusUrl.length) {
-      message.error(`请为 Prometheus 服务节点填写地址：${nodesWithoutPrometheusUrl.map((node) => node.display_name || node.node_id).join("、")}`);
-      return false;
+      return failMonitoringStart(`请为 Prometheus 服务节点填写地址：${nodesWithoutPrometheusUrl.map((node) => node.display_name || node.node_id).join("、")}`);
     }
     const categrafNodeIds: Record<string, string> = {};
     if (categrafNodes.length) {
       for (const node of categrafNodes) {
         const targetAgentID = node.categraf_agent_id?.trim();
         if (!targetAgentID) {
-          message.error(`请为 Categraf 服务节点 ${node.display_name || node.node_id} 选择采集端`);
-          return false;
+          return failMonitoringStart(`请为 Categraf 服务节点 ${node.display_name || node.node_id} 选择采集端`);
         }
         const targetAgent = agents.find((agent) => agent.id === targetAgentID);
         if (!targetAgent) {
-          message.error(`Categraf 采集端 ${targetAgentID} 已不在 Agent 列表中，请刷新终端状态后重新选择`);
-          return false;
+          return failMonitoringStart(`Categraf 采集端 ${targetAgentID} 已不在 Agent 列表中，请刷新终端状态后重新选择`);
         }
         const targetIsReverse = targetAgent.transport === "reverse" || String(targetAgent.base_url || "").toLowerCase().startsWith("reverse://");
         if (targetIsReverse && targetAgent.status !== "online") {
-          message.error(`Categraf 采集端 ${agentDisplayName(targetAgent)} 的反向连接未建立，请确认节点 Agent 在线后重试`);
-          return false;
+          return failMonitoringStart(`Categraf 采集端 ${agentDisplayName(targetAgent)} 的反向连接未建立，请确认节点 Agent 在线后重试`);
         }
         if (categrafNodeIds[targetAgentID]) {
-          message.error(`采集端 ${targetAgentID} 已关联多个服务节点；每个 Categraf 采集端一次只能对应一个服务节点`);
-          return false;
+          return failMonitoringStart(`采集端 ${targetAgentID} 已关联多个服务节点；每个 Categraf 采集端一次只能对应一个服务节点`);
         }
         categrafNodeIds[targetAgentID] = node.node_id;
       }
     }
     const categrafReceiverUrl = resolvedCategrafReceiverUrl(coordinator, model.monitoring.categrafReceiverUrl, Object.keys(categrafNodeIds));
     if (categrafNodes.length && !categrafReceiverUrl) {
-      message.error(`系统无法推导 Categraf 回传地址；请在终端管理中为 Agent ${agentDisplayName(coordinator)} 配置被测服务可访问的主机地址`);
-      return false;
+      return failMonitoringStart(`系统无法推导 Categraf 回传地址；请在终端管理中为 Agent ${agentDisplayName(coordinator)} 配置被测服务可访问的主机地址`);
     }
     if (categrafNodes.length && model.monitoring.categrafReceiverUrl.trim()) {
       const receiverAgent = knownAgentForCategrafReceiver(categrafReceiverUrl, agents);
       if (receiverAgent && receiverAgent.id !== coordinator.id) {
-        message.error(`Categraf 回传地址指向 ${agentDisplayName(receiverAgent)}，但监控运行实际创建在 ${agentDisplayName(coordinator)}；请清空回传地址，或改为协调 Agent 的可达地址后重试`);
-        return false;
+        return failMonitoringStart(`Categraf 回传地址指向 ${agentDisplayName(receiverAgent)}，但监控运行实际创建在 ${agentDisplayName(coordinator)}；请清空回传地址，或改为协调 Agent 的可达地址后重试`);
       }
     }
     setMonitoringLoading(true);
@@ -1505,8 +1503,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       // Release the GUI owner only after the remote run was stopped; otherwise
       // the next workload is blocked by a terminal, stale run.
       if (failedRunId && !monitoringStopError) clearMonitoringRuntime();
-      message.error(`资源监控启动失败: ${detail}`);
-      return false;
+      return failMonitoringStart(`资源监控启动失败: ${detail}`);
     } finally {
       setMonitoringLoading(false);
     }
@@ -1621,12 +1618,15 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       return;
     }
     const active = monitoringRunId && monitoringAgentBaseUrl && !["completed", "partial", "failed"].includes(monitoringSnapshot?.state || "");
+    monitoringStartFailureRef.current = "";
     setMonitoringVerification({ status: "checking", detail: active ? "正在读取当前监控运行的最新样本…" : "正在启动临时监控并等待首个有效样本…" });
     try {
       const started = active ? { snapshot: monitoringSnapshot!, deployments: categrafDeployments } : await startMonitoringRun();
       if (!started) {
         const recordedError = monitoringSnapshotRef.current?.error?.trim();
-        throw new Error(recordedError || "监控启动失败；请查看上方提示并检查配置和 Agent 连通性");
+        const startFailure = monitoringStartFailureRef.current.trim();
+        monitoringStartFailureRef.current = "";
+        throw new Error(recordedError || startFailure || "监控启动失败；请查看上方提示并检查配置和 Agent 连通性");
       }
       const monitorID = active ? monitoringRunId : started.snapshot.monitor_run_id;
       const agentURL = active ? monitoringAgentBaseUrl : monitoringRuntimeRef.current.agentBaseUrl || monitoringCoordinator()?.base_url || "";
