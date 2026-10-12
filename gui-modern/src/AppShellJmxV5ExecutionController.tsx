@@ -4254,45 +4254,69 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 		  const value = String(ns || "").trim();
 		  if (value && !candidates.includes(value) && !tunnelBlackholeNamespacesRef.current.includes(value)) candidates.push(value);
 		};
+		// probeBaseUrl 先算出来：下面查 Agent 存活池、后面探测数据面都要用。
+		const probeBaseUrl = (target ? targets.find((item) => item.id === target.id)?.baseUrl : "") || targets[0]?.baseUrl || "";
+		// 以 Agent 上的存活池为权威命名空间来源（poolScopedNamespacePrefix 会给每池加
+		// jobID 哈希后缀，绝不能猜 -001），也不受页面陈旧闭包/健康明细影响。必须区分
+		// "查到了池列表但没有存活池" 与 "池列表查询本身失败"：
+		//  - 查到且无存活池 = 所有池都过期/TTL 清理了，直接报重建，不再拿页面里残留的
+		//    旧命名空间（如已被清理的 sdp-client-7c3b2922）去探测然后甩锅给被测端；
+		//  - 查询失败（网络/鉴权瞬时错误）才允许回退到页面候选兜底。
+		let poolsFetchOk = false;
+		const alivePools: Array<{ namespace_prefix?: string; client_count?: number; alive_clients?: number; expired?: boolean; last_used_at?: string; created_at?: string }> = [];
+		try {
+		  const data = await proxyAgent(probeBaseUrl, "/api/wireguard/pools", "GET") as { pools?: Array<{ pool_id?: string; clients_job_id?: string; namespace_prefix?: string; client_count?: number; ready_clients?: number; alive_clients?: number; expired?: boolean; last_used_at?: string; created_at?: string }> };
+		  const pools = Array.isArray(data?.pools) ? data.pools : [];
+		  poolsFetchOk = true;
+		  pools
+			.filter((pool) => !pool.expired && Number(pool.alive_clients || 0) > 0 && String(pool.namespace_prefix || "").trim())
+			.sort((a, b) => String(b.last_used_at || b.created_at || "").localeCompare(String(a.last_used_at || a.created_at || "")))
+			.forEach((pool) => alivePools.push(pool));
+		} catch {
+		  // 池列表查询失败，按 poolsFetchOk=false 走兜底。
+		}
+		if (poolsFetchOk && !alivePools.length) {
+		  throw new Error("执行端 " + probeBaseUrl + " 上没有存活的 WireGuard 客户端池（Agent 返回的池全部已过期或已被 TTL 清理）。请先在「客户端专项」创建/重建客户端池，等待命名空间与握手就绪后再执行隧道验收；这不是被测业务侧的问题。");
+		}
+		const poolPrefixes = alivePools.map((pool) => String(pool.namespace_prefix || "").trim()).filter(Boolean);
+		const nsBelongsToAlivePool = (ns?: string) => {
+		  const value = String(ns || "").trim();
+		  if (!value) return false;
+		  return poolPrefixes.some((prefix) => value === prefix || value.startsWith(prefix + "-"));
+		};
+		const acceptCandidate = (ns?: string) => {
+		  const value = String(ns || "").trim();
+		  if (!value) return;
+		  if (poolsFetchOk && !nsBelongsToAlivePool(value)) return;
+		  pushCandidate(value);
+		};
 		// 页面显式指定的命名空间（准备阶段解析出的活跃命名空间）只是第一候选，不能
 		// 直接短路：实测池内个别 peer 握手陈旧 / 数据面黑洞（-001 坏、-002 通），
 		// 直接采用只会把 iperf3 送进 Operation timed out 的黑洞。改为照样探测，探不
-		// 通就落到下面的池抽样候选。
-		pushCandidate(overrideNamespace);
+		// 通就落到下面的池抽样候选。能查到存活池时，只采信属于某个存活池的命名空间，
+		// 避免把已被 TTL 清理的旧池命名空间（如 sdp-client-7c3b2922）拿过来探测。
+		acceptCandidate(overrideNamespace);
 		if (target) {
 		  const matchRow = healthRows.find((r) => r.ready && (r.agent === target.label || r.agent === target.id))
 			|| healthRows.find((r) => r.agent === target.label || r.agent === target.id);
-		  pushCandidate(matchRow?.namespace);
+		  acceptCandidate(matchRow?.namespace);
 		}
-		pushCandidate(healthRows.find((r) => r.ready)?.namespace || healthRows[0]?.namespace);
-		const probeBaseUrl = (target ? targets.find((item) => item.id === target.id)?.baseUrl : "") || targets[0]?.baseUrl || "";
-		try {
-		  // 健康行可能因页面闭包/异步轮询尚未刷新而暂时为空，但 Agent 上池是真实
-		  // 存的。直接向 Agent 查存活池的真实命名空间（poolScopedNamespacePrefix
-		  // 会给每池加 jobID 哈希后缀，绝不能猜 -001），权威且不受陈旧
-		  // 闭包影响。多个池并存时按最近使用时间倒序，优先命中刚跑过、握手最新的池。
-		  const pools = await fetchWireGuardPoolAssets(probeBaseUrl);
-		  const alivePools = pools
-			.filter((pool) => !pool.expired && Number(pool.alive_clients || 0) > 0 && String(pool.namespace_prefix || "").trim())
-			.sort((a, b) => String(b.last_used_at || b.created_at || "").localeCompare(String(a.last_used_at || a.created_at || "")));
-		  // 一个池里有多个客户端命名空间：只探 -001 的话，一个坏 peer 就会把整个
-		  // 100 客户端池毙掉（实测同池 -001 握手陈旧而 -050 目标端口可达）。按序号
-		  // 抽样前几个命名空间逐一探测，探到第一个数据面可用的就用它。
-		  alivePools.forEach((pool) => {
-		    const prefix = String(pool.namespace_prefix || "").trim();
-		    if (!prefix) return;
-		    const alive = Math.max(1, Number(pool.alive_clients || pool.client_count || 1));
-		    const samples = Math.min(3, alive);
-		    for (let index = 1; index <= samples; index += 1) {
-		      pushCandidate(prefix + "-" + String(index).padStart(3, "0"));
-		    }
-		  });
-		} catch {
-		  // 查询失败按未找到处理
-		}
+		acceptCandidate(healthRows.find((r) => r.ready)?.namespace || healthRows[0]?.namespace);
+		// 一个池里有多个客户端命名空间：只探 -001 的话，一个坏 peer 就会把整个
+		// 100 客户端池毙掉（实测同池 -001 握手陈旧而 -050 目标端口可达）。按序号
+		// 抽样前几个命名空间逐一探测，探到第一个数据面可用的就用它。
+		alivePools.forEach((pool) => {
+		  const prefix = String(pool.namespace_prefix || "").trim();
+		  if (!prefix) return;
+		  const alive = Math.max(1, Number(pool.alive_clients || pool.client_count || 1));
+		  const samples = Math.min(3, alive);
+		  for (let index = 1; index <= samples; index += 1) {
+		    pushCandidate(prefix + "-" + String(index).padStart(3, "0"));
+		  }
+		});
 		if (!candidates.length) {
 		  const prefix = model.wireguardClientSim.namespacePrefix || "sdp-client";
-		  throw new Error("远程模式未找到就绪的 WireGuard 客户端命名空间（客户端健康明细为空或无 Ready 项，且 Agent 上没有存活池）。请先在「客户端专项」创建客户端池并等待 Ready 后再启动网络链路专项（默认前缀 " + prefix + "）。");
+		  throw new Error("远程模式未找到就绪的 WireGuard 客户端命名空间（客户端健康明细为空或无 Ready 项，且无法从执行端 " + probeBaseUrl + " 读取存活池列表）。请先在「客户端专项」创建客户端池并等待 Ready 后再启动网络链路专项（默认前缀 " + prefix + "）。");
 		}
 		const failures: string[] = [];
 		for (const ns of candidates) {
