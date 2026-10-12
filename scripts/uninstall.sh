@@ -80,7 +80,10 @@ stop_agent_process() {
     rm -f "$dir/agent.pid"
   fi
   # user-mode 是 nohup 起的，没有 systemd 兜底，按目录匹配收尾（含 iperf3/Categraf 等子进程）
+  # 先 SIGTERM，仍存活（忽略 TERM 的 iperf3 等）再补 SIGKILL，避免占端口的进程残留到下一轮。
   pkill -f "${dir%/}/" 2>/dev/null || true
+  sleep 1
+  pkill -9 -f "${dir%/}/" 2>/dev/null || true
 }
 
 remove_install_dir() {
@@ -89,12 +92,14 @@ remove_install_dir() {
     echo "   [跳过] 路径不安全: $dir"
     return 0
   fi
+  # 进程清理不能被"目录看起来不像安装目录"挡掉：标记文件可能已被手工删除或被上次
+  # 卸载的残留，而 Agent/iperf3 进程还在跑。按目录匹配先停干净，再判断是否删目录。
+  stop_agent_process "$dir"
   if ! looks_like_install_dir "$dir"; then
     echo "   [跳过] 不是 Agent 安装目录（不存在或已清理）: $dir"
     return 0
   fi
   echo "   清理安装目录: $dir"
-  stop_agent_process "$dir"
   if [ "$KEEP_CONFIG" = 1 ] && [ -f "$dir/agent.yaml" ]; then
     find "$dir" -mindepth 1 -maxdepth 1 ! -name 'agent.yaml' -exec rm -rf {} + 2>/dev/null || true
     echo "   已保留配置: $dir/agent.yaml"
