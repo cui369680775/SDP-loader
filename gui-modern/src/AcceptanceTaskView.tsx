@@ -3921,7 +3921,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       建连阶段新建速率 (CPS)
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      只统计正在发起新建的秒。连接保持后不再新建，所以后段没有柱
+                      并发建连突发发起（不按 CPS 限速），柱子是每秒成功建连数，空秒不画柱；蓝线为含空秒的 3 秒滑动平均。验收结论以维持连接峰值为准
                     </Typography.Text>
                   </div>
                   {connectionPoints.length ? (
@@ -3945,7 +3945,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       新建连接速率 (CPS) 实时趋势与目标达标线
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      实测新建 CPS 与目标 CPS 标定线
+                      实测每秒成功新建 CPS 与目标标定线（发起按目标 CPS 分摊限速）
                     </Typography.Text>
                   </div>
                   {connectionPoints.length ? (
@@ -3965,7 +3965,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       新建连接质量与失败统计
                     </Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      短连接交互成功率与建连失败分布
+                      每秒成功建连数（含 3 秒滑动平均）；失败拨号不计入新建速率
                     </Typography.Text>
                   </div>
                   {connectionPoints.length ? (

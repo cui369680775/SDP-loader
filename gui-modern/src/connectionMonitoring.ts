@@ -262,6 +262,26 @@ export function concurrentConnectionsTrendOption(
   };
 }
 
+function movingAverageBySecond(
+  plotted: ConnectionMonitoringPoint[],
+  allPoints: ConnectionMonitoringPoint[],
+  windowSec: number
+): number[] {
+  if (!allPoints.length) return plotted.map(() => 0);
+  return plotted.map((p) => {
+    const fromMs = p.timestamp - (windowSec - 1) * 1000;
+    let sum = 0;
+    let count = 0;
+    // 含空秒：只看有活动的秒会让相邻柱其实是相隔几秒的数据，平均值失真。
+    for (const q of allPoints) {
+      if (q.timestamp >= fromMs && q.timestamp <= p.timestamp) {
+        sum += Number(q.newConnectionsPerSec || 0);
+        count += 1;
+      }
+    }
+    return count ? Number((sum / count).toFixed(1)) : 0;
+  });
+}
 /**
  * ECharts option for "新建连接速率 (CPS) 与连接质量"
  */
@@ -270,8 +290,12 @@ export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint
   const activePoints = points.filter((p) => p.newConnectionsPerSec > 0 || Number(p.failedConnections || 0) > 0);
   const plotted = activePoints.length ? activePoints : points;
   const hasFailures = plotted.some((p) => p.failedConnections && p.failedConnections > 0);
+  // 并发建连是突发发起的，单秒柱高反映真实完成分布、波动天然很大；
+  // 叠一条含空秒的 3 秒滑动平均线让整体趋势可读，原始每秒数值不做任何修饰。
+  const smoothed = movingAverageBySecond(plotted, points, 3);
 
   const legendData = ["新建速率(CPS)"];
+  if (plotted.length > 1) legendData.push("3秒滑动平均(CPS)");
   if (hasFailures) legendData.push("建连失败数");
 
   return {
@@ -320,6 +344,19 @@ export function connectionRateAndQualityOption(points: ConnectionMonitoringPoint
         data: plotted.map((p) => p.newConnectionsPerSec),
         itemStyle: { color: "#13c2c2" }
       },
+      ...(plotted.length > 1
+        ? [
+            {
+              name: "3秒滑动平均(CPS)",
+              type: "line",
+              smooth: true,
+              showSymbol: false,
+              data: smoothed,
+              lineStyle: { width: 2, color: "#1890ff" },
+              z: 3
+            }
+          ]
+        : []),
       ...(hasFailures
         ? [
             {
