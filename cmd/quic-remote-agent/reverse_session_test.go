@@ -82,15 +82,25 @@ func TestIssuedAuthTokenPersistenceKeepsLatestValue(t *testing.T) {
 	server.requestAuthTokenPersistence("first-token")
 	server.requestAuthTokenPersistence("latest-token")
 	deadline := time.Now().Add(2 * time.Second)
+	var lastErr error
 	for time.Now().Before(deadline) {
 		stored, found, err := agentconfig.Load(configPath)
 		if err != nil {
-			t.Fatal(err)
+			// The background persist can be mid-write; on Windows the read then
+			// fails with a sharing violation. Keep polling — the loop already
+			// waits for eventual consistency — and only surface the error if the
+			// token never lands.
+			lastErr = err
+			time.Sleep(10 * time.Millisecond)
+			continue
 		}
 		if found && stored.Manager.AuthToken == "latest-token" {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if lastErr != nil {
+		t.Fatalf("latest issued token was not persisted: %v", lastErr)
 	}
 	t.Fatal("latest issued token was not persisted")
 }
@@ -185,7 +195,10 @@ func TestRegistrationSnapshotDoesNotBlockOnHealthHandler(t *testing.T) {
 	}
 	started := time.Now()
 	snapshot := server.registrationSnapshot()
-	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+	// A snapshot that actually called the blocked handler would hang until the
+	// whole go-test timeout, so any generous budget still catches the regression;
+	// a tight one only measured scheduler jitter on a loaded machine.
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("registration snapshot blocked on health handler for %s", elapsed)
 	}
 	if snapshot["agent_id"] != "agt-test" || snapshot["display_name"] != "sdp-agent-test" {

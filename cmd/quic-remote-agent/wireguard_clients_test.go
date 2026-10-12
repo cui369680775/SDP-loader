@@ -1366,6 +1366,41 @@ func TestStopActiveWireGuardObserveJobs(t *testing.T) {
 	}
 }
 
+func TestStopActiveWireGuardObserveJobsForParentKeepsSiblingPools(t *testing.T) {
+	// One Agent regularly hosts several client pools; starting an observation for
+	// one pool must not revoke another pool's running observation (that revoked the
+	// pool under test within milliseconds and froze its token keepalive at
+	// attempts=0, leaving the client list stuck on the creation-phase snapshot).
+	s := &Server{
+		jobs: map[string]*jobrunner.Job{
+			"obs-poolA": {ID: "obs-poolA", Status: "running", Kind: "wireguard_observe", ParentJobID: "pool-a"},
+			"obs-poolB": {ID: "obs-poolB", Status: "running", Kind: "wireguard_observe", ParentJobID: "pool-b"},
+			"cli-poolA": {ID: "cli-poolA", Status: "done", Kind: "wireguard_clients"},
+		},
+	}
+	stopped := s.stopActiveWireGuardObserveJobsForParent("pool-b")
+	if stopped != 1 {
+		t.Fatalf("stopped = %d, want 1", stopped)
+	}
+	if s.jobs["obs-poolA"].Status != "running" {
+		t.Fatalf("sibling pool observation must survive, got %s", s.jobs["obs-poolA"].Status)
+	}
+	if s.jobs["obs-poolB"].Status != "stopping" {
+		t.Fatalf("same-pool observation = %s, want stopping", s.jobs["obs-poolB"].Status)
+	}
+
+	// Re-observing the same pool stays idempotent: it replaces its own previous
+	// observation instead of stacking a second one.
+	s.jobs["obs-poolB"].Status = "running"
+	stopped = s.stopActiveWireGuardObserveJobsForParent("pool-b")
+	if stopped != 1 {
+		t.Fatalf("re-observe stopped = %d, want 1", stopped)
+	}
+	if got := s.stopActiveWireGuardObserveJobsForParent(""); got != 0 {
+		t.Fatalf("empty parent stopped = %d, want 0", got)
+	}
+}
+
 func TestWireGuardPoolMetaTTLRules(t *testing.T) {
 	if got := normalizeWireGuardPoolTTLHours(0); got != defaultWireGuardPoolTTLHours {
 		t.Fatalf("default ttl = %v, want %v", got, defaultWireGuardPoolTTLHours)

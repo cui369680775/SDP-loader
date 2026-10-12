@@ -933,6 +933,39 @@ func (s *Server) stopActiveWireGuardObserveJobs(exceptID string) int {
 	return stopped
 }
 
+// stopActiveWireGuardObserveJobsForParent stops only the observe jobs that belong
+// to parentID. One Agent regularly hosts several client pools at once (leftover
+// pools from earlier runs, or a per-Agent split), and every pool observes its own
+// disjoint set of namespaces. Stopping every observe on the Agent meant a sibling
+// pool starting its observation revoked the observation of the pool actually under
+// test within milliseconds; the victim's token_keepalive_runtime.json then froze at
+// attempts=0 while still reporting phase=steady, and the client list stayed on
+// "创建期已结束，等待稳态保活启动" for the whole run. Re-observing the SAME pool
+// still replaces its own previous observe, so this stays idempotent per pool.
+func (s *Server) stopActiveWireGuardObserveJobsForParent(parentID string) int {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" {
+		return 0
+	}
+	s.mu.Lock()
+	stopped := 0
+	for _, job := range s.jobs {
+		if job == nil || job.Kind != "wireguard_observe" || job.ParentJobID != parentID {
+			continue
+		}
+		job.Mu.Lock()
+		if job.Status == "running" || job.Status == "starting" {
+			job.Status = "stopping"
+			job.StopReason = "superseded by a newer observation of the same client pool"
+			job.LogLines = append(job.LogLines, "observation stopped automatically: superseded by a newer observation of the same client pool")
+			stopped++
+		}
+		job.Mu.Unlock()
+	}
+	s.mu.Unlock()
+	return stopped
+}
+
 func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *http.Request, parent *jobrunner.Job) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -976,8 +1009,10 @@ func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *ht
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("context count %d is less than observe clients %d", len(contexts), limit)})
 		return
 	}
-	// Enforce single active observe job per Agent: stop any previous running observe jobs.
-	s.stopActiveWireGuardObserveJobs("")
+	// Only replace THIS pool's own previous observation; sibling pools on the same
+	// Agent keep theirs. See stopActiveWireGuardObserveJobsForParent for why a
+	// blanket stop revoked the pool under test within milliseconds.
+	s.stopActiveWireGuardObserveJobsForParent(parent.ID)
 
 	jobID := "wg-observe-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
 	outputDir := filepath.Join(s.workDir, jobID, "output")

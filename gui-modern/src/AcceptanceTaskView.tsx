@@ -1754,13 +1754,13 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
     const nextTunnel = buildTunnelConfig(targetMbps, prep.namespace);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: targetMbps }, tunnel: nextTunnel });
-    await startTunnelTest(nextTunnel, { completionBehavior: "stay" });
+    await startTunnelTest(nextTunnel, { completionBehavior: "stay", blackholeRunId: "accept-" + Date.now() });
   };
 
   const launchPeakStep = useCallback(async (nextTargetMbps: number, namespaceOverride?: string, historyId?: string) => {
     const nextTunnel = buildTunnelConfig(nextTargetMbps, namespaceOverride);
     patchModel({ ...model, specification: { ...model.specification, enabled: true, profileId, tunnelTargetMbps: targetMbps }, tunnel: nextTunnel });
-    const started = await startTunnelTest(nextTunnel, { completionBehavior: "stay", historyId, holdMonitoring: true });
+    const started = await startTunnelTest(nextTunnel, { completionBehavior: "stay", historyId, holdMonitoring: true, blackholeRunId: historyId || ("peak-" + Date.now()) });
     setPeakProbe((previous) => {
       if (!previous || previous.currentTargetMbps !== nextTargetMbps || previous.status !== "launching") return previous;
       return started

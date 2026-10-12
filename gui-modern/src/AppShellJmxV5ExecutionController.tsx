@@ -1037,6 +1037,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
   // 失败就排除当前命名空间换池重跑本档，而不是让整轮探测（尤其峰值探测要连跑十几档）断掉。
   const tunnelBlackholeNamespacesRef = useRef<string[]>([]);
   const tunnelBlackholeRetryRef = useRef<null | { attempt: number; run: (failedNamespace: string) => Promise<boolean> }>(null);
+  const tunnelBlackholeRunIdRef = useRef<string>("");
 
   const pollTunnelJobs = async (jobs: TunnelExecutionJob[], source = "status", runToken = tunnelRunTokenRef.current) => {
     if (runToken !== tunnelRunTokenRef.current) return;
@@ -1176,13 +1177,20 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
           tunnelPollTimerRef.current = null;
         }
         setTunnelRunning(false);
+        // 重跑要重新做握手 + 目标端口探测再起新任务，耗时几十秒；页面必须显示
+        // 「正在换池重跑」，否则用户看到的是采样进度冻在 100% 的「正在采样」。
+        setTunnelPhase("starting");
         const failedNamespace = String(blackholeFailed.namespace || "").trim();
         setTunnelLog((prev) => [...prev, "[RETRY] 命名空间 " + failedNamespace + " 隧道内连接被丢弃（SYN 无应答），已排除该池换池重跑本档：" + String(blackholeFailed.error || "").trim()].slice(-200));
+        message.warning("命名空间 " + failedNamespace + " 隧道内连接被丢弃（SYN 无应答），正在排除该池换池重跑本档");
         tunnelBlackholeRetryRef.current.run(failedNamespace).then((ok) => {
           if (!ok) {
+            // 重跑没起来时必须把页面落到终态，否则阶段永远停在「正在采样」。
+            setTunnelPhase("failed");
             message.error("命名空间 " + failedNamespace + " 隧道内连接被丢弃，且换池重跑未能启动。请在「客户端专项」重建客户端池后再试。");
           }
         }).catch((error) => {
+          setTunnelPhase("failed");
           message.error("隧道任务换池重跑失败：" + (error as Error).message);
         });
         return;
@@ -2522,14 +2530,27 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     message.success(`WireGuard namespace 清理完成（${cleanupResults.length} 个 Agent）`);
   };
 
+  // Pull the steady-state observe through /status rather than reading
+  // token_keepalive_runtime.json directly. Two things only /status gives us:
+  //   - live_summary.json carries health_clients, so the per-client list (ready,
+  //     handshake age, transfer counters) keeps refreshing during the hold window
+  //     instead of freezing on the pool-creation snapshot;
+  //   - it records a poll on the observe job, and an observe with duration_sec=0
+  //     shuts itself down after 5 minutes without one. The old /file read never
+  //     counted, so a healthy observation still self-terminated mid-run.
   const refreshWireGuardObserveTokens = async (jobs = wireGuardObserveJobs) => {
     if (!jobs.length) return jobs;
     const next = await Promise.all(jobs.map(async (job) => {
       try {
-        const file = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/file?name=token_keepalive_runtime.json`, "GET", undefined, 20_000) as { content?: string };
-        const parsed = JSON.parse(String(file?.content || ""));
-        if (!parsed || typeof parsed !== "object") return job;
-        return { ...job, summary: { ...(job.summary || {}), token_keepalive: parsed } };
+        const status = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/status`, "GET", undefined, 20_000) as { status?: string; summary?: any };
+        const summary = status?.summary && typeof status.summary === "object" ? status.summary : undefined;
+        if (!summary) return job;
+        const previous = (job.summary || {}) as any;
+        return {
+          ...job,
+          status: String(status?.status || job.status || "running"),
+          summary: { ...previous, ...summary, token_keepalive: summary.token_keepalive || previous.token_keepalive }
+        };
       } catch {
         return job;
       }
@@ -2556,7 +2577,24 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 	const { refreshIntervalSec, pollIntervalSec, healthIntervalSec } = wireGuardObserveIntervals(model.wireguardClientSim.tokenRefreshSec, model.run.remotePullSec);
     setWireGuardObserveRunning(true);
     try {
-      const jobs = await Promise.all(clients.map(async (clientJob) => {
+      // Restarting an observation resets its steady-state token counters to zero,
+      // so a pool that is already being observed keeps the one it has. Without this
+      // every re-entry (pool poll auto-start, the online-users hold stage, a manual
+      // start) restarted all pools at once and the client list kept snapping back
+      // to "等待首次 refreshToken" instead of advancing.
+      const liveObserves = wireGuardObserveJobs.filter((job) => !isTerminalJobStatus(job.status));
+      const observedPools = new Set(liveObserves.map((job) => `${job.agentId}::${job.parentJobId}`));
+      const targets = clients.filter((clientJob) => !observedPools.has(`${clientJob.agentId}::${clientJob.jobId}`));
+      if (!targets.length) {
+        // Everything already observed; just make sure the token/health poller runs.
+        if (!wireGuardObservePollTimerRef.current) {
+          wireGuardObservePollTimerRef.current = window.setInterval(() => {
+            refreshWireGuardObserveTokens(wireGuardObserveJobs).catch(() => undefined);
+          }, pollIntervalSec * 1000);
+        }
+        return true;
+      }
+      const started = await Promise.all(targets.map(async (clientJob) => {
         const data = await proxyAgent(clientJob.baseUrl, `/api/wireguard/clients/${clientJob.jobId}/observe/start`, "POST", {
           client_count: clientJob.plannedClients || Number(clientJob.summary?.planned_clients || 0),
           duration_sec: 0,
@@ -2567,6 +2605,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         }) as RemoteStartResponse;
         return { agentId: clientJob.agentId, parentJobId: clientJob.jobId, label: clientJob.label, baseUrl: clientJob.baseUrl, jobId: data.job_id, status: data.status || "running" };
       }));
+      const restartedPools = new Set(targets.map((job) => `${job.agentId}::${job.jobId}`));
+      const jobs = [...liveObserves.filter((job) => !restartedPools.has(`${job.agentId}::${job.parentJobId}`)), ...started];
       setWireGuardObserveJobs(jobs);
       // 观测任务已经起来了：随后的首次 token 轮询瞬时失败（Agent 状态抖动、网络
       // 超时）不能推翻"已启动"这个事实，否则调用方会把它当成"观测未启动"，
@@ -4095,13 +4135,17 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setResultSource("mixed");
   }, [executionJobs, summaryRaw]);
 
-  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay"; historyId?: string; holdMonitoring?: boolean; blackholeRetryAttempt?: number } = {}) => {
+  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay"; historyId?: string; holdMonitoring?: boolean; blackholeRetryAttempt?: number; blackholeRunId?: string } = {}) => {
     const tunnelConfig: TunnelTestConfig = { ...model.tunnel, ...overrides };
     const blackholeAttempt = options.blackholeRetryAttempt || 0;
-    if (blackholeAttempt === 0) {
-      // 用户主动发起的新一轮：清空上一轮因数据面黑洞排除掉的命名空间。
+    // 黑名单按「执行轮次」清空：一轮峰值探测的十几档共用同一个 blackholeRunId，
+    // 坏命名空间要跨档排除（每档重新踩同一个黑洞只会让整轮白跑）；用户重新发起
+    // 一轮新的执行（新的 runId）才清空，避免上一轮的坏池影响这一轮。
+    const blackholeRunId = options.blackholeRunId || options.historyId || "adhoc";
+    if (blackholeAttempt === 0 && tunnelBlackholeRunIdRef.current !== blackholeRunId) {
       tunnelBlackholeNamespacesRef.current = [];
       tunnelBlackholeRetryRef.current = null;
+      tunnelBlackholeRunIdRef.current = blackholeRunId;
     }
     if (tunnelRunning) return false;
     if (warnOtherSpecialtyBusy(otherSpecialtyRunning("tunnel"))) return false;
@@ -4197,8 +4241,9 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 	  };
 
       const resolveTargetNamespace = async (target?: { id: string; label: string }) => {
-		if (tunnelConfig.namespace?.trim()) {
-		  return tunnelConfig.namespace.trim();
+		const overrideNamespace = tunnelConfig.namespace?.trim();
+		if (overrideNamespace && !model.run.remoteEnabled) {
+		  return overrideNamespace;
 		}
 		if (!model.run.remoteEnabled) {
 		  return undefined;
@@ -4209,6 +4254,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 		  const value = String(ns || "").trim();
 		  if (value && !candidates.includes(value) && !tunnelBlackholeNamespacesRef.current.includes(value)) candidates.push(value);
 		};
+		// 页面显式指定的命名空间（准备阶段解析出的活跃命名空间）只是第一候选，不能
+		// 直接短路：实测池内个别 peer 握手陈旧 / 数据面黑洞（-001 坏、-002 通），
+		// 直接采用只会把 iperf3 送进 Operation timed out 的黑洞。改为照样探测，探不
+		// 通就落到下面的池抽样候选。
+		pushCandidate(overrideNamespace);
 		if (target) {
 		  const matchRow = healthRows.find((r) => r.ready && (r.agent === target.label || r.agent === target.id))
 			|| healthRows.find((r) => r.agent === target.label || r.agent === target.id);
@@ -4249,7 +4299,10 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 		  const res = await probeNamespaceDataPlane(probeBaseUrl, ns);
 		  if (res.ok) return ns;
 		  failures.push(ns + "：" + res.message);
-		  if (failures.length >= 6) break;
+		  // 本轮已确认不通的命名空间：后续档位与换池重试直接跳过，避免每档都在
+		  // 同一个坏 peer 上浪费一次探针超时。
+		  tunnelBlackholeNamespacesRef.current = Array.from(new Set([...tunnelBlackholeNamespacesRef.current, ns]));
+		  if (failures.length >= 12) break;
 		}
 		throw new Error(
 		  "所有候选 WireGuard 客户端池的隧道数据面都不可用（已跳过 " + failures.length + " 个候选命名空间仍全部失败，避免得出假结论）："
@@ -4361,7 +4414,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         }
         let data: RemoteStartResponse;
         try {
-          data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targetPayload, undefined, `tunnel-${options.historyId || activeHistoryIdRef.current || "adhoc"}-${target.baseUrl}`) as RemoteStartResponse;
+          // 幂等键必须带档位参数与重试序号：Agent 按 X-Request-Id 把 job id 做成纯函数
+// （tunnel-req-<hash>）。同一 historyId 下多档探测和换池重跑若共用一个键，重试
+// 只会拿回同一个已经失败的任务（实测第 2 档超时后既没有新任务也没有 RETRY 日志，
+// 页面表现为一永远停在正在采样）。
+data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targetPayload, undefined, `tunnel-${options.historyId || activeHistoryIdRef.current || "adhoc"}-a${blackholeAttempt}-${tunnelConfig.protocol}-${(tunnelConfig.bandwidth || "auto").trim()}-${tunnelConfig.durationSec}-${target.baseUrl}`) as RemoteStartResponse;
         } catch (startErr) {
           throw new Error(formatAgentRequestError((startErr as Error).message, target.label));
         }
@@ -4435,7 +4492,8 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
               completionBehavior: options.completionBehavior,
               historyId: options.historyId,
               holdMonitoring: true,
-              blackholeRetryAttempt: blackholeAttempt + 1
+              blackholeRetryAttempt: blackholeAttempt + 1,
+              blackholeRunId
             });
           }
         };

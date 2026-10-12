@@ -153,8 +153,12 @@ func (m *managedMockServer) start(port int, protocol string) error {
 			},
 		}
 
+		// Capture the server in a local: stop() nils m.httpServer, so reading the
+		// field from the goroutine races with shutdown and used to nil-deref once
+		// the whole package ran under parallel load.
+		srv := m.httpServer
 		go func() {
-			if serveErr := m.httpServer.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 				// logging or error tracking
 			}
 		}()
