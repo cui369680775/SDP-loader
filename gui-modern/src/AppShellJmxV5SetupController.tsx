@@ -1570,14 +1570,31 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
     </Card>
   );
 
-  const deleteAgent = async (agent: Agent) => {
-    try {
-      await deleteAgentById(managerBase, agent.id);
-      await fetchAgents();
-      message.success("Agent 已删除");
-    } catch (e) {
-      message.error(`删除 Agent 失败: ${(e as Error).message}`);
-    }
+  const deleteAgent = (agent: Agent) => {
+    Modal.confirm({
+      title: `删除 Agent：${agentDisplayName(agent)}`,
+      okText: "确认删除",
+      okButtonProps: { danger: true },
+      cancelText: "取消",
+      content: (
+        <Space direction="vertical" size={6}>
+          <Text>将从 Manager 的 Agent 列表中移除该节点登记。</Text>
+          <Text type="secondary">节点：{agent.base_url || "-"}</Text>
+          <Text type="secondary">ID: {agent.id || "-"}</Text>
+          <Text type="danger">这会立即断开该节点的反向心跳，已下发的凭据随即失效；节点上的压测环境不会被清理（需要清理请使用「卸载 Agent」）。</Text>
+        </Space>
+      ),
+      onOk: async () => {
+        try {
+          await deleteAgentById(managerBase, agent.id);
+          await fetchAgents();
+          message.success("Agent 已删除");
+        } catch (e) {
+          message.error(`删除 Agent 失败: ${(e as Error).message}`);
+          throw e;
+        }
+      },
+    });
   };
 
   /**
