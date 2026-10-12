@@ -21,23 +21,31 @@ import (
 // rediscovering it.
 const TunnelHandshakeProbeGrace = 8 * time.Second
 
+// TunnelHandshakeFreshSec bounds how old a completed handshake may be and
+// still count as a live tunnel. A stale handshake (keepalive stopped, peer
+// already gone on the gateway side) used to pass as OK here, and iperf3 then
+// burned its own timeout before reporting Operation timed out, which hid the
+// real cause: this pool tunnel is dead.
+const TunnelHandshakeFreshSec = 180
+
 type tunnelHandshakeProbeRequest struct {
 	Namespace string `json:"namespace"`
 	ServerIP  string `json:"server_ip"`
 }
 
 type tunnelHandshakeProbeResponse struct {
-	OK                  bool     `json:"ok"`
-	Reason              string   `json:"reason,omitempty"`
-	Skipped             bool     `json:"skipped,omitempty"`
-	Namespace           string   `json:"namespace,omitempty"`
-	Interfaces          []string `json:"interfaces,omitempty"`
-	Endpoint            string   `json:"endpoint,omitempty"`
-	TargetIP            string   `json:"target_ip,omitempty"`
-	LatestHandshakeUnix int64    `json:"latest_handshake_unix,omitempty"`
-	ProbeSent           bool     `json:"probe_sent,omitempty"`
-	Detail              string   `json:"detail,omitempty"`
-	Message             string   `json:"message,omitempty"`
+	OK                    bool     `json:"ok"`
+	Reason                string   `json:"reason,omitempty"`
+	Skipped               bool     `json:"skipped,omitempty"`
+	Namespace             string   `json:"namespace,omitempty"`
+	Interfaces            []string `json:"interfaces,omitempty"`
+	Endpoint              string   `json:"endpoint,omitempty"`
+	TargetIP              string   `json:"target_ip,omitempty"`
+	LatestHandshakeUnix   int64    `json:"latest_handshake_unix,omitempty"`
+	LatestHandshakeAgeSec int64    `json:"latest_handshake_age_sec,omitempty"`
+	ProbeSent             bool     `json:"probe_sent,omitempty"`
+	Detail                string   `json:"detail,omitempty"`
+	Message               string   `json:"message,omitempty"`
 }
 
 // handleTunnelHandshakeProbe answers one question before a tunnel throughput
@@ -126,18 +134,30 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
+	// A completed handshake only proves a live data plane while it is fresh.
+	// Once pool keepalive stops, latest-handshake freezes in the past while
+	// the peer no longer answers (seen in the field: keepalive every 25s,
+	// packets with no reply). Passing that through sent iperf3 into its own
+	// timeout; require a FRESH handshake instead.
+	probeStarted := time.Now()
+	handshakeAgeSec := int64(0)
 	if handshake > 0 {
+		handshakeAgeSec = int64(time.Since(time.Unix(handshake, 0)).Seconds())
+	}
+	if handshakeFresh(probeStarted, handshake) {
 		writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
-			OK:                  true,
-			Namespace:           ns,
-			Interfaces:          interfaces,
-			Endpoint:            endpoint,
-			TargetIP:            targetIP,
-			LatestHandshakeUnix: handshake,
-			Detail:              "握手已建立，隧道链路可用",
+			OK:                    true,
+			Namespace:             ns,
+			Interfaces:            interfaces,
+			Endpoint:              endpoint,
+			TargetIP:              targetIP,
+			LatestHandshakeUnix:   handshake,
+			LatestHandshakeAgeSec: handshakeAgeSec,
+			Detail:                "握手已建立且新鲜，隧道链路可用",
 		})
 		return
 	}
+	staleHandshake := handshake > 0
 	// No handshake yet. That alone is not a verdict -- WireGuard handshakes are
 	// lazy, so an idle tunnel legitimately has none. Stimulate the link first,
 	// then give the retransmits a bounded window to land.
@@ -155,44 +175,65 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 		}
 		cancel()
 	}
+	freshFloor := probeStarted.Add(-2 * time.Second).Unix()
 	deadline := time.Now().Add(TunnelHandshakeProbeGrace)
 	for time.Now().Before(deadline) {
 		for _, iface := range interfaces {
 			if out, err := jobrunner.CommandOutput("ip", "netns", "exec", ns, "wg", "show", iface, "latest-handshakes"); err == nil {
-				if ts := parseWireGuardLatestHandshakes(out); ts > handshake {
+				if ts := parseWireGuardLatestHandshakes(out); ts > freshFloor {
 					handshake = ts
 				}
 			}
 		}
-		if handshake > 0 {
+		if handshake > freshFloor {
 			break
 		}
 		time.Sleep(time.Second)
 	}
-	if handshake > 0 {
+	if handshake > freshFloor {
 		writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
-			OK:                  true,
-			Namespace:           ns,
-			Interfaces:          interfaces,
-			Endpoint:            endpoint,
-			TargetIP:            targetIP,
-			LatestHandshakeUnix: handshake,
-			ProbeSent:           probeSent,
-			Detail:              "主动探测后握手已建立，隧道链路可用",
+			OK:                    true,
+			Namespace:             ns,
+			Interfaces:            interfaces,
+			Endpoint:              endpoint,
+			TargetIP:              targetIP,
+			LatestHandshakeUnix:   handshake,
+			LatestHandshakeAgeSec: int64(time.Since(time.Unix(handshake, 0)).Seconds()),
+			ProbeSent:             probeSent,
+			Detail:                "主动探测后握手已刷新，隧道链路可用",
 		})
 		return
 	}
+	reason := "handshake_failed"
+	message := fmtHandshakeProbeMessage(ns, interfaces, endpoint, targetIP, probeDetail)
+	if staleHandshake {
+		reason = "handshake_stale"
+		message = fmtHandshakeStaleMessage(ns, handshakeAgeSec, interfaces, endpoint, targetIP, probeDetail)
+	}
 	writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
-		OK:         false,
-		Namespace:  ns,
-		Reason:     "handshake_failed",
-		Interfaces: interfaces,
-		Endpoint:   endpoint,
-		TargetIP:   targetIP,
-		ProbeSent:  probeSent,
-		Detail:     probeDetail,
-		Message:    fmtHandshakeProbeMessage(ns, interfaces, endpoint, targetIP, probeDetail),
+		OK:                    false,
+		Namespace:             ns,
+		Reason:                reason,
+		Interfaces:            interfaces,
+		Endpoint:              endpoint,
+		TargetIP:              targetIP,
+		LatestHandshakeUnix:   handshake,
+		LatestHandshakeAgeSec: handshakeAgeSec,
+		ProbeSent:             probeSent,
+		Detail:                probeDetail,
+		Message:               message,
 	})
+}
+
+// handshakeFresh answers whether a completed handshake still proves a live
+// data plane. Zero means no handshake has ever completed, which is not a
+// verdict on its own (WireGuard handshakes are lazy) -- the probe stimulates
+// the link first and only then requires a fresh timestamp.
+func handshakeFresh(now time.Time, unix int64) bool {
+	if unix <= 0 {
+		return false
+	}
+	return now.Sub(time.Unix(unix, 0)) <= TunnelHandshakeFreshSec*time.Second
 }
 
 func pingAvailable() bool {
@@ -227,6 +268,39 @@ func fmtPoolMissingMessage(ns, targetIP, detail string) string {
 	b.WriteString("请先重新创建客户端池（WireGuard 客户端任务），等待命名空间与握手就绪后再执行隧道验收。")
 	if detail != "" {
 		b.WriteString("检测细节: " + detail)
+	}
+	return b.String()
+}
+
+// fmtHandshakeStaleMessage covers a pool that exists and is configured, whose
+// last handshake is too old to prove a live data plane: the probe stimulated
+// the link (ICMP through the tunnel, the traffic that forces a handshake) and
+// no fresh handshake landed inside the grace window. That is pool-level
+// deadness: keepalive is configured every 25s yet the peer never answers, so
+// the session is stale on the gateway side. Rebuilding the pool (or picking
+// another live pool) is the fix on this side; blaming the target data plane
+// here would send the reader after the wrong machine.
+func fmtHandshakeStaleMessage(ns string, ageSec int64, interfaces []string, endpoint, targetIP, detail string) string {
+	iface := strings.Join(interfaces, ",")
+	if iface == "" {
+		iface = "（未发现 WireGuard 接口）"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "WireGuard 客户端池隧道数据面已失效：命名空间 %s 内接口 %s", ns, iface)
+	if endpoint != "" {
+		fmt.Fprintf(&b, " 与对端 %s", endpoint)
+	} else {
+		b.WriteString(" 与配置的隧道端点")
+	}
+	if ageSec > 0 {
+		fmt.Fprintf(&b, "；最近一次握手在 %d 秒前（保活每 25 秒一次，超过 %d 秒即视为陈旧）", ageSec, TunnelHandshakeFreshSec)
+	}
+	if targetIP != "" {
+		fmt.Fprintf(&b, "；已向目标 %s 发出探测包，仍无法刷新出新鲜握手", targetIP)
+	}
+	b.WriteString("。命名空间与接口都在，但握手刷新不出来——该池的隧道会话已死（保活/注册过期或对端已移除该 peer），iperf3 此时只会报 Operation timed out。请在「客户端专项」重建该客户端池，或换一个可用池后重试；这不是被测业务侧的问题。")
+	if detail != "" {
+		b.WriteString("探测输出: " + detail)
 	}
 	return b.String()
 }

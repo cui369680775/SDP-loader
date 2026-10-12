@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseWireGuardLatestHandshakesFromLatestHandshakesOutput(t *testing.T) {
@@ -78,5 +79,27 @@ func TestTailProbeOutputKeepsLastLines(t *testing.T) {
 	}
 	if tailProbeOutput("") != "" {
 		t.Fatal("expected empty tail for empty output")
+	}
+}
+
+func TestHandshakeFreshBounds(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	if handshakeFresh(now, 0) {
+		t.Fatalf("never handshook peer must not count as fresh")
+	}
+	if !handshakeFresh(now, now.Add(-10*time.Second).Unix()) {
+		t.Fatalf("handshake 10s ago is fresh")
+	}
+	if handshakeFresh(now, now.Add(-(TunnelHandshakeFreshSec+5)*time.Second).Unix()) {
+		t.Fatalf("handshake older than the freshness bound must be rejected")
+	}
+}
+
+func TestFmtHandshakeStaleMessagePointsAtLocalRebuild(t *testing.T) {
+	msg := fmtHandshakeStaleMessage("sdp-client-dead-001", 320, []string{"wg-sdp1"}, "192.168.91.243:60002", "192.168.91.243", "")
+	for _, want := range []string{"隧道数据面已失效", "320 秒前", "重建该客户端池", "不是被测业务侧的问题"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("stale message must mention %s, got: %s", want, msg)
+		}
 	}
 }
