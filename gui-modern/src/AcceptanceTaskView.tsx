@@ -1611,6 +1611,41 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           message.info(`未发现可用的用户上下文，改用流式流水上线（场景「${streamingFallbackScenario?.name || streamingFallbackScenarioId}」）建立 WireGuard 隧道`);
         }
 
+        // 阶段四前置：优先复用 Agent 上存活的客户端池，并用握手探针筛掉
+        // 「握手陈旧 / 数据面黑洞」的池。被测端对新建 peer 偶发「握手可建、
+        // 数据面黑洞」的窗口，复用已经跑热的数据面比每次新建 1 客户端池更稳，
+        // 也符合池复用方案（B）：探针失败的池直接跳过，不让它把验收拖成
+        // 「无法判定」。
+		const reuseBaseUrl = onlineClients[0]?.base_url || pressureTestAgents.find((agent) => agent.id === selectedAgentId)?.base_url || "";
+		if (reuseBaseUrl && fetchWireGuardPoolAssets) {
+		  try {
+			const pools = await fetchWireGuardPoolAssets(reuseBaseUrl);
+			const alivePools = pools
+			  .filter((pool) => !pool.expired && Number(pool.alive_clients || 0) > 0 && String(pool.namespace_prefix || "").trim())
+			  .sort((a, b) => String(b.last_used_at || b.created_at || "").localeCompare(String(a.last_used_at || a.created_at || "")));
+			for (const pool of alivePools.slice(0, 4)) {
+			  const ns = String(pool.namespace_prefix) + "-001";
+			  try {
+				const hs = await proxyAgent(reuseBaseUrl, "/api/tunnel/handshake/probe", "POST", { namespace: ns, server_ip: effectiveServer }, 20000) as { ok?: boolean; message?: string };
+				if (hs?.ok !== false) {
+				  activeNamespace = ns;
+				  message.info("复用存活客户端池 " + String(pool.namespace_prefix) + "（握手探针已确认数据面可用），跳过新建池");
+				  break;
+				}
+			  } catch (probeErr) {
+				// 旧版本 Agent 没有握手探测接口（404）：降级为不拦截，保持原执行路径。
+				if (String((probeErr as Error)?.message || "").includes("404")) {
+				  activeNamespace = ns;
+				  break;
+				}
+			  }
+			}
+		  } catch {
+			// 池查询失败不阻断验收：按没有可复用池处理，走新建流程。
+		  }
+		}
+
+      if (!activeNamespace) {
         const clientStarted = await startWireGuardClients({
           forceEnable: true,
           clientCount: 1,
@@ -1659,6 +1694,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
         // 命名空间，且会作为 override 压过 startTunnelTest 内按 target 的正确解析。
         // 取不到就留空，由下游按执行端匹配真实命名空间，或给出可诊断的阻断提示。
         activeNamespace = wireGuardClientHealthRows.find((r) => r.ready)?.namespace || wireGuardClientHealthRows[0]?.namespace || "";
+      }
 
         // 启动/确保 Token 续存机制运行 (每 20s 请求 refreshToken)
         try {
@@ -1684,7 +1720,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
       setPipelineStage("");
       setPipelineStartedAtMs(null);
     }
-  }, [availableServerAgents, clientIds, contextStats?.allowedIps, effectivePassword, effectiveUsername, generateWireGuardContexts, getEffectiveCsvInput, matchServerAgent, model, onlineClients, patchModel, pressureTestAgents, proxyAgent, remote, serverRunningInfo, setCsvContent, setWireGuardContextTarget, startWireGuardClients, startWireGuardObserve, streamingFallbackScenario, streamingFallbackScenarioId, wireGuardClientHealthRows, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
+  }, [availableServerAgents, clientIds, contextStats?.allowedIps, effectivePassword, effectiveUsername, fetchWireGuardPoolAssets, generateWireGuardContexts, getEffectiveCsvInput, matchServerAgent, model, onlineClients, patchModel, pressureTestAgents, proxyAgent, remote, serverRunningInfo, setCsvContent, setWireGuardContextTarget, startWireGuardClients, startWireGuardObserve, streamingFallbackScenario, streamingFallbackScenarioId, wireGuardClientHealthRows, wireGuardClientReadyCount, wireGuardClientsPhase, wireGuardClientsRunning]);
 
   const startAcceptance = async () => {
     if (!checkRbacPrerequisite()) return;
