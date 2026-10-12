@@ -1429,3 +1429,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - 详见 .tmp-e2e/findings.md
 
 ---
+
+## 2026-10-12 :: 批次 10 :: 隧道吞吐命名空间回归
+
+- fix(隧道验收) F8-5（P0）：F7-3 建池按 poolId 隔离命名空间后，GUI 三处仍用 `${prefix}-001` 猜名兜底，新会话健康行未回填时拼出不存在的命名空间并压过按 target 的解析，隧道验收永远「无法判定」。修复：跨会话恢复池时用 Agent 真实 namespace_prefix 合成健康行；resolveTargetNamespace 取不到时直接查 Agent 存活池；buildTunnelConfig/preview 不再猜名。复验：隧道真实启动并采样，精确诊断「192.168.91.243:10022 Network unreachable/Timeout，疑未下发 AllowedIPs」——与实测一致，判定由「无法判定」转为可信结论
+- 附带回归：在线验收 20/20 达标（池复用+扩容、Token 续存、CSV 读取）
+- 详见 .tmp-e2e/findings.md
+
+---
