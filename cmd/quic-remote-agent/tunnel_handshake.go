@@ -29,8 +29,9 @@ const TunnelHandshakeProbeGrace = 8 * time.Second
 const TunnelHandshakeFreshSec = 180
 
 type tunnelHandshakeProbeRequest struct {
-	Namespace string `json:"namespace"`
-	ServerIP  string `json:"server_ip"`
+	Namespace  string `json:"namespace"`
+	ServerIP   string `json:"server_ip"`
+	ServerPort int    `json:"server_port"`
 }
 
 type tunnelHandshakeProbeResponse struct {
@@ -144,7 +145,29 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 	if handshake > 0 {
 		handshakeAgeSec = int64(time.Since(time.Unix(handshake, 0)).Seconds())
 	}
-	if handshakeFresh(probeStarted, handshake) {
+	fresh := handshakeFresh(probeStarted, handshake)
+	staleHandshake := handshake > 0
+	if fresh {
+		// A fresh handshake is necessary but not sufficient. A one-way tunnel
+		// (handshake healthy, packets only flow outwards) also has a fresh
+		// handshake, and iperf3 still cannot complete its control connection.
+		// Confirm the target port answers through this tunnel before declaring
+		// the data plane usable.
+		if reachable, dialDetail := probeTunnelTargetReachable(ns, targetIP, req.ServerPort); !reachable {
+			writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
+				OK:                    false,
+				Namespace:             ns,
+				Reason:                "target_unreachable",
+				Interfaces:            interfaces,
+				Endpoint:              endpoint,
+				TargetIP:              targetIP,
+				LatestHandshakeUnix:   handshake,
+				LatestHandshakeAgeSec: handshakeAgeSec,
+				Detail:                dialDetail,
+				Message:               fmtTargetUnreachableMessage(ns, targetIP, req.ServerPort, handshakeAgeSec, dialDetail),
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
 			OK:                    true,
 			Namespace:             ns,
@@ -153,11 +176,10 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 			TargetIP:              targetIP,
 			LatestHandshakeUnix:   handshake,
 			LatestHandshakeAgeSec: handshakeAgeSec,
-			Detail:                "握手已建立且新鲜，隧道链路可用",
+			Detail:                "握手新鲜且目标端口可达，隧道链路可用",
 		})
 		return
 	}
-	staleHandshake := handshake > 0
 	// No handshake yet. That alone is not a verdict -- WireGuard handshakes are
 	// lazy, so an idle tunnel legitimately has none. Stimulate the link first,
 	// then give the retransmits a bounded window to land.
@@ -236,6 +258,33 @@ func handshakeFresh(now time.Time, unix int64) bool {
 	return now.Sub(time.Unix(unix, 0)) <= TunnelHandshakeFreshSec*time.Second
 }
 
+// probeTunnelTargetReachable opens a TCP connection to the target service
+// from inside the namespace. A one-way tunnel (handshake healthy, packets
+// only flow outwards: 2.9 GiB sent / 2.4 MiB received on the pool that hit
+// this) still has a fresh handshake, so the handshake gate alone cannot
+// catch it -- the iperf3 control connection to the target port is what
+// actually needs to succeed. bash /dev/tcp is used because the agent image
+// has bash and timeout but no guarantee of nc/curl.
+func probeTunnelTargetReachable(ns, targetIP string, targetPort int) (bool, string) {
+	if targetIP == "" || targetPort <= 0 || targetPort > 65535 {
+		return true, ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	script := fmt.Sprintf("exec 3<>/dev/tcp/%s/%d", targetIP, targetPort)
+	dial := exec.CommandContext(ctx, "bash", "-c", script)
+	applyHiddenProcess(dial)
+	out, err := dial.CombinedOutput()
+	if err == nil {
+		return true, strings.TrimSpace(string(out))
+	}
+	detail := strings.TrimSpace(string(out))
+	if detail == "" {
+		detail = err.Error()
+	}
+	return false, tailProbeOutput(detail)
+}
+
 func pingAvailable() bool {
 	_, err := exec.LookPath("ping")
 	return err == nil
@@ -268,6 +317,21 @@ func fmtPoolMissingMessage(ns, targetIP, detail string) string {
 	b.WriteString("请先重新创建客户端池（WireGuard 客户端任务），等待命名空间与握手就绪后再执行隧道验收。")
 	if detail != "" {
 		b.WriteString("检测细节: " + detail)
+	}
+	return b.String()
+}
+
+// fmtTargetUnreachableMessage covers the one-way tunnel: the handshake is
+// healthy and fresh, but a TCP connection to the target port never completes
+// through this namespace. Observed on a pool that shipped 2.91 GiB and got
+// 2.37 MiB back -- the control connection iperf3 needs cannot be established.
+// The handshake said yes, so only a real dial to the target tells the truth.
+func fmtTargetUnreachableMessage(ns, targetIP string, targetPort int, handshakeAgeSec int64, detail string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "隧道数据面单向不通：命名空间 %s 的 WireGuard 握手新鲜（%d 秒内），但目标 %s:%d 的 TCP 连接经隧道无法建立", ns, handshakeAgeSec, targetIP, targetPort)
+	b.WriteString("。握手能建、数据回不来，这是典型的单向隧道：该池只往外发得出去、收不回来（iperf3 的控制连接因此超时，报 Operation timed out）。请在「客户端专项」重建该客户端池或换一个可用池；这不是被测业务侧的问题。")
+	if detail != "" {
+		b.WriteString("探测输出: " + detail)
 	}
 	return b.String()
 }

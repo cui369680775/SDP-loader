@@ -4146,7 +4146,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 			baseUrl,
 			"/api/tunnel/handshake/probe",
 			"POST",
-			{ namespace, server_ip: (tunnelConfig.server || "").trim() },
+			{ namespace, server_ip: (tunnelConfig.server || "").trim(), server_port: tunnelConfig.port },
 			20000,
 			"tunnel-hs-" + (options.historyId || activeHistoryIdRef.current || "adhoc") + "" + baseUrl + "-" + namespace
 		  ) as { ok?: boolean; message?: string };
@@ -4299,7 +4299,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
               target.baseUrl,
               "/api/tunnel/handshake/probe",
               "POST",
-              { namespace: targetPayload.namespace, server_ip: targetPayload.server },
+              { namespace: targetPayload.namespace, server_ip: targetPayload.server, server_port: tunnelConfig.port },
               20000,
               `tunnel-hs-${options.historyId || activeHistoryIdRef.current || "adhoc"}-${target.baseUrl}`
             ) as { ok?: boolean; message?: string };

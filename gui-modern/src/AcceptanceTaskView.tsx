@@ -1626,7 +1626,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 			for (const pool of alivePools.slice(0, 4)) {
 			  const ns = String(pool.namespace_prefix) + "-001";
 			  try {
-				const hs = await proxyAgent(reuseBaseUrl, "/api/tunnel/handshake/probe", "POST", { namespace: ns, server_ip: effectiveServer }, 20000) as { ok?: boolean; message?: string };
+				const hs = await proxyAgent(reuseBaseUrl, "/api/tunnel/handshake/probe", "POST", { namespace: ns, server_ip: effectiveServer, server_port: effectivePort }, 20000) as { ok?: boolean; message?: string };
 				if (hs?.ok !== false) {
 				  activeNamespace = ns;
 				  message.info("复用存活客户端池 " + String(pool.namespace_prefix) + "（握手探针已确认数据面可用），跳过新建池");

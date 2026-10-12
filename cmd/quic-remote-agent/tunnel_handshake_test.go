@@ -103,3 +103,11 @@ func TestFmtHandshakeStaleMessagePointsAtLocalRebuild(t *testing.T) {
 		}
 	}
 }
+func TestFmtTargetUnreachableMessageNamesTheOneWayTunnel(t *testing.T) {
+	msg := fmtTargetUnreachableMessage("sdp-client-half-001", "192.168.91.243", 10022, 20, "connection refused")
+	for _, want := range []string{"隧道数据面单向不通", "192.168.91.243:10022", "Operation timed out", "不是被测业务侧的问题", "connection refused"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("one-way message must mention %s, got: %s", want, msg)
+		}
+	}
+}
