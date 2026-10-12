@@ -152,6 +152,65 @@ func tunnelServerPortFromCommand(command string) int {
 	return -1
 }
 
+const (
+	// tunnelServerIdleSweepInterval is how often orphaned tunnel servers are checked.
+	tunnelServerIdleSweepInterval = time.Minute
+	// tunnelServerIdleTimeout is how long the Agent must see zero polling activity
+	// before it treats every still-running tunnel server as an orphan. The GUI
+	// polls every job it drives (client and server) on a short interval, so any
+	// active test keeps this window full of fresh polls and nothing is reaped.
+	// It only fires once the driving GUI has been gone that long.
+	tunnelServerIdleTimeout = 10 * time.Minute
+)
+
+// startTunnelServerIdleSweeper reclaims iperf3 servers whose GUI session ended
+// without a clean stop (desktop crash, forced close, network drop). The server
+// is a long-lived iperf3 -s that never exits on its own; when the GUI that
+// started it disappears it lingers and keeps the port bound, which would block
+// the next run with "Address in use" and leave the receive-side console (the
+// only source of throughput/loss/jitter during a run) unreadable.
+func (s *Server) startTunnelServerIdleSweeper() {
+	go func() {
+		ticker := time.NewTicker(tunnelServerIdleSweepInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			s.sweepOrphanTunnelServers()
+		}
+	}()
+}
+
+func (s *Server) sweepOrphanTunnelServers() {
+	s.mu.Lock()
+	jobs := make([]*jobrunner.Job, 0, len(s.jobs))
+	for _, job := range s.jobs {
+		jobs = append(jobs, job)
+	}
+	s.mu.Unlock()
+
+	newestPoll := time.Time{}
+	var orphans []*jobrunner.Job
+	for _, job := range jobs {
+		job.Mu.Lock()
+		last := job.LastPolledAt
+		status := job.Status
+		kind := job.Kind
+		job.Mu.Unlock()
+		if last.After(newestPoll) {
+			newestPoll = last
+		}
+		if kind == "tunnel_iperf3_server" && !jobrunner.IsTerminalStatus(status) {
+			orphans = append(orphans, job)
+		}
+	}
+	if len(orphans) == 0 || newestPoll.IsZero() || time.Since(newestPoll) < tunnelServerIdleTimeout {
+		return
+	}
+	for _, job := range orphans {
+		jobrunner.StopJobProcessTree(job, "tunnel server idle: GUI session gone")
+		log.Printf("sweepOrphanTunnelServers: stopped idle iperf3 server %s (no Agent poll for %s)", job.ID, time.Since(newestPoll).Truncate(time.Second))
+	}
+}
+
 // reclaimTunnelServerPort stops a leftover iperf3 -s that is still holding the
 // requested port and waits for the socket to be released.
 //
@@ -251,14 +310,15 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		return
 	}
 	job := &jobrunner.Job{
-		ID:        jobID,
-		Status:    "starting",
-		ExitCode:  -1,
-		OutputDir: outputDir,
-		StartedAt: time.Now(),
-		Command:   jobrunner.BuildCommandLine(iperf3Info.Path, args),
-		LogLines:  make([]string, 0, 128),
-		Kind:      "tunnel_iperf3_server",
+		ID:           jobID,
+		Status:       "starting",
+		ExitCode:     -1,
+		OutputDir:    outputDir,
+		StartedAt:    time.Now(),
+		Command:      jobrunner.BuildCommandLine(iperf3Info.Path, args),
+		LogLines:     make([]string, 0, 128),
+		Kind:         "tunnel_iperf3_server",
+		LastPolledAt: time.Now(),
 	}
 	s.mu.Lock()
 	s.jobs[jobID] = job

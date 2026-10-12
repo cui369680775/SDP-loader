@@ -6,6 +6,7 @@ import (
 	"quic-loader/internal/jobrunner"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEnrichTunnelFailurePreservesValidCompletion(t *testing.T) {
@@ -113,5 +114,41 @@ func TestTunnelServerPortFromCommand(t *testing.T) {
 		if got := tunnelServerPortFromCommand(command); got != want {
 			t.Fatalf("tunnelServerPortFromCommand(%q) = %d, want %d", command, got, want)
 		}
+	}
+}
+
+// A running tunnel server must survive while its GUI keeps polling (any job
+// being polled means the session is alive), and must be reclaimed once the
+// whole Agent has seen no polling activity past the idle timeout.
+func TestSweepOrphanTunnelServers(t *testing.T) {
+	newServer := func(last time.Time) *jobrunner.Job {
+		return &jobrunner.Job{ID: "tunnel-server-1", Kind: "tunnel_iperf3_server", Status: "running", LastPolledAt: last}
+	}
+
+	// Active session: a client job is polled right now, so the server stays even
+	// though its own last poll is older than the timeout.
+	active := &Server{jobs: map[string]*jobrunner.Job{}, order: []string{"server", "client"}}
+	active.jobs["server"] = newServer(time.Now().Add(-30 * time.Minute))
+	active.jobs["client"] = &jobrunner.Job{ID: "tunnel-client-1", Kind: "tunnel_iperf3", Status: "running", LastPolledAt: time.Now()}
+	active.sweepOrphanTunnelServers()
+	if status := active.jobs["server"].Status; status != "running" {
+		t.Fatalf("active session: server status = %q, want running", status)
+	}
+
+	// Abandoned session: nothing polled for longer than the timeout, so the
+	// orphan server is stopped.
+	abandoned := &Server{jobs: map[string]*jobrunner.Job{}, order: []string{"server"}}
+	abandoned.jobs["server"] = newServer(time.Now().Add(-tunnelServerIdleTimeout - time.Minute))
+	abandoned.sweepOrphanTunnelServers()
+	if status := abandoned.jobs["server"].Status; status == "running" {
+		t.Fatal("abandoned session: orphan server was not reclaimed")
+	}
+}
+
+func TestTunnelServerIdleTimeoutOutlastsGuiPollInterval(t *testing.T) {
+	// The GUI polls on a seconds-level interval, so anything under a few
+	// minutes risks reaping a server that is actually mid-run.
+	if tunnelServerIdleTimeout < 5*time.Minute {
+		t.Fatalf("idle timeout %s is too short to safely distinguish an active run from a gone GUI", tunnelServerIdleTimeout)
 	}
 }

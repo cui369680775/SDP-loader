@@ -156,6 +156,7 @@ func main() {
 	s.handler = recoverHandler("agent", mux)
 	s.startWireGuardPoolSweeper()
 	s.startCategrafSweeper()
+	s.startTunnelServerIdleSweeper()
 
 	log.Printf("quic-remote-agent id=%s transport=%s listening on %s config=%s", s.agentID, s.transport, cfg.Listen, options.ConfigPath)
 	if s.transport == agentconfig.TransportReverse {
