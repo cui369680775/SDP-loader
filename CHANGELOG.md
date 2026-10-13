@@ -1,3 +1,16 @@
+## 2026-10-13 :: 24cc32e :: WireGuard 源地址绑定与监控就绪门控
+
+- business-loader: 新增 net_bind.go，hold_open 与 HTTP 客户端拨号统一经 businessDialContext 绑定 WireGuard 接口源地址；TLS 路径改用 tls.Dialer 在握手前完成绑定，此前 tcp.DialWithDialer 会在命名空间内回落到其他接口
+- Agent/GUI: 容量验收新增监控就绪门控（monitoringMetricCoverage），CPU、磁盘吞吐与 nf_conntrack_count 首轮采样就绪后才进入稳态保持期
+- runJob: 新增 tunnelStartGuardAllows，终态重试与 setTunnelRunning(false) 同栈执行时可绕过仍在闭包中读到旧 running 值的守卫
+- scenarioBuilder: 补充控制层/业务场景步骤解析，覆盖变量绑定与校验分支
+- 隧道图表: TCP 协议下切换为重传与吞吐差时序图，不再显示空的丢包率图
+- download: 新增 formatUnknownError，非 Error 抛出对象也能给出可读报错
+- Tauri: 保存窗口输出改用 UTF-8 编码并对非 UTF-8 路径显式报错，中文路径不再乱码
+- 补充单测：net_bind、AppShellJmxV5Shared、download、monitoringReadiness、runJob、scenarioBuilder
+
+---
+
 ## 2026-10-13 :: cd63856 :: 并发连接 SYN 突发与 0 连接假达标
 
 - 300 个命名空间同瞬各拨 34 条（合计 10200 条）涌向同一目标端口，瞬时 SYN 突发打满目标接受队列，10200 条全部 i/o timeout、后端 total_accepted=0；命名空间握手探测确认链路与端口均可达，Mock 服务端实现正常，根因是缺少拨号节奏控制
