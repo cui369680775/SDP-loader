@@ -1511,3 +1511,28 @@ body,
  * 绑定之前就已触发，浮层会永远停在透明的 enter 状态——现象就是「下拉框点了没反应」。
  * Windows 关闭「动画效果」后 WebView2 就会命中 reduce，这条规则必须留空。
  */
+
+/* 终端管理这类宽表格：antd 默认横向滚动条只有 6px 且藏在表格最底部，
+   鼠标不悬到表格底边既看不见也拖不动，右侧列的文字就这么被截住了。
+   这里把横向滚动条加粗成常显样式，节点列再由 fixed:left 固定，
+   横向拖动时身份信息不丢。 */
+.ui-table ::-webkit-scrollbar:horizontal {
+  height: 12px;
+}
+
+.ui-table ::-webkit-scrollbar-thumb:horizontal {
+  background: var(--ui-border-strong);
+  border-radius: 6px;
+  border: 2px solid var(--ui-surface);
+  background-clip: padding-box;
+}
+
+.ui-table ::-webkit-scrollbar-thumb:horizontal:hover {
+  background: var(--ui-text-3);
+  background-clip: padding-box;
+}
+
+.ui-table ::-webkit-scrollbar-track:horizontal {
+  background: var(--ui-surface-sunken);
+  border-radius: 6px;
+}
