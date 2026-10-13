@@ -161,6 +161,7 @@ export function AppShellJmxV5ContentB() {
     agentPolicyRoles,
     agentPolicySaving,
     agentPolicyTarget,
+    agentKernelText,
     agentResourceRows,
     agentStatusTag,
     agentTaskSummary,
@@ -1329,6 +1330,7 @@ export function AppShellJmxV5ContentB() {
                               const rows = agentResourceRows(agent);
                               return (
                                 <Stack gap="xs">
+                                  <Tooltip title={`${rows.os}${agentKernelText(agent) ? ` · 内核 ${agentKernelText(agent)}` : ""}`}><Text strong ellipsis style={{ maxWidth: 280 }}>系统：{rows.os}</Text></Tooltip>
                                   <Tooltip title={rows.cpu}><Text ellipsis style={{ maxWidth: 280 }}>CPU：{rows.cpu}</Text></Tooltip>
                                   <Tooltip title={rows.memory}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>内存：{rows.memory}</Text></Tooltip>
                                   <Tooltip title={rows.disk}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>磁盘：{rows.disk}</Text></Tooltip>
@@ -3617,6 +3619,7 @@ export function AppShellJmxV5ContentB() {
                       const rows = agentResourceRows(agent);
                       return (
                         <Space direction="vertical" size={2}>
+                          <Tooltip title={`${rows.os}${agentKernelText(agent) ? ` · 内核 ${agentKernelText(agent)}` : ""}`}><Text strong ellipsis style={{ maxWidth: 280 }}>系统：{rows.os}</Text></Tooltip>
                           <Tooltip title={rows.cpu}><Text ellipsis style={{ maxWidth: 280 }}>CPU：{rows.cpu}</Text></Tooltip>
                           <Tooltip title={rows.memory}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>内存：{rows.memory}</Text></Tooltip>
                           <Tooltip title={rows.disk}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>磁盘：{rows.disk}</Text></Tooltip>
