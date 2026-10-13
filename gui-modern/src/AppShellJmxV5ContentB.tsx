@@ -1277,6 +1277,7 @@ export function AppShellJmxV5ContentB() {
                           {
                             title: "节点",
                             width: 330,
+                            fixed: "left",
                             render: (_, agent: Agent) => (
                               <Stack gap="xs">
                                 <Space size={6} wrap>
@@ -3578,6 +3579,7 @@ export function AppShellJmxV5ContentB() {
                   {
                     title: "节点",
                     width: 330,
+                    fixed: "left",
                     render: (_, agent: Agent) => (
                       <Space direction="vertical" size={2} style={{ width: "100%" }}>
                         <Space size={6} wrap>
