@@ -37,14 +37,69 @@ describe("connectionMonitoring", () => {
     expect(pointAt110?.readyClients).toBe(10);
   });
 
-  it("handles fallback when only max_business_tcp_tls_connections is present", () => {
+  it("refuses to invent a ramp when no windows, buckets or run envelope exist", () => {
     const capacity = {
       max_business_tcp_tls_connections: 1000,
       new_business_connections_per_sec: 100
     };
     const points = reconstructConnectionTimeline(capacity, 1000, 20);
-    expect(points.length).toBe(3);
-    expect(points[1].clientConnections).toBe(1000);
+    expect(points).toEqual([]);
+  });
+
+  it("draws an honest zero line on the real run envelope when nothing connected", () => {
+    const capacity = {
+      max_business_tcp_tls_connections: 0,
+      new_business_connections_per_sec: 0
+    };
+    const points = reconstructConnectionTimeline(
+      capacity,
+      10000,
+      300,
+      { startedAtMs: 1_000_000, endedAtMs: 1_060_000 }
+    );
+    expect(points.length).toBe(2);
+    expect(points[0].timestamp).toBe(1_000_000);
+    expect(points[1].timestamp).toBe(1_060_000);
+    expect(points.every((p) => p.clientConnections === 0)).toBe(true);
+    expect(points[0].targetConnections).toBe(10000);
+  });
+
+  it("aligns backend samples by timestamp instead of smearing the latest value", () => {
+    const capacity = {
+      max_business_tcp_tls_connections: 100,
+      hold_open_connection_windows: [
+        { started_at_unix_ms: 100000, ended_at_unix_ms: 130000, connections: 100 }
+      ]
+    };
+    const points = reconstructConnectionTimeline(
+      capacity,
+      100,
+      5,
+      undefined,
+      [
+        { atMs: 105000, activeConnections: 40 },
+        { atMs: 125000, activeConnections: 90 }
+      ]
+    );
+    const at110 = points.find((p) => p.timestamp === 110000);
+    const at130 = points.find((p) => p.timestamp === 130000);
+    expect(at110?.backendConnections).toBe(40);
+    expect(at130?.backendConnections).toBe(90);
+  });
+
+  it("keeps the backend series visible when the only observation is zero", () => {
+    const opt = concurrentConnectionsTrendOption([
+      {
+        time: "12:00:00",
+        timestamp: 1000,
+        clientConnections: 0,
+        backendConnections: 0,
+        targetConnections: 100,
+        newConnectionsPerSec: 0,
+        readyClients: 5
+      }
+    ], 100);
+    expect(opt.legend.data).toContain("后端维持连接");
   });
 
   it("generates valid ECharts options", () => {

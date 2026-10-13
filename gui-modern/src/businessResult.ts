@@ -355,6 +355,12 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
     failure_samples: []
   };
   for (const summary of valid) {
+		// 保留真实的运行起止时间包络：并发验收实测为 0 时，前端要靠它画出
+		// 带真实时间轴的 0 曲线，而不是"暂无采样"。
+		const start = typeof summary.run_started_at === "string" ? summary.run_started_at : "";
+		const end = typeof summary.run_ended_at === "string" ? summary.run_ended_at : "";
+		if (start && (!merged.run_started_at || start < merged.run_started_at)) merged.run_started_at = start;
+		if (end && end > (merged.run_ended_at || "")) merged.run_ended_at = end;
 		const runtime = businessRuntimeCounts(summary);
 		merged.configured_concurrency += numberValue(summary.configured_concurrency) || numberValue(summary.worker_count) || runtime.target;
 		merged.active_workers += numberValue(summary.active_workers) || runtime.started;

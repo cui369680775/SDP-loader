@@ -27,7 +27,9 @@ export function shortTimeFormat(timeStrOrMs: string | number): string {
 export function reconstructConnectionTimeline(
   capacity: any,
   targetConnections = 0,
-  readyClients = 0
+  readyClients = 0,
+  runRange?: { startedAtMs?: number; endedAtMs?: number },
+  backendSamples?: Array<{ atMs: number; activeConnections: number }>
 ): ConnectionMonitoringPoint[] {
   if (!capacity || typeof capacity !== "object") return [];
 
@@ -41,31 +43,27 @@ export function reconstructConnectionTimeline(
       ? capacity.new_business_connections_per_sec_buckets
       : {};
 
-  // If no windows and no rate buckets, but max connections is recorded
+  // Neither hold-open windows nor success CPS buckets: the run measured nothing.
+  // Without a real run envelope we refuse to invent timestamps, so the UI shows
+  // "no samples" instead of a fabricated ramp. With the envelope we emit the two
+  // endpoints as observed zeros, which is the honest picture of a 0-connection run.
   const maxConn = Number(capacity.max_business_tcp_tls_connections || 0);
   if (!windows.length && !Object.keys(rateBuckets).length) {
-    if (maxConn <= 0) return [];
-    const now = Date.now();
+    const startedAtMs = Number(runRange?.startedAtMs) || 0;
+    const endedAtMs = Number(runRange?.endedAtMs) || 0;
+    if (!(startedAtMs > 0 && endedAtMs > startedAtMs)) return [];
     return [
       {
-        time: shortTimeFormat(now - 60000),
-        timestamp: now - 60000,
-        clientConnections: 0,
-        targetConnections,
-        newConnectionsPerSec: 0,
-        readyClients
-      },
-      {
-        time: shortTimeFormat(now - 30000),
-        timestamp: now - 30000,
+        time: shortTimeFormat(startedAtMs),
+        timestamp: startedAtMs,
         clientConnections: maxConn,
         targetConnections,
         newConnectionsPerSec: Number(capacity.new_business_connections_per_sec || 0),
         readyClients
       },
       {
-        time: shortTimeFormat(now),
-        timestamp: now,
+        time: shortTimeFormat(endedAtMs),
+        timestamp: endedAtMs,
         clientConnections: maxConn,
         targetConnections,
         newConnectionsPerSec: 0,
@@ -75,8 +73,8 @@ export function reconstructConnectionTimeline(
   }
 
   // Find min and max timestamp across windows and rate buckets
-  let minMs = Number.MAX_SAFE_INTEGER;
-  let maxMs = 0;
+  let minMs = Number(runRange?.startedAtMs) > 0 ? Number(runRange?.startedAtMs) : Number.MAX_SAFE_INTEGER;
+  let maxMs = Number(runRange?.endedAtMs) || 0;
 
   for (const w of windows) {
     if (w.started_at_unix_ms < minMs) minMs = w.started_at_unix_ms;
@@ -93,8 +91,11 @@ export function reconstructConnectionTimeline(
   }
 
   if (minMs >= maxMs) {
-    minMs = Date.now() - 60000;
-    maxMs = Date.now();
+    const startedAtMs = Number(runRange?.startedAtMs) || 0;
+    const endedAtMs = Number(runRange?.endedAtMs) || 0;
+    if (!(startedAtMs > 0 && endedAtMs > startedAtMs)) return [];
+    minMs = startedAtMs;
+    maxMs = endedAtMs;
   }
 
   // Sample second by second (or bucketed if span > 300s)
@@ -116,14 +117,28 @@ export function reconstructConnectionTimeline(
     const secUnix = Math.floor(t / 1000);
     const cps = Number(rateBuckets[String(secUnix)] || rateBuckets[String(t)] || 0);
 
-    points.push({
+    const point: ConnectionMonitoringPoint = {
       time: shortTimeFormat(t),
       timestamp: t,
       clientConnections: active,
       targetConnections,
       newConnectionsPerSec: cps,
       readyClients
-    });
+    };
+
+    // Backend counts are polled every 2s during the run. Attach the most recent
+    // real observation to each point so the dual-end series shows what was
+    // actually sampled instead of one "latest" value smeared over all history.
+    if (backendSamples && backendSamples.length) {
+      let observed: number | undefined;
+      for (const sample of backendSamples) {
+        if (sample.atMs <= t) observed = sample.activeConnections;
+        else break;
+      }
+      point.backendConnections = observed;
+    }
+
+    points.push(point);
   }
 
   return points;
@@ -136,7 +151,9 @@ export function concurrentConnectionsTrendOption(
   points: ConnectionMonitoringPoint[],
   targetConnections = 0
 ) {
-  const hasBackend = points.some((p) => p.backendConnections !== undefined && p.backendConnections > 0);
+  // 后端确实采到过数据就画出来，哪怕全为 0。全 0 是一条真实观测（后端一条都没
+  // accept），藏掉它等于把失败的证据从图上抹掉。
+  const hasBackend = points.some((p) => p.backendConnections !== undefined);
 
   const legendData = ["客户端维持连接"];
   if (hasBackend) legendData.push("后端维持连接");

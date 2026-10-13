@@ -453,6 +453,8 @@ type WireGuardCapacityRun = {
   targetRps?: number;
   durationSec: number;
 };
+  /** 并发保持连接的拨号发起速率（连接/秒，0=不限速）。用于抑制 SYN 突发。 */
+  dialRps?: number;
 
 type WireGuardClientsBusinessStartOptions = {
   completionBehavior?: "result" | "stay";
@@ -2729,7 +2731,16 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
 		durationSec: capacity ? Math.max(5, Number(capacity.durationSec || 0)) : Math.max(5, Number(model.wireguardClientSim.loadDurationSec || 60)),
 		duration: `${capacity ? Math.max(5, Number(capacity.durationSec || 0)) : Math.max(5, Number(model.wireguardClientSim.loadDurationSec || 60))}s`,
 		concurrency: requestedClientCount,
-		rps: capacity?.metric === "new_connections" ? Math.max(0, Number(capacity.targetRps || 0)) : Number(model.wireguardClientSim.loadTargetRps || 0),
+		rps: capacity?.metric === "new_connections"
+			? Math.max(0, Number(capacity.targetRps || 0))
+			: capacity?.metric === "concurrent_connections"
+				// 并发保持连接按全局速率限速发起：全部连接瞬间涌向同一目标端口会把
+				// 接受队列打满，导致所有拨号超时（实测 10200 条零成功）。每个命名空间是
+				// 独立进程，rps 是每进程上限，所以这里按客户端数分摊成全局速率。
+				? requestedClientCount > 0
+					? Math.max(0, Number(capacity.dialRps || 0)) / requestedClientCount
+					: 0
+				: Number(model.wireguardClientSim.loadTargetRps || 0),
         scenarioIds: wireGuardBusinessScenarioIds,
         scenarioAssignments: equalScenarioAssignments(wireGuardBusinessScenarioIds)
       }];

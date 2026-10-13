@@ -4423,6 +4423,26 @@ func mergeWireGuardClientBusinessSummaries(summaries []map[string]any) map[strin
 		merged["failure_samples"] = append(merged["failure_samples"].([]any), sliceFromAny(summary["failure_samples"])...)
 	}
 	merged["elapsed_sec"] = maxElapsed
+	// 多命名空间汇总时保留真实的运行起止时间包络。前端要用它给"实测 0 连接"
+	// 的并发验收画出带真实时间轴的 0 曲线；丢了这个包络就只能显示"暂无采样"。
+	runStart := ""
+	runEnd := ""
+	for _, summary := range valid {
+		start := stringFromAny(summary["run_started_at"])
+		end := stringFromAny(summary["run_ended_at"])
+		if start != "" && (runStart == "" || start < runStart) {
+			runStart = start
+		}
+		if end != "" && end > runEnd {
+			runEnd = end
+		}
+	}
+	if runStart != "" {
+		merged["run_started_at"] = runStart
+	}
+	if runEnd != "" {
+		merged["run_ended_at"] = runEnd
+	}
 	total := intFromAny(merged["total_requests"])
 	success := intFromAny(merged["successful_count"])
 	if total > 0 {
