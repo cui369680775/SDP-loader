@@ -1119,6 +1119,71 @@ export function tokenKeepaliveRepresentativeError(summary: any): string {
   return "";
 }
 
+export type AgentResourceRows = {
+  cpu: string;
+  memory: string;
+  disk: string;
+};
+
+export function agentArchText(agent: Agent): string {
+  const arch = String(agent.arch || "").toLowerCase();
+  if (arch === "amd64" || arch === "x86_64" || arch === "x86-64") return "x86_64";
+  if (arch === "arm64" || arch === "aarch64") return "ARM64";
+  return agent.arch || "";
+}
+
+function agentBytesText(bytes?: number): string {
+  const value = Number(bytes || 0);
+  if (value <= 0) return "";
+  if (value >= 1024 ** 3) return `${fixedNumber(value / 1024 ** 3, value / 1024 ** 3 >= 100 ? 0 : 1)}GB`;
+  if (value >= 1024 ** 2) return `${fixedNumber(value / 1024 ** 2, 0)}MB`;
+  return `${fixedNumber(value / 1024, 0)}KB`;
+}
+
+export function agentResourceRows(agent: Agent): AgentResourceRows {
+  const metrics = agent.host_metrics || {};
+  const cores = Number(metrics.cpu_count || agent.cpu_num || 0);
+  const arch = agentArchText(agent);
+  const model = String(metrics.cpu_model || "").trim();
+  const cpuParts = [arch || "架构未识别", cores > 0 ? `${cores}核` : "核数未识别"];
+  if (model) cpuParts.push(model);
+  const cpu = cpuParts.join(" · ");
+
+  const memoryParts: string[] = [];
+  const memTotal = agentBytesText(metrics.memory_total_bytes);
+  if (memTotal) memoryParts.push(memTotal);
+  const memType = String(metrics.memory_type || "").trim();
+  const memSpeed = Number(metrics.memory_speed_mhz || 0);
+  if (memType) memoryParts.push(memType + (memSpeed > 0 ? ` ${memSpeed}MHz` : ""));
+  const memAvailable = agentBytesText(metrics.memory_available_bytes);
+  let memory = memoryParts.length ? memoryParts.join(" · ") : "未识别";
+  if (!memType && memAvailable) memory += ` · 可用 ${memAvailable}`;
+
+  const disks = (metrics.disk_devices || []).filter((item) => item && item.name);
+  const summed = disks.reduce((sum, item) => sum + Number(item.size_bytes || 0), 0);
+  const diskTotal = Number(metrics.disk_total_bytes || 0) || summed;
+  let disk: string;
+  if (disks.length) {
+    const kinds = new Set(disks.map((item) => (item.rotational ? "机械" : "SSD")));
+    const kindText = kinds.size > 1 ? "SSD+机械" : disks[0].rotational ? "机械" : "SSD";
+    const parts: string[] = [];
+    if (diskTotal > 0) parts.push(`合计 ${agentBytesText(diskTotal)}`);
+    parts.push(`${disks.length} 块 · ${kindText}`);
+    disk = parts.join(" · ");
+  } else if (diskTotal > 0) {
+    disk = `合计 ${agentBytesText(diskTotal)} · 类型未识别`;
+  } else {
+    disk = "未识别";
+  }
+  return { cpu, memory, disk };
+}
+
+export function agentTaskSummary(agent: Agent): { running: number; finished: number; total: number } {
+  const total = Number(agent.jobs_total || 0);
+  const running = Number(agent.jobs_running || 0);
+  return { running, finished: Math.max(total - running, 0), total };
+}
+
 export function agentResourceText(agent: Agent): string {
   const cpu = agent.host_metrics?.cpu_count || agent.cpu_num ? `${agent.host_metrics?.cpu_count || agent.cpu_num}核` : "";
   const available = Number(agent.host_metrics?.memory_available_bytes || 0);

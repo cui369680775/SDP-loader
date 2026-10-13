@@ -41,6 +41,7 @@ func CollectHost(namespaceSupported bool) HostSnapshot {
 	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
 		snapshot.FDUsed = uint64(len(entries))
 	}
+	enrichHardware(&snapshot)
 	if entries, err := os.ReadDir("/var/run/netns"); err == nil {
 		snapshot.NamespaceCount = len(entries)
 	}

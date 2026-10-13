@@ -161,8 +161,9 @@ export function AppShellJmxV5ContentB() {
     agentPolicyRoles,
     agentPolicySaving,
     agentPolicyTarget,
-    agentResourceText,
+    agentResourceRows,
     agentStatusTag,
+    agentTaskSummary,
     agentTimerRef,
     agentToken,
     agentUpdateState,
@@ -1264,7 +1265,7 @@ export function AppShellJmxV5ContentB() {
                       </Toolbar>
                       {!model.tunnel.reverse ? renderSSHManagedAgentPanel() : null}
                       <Table
-                        {...dataTable<Agent>({ scrollX: 1180 })}
+                        {...dataTable<Agent>({ scrollX: 1480 })}
                         pagination={{ pageSize: 8, showSizeChanger: false }}
                         className="ui-table agent-table"
                         rowKey="id"
@@ -1322,14 +1323,33 @@ export function AppShellJmxV5ContentB() {
                             }
                           },
                           {
-                            title: "资源 / 任务",
+                            title: "资源",
+                            width: 300,
+                            render: (_, agent: Agent) => {
+                              const rows = agentResourceRows(agent);
+                              return (
+                                <Stack gap="xs">
+                                  <Tooltip title={rows.cpu}><Text ellipsis style={{ maxWidth: 280 }}>CPU：{rows.cpu}</Text></Tooltip>
+                                  <Tooltip title={rows.memory}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>内存：{rows.memory}</Text></Tooltip>
+                                  <Tooltip title={rows.disk}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>磁盘：{rows.disk}</Text></Tooltip>
+                                </Stack>
+                              );
+                            }
+                          },
+                          {
+                            title: "任务",
                             width: 150,
-                            render: (_, agent: Agent) => (
-                              <Stack gap="xs">
-                                <Text>{agentResourceText(agent)}</Text>
-                                <Text type="secondary">任务 {agent.jobs_running || 0}/{agent.jobs_total || 0}</Text>
-                              </Stack>
-                            )
+                            render: (_, agent: Agent) => {
+                              const task = agentTaskSummary(agent);
+                              return (
+                                <Stack gap="xs">
+                                  <Text>执行中 {task.running}</Text>
+                                  <Tooltip title={`已下发任务总数 ${task.total}，其中执行中 ${task.running}，已执行完成 ${task.finished}`}>
+                                    <Text type="secondary">已下发完成 {task.finished}</Text>
+                                  </Tooltip>
+                                </Stack>
+                              );
+                            }
                           },
                           {
                             title: "能力",
@@ -3545,7 +3565,7 @@ export function AppShellJmxV5ContentB() {
                 </Toolbar>
                 {!model.tunnel.reverse ? renderSSHManagedAgentPanel() : null}
               <Table
-                {...dataTable<Agent>({ scrollX: 1180 })}
+                {...dataTable<Agent>({ scrollX: 1480 })}
                 pagination={{ pageSize: 8, showSizeChanger: false }}
                 className="ui-table agent-table"
                 rowKey="id"
@@ -3591,14 +3611,33 @@ export function AppShellJmxV5ContentB() {
                     }
                   },
                   {
-                    title: "资源 / 任务",
+                    title: "资源",
+                    width: 300,
+                    render: (_, agent: Agent) => {
+                      const rows = agentResourceRows(agent);
+                      return (
+                        <Space direction="vertical" size={2}>
+                          <Tooltip title={rows.cpu}><Text ellipsis style={{ maxWidth: 280 }}>CPU：{rows.cpu}</Text></Tooltip>
+                          <Tooltip title={rows.memory}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>内存：{rows.memory}</Text></Tooltip>
+                          <Tooltip title={rows.disk}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>磁盘：{rows.disk}</Text></Tooltip>
+                        </Space>
+                      );
+                    }
+                  },
+                  {
+                    title: "任务",
                     width: 150,
-                    render: (_, agent: Agent) => (
-                      <Space direction="vertical" size={2}>
-                        <Text>{agentResourceText(agent)}</Text>
-                        <Text type="secondary">任务 {agent.jobs_running || 0}/{agent.jobs_total || 0}</Text>
-                      </Space>
-                    )
+                    render: (_, agent: Agent) => {
+                      const task = agentTaskSummary(agent);
+                      return (
+                        <Space direction="vertical" size={2}>
+                          <Text>执行中 {task.running}</Text>
+                          <Tooltip title={`已下发任务总数 ${task.total}，其中执行中 ${task.running}，已执行完成 ${task.finished}`}>
+                            <Text type="secondary">已下发完成 {task.finished}</Text>
+                          </Tooltip>
+                        </Space>
+                      );
+                    }
                   },
                   {
                     title: "能力",

@@ -17,17 +17,32 @@ const (
 	StatusInvalid  Status = "invalid"
 )
 
+// DiskDevice 描述一块物理磁盘。终端管理的「资源」列要展示磁盘大小与 SSD/机械，
+// /sys/block/<dev>/queue/rotational 是唯一无需 root、跨发行版稳定的判定依据；型号
+// 取 device/model，仅作展示。
+type DiskDevice struct {
+	Name       string `json:"name"`
+	SizeBytes  uint64 `json:"size_bytes"`
+	Rotational bool   `json:"rotational"`
+	Model      string `json:"model,omitempty"`
+}
+
 type HostSnapshot struct {
-	CapturedAt           time.Time `json:"captured_at"`
-	CPUCount             int       `json:"cpu_count"`
-	Load1                float64   `json:"load_1,omitempty"`
-	MemoryTotalBytes     uint64    `json:"memory_total_bytes,omitempty"`
-	MemoryAvailableBytes uint64    `json:"memory_available_bytes,omitempty"`
-	FDLimit              uint64    `json:"fd_limit,omitempty"`
-	FDUsed               uint64    `json:"fd_used,omitempty"`
-	NamespaceCount       int       `json:"namespace_count,omitempty"`
-	NamespaceSupported   bool      `json:"namespace_supported"`
-	Goroutines           int       `json:"goroutines"`
+	CapturedAt           time.Time    `json:"captured_at"`
+	CPUCount             int          `json:"cpu_count"`
+	CPUModel             string       `json:"cpu_model,omitempty"`
+	Load1                float64      `json:"load_1,omitempty"`
+	MemoryTotalBytes     uint64       `json:"memory_total_bytes,omitempty"`
+	MemoryAvailableBytes uint64       `json:"memory_available_bytes,omitempty"`
+	MemoryType           string       `json:"memory_type,omitempty"`
+	MemorySpeedMHz       int          `json:"memory_speed_mhz,omitempty"`
+	FDLimit              uint64       `json:"fd_limit,omitempty"`
+	DiskTotalBytes       uint64       `json:"disk_total_bytes,omitempty"`
+	DiskDevices          []DiskDevice `json:"disk_devices,omitempty"`
+	FDUsed               uint64       `json:"fd_used,omitempty"`
+	NamespaceCount       int          `json:"namespace_count,omitempty"`
+	NamespaceSupported   bool         `json:"namespace_supported"`
+	Goroutines           int          `json:"goroutines"`
 }
 
 type RuntimeSnapshot struct {
