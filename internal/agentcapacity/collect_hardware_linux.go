@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,6 +17,7 @@ import (
 // 磁盘清单（大小 + SSD/机械）。数据全部来自 /proc 与 /sys，只有内存类型需要
 // dmidecode（带 2 秒超时；虚拟机/容器里 DMI 不可读就留空，页面显示「未识别」而不是猜）。
 func enrichHardware(snapshot *HostSnapshot) {
+	snapshot.OSName, snapshot.OSVersion, snapshot.OSPrettyName, snapshot.KernelRelease = readOSProfile()
 	snapshot.CPUModel = readCPUModel()
 	snapshot.MemoryType, snapshot.MemorySpeedMHz = readMemoryType()
 	snapshot.DiskDevices = readDiskDevices()
@@ -49,7 +51,21 @@ func parseCPUModel(cpuinfo string) string {
 	return ""
 }
 
+// 内存类型是出厂硬件常量，进程生命周期内不会变；dmidecode 需要读取
+// /dev/mem 或 /sys/firmware/dmi，普通账号会被拒（并可能耗满超时），而
+// HostSnapshot 按轮询周期反复采集，因此只探测一次并缓存（含失败结果）。
+var memoryTypeOnce sync.Once
+var cachedMemoryType string
+var cachedMemorySpeedMHz int
+
 func readMemoryType() (memoryType string, speedMHz int) {
+	memoryTypeOnce.Do(func() {
+		cachedMemoryType, cachedMemorySpeedMHz = probeMemoryType()
+	})
+	return cachedMemoryType, cachedMemorySpeedMHz
+}
+
+func probeMemoryType() (memoryType string, speedMHz int) {
 	path, err := exec.LookPath("dmidecode")
 	if err != nil {
 		return "", 0
@@ -57,7 +73,9 @@ func readMemoryType() (memoryType string, speedMHz int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, path, "-t", "17").Output()
-	if err != nil {
+	// 非 root 时 dmidecode 可能先输出一堆 Permission denied 再非 0 退出，
+	// 只要没解析出合法 Type 就按「拿不到」处理，不把噪声当数据。
+	if err != nil && len(out) == 0 {
 		return "", 0
 	}
 	return parseDmiMemoryType(string(out))
@@ -143,4 +161,94 @@ func readUintFile(path string) (uint64, error) {
 		return 0, err
 	}
 	return value, nil
+}
+
+// readOSProfile 读系统发行版信息：/etc/os-release 是 systemd/fhs 的标准位置，
+// /usr/lib/os-release 是其替代路径。目标是让页面能区分「麒麟 V10」「CentOS 8.3」
+// 这类同名 linux 发行版（只报 GOOS=linux 没有区分度），两个文件普通账号都可读。
+// readOSProfile 读系统发行版信息。/etc/os-release 是 systemd/fhs 的事实标准，
+// 但并非所有系统都有：老 CentOS 7 只有 /etc/centos-release，Ubuntu 走
+// /etc/lsb-release，SUSE 有 /etc/SUSE-release，Debian 有 /etc/debian_version。
+// 因此按 os-release → *-release → lsb-release → debian_version 逐级兜底，
+// 目标是任何机器都能报出可辨认的系统名，而不是一片空白。
+func readOSProfile() (name string, version string, pretty string, kernel string) {
+	name, version, pretty = readOSReleaseFiles()
+	if name == "" && pretty == "" {
+		name, version, pretty = readLegacyReleaseFiles()
+	}
+	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+		kernel = strings.TrimSpace(string(data))
+	}
+	return name, version, pretty, kernel
+}
+
+func readOSReleaseFiles() (name string, version string, pretty string) {
+	for _, path := range []string{"/etc/os-release", "/usr/lib/os-release"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		fields := parseOSRelease(string(data))
+		if fields["NAME"] != "" || fields["PRETTY_NAME"] != "" {
+			return fields["NAME"], fields["VERSION"], fields["PRETTY_NAME"]
+		}
+	}
+	return "", "", ""
+}
+
+func readLegacyReleaseFiles() (name string, version string, pretty string) {
+	for _, item := range []struct {
+		path string
+		name string
+	}{
+		{"/etc/centos-release", "CentOS Linux"},
+		{"/etc/redhat-release", "Red Hat Enterprise Linux"},
+		{"/etc/SuSE-release", "SUSE Linux Enterprise Server"},
+		{"/etc/system-release", "Linux"},
+	} {
+		if data, err := os.ReadFile(item.path); err == nil {
+			text := strings.TrimSpace(string(data))
+			if text != "" {
+				return item.name, text, text
+			}
+		}
+	}
+	if data, err := os.ReadFile("/etc/lsb-release"); err == nil {
+		fields := parseOSRelease(string(data))
+		if fields["DISTRIB_ID"] != "" || fields["DISTRIB_DESCRIPTION"] != "" {
+			return fields["DISTRIB_ID"], fields["DISTRIB_RELEASE"], fields["DISTRIB_DESCRIPTION"]
+		}
+	}
+	if data, err := os.ReadFile("/etc/debian_version"); err == nil {
+		if text := strings.TrimSpace(string(data)); text != "" {
+			return "Debian", text, "Debian " + text
+		}
+	}
+	return "", "", ""
+}
+
+// parseOSRelease 解析 KEY="value" 格式，兼容带转义引号的单引号值。
+func parseOSRelease(content string) map[string]string {
+	fields := make(map[string]string)
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && strings.HasPrefix(value, "`") && strings.HasSuffix(value, "`") {
+			value = strings.Trim(value, "`")
+		} else if len(value) >= 2 && strings.HasPrefix(value, "'") && strings.HasSuffix(value, "'") {
+			value = value[1 : len(value)-1]
+		} else if len(value) >= 2 && strings.HasPrefix(value, "\"") && strings.HasSuffix(value, "\"") {
+			value = value[1 : len(value)-1]
+		}
+		fields[key] = value
+	}
+	return fields
 }

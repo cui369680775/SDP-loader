@@ -49,3 +49,29 @@ func TestIsPhysicalDiskName(t *testing.T) {
 		}
 	}
 }
+
+func TestParseOSRelease(t *testing.T) {
+	// 麒麟 V10：系统级 /etc/os-release 的典型内容
+	kylin := "NAME=\"Kylin Linux Advanced Server\"\n" +
+		"VERSION=\"V10 (Halberd)\"\n" +
+		"ID=kylin\n" +
+		"VERSION_ID=V10\n" +
+		"PRETTY_NAME=\"Kylin Linux Advanced Server V10 (Halberd)\"\n"
+	fields := parseOSRelease(kylin)
+	if fields["NAME"] != "Kylin Linux Advanced Server" || fields["VERSION"] != "V10 (Halberd)" || fields["PRETTY_NAME"] != "Kylin Linux Advanced Server V10 (Halberd)" || fields["VERSION_ID"] != "V10" {
+		t.Fatalf("parseOSRelease(kylin) = %#v", fields)
+	}
+
+	// CentOS 8.3：未加引号的值 + 单引号值都要能解析
+	centos := "NAME=\"CentOS Linux\"\nVERSION='8'\nID=\"centos\"\nVERSION_ID=\"8\"\nPRETTY_NAME=\"CentOS Linux 8 (Core)\"\n"
+	fields = parseOSRelease(centos)
+	if fields["NAME"] != "CentOS Linux" || fields["VERSION"] != "8" || fields["ID"] != "centos" {
+		t.Fatalf("parseOSRelease(centos) = %#v", fields)
+	}
+
+	// 注释行与空行必须跳过；反引号包裹按 shell 习惯去壳
+	fields = parseOSRelease("# comment\n\nNAME=`Ubuntu`\n")
+	if fields["NAME"] != "Ubuntu" {
+		t.Fatalf("parseOSRelease(backtick) = %#v", fields)
+	}
+}

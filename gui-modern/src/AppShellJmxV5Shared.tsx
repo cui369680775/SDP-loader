@@ -1120,10 +1120,26 @@ export function tokenKeepaliveRepresentativeError(summary: any): string {
 }
 
 export type AgentResourceRows = {
+  os: string;
   cpu: string;
   memory: string;
   disk: string;
 };
+
+export function agentOSText(agent: Agent): string {
+  const metrics = agent.host_metrics || {};
+  const pretty = String(metrics.os_pretty_name || "").trim();
+  if (pretty) return pretty;
+  const name = String(metrics.os_name || "").trim();
+  const version = String(metrics.os_version || "").trim();
+  if (name || version) return [name, version].filter(Boolean).join(" ");
+  // os-release 是事实标准，但极老发行版可能缺失；此时只报内核也不至于空白。
+  return agent.os && agent.os !== "linux" ? agent.os : "未识别";
+}
+
+export function agentKernelText(agent: Agent): string {
+  return String((agent.host_metrics || {}).kernel_release || "").trim();
+}
 
 export function agentArchText(agent: Agent): string {
   const arch = String(agent.arch || "").toLowerCase();
@@ -1175,7 +1191,8 @@ export function agentResourceRows(agent: Agent): AgentResourceRows {
   } else {
     disk = "未识别";
   }
-  return { cpu, memory, disk };
+  const os = agentOSText(agent);
+  return { os, cpu, memory, disk };
 }
 
 export function agentTaskSummary(agent: Agent): { running: number; finished: number; total: number } {

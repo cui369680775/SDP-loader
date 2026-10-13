@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentResourceRows, agentTaskSummary } from "./AppShellJmxV5Shared";
+import { agentKernelText, agentOSText, agentResourceRows, agentTaskSummary } from "./AppShellJmxV5Shared";
 
 // 终端管理「资源」列曾把 CPU/内存/容量建议挤在一行里，磁盘信息与 CPU 型号/内存
 // 类型完全看不到；这里锁定三行结构与兜底文案（拿不到就写"未识别"，不许猜）。
@@ -11,6 +11,10 @@ describe("agentResourceRows", () => {
       host_metrics: {
         cpu_count: 8,
         cpu_model: "Intel(R) Xeon(R) Gold 6230R CPU @ 2.10GHz",
+        os_name: "Kylin Linux Advanced Server",
+        os_version: "V10 (Halberd)",
+        os_pretty_name: "Kylin Linux Advanced Server V10 (Halberd)",
+        kernel_release: "4.19.90-89.26.v2401.ky10.x86_64",
         memory_total_bytes: 15423668224,
         memory_available_bytes: 6825955328,
         memory_type: "DDR4",
@@ -22,6 +26,7 @@ describe("agentResourceRows", () => {
         ],
       },
     } as never);
+    expect(rows.os).toBe("Kylin Linux Advanced Server V10 (Halberd)");
     expect(rows.cpu).toContain("x86_64");
     expect(rows.cpu).toContain("8核");
     expect(rows.cpu).toContain("6230R");
@@ -46,6 +51,7 @@ describe("agentResourceRows", () => {
 
   it("falls back to 未识别 instead of guessing when metrics are missing", () => {
     const rows = agentResourceRows({ host_metrics: { cpu_count: 2 } } as never);
+    expect(rows.os).toBe("未识别");
     expect(rows.cpu).toContain("2核");
     expect(rows.memory).toBe("未识别");
     expect(rows.disk).toBe("未识别");
@@ -73,5 +79,27 @@ describe("agentTaskSummary", () => {
 
   it("treats missing counters as zero", () => {
     expect(agentTaskSummary({} as never)).toEqual({ running: 0, finished: 0, total: 0 });
+  });
+});
+
+// os-release 不是所有系统都有；只有 os_name/os_version 或两者全空时，页面应
+// 依次退到 NAME+VERSION、"未识别"，绝不把 GOOS=linux 当系统名展示。
+describe("agentOSText", () => {
+  it("prefers pretty name, then name+version", () => {
+    expect(agentOSText({ host_metrics: { os_pretty_name: "CentOS Linux 8 (Core)", os_name: "CentOS Linux", os_version: "8" } } as never)).toBe("CentOS Linux 8 (Core)");
+    expect(agentOSText({ host_metrics: { os_name: "CentOS Linux", os_version: "8 (Core)" } } as never)).toBe("CentOS Linux 8 (Core)");
+  });
+
+  it("falls back to 非 linux 的 os 字段, 最后才是未识别", () => {
+    expect(agentOSText({ os: "windows", host_metrics: {} } as never)).toBe("windows");
+    expect(agentOSText({ os: "linux", host_metrics: {} } as never)).toBe("未识别");
+    expect(agentOSText({ host_metrics: {} } as never)).toBe("未识别");
+  });
+});
+
+describe("agentKernelText", () => {
+  it("returns kernel release or empty string", () => {
+    expect(agentKernelText({ host_metrics: { kernel_release: "4.19.90" } } as never)).toBe("4.19.90");
+    expect(agentKernelText({ host_metrics: {} } as never)).toBe("");
   });
 });

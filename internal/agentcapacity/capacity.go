@@ -30,6 +30,10 @@ type DiskDevice struct {
 type HostSnapshot struct {
 	CapturedAt           time.Time    `json:"captured_at"`
 	CPUCount             int          `json:"cpu_count"`
+	OSName               string       `json:"os_name,omitempty"`
+	OSVersion            string       `json:"os_version,omitempty"`
+	OSPrettyName         string       `json:"os_pretty_name,omitempty"`
+	KernelRelease        string       `json:"kernel_release,omitempty"`
 	CPUModel             string       `json:"cpu_model,omitempty"`
 	Load1                float64      `json:"load_1,omitempty"`
 	MemoryTotalBytes     uint64       `json:"memory_total_bytes,omitempty"`
