@@ -502,6 +502,28 @@ export type CapacityPeakProbeDecision = {
   explanation: string;
 };
 
+export type PeakProbeBounds = {
+  starting: number;
+  ceiling: number;
+  resolution: number;
+};
+
+export function resolvePeakProbeBounds(input: {
+  starting: number;
+  configuredCeiling?: number;
+  resourceCeiling?: number;
+  resolution?: number;
+}): PeakProbeBounds {
+  const starting = Math.max(1, finiteNumber(input.starting) ?? 1);
+  const configured = finiteNumber(input.configuredCeiling);
+  const resource = finiteNumber(input.resourceCeiling);
+  const configuredCeiling = configured ?? resource ?? starting * 4;
+  const ceiling = Math.max(1, Math.min(configuredCeiling, resource ?? Number.POSITIVE_INFINITY));
+  const boundedStarting = Math.max(1, Math.min(starting, ceiling));
+  const resolution = Math.max(1, Math.floor(finiteNumber(input.resolution) ?? Math.max(1, Math.round(starting / 50))));
+  return { starting: boundedStarting, ceiling, resolution };
+}
+
 // 在线/最大连接/新建速率的峰值探测：与隧道同源的二分，但每一步的容量数据必须
 // 各自独立结算，绝不能跨步合并 hold-open 窗口或建连桶——那样得到的是 AGENTS.md
 // 禁止的"非重叠局部峰值"。Agent 触顶时停在已验证峰值上并报 agent_limited。

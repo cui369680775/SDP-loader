@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps } from "./acceptanceTask";
+import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, resolvePeakProbeBounds, udpOfferMbps } from "./acceptanceTask";
 
 describe("acceptanceServicePorts", () => {
 	it("keeps throughput and new-connection services apart on the shipped defaults", () => {
@@ -420,6 +420,21 @@ describe("capacity acceptance with the agent resource gate", () => {
 });
 
 describe("capacity peak probe", () => {
+	it("never probes above the client pool when the starting target already equals the pool size", () => {
+		const bounds = resolvePeakProbeBounds({ starting: 300, configuredCeiling: 300, resourceCeiling: 300, resolution: 6 });
+		expect(bounds).toEqual({ starting: 300, ceiling: 300, resolution: 6 });
+		expect(nextCapacityPeakProbe({ currentTarget: bounds.starting, currentState: "pass", ceiling: bounds.ceiling, resolution: bounds.resolution })).toMatchObject({
+			state: "complete",
+			nextTarget: undefined
+		});
+	});
+
+	it("keeps the configured ceiling within the actual resource ceiling for every capacity metric", () => {
+		expect(resolvePeakProbeBounds({ starting: 500, configuredCeiling: 2000, resourceCeiling: 800 })).toMatchObject({ ceiling: 800, starting: 500 });
+		expect(resolvePeakProbeBounds({ starting: 500, configuredCeiling: 400, resourceCeiling: 1000 })).toMatchObject({ ceiling: 400, starting: 400 });
+		expect(resolvePeakProbeBounds({ starting: 300, configuredCeiling: 300, resourceCeiling: 300, resolution: 6 }).ceiling).toBe(300);
+	});
+
 	it("climbs after a clean pass when no upper bound is known yet", () => {
 		expect(nextCapacityPeakProbe({ currentTarget: 1000, currentState: "pass", ceiling: 8000, resolution: 100 })).toMatchObject({
 			state: "continue",
@@ -480,4 +495,3 @@ describe("capacity peak probe", () => {
 		expect(nextCapacityPeakProbe({ currentTarget: 3000, currentState: "running", ceiling: 8000, resolution: 100 })).toMatchObject({ state: "inconclusive" });
 	});
 });
-

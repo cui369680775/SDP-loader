@@ -32,7 +32,7 @@ import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
 import { updateRunHistory } from "./runHistory";
 import { upsertManagerHistory } from "./managerClient";
-import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
+import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, resolvePeakProbeBounds, udpOfferMbps, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { isWireGuardContextUsable, resolvePoolTopUpPlan, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
@@ -122,6 +122,10 @@ type CapacityPeakProbeState = {
   resolution: number;
   records: CapacityPeakProbeRecord[];
   explanation: string;
+  historyId?: string;
+  startingTarget: number;
+  resourceCeiling?: number;
+  stepIndex: number;
 };
 
 function capacityPeakProbeLabel(state: CapacityPeakProbeState["status"]): string {
@@ -273,6 +277,7 @@ export function AcceptanceTaskView() {
   // startCapacityAcceptance 可能因为前置条件未就绪直接返回，探测档必须知道这一档
   // 到底有没有真的拉起，否则状态会永远停在 launching。
   const capacityTaskStartedRef = useRef(false);
+  const capacityProbeHistoryIdRef = useRef<string | null>(null);
   // 每一档的终态结果只消费一次：capacityResult 因快照数组每帧重建而频繁变身份，
   // 没有这把锁会把同一档的结果重复记进 records。
   const capacityProbeHandledRef = useRef("");
@@ -414,7 +419,13 @@ export function AcceptanceTaskView() {
 		}, 0);
 		return Math.max(wireGuardClientHealthRows.length, fromJobs);
 	}, [wireGuardClientHealthRows.length, wireGuardClientsJobs]);
-	const resetCapacityTask = () => { setCapacityTask(null); setCapacityPeakProbe(null); };
+	const resetCapacityTask = () => {
+		const historyId = capacityPeakProbe?.historyId || capacityProbeHistoryIdRef.current || capacityTask?.historyId;
+		setCapacityTask(null);
+		setCapacityPeakProbe(null);
+		capacityProbeHistoryIdRef.current = null;
+		if (historyId) finalizeMonitoringForWorkload(historyId).catch(() => undefined);
+	};
 	const selectedBusinessScenarioIds = model.wireguardClientSim.clientBusiness?.selectedScenarioIds || model.wireguardClientSim.businessScenarioIds || [];
 
   const effectiveUsername = useMemo(() => {
@@ -1116,12 +1127,16 @@ export function AcceptanceTaskView() {
 		setCapacityTask((previous) => previous ? { ...previous, stage: businessPhase === "done" ? "complete" : "failed" } : previous);
 	}, [businessPhase, businessRunning, capacityTask]);
 
-	useEffect(() => {
-		if (!capacityTask?.historyId) return;
-		if (!["complete", "failed"].includes(capacityTask.stage)) return;
-		if (activeHistoryIdRef.current !== capacityTask.historyId) return;
-		finalizeMonitoringForWorkload(capacityTask.historyId).catch(() => undefined);
-	}, [capacityTask?.historyId, capacityTask?.stage, activeHistoryIdRef, finalizeMonitoringForWorkload]);
+        useEffect(() => {
+                if (!capacityTask?.historyId) return;
+                if (!["complete", "failed"].includes(capacityTask.stage)) return;
+                // 峰值探测中每一档都会经过 complete/failed；这里必须只在整轮
+                // 探测已经收尾时归档，否则监控会在档位切换时反复重启。
+                if (capacityPeakProbe?.status === "launching" || capacityPeakProbe?.status === "awaiting") return;
+                if (capacityPeakProbe && capacityPeakProbe.historyId && capacityPeakProbe.historyId !== capacityTask.historyId) return;
+                if (activeHistoryIdRef.current !== capacityTask.historyId) return;
+                finalizeMonitoringForWorkload(capacityTask.historyId).catch(() => undefined);
+        }, [capacityPeakProbe?.historyId, capacityPeakProbe?.status, capacityTask?.historyId, capacityTask?.stage, activeHistoryIdRef, finalizeMonitoringForWorkload]);
 
   const [rbacModalState, setRbacModalState] = useState<{
     open: boolean;
@@ -1853,13 +1868,18 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
     }
 
     const peakHistoryId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
+    const tunnelBounds = resolvePeakProbeBounds({
+      starting: targetMbps,
+      configuredCeiling: peakCeilingMbps,
+      resolution: peakResolutionMbps
+    });
     const initial: PeakProbeState = {
       status: "launching",
-      currentTargetMbps: targetMbps,
-      ceilingMbps: Math.max(targetMbps, peakCeilingMbps),
-      resolutionMbps: peakResolutionMbps,
+      currentTargetMbps: tunnelBounds.starting,
+      ceilingMbps: tunnelBounds.ceiling,
+      resolutionMbps: tunnelBounds.resolution,
       records: [],
-      explanation: `从设定的起始目标 ${targetMbps} Mbps 开始探测。`,
+      explanation: `起始档 ${tunnelBounds.starting} Mbps，有效上限 ${tunnelBounds.ceiling} Mbps，收敛分辨率 ${tunnelBounds.resolution} Mbps；档位按每档结果动态二分生成。`,
       historyId: peakHistoryId
     };
     setPeakProbe(initial);
@@ -2094,8 +2114,13 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 				}
 			]);
 		}
-		const capacityHistoryId = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
-		activeHistoryIdRef.current = capacityHistoryId;
+                // 一整轮峰值探测只创建一次历史/监控；后续档位复用同一 historyId，
+                // 否则每档都会归档并重启监控，形成“持续探测、监控反复重启”。
+                const capacityHistoryId = override?.probe && capacityProbeHistoryIdRef.current
+                        ? capacityProbeHistoryIdRef.current
+                        : `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
+                if (!override?.probe) capacityProbeHistoryIdRef.current = capacityHistoryId;
+                activeHistoryIdRef.current = capacityHistoryId;
 		capacityTaskStartedRef.current = true;
 		setCapacityTask({
 			metric: selectedCapacityMetric,
@@ -2109,12 +2134,12 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 			historyId: capacityHistoryId,
 			dialRps: selectedCapacityMetric === "concurrent_connections" ? Math.max(0, Number(concurrentDialRps) || 0) : undefined
 		});
-		void (async () => {
-			if (model.monitoring.enabled && !(await ensureMonitoringForWorkload(capacityHistoryId))) {
-				activeHistoryIdRef.current = "";
-				setCapacityTask((previous) => previous && previous.historyId === capacityHistoryId ? { ...previous, stage: "failed" } : previous);
-			}
-		})();
+                void (async () => {
+                        if (model.monitoring.enabled && !(await ensureMonitoringForWorkload(capacityHistoryId))) {
+                                activeHistoryIdRef.current = "";
+                                setCapacityTask((previous) => previous && previous.historyId === capacityHistoryId ? { ...previous, stage: "failed" } : previous);
+                        }
+                })();
 	};
 
 	// 拉起一个容量探测档：与单档验收共用同一条流水，区别只在目标值取探测档自己的。
@@ -2145,19 +2170,37 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 			message.warning(`发压端已到资源上限，无法继续加压探测：${agentGate.explanation}`);
 			return;
 		}
-		const starting = Math.max(1, Number(capacityInputTarget) || 1);
-		const resolution = Math.max(1, Math.floor(Number(capacityPeakResolution) || Math.round(starting / 50)));
-		const ceiling = Math.max(starting, Number(capacityPeakCeiling) || starting * 4);
-		capacityProbeHandledRef.current = "";
-		setCapacityPeakProbe({
-			status: "launching",
-			currentTarget: starting,
-			ceiling,
-			resolution,
-			records: [],
-			explanation: `以 ${starting} 为起始档逐级加压，收敛分辨率 ${resolution} ${capacityMetricUnit(selectedCapacityMetric)}，上限 ${ceiling}。`
-		});
-		await launchCapacityPeakStep(starting);
+                const rawStarting = Math.max(1, Number(capacityInputTarget) || 1);
+                // 在线用户的实际资源边界就是客户端池规模；不能用“起始值×4”
+                // 猜出一个超过池规模的上限。其余容量指标保留手填上限，并受
+                // 参与 Agent 建议容量约束。
+                const resourceCeiling = selectedCapacityMetric === "online_users"
+                        ? Math.max(1, Number(capacityClientCount) || 1)
+                        : agentGate.suggested;
+                const bounds = resolvePeakProbeBounds({
+                        starting: rawStarting,
+                        configuredCeiling: Number(capacityPeakCeiling) || undefined,
+                        resourceCeiling,
+                        resolution: Number(capacityPeakResolution) || undefined
+                });
+                const { starting, ceiling, resolution } = bounds;
+                capacityProbeHistoryIdRef.current = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${Math.floor(Math.random() * 10000)}`;
+                capacityProbeHandledRef.current = "";
+                const initialHistoryId = capacityProbeHistoryIdRef.current;
+                setCapacityPeakProbe({
+                        status: "launching",
+                        currentTarget: starting,
+                        ceiling,
+                        resolution,
+                        records: [],
+                        historyId: initialHistoryId || undefined,
+                        startingTarget: starting,
+                        resourceCeiling,
+                        stepIndex: 0,
+                        explanation: `起始档 ${starting}，有效上限 ${ceiling}（${resourceCeiling === undefined ? "未取得资源上限" : `资源上限 ${resourceCeiling}`}），收敛分辨率 ${resolution} ${capacityMetricUnit(selectedCapacityMetric)}；档位按每档结果动态二分生成。`
+                });
+                if (!initialHistoryId) capacityProbeHistoryIdRef.current = null;
+                await launchCapacityPeakStep(starting);
 	};
 
 	// 容量峰值探测循环：与隧道共用同一套二分数值核心，但每一档的容量证据必须各自
@@ -2166,9 +2209,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 	useEffect(() => {
 		if (!capacityPeakProbe || capacityPeakProbe.status !== "awaiting") return;
 		if (!capacityTask || capacityTaskBusy || !capacityResult) return;
-		const stepKey = `${capacityPeakProbe.currentTarget}:${capacityTask.historyId || ""}`;
-		if (capacityProbeHandledRef.current === stepKey) return;
-		capacityProbeHandledRef.current = stepKey;
+                const stepKey = `${capacityTask.historyId || ""}:${capacityPeakProbe.stepIndex}`;
+                if (capacityProbeHandledRef.current === stepKey) return;
+                capacityProbeHandledRef.current = stepKey;
 
 		// 在线用户这一档的成败由建池观察自己算出（期内最低就绪数 vs 目标，无 95% 容忍），
 		// 与 phase 无关：观察结束时客户端池仍在跑，wireGuardClientsPhase 可能还停在
@@ -2211,17 +2254,27 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 			ceiling: capacityPeakProbe.ceiling,
 			resolution: capacityPeakProbe.resolution
 		});
-		if (decision.state === "continue" && decision.nextTarget) {
-			setCapacityPeakProbe({ ...capacityPeakProbe, status: "launching", currentTarget: decision.nextTarget, records, explanation: decision.explanation });
-			void launchCapacityPeakStep(decision.nextTarget);
-			return;
-		}
-		setCapacityPeakProbe({
-			...capacityPeakProbe,
-			status: decision.state === "complete" ? "complete" : decision.state === "agent_limited" ? "agent_limited" : "inconclusive",
-			records,
-			explanation: decision.explanation
-		});
+                if (decision.state === "continue" && decision.nextTarget) {
+                        setCapacityPeakProbe({
+                                ...capacityPeakProbe,
+                                status: "launching",
+                                currentTarget: decision.nextTarget,
+                                records,
+                                stepIndex: capacityPeakProbe.stepIndex + 1,
+                                explanation: decision.explanation
+                        });
+                        void launchCapacityPeakStep(decision.nextTarget);
+                        return;
+                }
+                setCapacityPeakProbe({
+                        ...capacityPeakProbe,
+                        status: decision.state === "complete" ? "complete" : decision.state === "agent_limited" ? "agent_limited" : "inconclusive",
+                        records,
+                        explanation: decision.explanation
+                });
+                if (capacityPeakProbe.historyId) {
+                        finalizeMonitoringForWorkload(capacityPeakProbe.historyId).catch(() => undefined);
+                }
 	}, [capacityAgentSnapshots, capacityPeakProbe, capacityResult, capacityTask, capacityTaskBusy, launchCapacityPeakStep]);
 
   useEffect(() => {
@@ -3501,6 +3554,12 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                         await stopWireGuardClients();
                       }
                       setCapacityTask((prev) => prev ? { ...prev, stage: "failed" } : null);
+                      const stopHistoryId = capacityPeakProbe?.historyId || capacityProbeHistoryIdRef.current;
+                      if (stopHistoryId) finalizeMonitoringForWorkload(stopHistoryId).catch(() => undefined);
+                      setCapacityPeakProbe((prev) => prev && ["launching", "awaiting"].includes(prev.status)
+                        ? { ...prev, status: "inconclusive", explanation: "用户停止了峰值探测。" }
+                        : prev);
+                      capacityProbeHistoryIdRef.current = null;
                     }
                   }}
                 >
@@ -4386,7 +4445,12 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 <MetricTile label="最高接收实测" value={peakMeasuredMbps ? peakMeasuredMbps.toFixed(1) : "-"} suffix="Mbps" />
                 <MetricTile label="已完成档数" value={peakProbe.records.length} suffix="档" />
                 <MetricTile label="收敛分辨率" value={peakProbe.resolutionMbps} suffix="Mbps" />
+                <MetricTile label="起始档" value={targetMbps} suffix="Mbps" />
+                <MetricTile label="有效上限" value={peakProbe.ceilingMbps} suffix="Mbps" />
               </MetricGrid>
+              <Typography.Paragraph type="secondary" style={{ margin: "8px 0 0 0", fontSize: 13 }}>
+                档位不是预先固定的阶梯：起始档通过后按分辨率和当前档动态升档，失败后在已知上下界之间二分收敛；一整轮只关联一个监控会话。
+              </Typography.Paragraph>
               <Table
                 size="small"
                 pagination={false}
@@ -4417,12 +4481,16 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 />
                 <MetricTile label="已完成档数" value={capacityPeakProbe.records.length} suffix="档" />
                 <MetricTile label="收敛分辨率" value={capacityPeakProbe.resolution} suffix={capacityMetricUnit(selectedCapacityMetric || "online_users")} />
+                <MetricTile label="起始档" value={capacityPeakProbe.startingTarget} suffix={capacityMetricUnit(selectedCapacityMetric || "online_users")} />
+                <MetricTile label="有效上限" value={capacityPeakProbe.ceiling} suffix={capacityMetricUnit(selectedCapacityMetric || "online_users")} />
                 <MetricTile
                   label="发压端建议上限"
                   value={agentGate.suggested ?? "-"}
-                  suffix="用户"
+                  suffix={selectedCapacityMetric === "online_users" ? "用户" : capacityMetricUnit(selectedCapacityMetric || "online_users")}
                   tone={agentGate.exhausted ? "warning" : "default"}
-                  footnote={agentGate.exhausted ? "发压端资源不足，已停止加压" : agentGate.suggested !== undefined ? "发压端仍有余量" : "未取得 Agent 资源快照"}
+                  footnote={selectedCapacityMetric === "online_users"
+                    ? `资源上限受客户端池 ${capacityClientCount} 用户约束`
+                    : agentGate.exhausted ? "发压端资源不足，已停止加压" : agentGate.suggested !== undefined ? "发压端仍有余量" : "未取得 Agent 资源快照"}
                 />
               </MetricGrid>
               <Table
@@ -4439,6 +4507,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
               />
               <Typography.Paragraph type="secondary" style={{ margin: "8px 0 0 0", fontSize: 13 }}>
                 {capacityPeakProbe.explanation}
+              </Typography.Paragraph>
+              <Typography.Paragraph type="secondary" style={{ margin: "0 0 0 0", fontSize: 13 }}>
+                档位不是预先固定的阶梯：起始档通过后按分辨率和当前档动态升档，失败后在已知上下界之间二分收敛；一整轮只关联一个监控会话。
               </Typography.Paragraph>
             </Section>
           ) : null}
