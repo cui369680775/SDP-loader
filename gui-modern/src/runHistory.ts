@@ -236,6 +236,23 @@ export function writeRunHistory(records: RunHistoryRecord[]): RunHistoryWriteRes
   return { ok: false, degraded: 3 };
 }
 
+// Manager 不可用或本地存储降级时，历史列表要"合并"而不是"替换"：
+// 本地 localStorage 有配额降级（超出时 50→20→5 条），一旦整表替换掉 Manager
+// 侧完整列表，用户在历史对比里已选的记录会凭空消失、对比区不再渲染，导出按钮
+// 看起来"点了没反应"。current 里已有的记录一律保留，只补入本地新增/更新的条目。
+export function mergeHistoryRecords(current: RunHistoryRecord[], incoming: RunHistoryRecord[]): RunHistoryRecord[] {
+  const byId = new Map<string, RunHistoryRecord>();
+  for (const record of current || []) {
+    if (record?.id) byId.set(record.id, record);
+  }
+  for (const record of incoming || []) {
+    if (!record?.id) continue;
+    const prev = byId.get(record.id);
+    byId.set(record.id, prev && new Date(prev.updatedAt || prev.startedAt || 0).getTime() > new Date(record.updatedAt || record.startedAt || 0).getTime() ? prev : record);
+  }
+  return Array.from(byId.values()).sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+}
+
 export function listRunHistory(): RunHistoryRecord[] {
   return readAll().sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
 }

@@ -7,7 +7,7 @@ import { Resizable } from "react-resizable";
 import "react-resizable/css/styles.css";
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import { loadModel, saveModel } from "./storage";
-import { reconcileAgentSelection } from "./agentSelectionReconcile";
+import { describeClearedAgentSelections, reconcileAgentSelection } from "./agentSelectionReconcile";
 import { validateEnvironmentForApply } from "./appShellDataHelpers";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
@@ -22,7 +22,7 @@ import { constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCat
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
-import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
+import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, mergeHistoryRecords, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
 import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob, type WireGuardObserveExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
@@ -564,6 +564,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const wireGuardClientsPollTimerRef = useRef<number | null>(null);
   const wireGuardObservePollTimerRef = useRef<number | null>(null);
   const agentTimerRef = useRef<number | null>(null);
+  // 最近一次 Agent 对账清除的签名，用于提示去重（见 fetchAgents）。
+  const agentReconcileToastSignatureRef = useRef("");
   const agentFetchInFlightRef = useRef(false);
   const agentListLoadedRef = useRef(false);
   const finalPullTimersRef = useRef<number[]>([]);
@@ -1279,7 +1281,15 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       if (reconciled !== base) {
         modelRef.current = reconciled;
         baseFutureDependencies.current.patchModel(reconciled);
-        message.info("检测到部分 Agent 已重新安装（ID 变化），已清除失效的节点选择，请重新选择需要使用的节点");
+        // 同一批失效 id 被反复写回时（如旧页面/旧配置回灌），按清除签名去重，避免提示反复弹出。
+        const cleared = describeClearedAgentSelections(base, reconciled);
+        const signature = cleared.join("|");
+        if (signature && signature !== agentReconcileToastSignatureRef.current) {
+          agentReconcileToastSignatureRef.current = signature;
+          message.info(
+            `检测到部分 Agent 已重新安装（ID 变化），已清除失效的节点选择（${cleared.join("、")}），请重新选择需要使用的节点`
+          );
+        }
       }
     } catch {
       // ignore
@@ -1776,7 +1786,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     if (monitoringHistoryId) {
       const updated = updateRunHistory(monitoringHistoryId, { monitoring: monitoringHistorySummary(snapshot), monitoringSnapshot: monitoringHistorySnapshot(snapshot) });
       if (updated) upsertManagerHistory(managerBase, updated).catch(() => undefined);
-      setHistory(listRunHistory());
+      setHistory((prev) => mergeHistoryRecords(prev, listRunHistory()));
     }
     return snapshot;
   };
@@ -1983,7 +1993,9 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       setHistory(reconciled);
       setHistorySource("manager");
     } catch {
-      setHistory(listRunHistory());
+      // 回退到本地时只做合并：整表替换会丢掉 Manager 侧已有记录（本地有配额降级），
+      // 让历史对比里已选的记录凭空消失、导出按钮变成"点了没反应"。
+      setHistory((prev) => mergeHistoryRecords(prev, listRunHistory()));
       setHistorySource("local");
     }
   };
@@ -2002,7 +2014,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     } catch {
       setHistorySource("local");
     }
-    setHistory(listRunHistory());
+    setHistory((prev) => mergeHistoryRecords(prev, listRunHistory()));
   };
 
   const deployAgent = async () => {

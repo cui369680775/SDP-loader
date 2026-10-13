@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearRunHistory, historySampleCount, saveRunHistory, writeRunHistory } from "./runHistory";
+import { clearRunHistory, historySampleCount, mergeHistoryRecords, saveRunHistory, writeRunHistory } from "./runHistory";
 
 const minimalRecord = {
   id: "run-1",
@@ -194,5 +194,37 @@ describe("history business summary compaction", () => {
       const saved = JSON.parse(written[0]);
       expect(saved[0].businessSummary.truncated).toBe(true);
     });
+  });
+});
+
+describe("mergeHistoryRecords", () => {
+  const rec = (id: string, updatedAt: string, startedAt = updatedAt): any => ({
+    ...minimalRecord,
+    id,
+    updatedAt,
+    startedAt
+  });
+
+  it("本地降级列表不含已选记录时，保留 current 里的记录不丢", () => {
+    const current = [rec("run-old", "2026-08-10T00:00:00.000Z")];
+    const incoming = [rec("run-new", "2026-08-12T00:00:00.000Z")];
+    const merged = mergeHistoryRecords(current, incoming);
+    expect(merged.map((r) => r.id)).toEqual(["run-new", "run-old"]);
+  });
+
+  it("同一条记录两侧都有时取 updatedAt 更新的一侧", () => {
+    const stale = rec("run-1", "2026-08-10T00:00:00.000Z");
+    const fresh = rec("run-1", "2026-08-11T00:00:00.000Z");
+    expect(mergeHistoryRecords([stale], [fresh])[0].updatedAt).toBe("2026-08-11T00:00:00.000Z");
+    expect(mergeHistoryRecords([fresh], [stale])[0].updatedAt).toBe("2026-08-11T00:00:00.000Z");
+  });
+
+  it("结果按开始时间倒序", () => {
+    const merged = mergeHistoryRecords([], [
+      rec("a", "2026-08-01T00:00:00.000Z", "2026-08-01T00:00:00.000Z"),
+      rec("b", "2026-08-03T00:00:00.000Z", "2026-08-03T00:00:00.000Z"),
+      rec("c", "2026-08-02T00:00:00.000Z", "2026-08-02T00:00:00.000Z")
+    ]);
+    expect(merged.map((r) => r.id)).toEqual(["b", "c", "a"]);
   });
 });

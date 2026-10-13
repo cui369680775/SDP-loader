@@ -78,3 +78,35 @@ export function reconcileAgentSelection(model: AppModel, agents: Agent[]): AppMo
   }
   return next;
 }
+
+// 供 UI 做提示去重：把"这次对账清掉了哪些字段、原本是什么 id"编码成一个签名。
+// 同一个签名重复出现说明还是同一批失效 id 在被反复写回（例如旧页面/旧配置回灌），
+// 提示只需要弹一次；签名变了才弹新提示，并顺手把 id 暴露给用户便于定位。
+export function describeClearedAgentSelections(before: AppModel, after: AppModel): string[] {
+  if (before === after) return [];
+  const cleared: string[] = [];
+  const fields = [...AGENT_ID_FIELDS, "monitoring.coordinatorAgentId"] as const;
+  for (const path of fields) {
+    const prev = readField(before, path);
+    const next = readField(after, path);
+    if (typeof prev === "string" && prev && !next) {
+      cleared.push(`${path}:${prev}`);
+    }
+  }
+  const arrayFields = [
+    "run.selectedAgentIds",
+    "wireguardClientSim.selectedAgentIds",
+    "tunnel.clientAgentIds",
+    "monitoring.categrafTargetAgentIds"
+  ] as const;
+  for (const path of arrayFields) {
+    const prev = readField(before, path);
+    const next = readField(after, path);
+    if (!Array.isArray(prev) || !Array.isArray(next)) continue;
+    const removed = prev.filter((id) => typeof id === "string" && id && !next.includes(id));
+    for (const id of removed) {
+      cleared.push(`${path}:${id}`);
+    }
+  }
+  return cleared.sort();
+}

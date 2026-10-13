@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reconcileAgentSelection } from "./agentSelectionReconcile";
+import { describeClearedAgentSelections, reconcileAgentSelection } from "./agentSelectionReconcile";
 import { DEFAULT_MODEL } from "./defaults_jmx";
 import type { Agent } from "./managerClient";
 
