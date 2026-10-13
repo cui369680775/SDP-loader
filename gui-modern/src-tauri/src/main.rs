@@ -357,7 +357,7 @@ fn prompt_save_path(filename: &str) -> Result<Option<PathBuf>, String> {
         })
         .collect::<String>();
     let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.SaveFileDialog; $dialog.FileName = '{}'; $dialog.OverwritePrompt = $true; if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dialog.FileName) }} else {{ [Console]::Out.Write('{}') }}",
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.SaveFileDialog; $dialog.FileName = '{}'; $dialog.OverwritePrompt = $true; if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dialog.FileName) }} else {{ [Console]::Out.Write('{}') }}",
         safe_name.replace('\\', "_").replace('\'', "_"),
         SAVE_DIALOG_CANCELLED
     );
@@ -376,7 +376,10 @@ fn prompt_save_path(filename: &str) -> Result<Option<PathBuf>, String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let selected = String::from_utf8(output.stdout)
+        .map_err(|e| format!("保存窗口返回路径解码失败: {e}"))?
+        .trim()
+        .to_string();
     if selected == SAVE_DIALOG_CANCELLED {
         return Ok(None);
     }

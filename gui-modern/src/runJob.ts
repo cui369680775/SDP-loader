@@ -42,6 +42,15 @@ export type TunnelExecutionJob = {
   iperf3ClientLogTruncated?: boolean;
 };
 
+/**
+ * React state updates are not visible synchronously. A terminal retry starts in
+ * the same stack as setTunnelRunning(false), so it must be allowed through even
+ * though the current closure still reads the previous running value.
+ */
+export function tunnelStartGuardAllows(running: boolean, terminalRetry = false): boolean {
+  return !running || terminalRetry;
+}
+
 export type BusinessExecutionJob = {
   kind: "business";
   agentId: string;

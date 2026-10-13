@@ -47,7 +47,7 @@ func newBusinessHTTPClient(cfg BusinessConfig, stats *runtimeStats) *businessHTT
 		DisableKeepAlives: !cfg.KeepAlive,
 		ForceAttemptHTTP2: true,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, address)
+			conn, err := businessDialContext(ctx, network, address, cfg.WGInterface, dialer.Timeout)
 			if err != nil {
 				return nil, err
 			}

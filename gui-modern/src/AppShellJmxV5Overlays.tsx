@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { Dayjs } from "dayjs";
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, ReadyDiagnosticsSummary, RealBusinessFlowNode, RealBusinessFlowScope, RealBusinessJourneyConfig, RealBusinessScenario, RealBusinessScenarioStep, ResultRow, ScenarioModel, ScenarioStep, WireGuardKeyStrategy } from "./types";
 import type { JmxImportPreview } from "./jmx_import_v2";
@@ -16,6 +16,7 @@ import type { WorkloadPlan } from "./workloadPlan";
 import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, MonitoringSource } from "./monitoringTypes";
 import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyReportDomain, RunDomain, ControlWorkStep, BusinessWorkStep, ClientWorkStep, TunnelWorkStep, CompositeWorkStep, AssetMode, BuildInfo, RemoteStartResponse, RemoteStatusResponse, RemoteJobFileResponse, DebugResult, BusinessDebugResult, BusinessLoadPhase, ReadinessRow, TunnelSampleRow, WireGuardClientHealthRow, DebugStepView, SSHAgentForm, RealBusinessAssetKind, RealBusinessFlowAssetOption, WireGuardContextStats, HistoryCompareRow, CsvShardInfo } from "./AppShellJmxV5Controller";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
+import { effectiveControlScenarioSteps } from "./scenarioBuilder";
 
 export function AppShellJmxV5Overlays() {
   const {
@@ -1168,6 +1169,119 @@ export function AppShellJmxV5Overlays() {
     workflowStepIndex,
     workflowTitle,
   } = useAppShellJmxV5Context();
+  const [businessDebugVariableIds, setBusinessDebugVariableIds] = useState<string[]>([]);
+  const [controlDebugScenarioId, setControlDebugScenarioId] = useState("");
+  const [controlDebugStepIndices, setControlDebugStepIndices] = useState<number[]>([]);
+  const [controlDebugVariableKeys, setControlDebugVariableKeys] = useState<string[]>([]);
+
+  useEffect(() => {
+    setBusinessDebugVariableIds([]);
+  }, [businessDebugTarget?.id]);
+
+  useEffect(() => {
+    const scenario = model.scenarios.find((item) => (
+      item.id === controlDebugScenarioId
+      && controlDebugTarget
+      && effectiveControlScenarioSteps(item).some((step) => step.templateId === controlDebugTarget.id)
+    )) || model.scenarios.find((item) => (
+      controlDebugTarget
+      && effectiveControlScenarioSteps(item).some((step) => step.templateId === controlDebugTarget.id)
+    ));
+    setControlDebugScenarioId(scenario?.id || "");
+    setControlDebugStepIndices([]);
+    setControlDebugVariableKeys([]);
+  }, [controlDebugTarget?.id, model.scenarios]);
+
+  const businessDebugVariableOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const options: Array<{ label: string; value: string; interfaceId: string; variable: string }> = [];
+    businessDebugContextOptions.forEach((contextOption) => {
+      const iface = model.business.interfaces.find((item) => item.id === contextOption.value);
+      if (!iface) return;
+      (iface?.extractors || []).forEach((extractor) => {
+        const value = `${iface.id}:${extractor.name}`;
+        if (!extractor.name || seen.has(value)) return;
+        seen.add(value);
+        options.push({ label: `${extractor.name}（来自：${iface.name}）`, value, interfaceId: iface.id, variable: extractor.name });
+      });
+    });
+    return options;
+  }, [businessDebugContextOptions, model.business.interfaces]);
+
+  const controlDebugContextScenarios = useMemo(() => (
+    controlDebugTarget
+      ? model.scenarios.filter((item) => effectiveControlScenarioSteps(item).some((step) => step.templateId === controlDebugTarget.id))
+      : []
+  ), [controlDebugTarget, model.scenarios]);
+  const controlDebugContextScenario = controlDebugContextScenarios.find((item) => item.id === controlDebugScenarioId)
+    || controlDebugContextScenarios[0]
+    || null;
+  const controlDebugContextSteps = controlDebugContextScenario ? effectiveControlScenarioSteps(controlDebugContextScenario) : [];
+  const controlDebugTargetIndex = controlDebugTarget
+    ? controlDebugContextSteps.map((step) => step.templateId).lastIndexOf(controlDebugTarget.id)
+    : -1;
+  const controlDebugUpstreamOptions = controlDebugContextSteps.slice(0, Math.max(0, controlDebugTargetIndex)).map((step, stepIndex) => {
+    const iface = model.templates.find((item) => item.id === step.templateId);
+    const variables = (iface?.extractors || []).map((extractor) => extractor.key).filter(Boolean);
+    return {
+      label: `${step.alias}｜${iface?.name || step.templateId}${variables.length ? `｜产出 ${variables.join(", ")}` : ""}`,
+      value: stepIndex
+    };
+  });
+  const controlDebugVariableOptions = controlDebugContextSteps.slice(0, Math.max(0, controlDebugTargetIndex)).flatMap((step, stepIndex) => {
+    const iface = model.templates.find((item) => item.id === step.templateId);
+    return (iface?.extractors || []).map((extractor) => ({
+      label: `${extractor.key}（来自：${step.alias}）`,
+      value: `${stepIndex}:${extractor.key}`
+    }));
+  });
+
+  const updateBusinessDebugContextIds = (nextIds: string[]) => {
+    const currentIds = new Set(businessDebugContextIds);
+    const normalizedIds = [...new Set(nextIds.filter((id) => businessDebugContextOptions.some((item) => item.value === id)))];
+    const addedIds = new Set(normalizedIds.filter((id) => !currentIds.has(id)));
+    const removedIds = new Set(businessDebugContextIds.filter((id) => !normalizedIds.includes(id)));
+    const optionByValue = new Map(businessDebugVariableOptions.map((item) => [item.value, item]));
+    const nextVariableIds = businessDebugVariableIds
+      .filter((value) => !removedIds.has(optionByValue.get(value)?.interfaceId || ""))
+      .concat(businessDebugVariableOptions.filter((item) => addedIds.has(item.interfaceId)).map((item) => item.value));
+    setBusinessDebugContextIds(normalizedIds);
+    setBusinessDebugVariableIds([...new Set(nextVariableIds)]);
+  };
+
+  const sendBusinessDebugRequest = () => {
+    if (!businessDebugTarget) return;
+    const optionByValue = new Map(businessDebugVariableOptions.map((item) => [item.value, item]));
+    const dependencyVariables = businessDebugVariableIds.flatMap((value) => {
+      const option = optionByValue.get(value);
+      return option ? [{ interfaceId: option.interfaceId, variable: option.variable }] : [];
+    });
+    const variableInterfaceIds = dependencyVariables.map((item) => item.interfaceId);
+    const contextIds = [...businessDebugContextIds, ...variableInterfaceIds].filter((id, index, all) => all.indexOf(id) === index);
+    debugBusinessInterface(businessDebugTarget, contextIds, dependencyVariables);
+  };
+
+  const sendControlDebugRequest = () => {
+    if (!controlDebugTarget || !controlDebugContextScenario || controlDebugTargetIndex < 0) {
+      if (controlDebugTarget) debugTemplate(controlDebugTarget);
+      return;
+    }
+    const dependencyVariables = controlDebugVariableKeys.map((value) => {
+      const separatorIndex = value.indexOf(":");
+      return {
+        stepIndex: Number(value.slice(0, separatorIndex)),
+        variable: value.slice(separatorIndex + 1)
+      };
+    }).filter((item) => item.variable);
+    const selectedIndices = controlDebugVariableKeys
+      .map((value) => Number(value.slice(0, value.indexOf(":"))))
+      .filter((value) => Number.isInteger(value))
+      .concat(controlDebugStepIndices);
+    debugTemplate(controlDebugTarget, controlDebugContextScenario, controlDebugTargetIndex, {
+      upstreamStepIndices: [...new Set(selectedIndices)],
+      dependencyVariables
+    });
+  };
   return (
     <>
 <Modal
@@ -1600,13 +1714,35 @@ export function AppShellJmxV5Overlays() {
                   style={{ display: "flex", flexDirection: "column", gap: 8 }}
                   options={businessDebugContextOptions}
                   value={businessDebugContextIds}
-                  onChange={(ids) => setBusinessDebugContextIds(ids as string[])}
+                  onChange={(ids) => updateBusinessDebugContextIds(ids as string[])}
                 />
                 <Text type="secondary">只勾选当前接口需要的上游接口；上游接口提取的业务变量会写入本次调试上下文。</Text>
               </Card>
             ) : <Text type="secondary">未发现包含该接口的上游步骤，可直接调试当前接口。</Text>}
+            {businessDebugVariableOptions.length ? (
+              <Card size="small" title="依赖变量（可选）">
+                <Select
+                  mode="multiple"
+                  allowClear
+                  style={{ width: "100%" }}
+                  placeholder="选择需要由上游接口提取并传入当前接口的变量"
+                  value={businessDebugVariableIds}
+                  options={businessDebugVariableOptions}
+                  onChange={(value) => {
+                    const selectedVariables = value as string[];
+                    const optionByValue = new Map(businessDebugVariableOptions.map((item) => [item.value, item]));
+                    const producerIds = selectedVariables
+                      .map((item) => optionByValue.get(item)?.interfaceId)
+                      .filter(Boolean) as string[];
+                    setBusinessDebugVariableIds(selectedVariables);
+                    setBusinessDebugContextIds([...new Set([...businessDebugContextIds, ...producerIds])]);
+                  }}
+                />
+                <Text type="secondary">选择变量后会自动包含产出该变量的上游接口。</Text>
+              </Card>
+            ) : null}
             <Space wrap>
-              <Button type="primary" loading={businessDebugLoading} onClick={() => debugBusinessInterface(businessDebugTarget, businessDebugContextIds)}>发送调试请求</Button>
+              <Button type="primary" loading={businessDebugLoading} onClick={sendBusinessDebugRequest}>发送调试请求</Button>
               <Text type="secondary">调试完成后会在本页展示请求、响应、提取变量和业务变量快照。</Text>
             </Space>
           </Space>
@@ -1706,10 +1842,58 @@ export function AppShellJmxV5Overlays() {
               type="info"
               showIcon
               message={`调试接口: ${controlDebugTarget.name}`}
-              description={`${controlDebugTarget.method} ${controlDebugTarget.path || "未配置路径"}；仅执行当前接口。CSV 可选，未配置时使用匿名调试数据。`}
+              description={`${controlDebugTarget.method} ${controlDebugTarget.path || "未配置路径"}；当前接口始终是最终目标。未选择上游时保持单接口调试。`}
             />
+            {controlDebugContextScenarios.length ? (
+              <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                {controlDebugContextScenarios.length > 1 ? (
+                  <Select
+                    style={{ width: "100%" }}
+                    placeholder="选择依赖配置所在的控制层场景"
+                    value={controlDebugContextScenario?.id}
+                    options={controlDebugContextScenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))}
+                    onChange={(value) => {
+                      setControlDebugScenarioId(value);
+                      setControlDebugStepIndices([]);
+                      setControlDebugVariableKeys([]);
+                    }}
+                  />
+                ) : null}
+                {controlDebugUpstreamOptions.length ? (
+                  <Card size="small" title="上游接口（可选）" extra={<Text type="secondary">按所选场景顺序执行</Text>}>
+                    <Checkbox.Group
+                      style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                      options={controlDebugUpstreamOptions}
+                      value={controlDebugStepIndices}
+                      onChange={(value) => setControlDebugStepIndices(value as number[])}
+                    />
+                  </Card>
+                ) : <Text type="secondary">当前场景中该接口前没有可执行的上游接口。</Text>}
+                {controlDebugVariableOptions.length ? (
+                  <Card size="small" title="依赖变量（可选）">
+                    <Select
+                      mode="multiple"
+                      allowClear
+                      style={{ width: "100%" }}
+                      placeholder="选择需要由上游接口提取并传入当前接口的变量"
+                      value={controlDebugVariableKeys}
+                      options={controlDebugVariableOptions}
+                      onChange={(value) => {
+                        const selectedVariables = value as string[];
+                        const producerIndices = selectedVariables
+                          .map((item) => Number(item.slice(0, item.indexOf(":"))))
+                          .filter((item) => Number.isInteger(item));
+                        setControlDebugVariableKeys(selectedVariables);
+                        setControlDebugStepIndices([...new Set([...controlDebugStepIndices, ...producerIndices])]);
+                      }}
+                    />
+                    <Text type="secondary">选择变量后会自动包含产出该变量的接口及其传递依赖。</Text>
+                  </Card>
+                ) : null}
+              </Space>
+            ) : <Text type="secondary">未发现包含该接口的场景，可直接调试当前接口。</Text>}
             <Space wrap>
-              <Button type="primary" loading={debugLoading} onClick={() => debugTemplate(controlDebugTarget)}>发送调试请求</Button>
+              <Button type="primary" loading={debugLoading} onClick={sendControlDebugRequest}>发送调试请求</Button>
               <Text type="secondary">调试完成后会在本页展示执行链路、实际请求、响应和控制层变量。</Text>
             </Space>
           </Space>

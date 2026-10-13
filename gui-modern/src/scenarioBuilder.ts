@@ -53,8 +53,28 @@ export function buildDebugScenarioContent(model: AppModel, steps: ScenarioStep[]
 
 export const CONTROL_DEBUG_FALLBACK_CSV = "username\nanonymous-debug\n";
 
-export function buildBusinessInterfaceDebugScenarioContent(iface: BusinessInterface, upstreamInterfaces: BusinessInterface[] = []): string {
-  const selected = [...upstreamInterfaces, iface].filter((item, index, all) => item.id && all.findIndex((candidate) => candidate.id === item.id) === index);
+export type DebugVariableSelection = {
+  interfaceId: string;
+  variable: string;
+};
+
+export function buildBusinessInterfaceDebugScenarioContent(
+  iface: BusinessInterface,
+  upstreamInterfaces: BusinessInterface[] = [],
+  dependencyVariables: DebugVariableSelection[] = []
+): string {
+  const selectedVariables = new Map<string, Set<string>>();
+  dependencyVariables.forEach(({ interfaceId, variable }) => {
+    const variables = selectedVariables.get(interfaceId) || new Set<string>();
+    variables.add(variable);
+    selectedVariables.set(interfaceId, variables);
+  });
+  const contextInterfaces = upstreamInterfaces.map((item) => {
+    const variables = selectedVariables.get(item.id);
+    if (!variables) return item;
+    return { ...item, extractors: (item.extractors || []).filter((extractor) => variables.has(extractor.name)) };
+  });
+  const selected = [...contextInterfaces, iface].filter((item, index, all) => item.id && all.findIndex((candidate) => candidate.id === item.id) === index);
   return JSON.stringify({
     interfaces: selected,
     scenarios: [{
@@ -66,6 +86,81 @@ export function buildBusinessInterfaceDebugScenarioContent(iface: BusinessInterf
       steps: selected.map((item) => ({ interface_id: item.id, enabled: true }))
     }]
   }, null, 2);
+}
+
+export type ControlDebugSelection = {
+  upstreamStepIndices: number[];
+  dependencyVariables: Array<{ stepIndex: number; variable: string }>;
+};
+
+export function buildControlInterfaceDebugSteps(
+  sourceScenario: ScenarioModel,
+  targetIndex: number,
+  selection: ControlDebugSelection,
+  inferBindings: (step: ScenarioStep, priorVariables: string[]) => ScenarioStep["variableBindings"]
+): ScenarioStep[] {
+  const steps = effectiveControlScenarioSteps(sourceScenario);
+  const target = steps[targetIndex];
+  if (!target || targetIndex < 0) return [];
+
+  const selectedIndices = new Set<number>();
+  const dependencyVariables = selection.dependencyVariables
+    .filter(({ stepIndex }) => stepIndex >= 0 && stepIndex < targetIndex)
+    .sort((left, right) => left.stepIndex - right.stepIndex || left.variable.localeCompare(right.variable));
+  const selectedUpstreamIndices = selection.upstreamStepIndices.filter((index) => index >= 0 && index < targetIndex);
+  if (!selectedUpstreamIndices.length && !dependencyVariables.length) return [{ ...target }];
+
+  const stepIndexByAlias = new Map<string, number>();
+  steps.slice(0, targetIndex).forEach((step, index) => {
+    if (!stepIndexByAlias.has(step.alias)) stepIndexByAlias.set(step.alias, index);
+  });
+  const addTransitiveDependency = (index: number) => {
+    if (index < 0 || index >= targetIndex || selectedIndices.has(index)) return;
+    const step = steps[index];
+    selectedIndices.add(index);
+    (step.dependsOn || []).forEach((alias) => addTransitiveDependency(stepIndexByAlias.get(alias) ?? -1));
+    (step.variableBindings || []).forEach(({ from }) => {
+      const alias = from.split(".")[0];
+      addTransitiveDependency(stepIndexByAlias.get(alias) ?? -1);
+    });
+  };
+  selectedUpstreamIndices.forEach(addTransitiveDependency);
+  dependencyVariables.forEach(({ stepIndex }) => addTransitiveDependency(stepIndex));
+  (target.dependsOn || []).forEach((alias) => addTransitiveDependency(stepIndexByAlias.get(alias) ?? -1));
+  (target.variableBindings || []).forEach(({ from }) => {
+    addTransitiveDependency(stepIndexByAlias.get(from.split(".")[0]) ?? -1);
+  });
+
+  const contextSteps = [...selectedIndices]
+    .sort((left, right) => left - right)
+    .map((index) => ({ ...steps[index] }));
+  const selectedBindings = new Map<string, { from: string; to: string }>();
+  dependencyVariables.forEach(({ stepIndex, variable }) => {
+    selectedBindings.set(variable, { from: `${steps[stepIndex].alias}.${variable}`, to: variable });
+  });
+  const variableBindings = [...selectedBindings.values()];
+  const boundTargets = new Set(variableBindings.map((item) => item.to));
+  (target.variableBindings || []).forEach((binding) => {
+    if (!boundTargets.has(binding.to)) {
+      variableBindings.push(binding);
+      boundTargets.add(binding.to);
+    }
+  });
+  inferBindings(target, [...selectedBindings.values()].map((binding) => binding.from)).forEach((binding) => {
+    if (!boundTargets.has(binding.to)) {
+      variableBindings.push(binding);
+      boundTargets.add(binding.to);
+    }
+  });
+  const selectedAliases = contextSteps.map((step) => step.alias);
+  return [
+    ...contextSteps,
+    {
+      ...target,
+      dependsOn: [...new Set([...(target.dependsOn || []), ...selectedAliases])],
+      variableBindings
+    }
+  ];
 }
 
 function controlFlowSteps(root: RealBusinessFlowNode | undefined): ScenarioStep[] {

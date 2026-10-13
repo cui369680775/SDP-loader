@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming, transientPollingFallback } from "./runJob";
+import { agentCanRunLoad, findWireGuardObserveJob, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitRpsByClientCount, summarizeJobTiming, transientPollingFallback, tunnelStartGuardAllows } from "./runJob";
+
+describe("tunnelStartGuardAllows", () => {
+  it("keeps ordinary starts blocked while the current tunnel state is running", () => {
+    expect(tunnelStartGuardAllows(true)).toBe(false);
+  });
+
+  it("allows a terminal retry before React commits the cleared running state", () => {
+    expect(tunnelStartGuardAllows(true, true)).toBe(true);
+  });
+});
 
 describe("normalizePrecheckConcurrency", () => {
   it("keeps executor input valid when the precheck is disabled or misconfigured", () => {

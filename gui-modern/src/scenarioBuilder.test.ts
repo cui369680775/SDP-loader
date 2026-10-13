@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_MODEL } from "./defaults_jmx";
-import { buildBusinessInterfaceDebugScenarioContent, buildDebugScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, buildScenarioContent, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps } from "./scenarioBuilder";
+import { buildBusinessInterfaceDebugScenarioContent, buildControlInterfaceDebugSteps, buildDebugScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, buildScenarioContent, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps } from "./scenarioBuilder";
 
 describe("buildScenarioContent", () => {
   it("includes a control scenario flow when configured", () => {
@@ -122,6 +122,76 @@ describe("interface library debug payloads", () => {
     const payload = JSON.parse(buildBusinessInterfaceDebugScenarioContent(profile, [login]));
     expect(payload.interfaces.map((item: { id: string }) => item.id)).toEqual(["login", "profile"]);
     expect(payload.scenarios[0].steps.map((item: { interface_id: string }) => item.interface_id)).toEqual(["login", "profile"]);
+  });
+
+  it("limits upstream business extraction to selected dependency variables", () => {
+    const login = {
+      id: "login",
+      name: "登录",
+      kind: "http" as const,
+      method: "POST" as const,
+      url: "https://example.test/login",
+      headers: {},
+      body: "",
+      extractors: [
+        { name: "token", from: "json" as const, path: "$.data.token" },
+        { name: "debugOnly", from: "json" as const, path: "$.data.debugOnly" }
+      ]
+    };
+    const profile = {
+      ...login,
+      id: "profile",
+      name: "个人信息",
+      url: "https://example.test/profile",
+      extractors: []
+    };
+
+    const payload = JSON.parse(buildBusinessInterfaceDebugScenarioContent(profile, [login], [{ interfaceId: "login", variable: "token" }]));
+
+    expect(payload.interfaces[0].extractors).toEqual([{ name: "token", from: "json", path: "$.data.token" }]);
+  });
+
+  it("adds transitive control dependencies for selected upstream interfaces and variables", () => {
+    const scenario = {
+      id: "control-debug-chain",
+      name: "控制调试链路",
+      steps: [
+        { templateId: "authInfo", alias: "auth", dependsOn: [], variableBindings: [] },
+        { templateId: "mfa", alias: "mfa", dependsOn: ["auth"], variableBindings: [{ from: "auth.requestId", to: "requestId" }] },
+        { templateId: "login", alias: "login", dependsOn: ["mfa"], variableBindings: [{ from: "mfa.token", to: "token" }] },
+        { templateId: "profile", alias: "profile", dependsOn: ["login"], variableBindings: [{ from: "login.sessionId", to: "sessionId" }] }
+      ]
+    };
+
+    const steps = buildControlInterfaceDebugSteps(
+      scenario,
+      3,
+      { upstreamStepIndices: [2], dependencyVariables: [{ stepIndex: 2, variable: "sessionId" }] },
+      () => []
+    );
+
+    expect(steps.map((step) => step.alias)).toEqual(["auth", "mfa", "login", "profile"]);
+    expect(steps.at(-1)?.variableBindings).toContainEqual({ from: "login.sessionId", to: "sessionId" });
+  });
+
+  it("keeps control dependency debugging as a single interface when nothing is selected", () => {
+    const scenario = {
+      id: "control-debug-single",
+      name: "控制调试单接口",
+      steps: [
+        { templateId: "authInfo", alias: "auth", dependsOn: [], variableBindings: [] },
+        { templateId: "profile", alias: "profile", dependsOn: ["auth"], variableBindings: [{ from: "auth.token", to: "token" }] }
+      ]
+    };
+
+    const steps = buildControlInterfaceDebugSteps(
+      scenario,
+      1,
+      { upstreamStepIndices: [], dependencyVariables: [] },
+      () => []
+    );
+
+    expect(steps).toEqual([{ templateId: "profile", alias: "profile", dependsOn: ["auth"], variableBindings: [{ from: "auth.token", to: "token" }] }]);
   });
 
   it("supports a one-step control debug scenario with anonymous fallback CSV", () => {

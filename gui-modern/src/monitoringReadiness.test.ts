@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { monitoringReadiness } from "./monitoringReadiness";
+import { monitoringMetricCoverage, monitoringReadiness } from "./monitoringReadiness";
+import type { MonitoringSnapshot } from "./monitoringTypes";
 
 describe("monitoringReadiness", () => {
   it("未启用资源监控时不做检查", () => {
@@ -16,5 +17,35 @@ describe("monitoringReadiness", () => {
   });
   it("启用监控但未选节点且允许继续时降级为警告", () => {
     expect(monitoringReadiness(true, true, 0)).toMatchObject({ level: "warn" });
+  });
+});
+
+describe("monitoringMetricCoverage", () => {
+  it("requires valid samples for every capacity monitoring metric on each selected node", () => {
+    const snapshot = {
+      series: [
+        { node_id: "node-a", metric: "cpu_usage_pct", unit: "percent", points: [{ at: "", value: 12 }] },
+        { node_id: "node-a", metric: "disk_io_util_pct", unit: "percent", points: [{ at: "", value: null }] }
+      ]
+    } as MonitoringSnapshot;
+
+    expect(monitoringMetricCoverage(snapshot, ["node-a"], ["cpu_usage_pct", "disk_io_util_pct"])).toEqual({
+      ready: false,
+      missing: ["node-a:disk_io_util_pct"]
+    });
+  });
+
+  it("treats zero as a valid sampled value", () => {
+    const snapshot = {
+      series: [
+        { node_id: "node-a", metric: "disk_read_MBps", unit: "MBps", points: [{ at: "", value: 0 }] },
+        { node_id: "node-a", metric: "nf_conntrack_count", unit: "count", points: [{ at: "", value: 0 }] }
+      ]
+    } as MonitoringSnapshot;
+
+    expect(monitoringMetricCoverage(snapshot, ["node-a"], ["disk_read_MBps", "nf_conntrack_count"])).toEqual({
+      ready: true,
+      missing: []
+    });
   });
 });

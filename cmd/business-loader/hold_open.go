@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -182,11 +183,16 @@ func parseHoldOpenURL(raw string) (*url.URL, error) {
 }
 
 func dialHoldOpenTarget(target *url.URL, cfg BusinessConfig) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: cfg.Timeout}
 	if target.Scheme == "https" {
-		return tls.DialWithDialer(dialer, "tcp", target.Host, &tls.Config{InsecureSkipVerify: cfg.InsecureTLS}) //nolint:gosec
+		// WireGuard source binding must happen before the TLS handshake.
+		dialer, err := businessNetDialer("tcp", target.Host, cfg.WGInterface, cfg.Timeout)
+		if err != nil {
+			return nil, err
+		}
+		tlsClient := tls.Dialer{NetDialer: dialer, Config: &tls.Config{InsecureSkipVerify: cfg.InsecureTLS}} //nolint:gosec
+		return tlsClient.DialContext(context.Background(), "tcp", target.Host)
 	}
-	return dialer.Dial("tcp", target.Host)
+	return businessDialContext(context.Background(), "tcp", target.Host, cfg.WGInterface, cfg.Timeout)
 }
 
 func (s *runtimeStats) recordHoldOpenFailure(user, target string, err error) {

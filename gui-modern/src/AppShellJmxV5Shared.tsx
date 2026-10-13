@@ -2202,14 +2202,22 @@ export function tunnelLossChartOption(samples: TunnelSampleRow[]) {
 }
 
 export function tunnelTcpReliabilityChartOption(samples: TunnelSampleRow[]) {
+  const retransmitRate = (item: TunnelSampleRow) => {
+    if (item.retransmits === undefined) return null;
+    // Interval rows are per-second counts; iperf3's terminal sum_sent.retransmits
+    // is cumulative over the entire run. Put the final point on the same rate axis.
+    return item.final
+      ? roundNumber(Number(item.retransmits || 0) / Math.max(1, Number(item.durationSec || 0)), 2)
+      : Number(item.retransmits || 0);
+  };
   return {
     tooltip: { ...commonChartTooltip },
-    legend: { data: ["TCP 重传", "发送/接收差值 Mbps"], bottom: 0 },
+    legend: { data: ["TCP 重传(次/秒)", "发送/接收差值 Mbps"], bottom: 0 },
     grid: { left: 54, right: 54, top: 24, bottom: 44 },
     xAxis: { type: "category", data: samples.map((item) => item.final ? "最终" : shortTime(item.sampledAt)), axisLabel: timeAxisLabelOption(samples.map((item) => item.sampledAt)), boundaryGap: false },
     yAxis: [{ type: "value", name: "重传" }, { type: "value", name: "Mbps" }],
     series: [
-      { name: "TCP 重传", type: "line", smooth: true, showSymbol: false, data: samples.map((item) => item.retransmits === undefined ? null : Number(item.retransmits || 0)), lineStyle: { width: 3 } },
+      { name: "TCP 重传(次/秒)", type: "line", smooth: true, showSymbol: false, data: samples.map(retransmitRate), lineStyle: { width: 3 } },
       { name: "发送/接收差值 Mbps", type: "line", yAxisIndex: 1, smooth: true, showSymbol: true, connectNulls: true, data: samples.map((item) => item.receivedMbps === undefined ? null : roundNumber(Math.abs(Number(item.sentMbps || 0) - Number(item.receivedMbps)), 3)), lineStyle: { width: 2, type: "dashed" } }
     ]
   };

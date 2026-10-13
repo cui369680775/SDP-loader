@@ -22,7 +22,7 @@ import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultPa
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
 import { collectPendingStopTargets, recordHasPendingJobs, summarizePendingTargets } from "./pendingTasks";
-import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, transientPollingFallback, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
+import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, transientPollingFallback, trimPolledLogs, tunnelStartGuardAllows, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
@@ -393,6 +393,7 @@ type AppShellJmxV5ExecutionControllerDependencies = Pick<
   | "csvPathForAgentTarget"
   | "proxyAgent"
   | "ensureMonitoringForWorkload"
+  | "waitForMonitoringMetricReadiness"
   | "finalizeMonitoringForWorkload"
   | "businessJobApiPath"
   | "formatAgentRequestError"
@@ -451,10 +452,10 @@ type WireGuardCapacityRun = {
   clientCount: number;
   connectionsPerClient: number;
   targetRps?: number;
-  durationSec: number;
-};
   /** 并发保持连接的拨号发起速率（连接/秒，0=不限速）。用于抑制 SYN 突发。 */
   dialRps?: number;
+  durationSec: number;
+};
 
 type WireGuardClientsBusinessStartOptions = {
   completionBehavior?: "result" | "stay";
@@ -535,7 +536,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     completionNoticeRef, lastTunnelSummaryKeyRef, lastWireGuardClientsLogKeyRef, wireGuardObserveAutoStartedRef, autoBusinessStartedRef,
     wireGuardHoldMonitoringRef, tunnelHoldMonitoringRef, wireGuardPoolHistoryIdRef,
     managerBase, activeEnvironment, csvInputSummary, getEffectiveCsvInput, csvPathForAgentTarget,
-    proxyAgent, ensureMonitoringForWorkload, finalizeMonitoringForWorkload, businessJobApiPath, formatAgentRequestError,
+    proxyAgent, ensureMonitoringForWorkload, waitForMonitoringMetricReadiness, finalizeMonitoringForWorkload, businessJobApiPath, formatAgentRequestError,
     fetchAgentHealth, persistHistoryRecord, patchModel, controlLoadPlan, realBusinessUnifiedLoadPlan,
     clientExecutionCount, clientBusinessIntervalSec, clientBusinessValidationRounds, clientBusinessParallelism, wireGuardClientBusiness,
     pressureTestAgents, tunnelServerAgents, agentWeights, selectedAgents, wireGuardAgentWeights,
@@ -4146,7 +4147,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     setResultSource("mixed");
   }, [executionJobs, summaryRaw]);
 
-  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay"; historyId?: string; holdMonitoring?: boolean; blackholeRetryAttempt?: number; blackholeRunId?: string } = {}) => {
+  const startTunnelTest = async (overrides: Partial<TunnelTestConfig> = {}, options: { completionBehavior?: "result" | "stay"; historyId?: string; holdMonitoring?: boolean; blackholeRetryAttempt?: number; blackholeRunId?: string; terminalRetry?: boolean } = {}) => {
     const tunnelConfig: TunnelTestConfig = { ...model.tunnel, ...overrides };
     const blackholeAttempt = options.blackholeRetryAttempt || 0;
     // 黑名单按「执行轮次」清空：一轮峰值探测的十几档共用同一个 blackholeRunId，
@@ -4158,7 +4159,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       tunnelBlackholeRetryRef.current = null;
       tunnelBlackholeRunIdRef.current = blackholeRunId;
     }
-    if (tunnelRunning) return false;
+    if (!tunnelStartGuardAllows(tunnelRunning, options.terminalRetry)) return false;
     if (warnOtherSpecialtyBusy(otherSpecialtyRunning("tunnel"))) return false;
     if (!tunnelConfig.enabled) {
       message.warning("请先开启网络链路专项开关");
@@ -4528,7 +4529,8 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
               historyId: options.historyId,
               holdMonitoring: true,
               blackholeRetryAttempt: blackholeAttempt + 1,
-              blackholeRunId
+              blackholeRunId,
+              terminalRetry: true
             });
           }
         };

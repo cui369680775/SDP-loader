@@ -23,7 +23,7 @@ import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultPa
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
 import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob } from "./runJob";
-import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
+import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase, type DebugVariableSelection } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
 import { compileRealBusinessJourneySteps, defaultRealBusinessJourney, journeyModeFor, normalizeRealBusinessJourney, realBusinessJourneyFor } from "./realBusinessJourney";
@@ -2538,7 +2538,11 @@ const overrideCsv = String(options?.csvOverride || "").trim();
   });
   };
 
-  const debugBusinessInterface = async (iface: BusinessInterface, contextIds = businessDebugContextIds) => {
+  const debugBusinessInterface = async (
+    iface: BusinessInterface,
+    contextIds = businessDebugContextIds,
+    dependencyVariables: DebugVariableSelection[] = []
+  ) => {
     if (businessDebugLoading) return;
     const urlError = validateBusinessInterfaceUrl(iface);
     if (urlError) {
@@ -2569,7 +2573,7 @@ const overrideCsv = String(options?.csvOverride || "").trim();
         failure_sample_limit: 10,
         wireguard_interface: model.business.wireguardInterface,
         pull_interval_sec: 1,
-        scenario_content: buildBusinessInterfaceDebugScenarioContent(iface, upstreamInterfaces),
+        scenario_content: buildBusinessInterfaceDebugScenarioContent(iface, upstreamInterfaces, dependencyVariables),
         scenario_name: "business-debug-scenario.generated.json",
         context_content: debugContext.content,
         context_name: "user_contexts.jsonl",

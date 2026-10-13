@@ -1,5 +1,20 @@
 import { message } from "antd";
 
+export function formatUnknownError(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === "string" && error.trim()) return error;
+  if (error && typeof error === "object" && "message" in error) {
+    const value = (error as { message?: unknown }).message;
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  try {
+    const fallback = String(error);
+    return fallback && fallback !== "undefined" ? fallback : "未知错误";
+  } catch {
+    return "未知错误";
+  }
+}
+
 function isTauriRuntime(): boolean {
   const w = window as any;
   return Boolean(
@@ -18,7 +33,7 @@ export async function downloadText(filename: string, content: string, mime: stri
       if (path) message.success(`已保存：${path}`);
       return;
     } catch (error) {
-      message.error(`导出失败: ${(error as Error).message || "无法打开保存窗口"}`);
+      message.error(`导出失败: ${formatUnknownError(error)}`);
       return;
     }
   }
@@ -40,7 +55,7 @@ export async function downloadBlob(filename: string, blob: Blob): Promise<void> 
       if (path) message.success(`已保存：${path}`);
       return;
     } catch (error) {
-      message.error(`导出失败: ${(error as Error).message || "无法打开保存窗口"}`);
+      message.error(`导出失败: ${formatUnknownError(error)}`);
       return;
     }
   }

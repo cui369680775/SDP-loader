@@ -1173,6 +1173,9 @@ export function AppShellJmxV5ContentB() {
     workflowStepIndex,
     workflowTitle,
   } = useAppShellJmxV5Context();
+  const businessWorkMode = assetMode === "none" && (businessWorkStep === "interfaces" || businessWorkStep === "scenarios")
+    ? "execution" as BusinessWorkStep
+    : businessWorkStep;
   const latestWireGuardContextError = [...businessLog].reverse().find((line) => line.startsWith("客户端专项上下文生成失败:"));
   return (
     <>
@@ -2908,17 +2911,15 @@ export function AppShellJmxV5ContentB() {
                     <Stack gap="md">
                       {assetMode === "none" ? (
                         <Tabs
-                          activeKey={businessWorkStep}
+                          activeKey={businessWorkMode}
                           onChange={(key) => setBusinessWorkStep(key as BusinessWorkStep)}
                           items={[
                             { key: "execution", label: <RunDomainLabel title="执行配置" desc="负载/上下文/选择" /> },
-                            { key: "interfaces", label: <RunDomainLabel title="接口与变量" desc="接口/变量流" /> },
-                            { key: "scenarios", label: <RunDomainLabel title="场景编排" desc="场景/权重" /> },
                             { key: "status", label: <RunDomainLabel title="执行状态" desc="任务/日志/结果" /> }
                           ]}
                         />
                       ) : null}
-                      {businessWorkStep === "execution" && (
+                      {businessWorkMode === "execution" && (
                         <>
                       <LoadPlanEditor
                         value={businessLoadPlan}
@@ -2949,11 +2950,11 @@ export function AppShellJmxV5ContentB() {
                       {renderAgentAssignmentCard("业务访问 Agent 压测分配")}
                       <ActionBar
                         primary={<Button type="primary" onClick={() => setBusinessWorkStep("status")}>下一步：执行状态</Button>}
-                        secondary={<Button onClick={() => setBusinessWorkStep("scenarios")}>返回场景编排</Button>}
+                        secondary={assetMode === "none" ? null : <Button onClick={() => setBusinessWorkStep("scenarios")}>返回场景编排</Button>}
                       />
                         </>
                       )}
-                      {businessWorkStep === "interfaces" && (
+                      {businessWorkMode === "interfaces" && (
                         <>
                       <Section title="业务接口库" extra={<Button size="small" type="primary" onClick={addBusinessInterface}>新增业务接口</Button>}>
                         <Table
@@ -3063,7 +3064,7 @@ export function AppShellJmxV5ContentB() {
                       />
                         </>
                       )}
-                      {businessWorkStep === "scenarios" && (
+                      {businessWorkMode === "scenarios" && (
                         <>
                       <Section title="业务场景编排" extra={<Button size="small" type="primary" onClick={addBusinessScenario}>新增业务场景</Button>}>
                         <Table<BusinessScenario>
@@ -3149,7 +3150,7 @@ export function AppShellJmxV5ContentB() {
                       />
                         </>
                       )}
-                      {businessWorkStep === "status" && (
+                      {businessWorkMode === "status" && (
                         <>
                       {directBusinessJobs.length ? (
                         <Section title="运行时观测">
@@ -3223,10 +3224,12 @@ export function AppShellJmxV5ContentB() {
                           </Space>
                         }
                         note={
-                          <Space size={8}>
-                            <Button size="small" type="text" onClick={() => setBusinessWorkStep("interfaces")}>回到接口与变量</Button>
-                            <Button size="small" type="text" onClick={() => setBusinessWorkStep("scenarios")}>回到场景编排</Button>
-                          </Space>
+                          assetMode === "none" ? null : (
+                            <Space size={8}>
+                              <Button size="small" type="text" onClick={() => setBusinessWorkStep("interfaces")}>回到接口与变量</Button>
+                              <Button size="small" type="text" onClick={() => setBusinessWorkStep("scenarios")}>回到场景编排</Button>
+                            </Space>
+                          )
                         }
                       />
                       {directBusinessJobs.length ? <Collapse items={[{ key: "business-log", label: `执行日志（${businessLog.length} 条）`, children: <Input.TextArea rows={6} value={businessLog.join("\n")} readOnly /> }]} /> : null}

@@ -1,3 +1,5 @@
+import type { MonitoringSnapshot, MonitoringSeries } from "./monitoringTypes";
+
 export type MonitoringReadiness = {
   level: "ok" | "warn" | "block";
   domain: string;
@@ -5,6 +7,44 @@ export type MonitoringReadiness = {
   detail: string;
   action: string;
 };
+
+export const CAPACITY_REQUIRED_MONITORING_METRICS = [
+  "cpu_usage_pct",
+  "disk_io_util_pct",
+  "disk_read_MBps",
+  "disk_write_MBps",
+  "nf_conntrack_count"
+] as const;
+
+export type MonitoringMetricCoverage = {
+  ready: boolean;
+  missing: string[];
+};
+
+export function monitoringMetricCoverage(
+  snapshot: MonitoringSnapshot | null,
+  nodeIds: string[],
+  requiredMetrics: readonly string[] = CAPACITY_REQUIRED_MONITORING_METRICS
+): MonitoringMetricCoverage {
+  if (!nodeIds.length) return { ready: true, missing: [] };
+  const series = snapshot?.series || [];
+  const byNode = new Map<string, MonitoringSeries[]>();
+  for (const item of series) {
+    const values = byNode.get(item.node_id) || [];
+    values.push(item);
+    byNode.set(item.node_id, values);
+  }
+  const missing: string[] = [];
+  for (const nodeId of nodeIds) {
+    for (const metric of requiredMetrics) {
+      const hasValue = (byNode.get(nodeId) || []).some((item) =>
+        item.metric === metric && item.points.some((point) => point.value !== null && Number.isFinite(Number(point.value)))
+      );
+      if (!hasValue) missing.push(`${nodeId}:${metric}`);
+    }
+  }
+  return { ready: missing.length === 0, missing };
+}
 
 // 资源监控启用时，未选择监控节点应与执行前检查一致地阻断（未勾选「监控失败仍继续压测」时）或降级为警告。
 export const monitoringReadiness = (

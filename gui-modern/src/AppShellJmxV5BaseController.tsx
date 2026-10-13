@@ -19,12 +19,13 @@ import { isLicenseBlocking } from "./licenseStatus";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, openBundleFolder, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
 import { constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
+import { monitoringMetricCoverage } from "./monitoringReadiness";
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, mergeHistoryRecords, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
 import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob, type WireGuardObserveExecutionJob } from "./runJob";
-import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlLoadPhase } from "./scenarioBuilder";
+import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildControlInterfaceDebugSteps, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlDebugSelection, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
 import { effectiveRealBusinessSteps, REAL_BUSINESS_INITIAL_VARS } from "./flowModel";
 import { compileRealBusinessJourneySteps, defaultRealBusinessJourney, journeyModeFor, normalizeRealBusinessJourney, realBusinessJourneyFor } from "./realBusinessJourney";
@@ -1573,6 +1574,54 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     return true;
   };
 
+  const waitForMonitoringMetricReadiness = async (
+    historyId = activeHistoryIdRef.current,
+    requestedNodeIds = selectedMonitoringNodeIds
+  ): Promise<boolean> => {
+    if (!model.monitoring.enabled || !requestedNodeIds.length) return true;
+    const intervalSec = Math.max(2, Number(model.monitoring.intervalSec) || 10);
+    const deadline = Date.now() + Math.max(15_000, intervalSec * 4_000);
+    const pollMs = Math.min(3_000, Math.max(500, intervalSec * 500));
+    let lastMissing: string[] = [];
+    let lastError = "";
+
+    while (Date.now() < deadline) {
+      if (historyId && activeHistoryIdRef.current !== historyId) return false;
+      const pendingStart = monitoringStartPromiseRef.current;
+      if (pendingStart) await pendingStart;
+      const runtime = monitoringRuntimeRef.current;
+      if (!runtime.runId || !runtime.agentBaseUrl) {
+        if (monitoringStartTimerRef.current === null) {
+          lastError = "资源监控未启动";
+        }
+      } else {
+        const latest = monitoringSnapshotRef.current;
+        const coverage = monitoringMetricCoverage(latest, requestedNodeIds);
+        if (!lastMissing.length || coverage.missing.length < lastMissing.length) lastMissing = coverage.missing;
+        if (coverage.ready) return true;
+        try {
+          const fetched = await proxyAgent(
+            runtime.agentBaseUrl,
+            `/api/monitor/runs/${encodeURIComponent(runtime.runId)}/snapshot${latest && latest.monitor_run_id === runtime.runId && latest.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`,
+            "GET",
+            undefined,
+              30_000
+          ) as MonitoringSnapshot;
+          const merged = mergeMonitoringSnapshot(latest, fetched);
+          updateMonitoringSnapshot(merged);
+          const nextCoverage = monitoringMetricCoverage(merged, requestedNodeIds);
+          if (nextCoverage.ready) return true;
+          lastMissing = nextCoverage.missing;
+        } catch (error) {
+          lastError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, pollMs));
+    }
+    if (!lastMissing.length && lastError) throw new Error(lastError);
+    return false;
+  };
+
   const refreshMonitoringRun = async () => {
     if (!monitoringRunId || !monitoringAgentBaseUrl || monitoringPollInFlightRef.current) return;
     monitoringPollInFlightRef.current = true;
@@ -2171,7 +2220,12 @@ sudo ./install.sh http://<本机IP>:18081
     }
   };
 
-  const debugTemplate = async (template: InterfaceTemplate, scenario?: ScenarioModel, stepIndex?: number) => {
+  const debugTemplate = async (
+    template: InterfaceTemplate,
+    scenario?: ScenarioModel,
+    stepIndex?: number,
+    selection?: ControlDebugSelection
+  ) => {
     setDebugLoading(true);
     try {
       const effectiveCsvPath = activeEnvironment.csvPath.trim() || model.run.csvPath.trim();
@@ -2179,26 +2233,41 @@ sudo ./install.sh http://<本机IP>:18081
       let debugSteps: ScenarioStep[] = [{ templateId: template.id, alias: `${template.id}_debug`, dependsOn: [], variableBindings: [] }];
       let hint = "接口库单接口调试：仅执行当前接口。";
       if (sourceScenario) {
-        const idx = typeof stepIndex === "number" ? stepIndex : sourceScenario.steps.findIndex((step) => step.templateId === template.id);
+        const scenarioSteps = effectiveControlScenarioSteps(sourceScenario);
+        const idx = typeof stepIndex === "number"
+          ? stepIndex
+          : scenarioSteps.map((step) => step.templateId).lastIndexOf(template.id);
         if (idx >= 0) {
-          debugSteps = sourceScenario.steps.slice(0, idx + 1);
-          const priorVars: string[] = [];
-          debugSteps = debugSteps.map((step) => {
-            const tpl = model.templates.find((item) => item.id === step.templateId);
-            const inferred = tpl ? inferBindingsForTemplate(tpl, priorVars) : [];
-            const existing = step.variableBindings || [];
-            const merged = [...existing];
-            for (const binding of inferred) {
-              if (!merged.some((item) => item.from === binding.from && item.to === binding.to)) {
-                merged.push(binding);
+          if (selection) {
+            debugSteps = buildControlInterfaceDebugSteps(sourceScenario, idx, selection, (step) => {
+              const tpl = model.templates.find((item) => item.id === step.templateId);
+              const selectedVariables = selection.dependencyVariables
+                .filter((item) => scenarioSteps[item.stepIndex]?.alias === step.alias)
+                .map((item) => `${step.alias}.${item.variable}`);
+              return tpl ? inferBindingsForTemplate(tpl, selectedVariables) : [];
+            });
+            const selectedAliases = new Set(debugSteps.slice(0, -1).map((item) => item.alias));
+            hint = `依赖调试：已选择 ${selectedAliases.size} 个上游接口、${selection.dependencyVariables.length} 个依赖变量，按场景顺序执行后调试当前接口。`;
+          } else {
+            debugSteps = scenarioSteps.slice(0, idx + 1);
+            const priorVars: string[] = [];
+            debugSteps = debugSteps.map((step) => {
+              const tpl = model.templates.find((item) => item.id === step.templateId);
+              const inferred = tpl ? inferBindingsForTemplate(tpl, priorVars) : [];
+              const existing = step.variableBindings || [];
+              const merged = [...existing];
+              for (const binding of inferred) {
+                if (!merged.some((item) => item.from === binding.from && item.to === binding.to)) {
+                  merged.push(binding);
+                }
               }
-            }
-            (tpl?.extractors || []).forEach((extractor) => priorVars.push(`${step.alias}.${extractor.key}`));
-            return { ...step, variableBindings: merged };
-          });
-          hint = idx > 0
-            ? `顺序调试：已按场景"${sourceScenario.name}"从第 1 步执行到当前步骤。`
-            : `顺序调试：当前接口是场景"${sourceScenario.name}"的第 1 步。`;
+              (tpl?.extractors || []).forEach((extractor) => priorVars.push(`${step.alias}.${extractor.key}`));
+              return { ...step, variableBindings: merged };
+            });
+            hint = idx > 0
+              ? `顺序调试：已按场景"${sourceScenario.name}"从第 1 步执行到当前步骤。`
+              : `顺序调试：当前接口是场景"${sourceScenario.name}"的第 1 步。`;
+          }
         }
       }
       const resolvedVars = new Set(
@@ -2413,7 +2482,7 @@ sudo ./install.sh http://<本机IP>:18081
     createSeedLoaderConfig, validateSeedData, validateSeedCleanup, stopSeedPolling, pollSeedJob,
     resolveSeedExecutionTarget, stopSeedDataJob, seedSummaryUsersCsv, applySeedUsersToEnvironment, startSeedDataJob,
     ensureManagedLocalAgent, fetchAgents, proxyAgent, monitoringCoordinator, refreshMonitoringRuns,
-    startMonitoringRun, ensureMonitoringForWorkload, refreshMonitoringRun, verifyMonitoringConfiguration, stopMonitoringAtAgent,
+    startMonitoringRun, ensureMonitoringForWorkload, waitForMonitoringMetricReadiness, refreshMonitoringRun, verifyMonitoringConfiguration, stopMonitoringAtAgent,
     finalizeMonitoringForWorkload, stopMonitoringTask, clearMonitoringLocalState, initializeMonitoringLocalState, stopMonitoringRun,
     businessJobApiPath, probeAgentOnline, formatAgentRequestError, fetchAgentHealth, hydrateWireGuardBusinessHistory,
     refreshHistory, persistHistoryRecord, deployAgent, showInstallCommand, openOfflineBundleFolder, debugTemplate,
