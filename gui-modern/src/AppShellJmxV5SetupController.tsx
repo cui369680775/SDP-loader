@@ -1456,9 +1456,8 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       {model.run.remoteEnabled ? (
         <Space direction="vertical" style={{ width: "100%" }} size={8}>
           <Table
+            {...dataTable({ scrollX: 760 })}
             rowKey="id"
-            size="small"
-            pagination={false}
             dataSource={pressureTestAgents}
             columns={[
               {

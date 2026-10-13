@@ -1668,7 +1668,7 @@ export function AppShellJmxV5ContentB() {
                                         />
                                       )
                                     },
-                                    { title: "Agent", width: 180, render: (_, agent: Agent) => agentDisplayName(agent) },
+                                    { title: "Agent", width: 180, fixed: "left", render: (_, agent: Agent) => agentDisplayName(agent) },
                                     tagCol({ title: "状态", width: 100, render: (_, agent: Agent) => agent.status === "online" ? <Tag color="green">在线</Tag> : <Tag color="orange">{agent.status || "未知"}</Tag> }),
                                     {
                                       title: "分压权重",
@@ -2258,10 +2258,11 @@ export function AppShellJmxV5ContentB() {
                             {
                               title: "选择",
                               width: 80,
+                              fixed: "left",
                               render: (_, agent: Agent) => <Checkbox checked={wireGuardSelectedAgentIds.includes(agent.id)} onChange={(event) => updateWireGuardSelectedAgentIds(event.target.checked ? [...wireGuardSelectedAgentIds, agent.id] : wireGuardSelectedAgentIds.filter((id) => id !== agent.id))} />
                             },
-                            { title: "Agent", width: 180, render: (_, agent: Agent) => agentDisplayName(agent) },
-                            { title: "地址", dataIndex: "base_url", width: 250 },
+                            { title: "Agent", width: 180, fixed: "left", render: (_, agent: Agent) => agentDisplayName(agent) },
+                            { title: "地址", dataIndex: "base_url", width: 250, ellipsis: true },
                             tagCol({ title: "在线", width: 90, render: (_, agent: Agent) => agent.status === "online" ? <Tag color="green">在线</Tag> : <Tag color="orange">{agent.status || "未知"}</Tag> }),
                             {
                               title: "权重",
