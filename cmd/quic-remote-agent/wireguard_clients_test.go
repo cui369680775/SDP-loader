@@ -1794,6 +1794,74 @@ func TestSweepExpiredWireGuardPoolsKeepsLivePoolNamespaces(t *testing.T) {
 	}
 }
 
+func TestReclaimStaleWireGuardPoolsKeepsUnhandshakedLivePool(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+
+	newServer := func(t *testing.T, withInterface bool) (*Server, string, *[]string) {
+		t.Helper()
+		deleted := &[]string{}
+		jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "netns list") {
+				return "sdp-fresh-001", nil
+			}
+			if strings.Contains(joined, "wg show interfaces") {
+				if withInterface {
+					return "wg-pool1", nil
+				}
+				return "", nil
+			}
+			if strings.Contains(joined, "netns delete") {
+				*deleted = append(*deleted, args[len(args)-1])
+			}
+			return "", nil
+		}
+		workDir := t.TempDir()
+		outDir := filepath.Join(workDir, "wg-clients-fresh", "output")
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		writeWireGuardPoolMeta(outDir, &WireGuardClientPoolMeta{
+			PoolID:          "pool-fresh",
+			ClientsJobID:    "wg-clients-fresh",
+			NamespacePrefix: "sdp-fresh",
+			ClientCount:     1,
+			ReadyClients:    0,
+			CreatedAt:       now,
+			LastUsedAt:      now,
+			TTLHours:        2,
+		})
+		writeWireGuardClientInstances(outDir, []WireGuardClientInstance{{Index: 1, Namespace: "sdp-fresh-001", Interface: "wg-pool1"}})
+		return &Server{workDir: workDir, jobs: map[string]*jobrunner.Job{}}, outDir, deleted
+	}
+
+	// ready_clients=0 is the normal state before the first handshake. A live
+	// pool must survive the minute-level sweeper in that window.
+	s, outDir, deleted := newServer(t, true)
+	if got := s.reclaimStaleWireGuardPools(); got != 0 {
+		t.Fatalf("reclaimed = %d, want 0 for live but unhandshaked pool", got)
+	}
+	if _, err := readWireGuardPoolMeta(outDir); err != nil {
+		t.Fatalf("fresh pool meta must survive: %v", err)
+	}
+	if len(*deleted) != 0 {
+		t.Fatalf("deleted namespaces = %v, want none", *deleted)
+	}
+
+	// A pool whose interfaces are gone is still reclaimed.
+	s, outDir, deleted = newServer(t, false)
+	if got := s.reclaimStaleWireGuardPools(); got != 1 {
+		t.Fatalf("reclaimed = %d, want 1 for dead pool", got)
+	}
+	if _, err := readWireGuardPoolMeta(outDir); err == nil {
+		t.Fatal("dead pool meta should be removed")
+	}
+	if len(*deleted) != 1 || (*deleted)[0] != "sdp-fresh-001" {
+		t.Fatalf("deleted namespaces = %v, want [sdp-fresh-001]", *deleted)
+	}
+}
 func TestSweepExpiredWireGuardPoolsKeepsMetaWhenClientsMissing(t *testing.T) {
 	workDir := t.TempDir()
 	outDir := filepath.Join(workDir, "wg-clients-noclients", "output")

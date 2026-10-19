@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -171,6 +172,64 @@ func stopOrphanedWireGuardGoProcesses(job *jobrunner.Job, namespace string) {
 		jobrunner.AppendJobLog(job, fmt.Sprintf("stopping orphan wireguard-go namespace=%s pid=%d", namespace, pid))
 		_ = killWireGuardGoProcess(cmd)
 	}
+	stopWireGuardGoProcessesByInterface(job, namespace)
+}
+
+// wireguard-go moves the TUN device into the client namespace but keeps the
+// daemon process in the host namespace. ip netns pids therefore cannot see it
+// after an Agent restart, when the in-memory daemon registry is gone. Locate
+// the daemon by the namespace's WireGuard interface name so the namespace can
+// actually be deleted instead of remaining busy forever.
+func stopWireGuardGoProcessesByInterface(job *jobrunner.Job, namespace string) {
+	interfaces, err := wireGuardNamespaceInterfaces(namespace)
+	if err != nil || len(interfaces) == 0 {
+		return
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	self := os.Getpid()
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, parseErr := strconv.Atoi(entry.Name())
+		if parseErr != nil || pid <= 0 || pid == self {
+			continue
+		}
+		cmdline, readErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
+		if readErr != nil || !wireGuardGoCmdlineMatchesInterfaces(string(cmdline), interfaces) {
+			continue
+		}
+		cmd := &exec.Cmd{Process: &os.Process{Pid: pid}}
+		jobrunner.AppendJobLog(job, fmt.Sprintf("stopping host wireguard-go namespace=%s pid=%d", namespace, pid))
+		_ = killWireGuardGoProcess(cmd)
+	}
+}
+
+func wireGuardNamespaceInterfaces(namespace string) ([]string, error) {
+	out, err := jobrunner.CommandOutput("ip", "netns", "exec", namespace, "wg", "show", "interfaces")
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(out), nil
+}
+
+func wireGuardGoCmdlineMatchesInterfaces(cmdline string, interfaces []string) bool {
+	normalized := strings.ReplaceAll(cmdline, "\x00", " ")
+	if !strings.Contains(strings.ToLower(normalized), "wireguard-go") {
+		return false
+	}
+	for _, field := range strings.Fields(normalized) {
+		name := strings.TrimSuffix(filepath.Base(field), ".exe")
+		for _, iface := range interfaces {
+			if name == iface {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // killWireGuardNamespaceProcesses is deliberately broader than the daemon

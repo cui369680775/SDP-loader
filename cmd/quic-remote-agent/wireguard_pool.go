@@ -737,6 +737,10 @@ func (s *Server) handleWireGuardPoolRun(w http.ResponseWriter, r *http.Request) 
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/wireguard/pools/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) == 1 && parts[0] == "purge" {
+		s.handleWireGuardPoolPurge(w, r)
+		return
+	}
 	if len(parts) != 2 {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
@@ -780,6 +784,109 @@ func (s *Server) handleWireGuardPoolRun(w http.ResponseWriter, r *http.Request) 
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 	}
+}
+
+type wireGuardPoolPurgeRequest struct {
+	Prefixes []string `json:"prefixes"`
+	Force    bool     `json:"force,omitempty"`
+}
+
+// handleWireGuardPoolPurge is the administrative cleanup path for client
+// namespaces that no longer have pool metadata, for example a failed creation
+// job or a namespace left behind before the Agent was restarted. Requiring an
+// explicit sdp-client prefix keeps this endpoint from becoming a general
+// arbitrary-namespace delete primitive.
+func (s *Server) handleWireGuardPoolPurge(w http.ResponseWriter, r *http.Request) {
+	if handleOptions(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req wireGuardPoolPurgeRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request: " + err.Error()})
+		return
+	}
+	prefixes, err := normalizeWireGuardPurgePrefixes(req.Prefixes)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if activeID, active := s.activeWireGuardClientJob(""); active && !req.Force {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "wireguard client job is running: " + activeID})
+		return
+	}
+	out, err := jobrunner.CommandOutput("ip", "netns", "list")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "list namespaces: " + err.Error()})
+		return
+	}
+	targets := make([]string, 0)
+	for _, namespace := range wireGuardNamespaceNames(out) {
+		for _, prefix := range prefixes {
+			if namespace == prefix || strings.HasPrefix(namespace, prefix+"-") {
+				targets = append(targets, namespace)
+				break
+			}
+		}
+	}
+	result := wireGuardCleanupResult{Requested: len(targets)}
+	if len(targets) > 0 {
+		cleanupJob := &jobrunner.Job{
+			ID:        "wg-pool-purge-" + time.Now().Format("20060102-150405"),
+			OutputDir: s.workDir,
+			LogMode:   "quiet",
+		}
+		for _, namespace := range targets {
+			if purgeErr := purgeWireGuardNamespace(cleanupJob, namespace); purgeErr != nil {
+				result.Failed++
+				result.Failures = append(result.Failures, purgeErr.Error())
+				continue
+			}
+			result.Deleted++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       result.Failed == 0,
+		"prefixes": prefixes,
+		"purged":   result,
+	})
+}
+
+func normalizeWireGuardPurgePrefixes(raw []string) ([]string, error) {
+	prefixes := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, value := range raw {
+		prefix := strings.TrimSpace(value)
+		if prefix == "" {
+			continue
+		}
+		if filepath.Base(prefix) != prefix || !strings.HasPrefix(prefix, "sdp-client") {
+			return nil, fmt.Errorf("invalid namespace prefix %q: expected a single sdp-client name component", prefix)
+		}
+		if _, ok := seen[prefix]; ok {
+			continue
+		}
+		seen[prefix] = struct{}{}
+		prefixes = append(prefixes, prefix)
+	}
+	if len(prefixes) == 0 {
+		return nil, errors.New("at least one sdp-client namespace prefix is required")
+	}
+	return prefixes, nil
+}
+
+func wireGuardNamespaceNames(output string) []string {
+	names := make([]string, 0)
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) > 0 {
+			names = append(names, fields[0])
+		}
+	}
+	return names
 }
 
 func (s *Server) resolveWireGuardStatusJob(id string) (*jobrunner.Job, error) {
@@ -2875,7 +2982,10 @@ func (s *Server) startWireGuardPoolSweeper() {
 // ownership. TTL cleanup alone is insufficient: a failed job can leave a
 // namespace/interface record with alive_clients=0, and the gateway may still
 // retain its peer. Such a pool must never be advertised or coexist with a new
-// pool. Healthy pools (alive and ready) are left untouched.
+// pool. A pool with live interfaces is left untouched until its TTL expires,
+// even when ready_clients is still zero: freshly created clients do not
+// complete their first WireGuard handshake until traffic or keepalive flows,
+// so ready=0 is not evidence that the pool is dead.
 func (s *Server) reclaimStaleWireGuardPools() int {
 	s.wireGuardPoolLifecycleMu.Lock()
 	defer s.wireGuardPoolLifecycleMu.Unlock()
@@ -2907,8 +3017,7 @@ func (s *Server) reclaimStaleWireGuardPoolsLocked() int {
 			continue
 		}
 		alive := countWireGuardInterfaceAlive(instances)
-		ready := minInt(meta.ReadyClients, alive)
-		if alive > 0 && ready > 0 && !meta.expired(time.Now()) {
+		if alive > 0 && !meta.expired(time.Now()) {
 			claimWireGuardPoolNamespaces(outputDir, claimed)
 		}
 	}
@@ -2931,8 +3040,7 @@ func (s *Server) reclaimStaleWireGuardPoolsLocked() int {
 			continue
 		}
 		alive := countWireGuardInterfaceAlive(instances)
-		ready := minInt(meta.ReadyClients, alive)
-		if alive > 0 && ready > 0 && !meta.expired(time.Now()) {
+		if alive > 0 && !meta.expired(time.Now()) {
 			continue
 		}
 		reclaimable := make([]WireGuardClientInstance, 0, len(instances))
@@ -3163,13 +3271,28 @@ func purgeWireGuardNamespace(job *jobrunner.Job, namespace string) error {
 		}
 
 		killWireGuardNamespaceProcesses(job, namespace)
+		links := make([]string, 0)
+		seenLinks := make(map[string]struct{})
 		if out, listErr := jobrunner.CommandOutput("ip", "netns", "exec", namespace, "wg", "show", "interfaces"); listErr == nil {
-			for _, iface := range strings.Fields(out) {
-				if strings.TrimSpace(iface) == "" {
-					continue
-				}
-				_ = jobrunner.RunJobCommand(job, "ip", "netns", "exec", namespace, "ip", "link", "delete", iface)
+			links = append(links, strings.Fields(out)...)
+		}
+		// A wireguard-go daemon killed during an Agent restart may leave the
+		// wgun* TUN link behind while `wg show` can no longer enumerate it.
+		// Fall back to the kernel link list so `ip netns delete` is not blocked
+		// by a NIC that no WireGuard control socket owns anymore.
+		if out, listErr := jobrunner.CommandOutput("ip", "netns", "exec", namespace, "ip", "-o", "link", "show"); listErr == nil {
+			links = append(links, wireGuardNamespaceLinkNames(out)...)
+		}
+		for _, iface := range links {
+			iface = strings.TrimSpace(iface)
+			if iface == "" || iface == "lo" {
+				continue
 			}
+			if _, seen := seenLinks[iface]; seen {
+				continue
+			}
+			seenLinks[iface] = struct{}{}
+			_ = jobrunner.RunJobCommand(job, "ip", "netns", "exec", namespace, "ip", "link", "delete", iface)
 		}
 		killWireGuardNamespaceProcesses(job, namespace)
 		if deleteErr := jobrunner.RunJobCommand(job, "ip", "netns", "delete", namespace); deleteErr == nil || isMissingWireGuardNamespaceError(deleteErr) {
@@ -3187,6 +3310,24 @@ func purgeWireGuardNamespace(job *jobrunner.Job, namespace string) error {
 	}
 	jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] cleanup namespace=%s failed after retries: %v", namespace, lastErr))
 	return fmt.Errorf("namespace %s: %w", namespace, lastErr)
+}
+
+func wireGuardNamespaceLinkNames(output string) []string {
+	names := make([]string, 0)
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimSuffix(fields[1], ":")
+		if at := strings.Index(name, "@"); at > 0 {
+			name = name[:at]
+		}
+		if name != "" && name != "lo" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func wireGuardNamespaceExists(namespace string) (bool, error) {
