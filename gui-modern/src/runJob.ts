@@ -27,6 +27,7 @@ export type TunnelExecutionJob = {
   baseUrl: string;
   jobId: string;
   namespace?: string;
+  port?: number;
   status: string;
   startedAt?: string;
   localStartedAtMs?: number;
@@ -72,6 +73,17 @@ export type BusinessExecutionJob = {
   error?: string;
   statusSyncFailures?: number;
   summary?: any;
+  poolSnapshot?: {
+    alive_clients?: number;
+    ready_clients?: number;
+    client_count?: number;
+    expired?: boolean;
+    // Pool metadata owned by the Agent: how many context/CSV rows this pool has
+    // already consumed. The GUI must read it back after a top-up, otherwise the
+    // next top-up re-slices rows that are already in use.
+    context_start?: number;
+    context_end?: number;
+  };
 };
 
 export type WireGuardClientsExecutionJob = {
@@ -92,6 +104,17 @@ export type WireGuardClientsExecutionJob = {
   error?: string;
   statusSyncFailures?: number;
   summary?: any;
+  poolSnapshot?: {
+    alive_clients?: number;
+    ready_clients?: number;
+    client_count?: number;
+    expired?: boolean;
+    // Pool metadata owned by the Agent: how many context/CSV rows this pool has
+    // already consumed. The GUI must read it back after a top-up, otherwise the
+    // next top-up re-slices rows that are already in use.
+    context_start?: number;
+    context_end?: number;
+  };
 };
 
 export type WireGuardObserveExecutionJob = {

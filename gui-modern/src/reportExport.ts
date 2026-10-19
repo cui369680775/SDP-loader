@@ -2,6 +2,7 @@ import type { BusinessAgentRow, BusinessFailureRow, BusinessGroupRow, BusinessTr
 import type { LayeredResultRow } from "./resultGrouper";
 import type { TunnelSummary } from "./tunnelResult";
 import { aiReportSections } from "./analysisReport";
+import type { MonitoringScreenshot } from "./monitoringCapture";
 
 export type FailureDetail = { label: string; errorType: string; errorMsg: string; count: number };
 
@@ -48,6 +49,7 @@ export type ReportMeta = {
   metricScope?: string;
   summary?: unknown;
   monitoring?: unknown;
+  monitoringScreenshots?: MonitoringScreenshot[];
   aiAnalysis?: unknown;
   scope?: ReportScope;
   domain?: ReportDomain;
@@ -233,6 +235,47 @@ export type WireGuardClientsReportData = {
   clients?: WireGuardClientReportRow[];
   auditRecords?: WireGuardClientAuditReportRow[];
 };
+
+export function scopeReportInput(input: {
+  rows: LayeredResultRow[];
+  failures: FailureDetail[];
+  meta: ReportMeta;
+  tunnels: TunnelReportRow[];
+  business: BusinessReportData;
+  wireguard: WireGuardClientsReportData;
+  controlTrend: ControlTrendReportPoint[];
+}) {
+  const meta = { ...input.meta };
+  if (meta.jobId) meta.acceptance = (meta.acceptance || []).filter((verdict) => verdict.testRunId === meta.jobId);
+  const snapshot = meta.monitoring as { test_run_id?: string } | undefined;
+  if (snapshot?.test_run_id && snapshot.test_run_id !== meta.jobId) {
+    meta.monitoring = undefined;
+    meta.monitoringScreenshots = [];
+  }
+  meta.monitoringScreenshots = (meta.monitoringScreenshots || []).filter((image) => image.testRunId === meta.jobId);
+  if (meta.scope !== "specialty" || !meta.domain || meta.domain === "composite") return { ...input, meta };
+  const control = meta.domain === "control";
+  const business = ["business", "wireguard", "realBusiness"].includes(meta.domain);
+  const wireguard = ["wireguard", "realBusiness"].includes(meta.domain);
+  const tunnel = meta.domain === "tunnel";
+  if (meta.domain !== "realBusiness") {
+    for (const key of ["composite", "realBusinessPlan", "realBusinessAttribution", "realBusinessCapacity", "realBusinessAcceptance", "realBusinessAgents", "realBusinessReadyDiagnostics", "realBusinessScenarioMetrics"] as const) {
+      delete meta[key];
+    }
+  }
+  if (!control && meta.domain !== "realBusiness") meta.summary = undefined;
+  if (!wireguard) meta.wireguardClientSim = undefined;
+  meta.metricMappings = metricMappingRows(meta);
+  return {
+    rows: control ? input.rows : [],
+    failures: control ? input.failures : [],
+    tunnels: tunnel ? input.tunnels : [],
+    business: business ? input.business : {},
+    wireguard: wireguard ? input.wireguard : {},
+    controlTrend: control ? input.controlTrend : [],
+    meta
+  };
+}
 
 function csvCell(value: unknown): string {
   return `"${String(value ?? "").replace(/"/g, '""')}"`;
@@ -1068,8 +1111,11 @@ function resourceCharts(monitoring: unknown): string {
 
 function monitoringEvidence(monitoring: unknown): string {
   const snapshot = monitoring as { source?: string; state?: string; started_at?: string; finished_at?: string; coverage?: { expected?: number; reporting?: number } } | undefined;
-  const stats = monitoringSeriesStats(monitoring).filter((stat) => resourceMetricKeys(monitoring).has(`${stat.node}\u0000${stat.metric}`));
-  if (!stats.length) return "";
+  if (!snapshot) return "";
+  const stats = monitoringSeriesStats(monitoring);
+  const samples = monitoringSamples(monitoring);
+  const csv = ["time,node,metric,unit,value", ...samples.map((sample) => [sample.at, sample.node, sample.metric, sample.unit, sample.value ?? ""].map(csvCell).join(","))].join("\n");
+  const downloads = `<p><a download="monitoring.json" href="data:application/json;charset=utf-8,${htmlCell(encodeURIComponent(JSON.stringify(monitoring, null, 2)))}">下载本任务监控原始数据（JSON）</a> · <a download="monitoring.csv" href="data:text/csv;charset=utf-8,${htmlCell(encodeURIComponent(`\uFEFF${csv}`))}">下载本任务全部监控采样（CSV）</a></p>`;
   const metricRows = stats.map((stat) =>
     `<tr><td>${htmlCell(stat.node)}</td><td>${htmlCell(stat.metric)}</td><td>${stat.count}</td><td>${statValue(stat.latest)}</td><td>${statValue(stat.average)}</td><td>${statValue(stat.min)}</td><td>${statValue(stat.max)}</td><td>${htmlCell(stat.unit)}</td></tr>`
   ).join("");
@@ -1085,7 +1131,7 @@ function monitoringEvidence(monitoring: unknown): string {
       <div><strong>覆盖率</strong><span>${snapshot?.coverage?.reporting ?? 0}/${snapshot?.coverage?.expected ?? 0}</span></div>
       <div><strong>告警 / 缺口</strong><span>${(snapshot as { alerts?: unknown[] } | undefined)?.alerts?.length ?? 0} / ${(snapshot as { gaps?: unknown[] } | undefined)?.gaps?.length ?? 0}</span></div>
     </div>
-    <p class="report-note">采集源：${htmlCell(snapshot?.source || "-")}；采样时段：${htmlCell(snapshot?.started_at || "-")} 至 ${htmlCell(snapshot?.finished_at || "-")}。报告正文不展开原始采样点；JSON/CSV 与本报告同源（监控快照单序列上限 720 点），全量原始采样在 Agent 输出目录 resource_summary.json。</p>
+    <p class="report-note">采集源：${htmlCell(snapshot?.source || "-")}；采样时段：${htmlCell(snapshot?.started_at || "-")} 至 ${htmlCell(snapshot?.finished_at || "-")}。随报告附带本任务快照中的全部采样点（含空值）、告警与缺口；若 Agent 已截断采样，全量原始数据以 Agent 输出目录 resource_summary.json 为准。</p>${downloads}
     <div class="table-scroll">${table(["节点", "指标", "采样点", "最新", "平均", "最小", "最大", "单位"], metricRows, "monitoring-summary")}</div>`;
 }
 
@@ -1301,10 +1347,10 @@ export function buildReportFigures(rows: LayeredResultRow[], tunnels: TunnelRepo
   return [...trendReportFigures(controlTrend, business, tunnels), ...resourceFigureGroups(monitoring).flatMap((group) => group.figures)];
 }
 
-function buildCharts(rows: LayeredResultRow[], tunnels: TunnelReportRow[], business: BusinessReportData = {}, controlTrend: ControlTrendReportPoint[] = [], monitoring?: unknown): string {
-  const figures = trendReportFigures(controlTrend, business, tunnels);
-  const performance = figures.length ? `<h2>趋势图表</h2><div class="chart-grid">${figures.map((figure) => figure.svg).join("")}</div>` : "";
-  return `${performance}${resourceCharts(monitoring)}`;
+function monitoringScreenshotHtml(meta: ReportMeta): string {
+  const images = (meta.monitoringScreenshots || []).filter((image) => /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(image.dataUrl));
+  if (!images.length) return "";
+  return `<h2>资源监控截图</h2><p>截图直接取自本任务的监控图表，未重新绘制或裁减指标。原始采样数据随报告附带。</p>${images.map((image, index) => `<figure><figcaption>${htmlCell(image.nodeId)} · ${htmlCell(image.title)}</figcaption><a download="monitoring-${index + 1}.png" href="${image.dataUrl}"><img style="width:100%;height:auto" alt="${htmlCell(image.title)}" src="${image.dataUrl}" /></a></figure>`).join("")}`;
 }
 
 function table(headers: string[], body: string, className = ""): string {
@@ -1357,6 +1403,7 @@ export function buildMarkdownReport(
   wireguard: WireGuardClientsReportData = {},
   controlTrend: ControlTrendReportPoint[] = []
 ): string {
+  ({ rows, failures, meta, tunnels, business, wireguard, controlTrend } = scopeReportInput({ rows, failures, meta, tunnels, business, wireguard, controlTrend }));
   const controlFailurePreview = takeRows(failures, 50);
   const businessFailurePreview = takeRows(business.failures || [], 50);
   const wireGuardPreview = takeRows(wireguard.clients || [], 200);
@@ -1678,6 +1725,9 @@ export function buildMarkdownReport(
   }
 
   const monitoringStats = monitoringSeriesStats(meta.monitoring);
+  if (meta.monitoringScreenshots?.length) {
+    sections.push("", "## 资源监控截图", ...meta.monitoringScreenshots.map((image) => `![${mdCell(`${image.nodeId} · ${image.title}`)}](${image.dataUrl})`));
+  }
   if (monitoringStats.length) {
     sections.push(
       "",
@@ -1718,6 +1768,7 @@ export function buildCsvReport(
   wireguard: WireGuardClientsReportData = {},
   controlTrend: ControlTrendReportPoint[] = []
 ): string {
+  ({ rows, failures, meta, tunnels, business, wireguard, controlTrend } = scopeReportInput({ rows, failures, meta, tunnels, business, wireguard, controlTrend }));
   const sections: string[] = [];
   const metricRows = metricMappingRows(meta);
   const realBusinessCapacityRows = arrayRows(meta.realBusinessCapacity);
@@ -1977,6 +2028,7 @@ export function buildJsonReport(
   wireguard: WireGuardClientsReportData = {},
   controlTrend: ControlTrendReportPoint[] = []
 ): string {
+  ({ rows, failures, meta, tunnels, business, wireguard, controlTrend } = scopeReportInput({ rows, failures, meta, tunnels, business, wireguard, controlTrend }));
   const diagnosticSections = reportDiagnosticSections(meta, rows, failures, business, wireguard, tunnels);
   const diagnosticMap = Object.fromEntries(diagnosticSections.map((section) => [section.key, section.lines]));
   const includeRealBusinessDetails = meta.scope !== "specialty" || meta.domain === "realBusiness";
@@ -2015,6 +2067,7 @@ export function buildHtmlReport(
   wireguard: WireGuardClientsReportData = {},
   controlTrend: ControlTrendReportPoint[] = []
 ): string {
+  ({ rows, failures, meta, tunnels, business, wireguard, controlTrend } = scopeReportInput({ rows, failures, meta, tunnels, business, wireguard, controlTrend }));
   const metaTableRows = metaRows(meta).map(([key, value]) => `<tr><th>${htmlCell(key)}</th><td>${htmlCell(value)}</td></tr>`).join("");
   const conclusionRows = capacityConclusion(rows, tunnels, business, wireguard, meta).map((line) => `<li>${htmlCell(line)}</li>`).join("");
   const diagnosticSections = reportDiagnosticSections(meta, rows, failures, business, wireguard, tunnels);
@@ -2143,7 +2196,7 @@ export function buildHtmlReport(
   ${includeRealBusinessDetails && realBusinessAgentRows ? `<h2>真实业务Agent贡献</h2>${table(["Agent", "状态", "分配并发", "完成/总用户", "Ready", "Ready率", "失败", "业务RPS", "业务P95", "错误"], realBusinessAgentRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessAttributionRows ? `<h2>真实业务失败归因样本</h2>${table(["归因域", "阶段", "原因", "次数", "样本用户", "Namespace", "URL", "样本错误"], realBusinessAttributionRows)}` : ""}
   ${metricRows ? `<details style="margin: 16px 0; border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px 14px; background: #fafafa;"><summary style="cursor: pointer; font-weight: 600; color: #374151;">📖 性能指标口径与来源映射（参考定义）</summary><div style="margin-top: 10px;">${table(["层级", "指标", "当前值", "口径", "数据来源", "解释", "口径限制"], metricRows)}</div></details>` : ""}
-  ${buildCharts(rows, tunnels, business, controlTrend, meta.monitoring)}
+  ${monitoringScreenshotHtml(meta)}
   ${monitoringEvidence(meta.monitoring)}
   ${includeControl ? `<h2>控制层结果</h2>${controlRows ? table(["层级", "场景", "接口", "样本", "成功", "失败", "异常率", "TPS", "平均(ms)", "P95(ms)", "P99(ms)"], controlRows) : "<p>当前报告没有控制层压测结果。</p>"}${rankingRows ? `<h2>控制层错误排行榜</h2>${table(["维度", "内容", "次数"], rankingRows)}` : ""}${controlFailureRows ? `<h2>控制层失败明细</h2>${table(["失败接口", "错误类型", "错误信息", "次数"], controlFailureRows)}` : ""}` : ""}
   ${includeBusiness ? `${businessAgentRows ? `<h2>业务层 Agent 统计</h2>${table(["Agent", "状态", "并发", "请求数", "成功", "失败", "成功率", "RPS", "平均(ms)", "P95(ms)", "下载Mbps", "连接峰值", "错误"], businessAgentRows)}` : ""}${businessRows ? `<h2>业务层场景与接口结果</h2>${table(["类型", "名称", "请求数", "成功", "失败", "RPS", "P50(ms)", "平均(ms)", "P95(ms)", "P99(ms)", "上传Mbps", "下载Mbps"], businessRows)}` : ""}${businessRankingRows ? `<h2>业务层错误排行榜</h2>${table(["维度", "内容", "次数"], businessRankingRows)}` : ""}${businessFailureTable ? `<h2>业务层失败样本</h2>${businessFailureTable}` : ""}` : ""}

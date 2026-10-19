@@ -38,7 +38,8 @@ type StartRequest struct {
 }
 
 type TunnelServerStartRequest struct {
-	Port int `json:"port"`
+	Port        int    `json:"port"`
+	BindAddress string `json:"bind_address,omitempty"`
 }
 
 type BusinessStartRequest struct {
@@ -67,11 +68,14 @@ type BusinessStartRequest struct {
 
 type WireGuardClientsBusinessStartRequest struct {
 	BusinessStartRequest
-	ClientCount          int    `json:"client_count"`
-	ClientParallelism    int    `json:"client_parallelism"`
-	TokenRefreshSec      int    `json:"token_refresh_sec"`
-	CapacityMode         string `json:"capacity_mode,omitempty"`
-	ConnectionsPerClient int    `json:"connections_per_client,omitempty"`
+	ClientCount          int      `json:"client_count"`
+	ClientParallelism    int      `json:"client_parallelism"`
+	TokenRefreshSec      int      `json:"token_refresh_sec"`
+	CapacityMode         string   `json:"capacity_mode,omitempty"`
+	ConnectionsPerClient int      `json:"connections_per_client,omitempty"`
+	TotalConnections     *int     `json:"total_connections,omitempty"`
+	ClientNamespaces     []string `json:"client_namespaces,omitempty"`
+	ControlInsecureTLS   bool     `json:"-"`
 }
 
 type WireGuardClientsObserveStartRequest struct {

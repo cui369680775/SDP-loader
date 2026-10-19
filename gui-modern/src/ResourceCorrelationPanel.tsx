@@ -240,7 +240,7 @@ export function ResourceCorrelationPanel({ title, snapshot }: { title: string; s
         items={visibleNodes.map((node) => ({
           key: node.value,
           label: <Space><Text strong>{node.label}</Text><Tag>{node.value}</Tag></Space>,
-          children: <div className="resource-dashboard-grid">{RESOURCE_PANELS.map((panel) => <ResourcePanelCard key={`${node.value}-${panel.key}`} panel={panel} series={(snapshot.series || []).filter((item) => item.node_id === node.value)} aggregation={aggregation} />)}</div>
+          children: <div className="resource-dashboard-grid" data-monitor-node={node.value}>{RESOURCE_PANELS.map((panel) => <ResourcePanelCard key={`${node.value}-${panel.key}`} panel={panel} series={(snapshot.series || []).filter((item) => item.node_id === node.value)} aggregation={aggregation} />)}</div>
         }))}
       />
     </Space>

@@ -116,6 +116,7 @@ func TestUpsertReverseSnapshotPreservesHealthFieldsOnIdentityOnlyPoll(t *testing
 			"agt-1": {
 				ID:               "agt-1",
 				BaseURL:          "reverse://agt-1",
+				AgentPort:        18082,
 				Transport:        "reverse",
 				DisplayName:      "业务节点-201",
 				AllowedRoles:     []string{"load_generator"},
@@ -144,6 +145,9 @@ func TestUpsertReverseSnapshotPreservesHealthFieldsOnIdentityOnlyPoll(t *testing
 	server.mu.Lock()
 	got := server.agents["agt-1"]
 	server.mu.Unlock()
+	if got.AgentPort != 18082 {
+		t.Fatalf("listener port cleared by identity-only poll: %d", got.AgentPort)
+	}
 	if len(got.Capabilities) != 2 || got.Capabilities[0] != "resource_prometheus" {
 		t.Fatalf("capabilities cleared by identity-only poll: %#v", got.Capabilities)
 	}
@@ -164,6 +168,7 @@ func TestUpsertReverseSnapshotAcceptsFullCapabilitySnapshot(t *testing.T) {
 			"agt-2": {
 				ID:           "agt-2",
 				BaseURL:      "reverse://agt-2",
+				AgentPort:    18080,
 				Transport:    "reverse",
 				AuthToken:    "token-2",
 				Capabilities: []string{"old_capability"},
@@ -176,6 +181,7 @@ func TestUpsertReverseSnapshotAcceptsFullCapabilitySnapshot(t *testing.T) {
 	}
 	session := server.touchReverseSession("agt-2", "")
 	server.upsertReverseSnapshot("agt-2", "token-2", session, map[string]any{
+		"agent_port":     18082,
 		"version":        "0.6.6",
 		"capabilities":   []string{"resource_prometheus", "reverse_channel"},
 		"namespace_mode": true,
@@ -183,6 +189,9 @@ func TestUpsertReverseSnapshotAcceptsFullCapabilitySnapshot(t *testing.T) {
 	server.mu.Lock()
 	got := server.agents["agt-2"]
 	server.mu.Unlock()
+	if got.AgentPort != 18082 {
+		t.Fatalf("full snapshot did not update listener port: %d", got.AgentPort)
+	}
 	if len(got.Capabilities) != 2 || got.Capabilities[0] != "resource_prometheus" {
 		t.Fatalf("full snapshot did not replace capabilities: %#v", got.Capabilities)
 	}

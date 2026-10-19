@@ -2585,9 +2585,9 @@ export function AppShellJmxV5ContentC() {
                   <KeyValueList
                     columns={2}
                     items={[
-                      { label: "HTML", value: "评审与归档：含图表、诊断建议、健康验收、明细表" },
+                      { label: "HTML", value: "当前任务报告：监控截图、诊断与明细，附监控 JSON/CSV 下载" },
                       { label: "Markdown", value: "交付底稿：便于撰写结论并转 Word / PDF" },
-                      { label: "JSON", value: "二次分析：保留各层原始对象" },
+                      { label: "JSON", value: "二次分析：仅保留本任务实际执行结果与监控原始采样" },
                       { label: "CSV", value: "Excel 透视：按 section 拆分明细" }
                     ]}
                   />

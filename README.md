@@ -13,6 +13,8 @@ SDP Loader 是面向 SDP / 零信任产品的性能测试工具，覆盖控制�
 - 客户端专项：在 Agent 上创建 WireGuard namespace 客户端池，观测握手、路由、RX/TX 和池内业务执行。
 - 网络链路专项：基于 iperf3 做 TCP/UDP 链路吞吐、丢包和 Jitter 验证。
 - 目标验收：以一个入口执行最大隧道吞吐、最大在线用户、最大并发连接或新建连接速率，并展示可追溯的实测证据和结论。
+
+最大隧道 UDP 故障复测顺序、保留的诊断脚本与当前发布端阻断见 [`docs/最大隧道吞吐排障记录.md`](docs/最大隧道吞吐排障记录.md)。
 - 真实业务场景：按用户配置的动作链执行控制层、客户端层、业务层组合场景，用压测模型统一调度真实场景并发。
 - 分布式 Agent：支持普通 Agent、SSH 托管 Agent、Agent 名称管理、版本/能力检测和多 Agent 分片执行。
 - 结果展示：按专项和真实业务场景展示总览、阶段、场景、错误归因、原始数据和报告导出。
@@ -39,7 +41,9 @@ docs/                   设计、计划、验收和版本管理文档
 - Go `1.22+`
 - Node.js / npm
 - Rust + Tauri 构建环境，桌面包构建需要 Windows 环境
-- Linux Agent 如需客户端专项，需要 `ip`、`wg`、`ip netns` 能力；普通用户 SSH 托管 Agent 可以启动进程，但 WireGuard namespace 能力仍需要 root 或 CAP_NET_ADMIN
+- Linux Agent 如需客户端专项，需要 `ip`、`wg`、`ip netns`、可用的 WireGuard 内核支持以及对应权限（通常使用 root；网络操作需要 CAP_NET_ADMIN，namespace 挂载还需要 CAP_SYS_ADMIN）。Agent 启动时实际创建临时 namespace / WireGuard 网卡，执行 `wg show` 后清理，检测失败不会再上报多 WG 可用。
+- 检测遇到 `Unknown device type` 等内核不支持错误时，启动与建池预检尝试 `modprobe wireguard` 后重试；不会自动安装内核包、升级内核或重启系统。若匹配模块不存在，终端管理显示原始错误，需运维安装与当前运行内核匹配的模块。
+- 终端管理的“检测 / 加载 WireGuard 模块”操作可手动重新验证。对应受 Agent Token 保护的 `POST /api/wireguard/preflight`，请求 `{"load_module":true}`；返回真实检测结果、模块加载结果与清理错误。`/health` 仅检测并缓存结果（成功 5 分钟、失败 30 秒），不会主动执行 modprobe。
 - 网络链路专项需要目标 Agent 可使用 iperf3；Windows portable 包可携带 `tools/iperf3.exe`，Linux Agent 可使用系统 iperf3 或打包内置二进制
 
 ## 快速开始
@@ -147,6 +151,21 @@ samples/users_base_info.csv
 ```
 
 GUI 默认读取 `samples/users_base_info.csv`。打包脚本会把该文件复制到 portable 包的 `samples/` 目录。
+
+## Agent 在线更新
+
+- Agent 管理中的更新操作通过现有连接下发自更新任务，由远端 Agent 从 Manager 拉取发布文件；不要求开放远端监听端口，但远端必须能访问 Manager 发布地址。
+- 在线安装/更新先读取 `SHA256SUMS`，逐个校验安装目录中的组件。内容一致的文件在远端本地复用；变化、损坏或缺失的组件才下载。首次安装没有可复用文件时下载完整所需组件。
+- 这是文件级增量传输，不是 Go 可执行文件内部的函数热更新。例如仅修改 Agent 内的监控代码，仍需传输新的 `quic-remote-agent` 整个文件，但无需重传未变化的其他执行器。
+- 元数据和安装脚本每次重新获取；所有所需文件暂存并校验成功后才运行安装器。日志显示下载的组件文件数、字节数及本地复用数。
+- 自更新保留现有安装目录、配置路径、用户态模式和监听地址（例如 `:18082`），安装阶段仍会重启 Agent，更新前应停止压测与监控任务。
+- 此能力需要配套的新 Manager 与 Linux 发布包（含更新后的 `install.sh`）；SSH「自动上传/更新运行文件」和手动离线包安装不属于这条增量下载链路。
+
+## 监控回传端口
+
+- `18080` 只是 Agent 安装时的默认监听端口，不是所有节点的固定端口。Categraf 同机回传使用该 Agent 实际上报的监听端口；例如安装时使用 `--listen :18082`，回传到 `127.0.0.1:18082`。其他节点仍按各自配置运行。
+- 旧 Agent 未上报端口时，可从完整 HTTP(S) 地址读取端口；反向 Agent 既未上报端口也无完整监听地址时，配置验证会明确报错，不会猜测 `18080`。SSH 托管使用远端监听地址的端口，而不是 Manager 电脑上的隧道转发端口。
+- 跨机回传使用所选接收 Agent 的可达地址和端口，仍要求采集端能访问该地址；改端口并不能让互相隔离的环境连通。
 
 ## SSH 托管 Agent
 

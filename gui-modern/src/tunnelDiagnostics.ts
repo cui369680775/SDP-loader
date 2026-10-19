@@ -228,7 +228,8 @@ export function diagnoseTunnelConnectivity({
     };
   }
 
-  const isTimeoutOrUnreachable = /network (is )?unreachable|no route to host|timed out|timeout/i.test(err);
+  const isUdpPreflightTimeout = /UDP preflight timed out .*without positive server-side sum_received evidence/i.test(err);
+  const isTimeoutOrUnreachable = !isUdpPreflightTimeout && /network (is )?unreachable|no route to host|timed out|timeout/i.test(err);
   if (isTimeoutOrUnreachable) {
     const rbacOk = hasAllowedIpsContext && rbacMatched;
     return {
@@ -275,7 +276,8 @@ export function diagnoseTunnelConnectivity({
   }
 
   // 4. UDP 数据流或 Stream Socket 异常 (通常为 MTU 分片丢弃、SDP 控制台未开放 UDP、或 UDP 端口被拦截)
-  const isStreamSocketError = /unable to read from stream socket|resource temporarily unavailable/i.test(err);
+  const isMissingUdpReceiverProof = /UDP receiver reported zero or missing packets/i.test(err);
+  const isStreamSocketError = isMissingUdpReceiverProof || isUdpPreflightTimeout || /unable to read from stream socket|resource temporarily unavailable/i.test(err);
   if (isStreamSocketError) {
     const rbacOk = hasAllowedIpsContext && rbacMatched;
     return {

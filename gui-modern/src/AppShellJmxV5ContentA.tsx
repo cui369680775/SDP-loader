@@ -16,6 +16,7 @@ import type { WorkloadPlan } from "./workloadPlan";
 import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, MonitoringSource } from "./monitoringTypes";
 import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyReportDomain, RunDomain, ControlWorkStep, BusinessWorkStep, ClientWorkStep, TunnelWorkStep, CompositeWorkStep, AssetMode, BuildInfo, RemoteStartResponse, RemoteStatusResponse, RemoteJobFileResponse, DebugResult, BusinessDebugResult, BusinessLoadPhase, ReadinessRow, TunnelSampleRow, WireGuardClientHealthRow, DebugStepView, SSHAgentForm, RealBusinessAssetKind, RealBusinessFlowAssetOption, WireGuardContextStats, HistoryCompareRow, CsvShardInfo } from "./AppShellJmxV5Controller";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
+import { bindCategrafNodeToAgent, monitoringNodeDisplayName } from "./AppShellJmxV5Shared";
 
 export function AppShellJmxV5ContentA() {
   const {
@@ -1602,6 +1603,14 @@ export function AppShellJmxV5ContentA() {
                         onChange={(v) => patchModel({ ...model, run: { ...model.run, remotePullSec: Number(v) || 5 } })}
                       />
                     </Field>
+                    <Field label="管理平台端口" hint="铺底数据「取测试环境地址」使用控制器主机 + 该端口">
+                      <InputNumber
+                        min={1}
+                        max={65535}
+                        value={selectedEnvironment.adminPort || 65443}
+                        onChange={(v) => patchEnvironment({ adminPort: Number(v) || 65443 })}
+                      />
+                    </Field>
                     <Field label="TLS 校验" hint="控制层使用自签名证书时勾选">
                       <Checkbox checked={selectedEnvironment.tlsInsecure} onChange={(e) => patchEnvironment({ tlsInsecure: e.target.checked })}>跳过 TLS 校验</Checkbox>
                     </Field>
@@ -1683,6 +1692,15 @@ export function AppShellJmxV5ContentA() {
                 >
                   {model.monitoring.enabled ? (
                     <FieldGrid columns={3}>
+                      <Field label="监控协调 Agent">
+                        <Select
+                          style={{ width: "100%" }}
+                          value={model.monitoring.coordinatorAgentId || undefined}
+                          placeholder="自动选择在线 Agent"
+                          options={agents.filter((agent) => agent.status === "online").map((agent) => ({ value: agent.id, label: `${agentDisplayName(agent)} (${agent.host})` }))}
+                          onChange={(coordinatorAgentId) => patchModel({ ...model, monitoring: { ...model.monitoring, coordinatorAgentId } })}
+                        />
+                      </Field>
                       <Field label="采样间隔" hint="每轮资源采集之间的间隔">
                         <InputNumber addonAfter="秒" min={5} max={120} value={model.monitoring.intervalSec} onChange={(value) => patchModel({ ...model, monitoring: { ...model.monitoring, intervalSec: Number(value) || 10 } })} />
                       </Field>
@@ -1698,6 +1716,7 @@ export function AppShellJmxV5ContentA() {
                   )}
                 </Section>
                 {model.monitoring.enabled ? (
+                <>
                 <Section
                   title={<SectionTitle title="被测服务节点" help="Prometheus 节点填写查询地址和标签，可由同一个系统自动选择的 Agent 查询多个集群；Categraf 节点只需选择部署在目标机器上的 Agent，回传地址、安装目录和清理由系统管理。" />}
                   extra={
@@ -1716,9 +1735,9 @@ export function AppShellJmxV5ContentA() {
                 >
                   <Table {...dataTable({ scrollX: 1750, sticky: false, emptyText: "请添加被测服务节点，并为每行选择 Prometheus 或 Categraf。" })} rowKey="node_id" dataSource={model.monitoring.nodes} columns={[
                     { title: "节点 ID", dataIndex: "node_id", render: (_, node: any, index: number) => <Input value={node.node_id} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, node_id: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
-                    { title: "展示名", dataIndex: "display_name", render: (_, node: any, index: number) => <Input value={node.display_name} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, display_name: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
+                    { title: "展示名", dataIndex: "display_name", render: (_, node: any, index: number) => <Input allowClear placeholder={monitoringNodeSource(node, model.monitoring.source) === "categraf" ? "留空时跟随采集端名称" : "自定义服务名称"} value={node.display_name} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, display_name: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
                     { title: "采集方式", width: 170, render: (_, node: MonitoringNodeConfig, index: number) => <Select style={{ width: "100%" }} value={monitoringNodeSource(node, model.monitoring.source)} options={[{ label: "Prometheus", value: "prometheus" }, { label: "Categraf", value: "categraf" }]} onChange={(source) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, source }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
-                    { title: "Categraf 采集端", width: 250, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "categraf" ? <Select allowClear showSearch optionFilterProp="label" style={{ width: "100%" }} placeholder="选择部署采集端" value={node.categraf_agent_id || undefined} options={[...(node.categraf_agent_id && !agents.some((item) => item.id === node.categraf_agent_id) ? [{ value: node.categraf_agent_id, label: `${node.categraf_agent_id}（Agent 已不存在，请重新选择）` }] : []), ...agents.filter(agentCanCollect).map((agent) => ({ value: agent.id, label: `${agentCategrafOptionLabel(agent)}（${agentHostName(agent)}）` }))]} onChange={(categraf_agent_id) => { const nodes = [...model.monitoring.nodes]; const picked = agents.find((item) => item.id === categraf_agent_id); nodes[index] = { ...node, categraf_agent_id, display_name: node.display_name || (picked ? agentDisplayName(picked) : node.display_name) }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> : <Text type="secondary">-</Text> },
+                    { title: "Categraf 采集端", width: 250, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "categraf" ? <Select allowClear showSearch optionFilterProp="label" style={{ width: "100%" }} placeholder="选择部署采集端" value={node.categraf_agent_id || undefined} options={[...(node.categraf_agent_id && !agents.some((item) => item.id === node.categraf_agent_id) ? [{ value: node.categraf_agent_id, label: `${node.categraf_agent_id}（Agent 已不存在，请重新选择）` }] : []), ...agents.filter(agentCanCollect).map((agent) => ({ value: agent.id, label: `${agentCategrafOptionLabel(agent)}（${agentHostName(agent)}）` }))]} onChange={(categraf_agent_id) => { const nodes = [...model.monitoring.nodes]; nodes[index] = bindCategrafNodeToAgent(node, categraf_agent_id, agents); patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> : <Text type="secondary">-</Text> },
                     { title: "被测端地址", width: 220, render: (_, node: MonitoringNodeConfig) => monitoringNodeSource(node, model.monitoring.source) === "categraf" ? <Text type="secondary">{node.categraf_agent_id ? (() => { const agent = agents.find((item) => item.id === node.categraf_agent_id); return agent ? agentHostName(agent) : "所选采集端不可见"; })() : "选择采集端后自动显示"}</Text> : <Text type="secondary">-</Text> },
                     { title: <SectionTitle title="Prometheus 地址" help="填写该服务或集群的 Prometheus 地址，例如 http://10.0.0.20:9090。" />, width: 260, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "prometheus" ? <Input placeholder="http://prometheus:9090" value={node.prometheus_url} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, prometheus_url: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> : <Text type="secondary">-</Text> },
                     { title: "Prometheus 标签选择器", width: 260, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "prometheus" ? <Input placeholder={'instance="10.0.0.10:9100"'} value={node.selector} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, selector: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> : <Text type="secondary">-</Text> },
@@ -1727,6 +1746,20 @@ export function AppShellJmxV5ContentA() {
                     actionCol({ title: "操作", width: 80, render: (_: unknown, __: unknown, index: number) => <Button danger size="small" onClick={() => patchModel({ ...model, monitoring: { ...model.monitoring, nodes: model.monitoring.nodes.filter((_, itemIndex) => itemIndex !== index) } })}>删除</Button> })
                   ]} />
                 </Section>
+                <Section title={<SectionTitle title="网络容量基线" help="配置被测节点单向网卡容量后，验收报告会分别计算 RX/TX 利用率；达到 90% 才触发资源红线。未配置容量时只展示带宽曲线，不猜测是否打满。" />}>
+                  <Table
+                    size="small"
+                    pagination={false}
+                    rowKey="node_id"
+                    dataSource={model.monitoring.nodes}
+                    columns={[
+                      { title: "节点", dataIndex: "display_name", render: (_: unknown, node: MonitoringNodeConfig) => monitoringNodeDisplayName(node, agents) },
+                      { title: "网卡名称", render: (_: unknown, node: MonitoringNodeConfig, index: number) => <Input placeholder="如 eth0" value={node.network_interface} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, network_interface: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
+                      { title: "单向容量（Mbps）", render: (_: unknown, node: MonitoringNodeConfig, index: number) => <InputNumber min={1} max={1000000} style={{ width: "100%" }} placeholder="如 1000" value={node.network_capacity_mbps} onChange={(value) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, network_capacity_mbps: value == null ? undefined : Number(value) }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> }
+                    ]}
+                  />
+                </Section>
+                </>
                 ) : null}
                 <Section
                   className="monitoring-validation-card"

@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -35,5 +36,23 @@ func TestExpiredIperfLeaseCanBeReused(t *testing.T) {
 	}
 	if iperfLeaseStatusCode(lease, dispatchedAgentResponse{StatusCode: http.StatusCreated}) != http.StatusCreated {
 		t.Fatal("unexpected lease status")
+	}
+}
+
+func TestDeadAgentIperfLeaseCanBeReused(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	manager := &Server{iperfLeases: map[string]iperfLease{
+		iperfLeaseKey("agt-1", 10022): {
+			AgentID:   "agt-1",
+			Port:      10022,
+			JobID:     "stale-server",
+			ExpiresAt: time.Now().Add(time.Hour),
+		},
+	}}
+
+	body, lease, err := manager.prepareIperfRequest(Agent{ID: "agt-1", BaseURL: server.URL}, "/api/tunnel/iperf3/server/start", []byte(`{"port":10022}`))
+	if err != nil || lease == nil || string(body) != `{"port":10022}` {
+		t.Fatalf("reuse dead-agent lease: body=%s lease=%+v err=%v", body, lease, err)
 	}
 }

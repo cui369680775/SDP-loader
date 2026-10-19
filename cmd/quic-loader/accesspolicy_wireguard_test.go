@@ -21,6 +21,7 @@ func TestApplyAccessPolicyWireGuardContextExtractsTunnelFields(t *testing.T) {
 				"vip4":       "10.11.112.136",
 				"l4gwVip":    "10.255.255.1",
 				"MTU":        float64(1420),
+				"dnsServers": []any{"10.255.255.53", "10.255.255.54"},
 			},
 		},
 	}}
@@ -43,6 +44,9 @@ func TestApplyAccessPolicyWireGuardContextExtractsTunnelFields(t *testing.T) {
 	}
 	if ctx["wireguard_mtu"] != "1420" {
 		t.Fatalf("mtu = %q", ctx["wireguard_mtu"])
+	}
+	if ctx["wireguard_dns"] != "10.255.255.53,10.255.255.54" {
+		t.Fatalf("dns = %q", ctx["wireguard_dns"])
 	}
 	if ctx["wireguard_endpoint"] != "203.0.113.9:60002" {
 		t.Fatalf("endpoint = %q", ctx["wireguard_endpoint"])

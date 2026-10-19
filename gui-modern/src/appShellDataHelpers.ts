@@ -41,6 +41,22 @@ export function agentBuildRevisionLabel(agent: Pick<Agent, "bundle_revision" | "
   return `构建 ${revision.slice(0, 8)}${builtAt ? ` | ${builtAt}` : ""}`;
 }
 
+// A semantic version is not sufficient to confirm an Agent update: release
+// versions may remain unchanged while bundle contents change. If the Manager
+// supplies a revision, require the running Agent to report that exact revision.
+// Without an expected revision there is no reliable evidence to report success.
+export function agentUpdateConfirmed(
+  agent: Pick<Agent, "status" | "version" | "bundle_revision"> | undefined,
+  expectedVersion: string,
+  expectedBundleRevision: string | undefined
+) {
+  // Stored version fields survive a restart/offline interval. Only health from
+  // the new live process is evidence that the installed binary is running.
+  if (!agent || agent.status !== "online" || !agentVersionAtLeast(agent.version || "", expectedVersion)) return false;
+  const expectedRevision = String(expectedBundleRevision || "").trim();
+  return Boolean(expectedRevision) && String(agent.bundle_revision || "").trim() === expectedRevision;
+}
+
 // 更新轮询要跟住「同一个」Agent，但它在重装过程中可能换掉身份：Manager 的
 // reconcileReverseIdentity 会把旧记录迁到新 id，base_url 随之变成 reverse://<新 id>。
 // 只按 id/base_url 匹配时，新 Agent 明明已经在线且已是最新版本，这里却一条都找不到，
@@ -184,6 +200,62 @@ export function summarizeWireGuardContextContent(content: string): WireGuardCont
     allowedIps: Array.from(allowedIps),
     firstAllowedIps: Array.from(allowedIps).slice(0, 8)
   };
+}
+
+export type WireGuardAuthorizedApp = {
+	name: string;
+	host: string;
+	port: number;
+	url: string;
+};
+
+// The SDP access policy hands every session an appList: the applications this
+// account is actually allowed to reach through the tunnel. It is a
+// host:port whitelist, not just a route list -- a host can sit inside
+// AllowedIPs and still be unreachable because its port was never published as
+// an application. Readiness checks that only look at AllowedIPs therefore
+// report "ready" for a target the gateway will silently drop.
+//
+// The list arrives as the control plane's Go map rendering
+// (map[list:[map[... names:xxx ... params:[http://h:p/] ...]]]), so pull the
+// URLs out of the params/releaseAddress values instead of parsing the map.
+export function extractWireGuardAuthorizedApps(content: string): WireGuardAuthorizedApp[] {
+	const lines = splitWireGuardContextLines(content);
+	const apps: WireGuardAuthorizedApp[] = [];
+	const seen = new Set<string>();
+	for (const line of lines) {
+		let item: any;
+		try {
+			item = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		const raw = String(wireGuardValue(item, ["appList", "app_list"]) || "").trim();
+		if (!raw) continue;
+		const nameByUrl = new Map<string, string>();
+		// "names:<label> ... params:[<urls>]" pairs a display name with its URLs.
+		for (const match of raw.matchAll(/names:([^\s\]]+)[^\]]*?(?:params|releaseAddress):\[([^\]]*)\]/g)) {
+			const name = String(match[1] || "").trim();
+			for (const url of String(match[2] || "").match(/https?:\/\/[^\s,\]]+/g) || []) {
+				nameByUrl.set(url.replace(/\/+$/, ""), name);
+			}
+		}
+		for (const url of raw.match(/https?:\/\/[^\s,\]]+/g) || []) {
+			const clean = url.replace(/\/+$/, "");
+			let parsed: URL;
+			try {
+				parsed = new URL(clean);
+			} catch {
+				continue;
+			}
+			const port = Number(parsed.port) || (parsed.protocol === "https:" ? 443 : 80);
+			const key = `${parsed.hostname}:${port}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			apps.push({ name: nameByUrl.get(clean) || "", host: parsed.hostname, port, url: clean });
+		}
+	}
+	return apps;
 }
 
 export function extractBusinessTargetHosts(content: string): string[] {
@@ -413,9 +485,45 @@ export function resolveWireGuardStartMode(override?: { scenarioId?: string; scen
   return { explicitScenarioId, explicitScenarioContent, wantsStreaming };
 }
 
+function normalizeWireGuardContextListValue(value: any): string {
+  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean).join(",");
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text.startsWith("[")) {
+      try {
+        return JSON.parse(text).map((item: any) => String(item).trim()).filter(Boolean).join(",");
+      } catch {
+        return text;
+      }
+    }
+  }
+  return "";
+}
+
 export function normalizeWireGuardContextContentInput(content: unknown): string {
   const text = String(content || "");
-  return text.trim() ? text : "";
+  if (!text.trim()) return "";
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const item = JSON.parse(trimmed);
+      const wg = item?.wireguard && typeof item.wireguard === "object" ? item.wireguard : null;
+      if (wg) {
+        for (const [key, value] of Object.entries(wg)) {
+          if (["dns", "wireguard_dns", "wg_dns", "dnsServers"].includes(key)) {
+            const normalized = normalizeWireGuardContextListValue(value);
+            if (normalized) wg[key] = normalized;
+          }
+        }
+      }
+      out.push(JSON.stringify(item));
+    } catch {
+      out.push(trimmed);
+    }
+  }
+  return out.join("\n") + (out.length ? "\n" : "");
 }
 
 // Cached user_contexts.jsonl works for the pool start when it is present and long
@@ -448,12 +556,44 @@ export type WireGuardPoolStartMode = "context" | "streaming" | "blocked";
 // scenario, and only report blocked when neither source can create the pool.
 // 客户端池是独立可配的复用资源：验收的在线目标/连接目标只决定"要多少就绪",
 // 不决定池子多大。池子比目标小时只补差额(增量扩容),已有客户端一个都不动;
-// 池子够大时直接复用;池子不可用(没勾复用/没有就绪客户端)才整池重建。
+// 池子够大时直接复用;池子不可用(没勾复用/没有存活池)才整池重建。
 export type PoolTopUpPlan = {
 	mode: "reuse" | "topup" | "rebuild";
 	existingClients: number;
 	missingClients: number;
 };
+
+// 池规模与参与数是两个独立概念：池是可跨任务复用的可用客户端列表，参与数是本次
+// 实际派去跑压的客户端数。参与数大于池规模时不能把参与数压回池规模（那会让
+// 目标跑不起来），而应把池增量扩容到参与数，再由这些隧道客户端执行任务。
+export function resolvePoolTargetClients(input: {
+	poolSize?: number;
+	participantClients?: number;
+}): number {
+	const poolSize = Math.max(1, Math.floor(Number(input.poolSize) || 1));
+	const participants = Math.max(1, Math.floor(Number(input.participantClients) || 1));
+	return Math.max(poolSize, participants);
+}
+
+// 增量扩容会从 contextEnd 之后切走 missing 行用户。偏移如果不跟着前移，下一次
+// 扩容会重新切同一段用户，把池里已经在线的账号再认证一遍；控制层按用户/devId
+// 派生 WireGuard 私钥，于是必然报 "duplicates private_key"，池卡住、页面随后失败。
+// Agent 池元数据里的 context_end 是权威值，只在它缺失时才退回本地推进。
+export function advanceWireGuardContextEnd(input: {
+	currentContextEnd: number;
+	addedClients: number;
+	agentContextEnd?: number;
+}): number {
+	const current = Math.max(0, Math.floor(Number(input.currentContextEnd) || 0));
+	const added = Math.max(0, Math.floor(Number(input.addedClients) || 0));
+	const authoritative = Math.max(0, Math.floor(Number(input.agentContextEnd) || 0));
+	// 游标只能前进。状态轮询里的 pool_meta 常常还是本次扩容之前的旧快照，
+	// 直接采信它等于把偏移倒回去，下一次扩容又会切到已占用的用户行——这正是
+	// "duplicates private_key" 卡池的成因。因此取"本地已推进"和"Agent 元数据"
+	// 中更大的那个：既不会回退，也能在 Agent 推进更多时跟上。
+	return Math.max(current + added, authoritative);
+}
+
 export function resolvePoolTopUpPlan(options: {
 	reuseExistingPool: boolean;
 	poolJobCount: number;
@@ -463,17 +603,83 @@ export function resolvePoolTopUpPlan(options: {
 }): PoolTopUpPlan {
 	const target = Math.max(1, Math.floor(Number(options.targetClients) || 1));
 	const existing = Math.max(0, Math.floor(Number(options.existingClients) || 0));
-	const ready = Math.max(0, Math.floor(Number(options.readyClients) || 0));
 	const hasPool = options.poolJobCount > 0 && existing > 0;
 	// 池子规模够就直接复用：个别客户端掉线是验收口径要判定的事，不该触发重建。
 	if (options.reuseExistingPool && hasPool && existing >= target) {
 		return { mode: "reuse", existingClients: existing, missingClients: 0 };
 	}
-	// 池子还活着但不够大时只补差额;全灭的池子重建比往里补更干净。
-	if (options.reuseExistingPool && hasPool && ready > 0 && existing < target) {
+	// ready_clients 只是健康轮询的即时快照；发现出来的池已经保证 alive_clients > 0，
+	// 轮询延迟导致 ready 暂时为 0 时仍必须复用或增量扩容，不能整池重建。
+	if (options.reuseExistingPool && hasPool && existing < target) {
 		return { mode: "topup", existingClients: existing, missingClients: target - existing };
 	}
 	return { mode: "rebuild", existingClients: existing, missingClients: target };
+}
+
+export function planWireGuardPoolAllocation(input: {
+  targetClients: number;
+  agents: Array<{ id: string; weight?: number }>;
+  pools: Array<{ agentId: string; jobId: string; clients: number; usableClients?: number; contextEnd?: number }>;
+}) {
+  const weights = input.agents.map((agent) => Math.max(0, Number(agent.weight) || 0));
+  const allocations = splitConcurrency(Math.max(1, input.targetClients), weights.some(Boolean) ? weights : weights.map(() => 1));
+  // Legacy sharded pools stored local cursors; reserve at least their combined size.
+  let nextRow = Math.max(input.pools.reduce((sum, pool) => sum + pool.clients, 0), ...input.pools.map((pool) => Number(pool.contextEnd) || 0), 0);
+  return input.agents.map((agent, index) => {
+    const pools = input.pools.filter((pool) => pool.agentId === agent.id);
+    const primary = pools.slice().sort((a, b) => b.clients - a.clients)[0];
+    const existingClients = pools.reduce((sum, pool) => sum + Math.max(0, pool.usableClients ?? pool.clients), 0);
+    const requestedClients = allocations[index] || 0;
+    const missingClients = Math.max(0, requestedClients - existingClients);
+    const csvStartRow = nextRow;
+    nextRow += missingClients;
+    return { agentId: agent.id, jobId: primary?.jobId, existingClients, requestedClients, missingClients, poolTargetClients: (primary?.clients || 0) + missingClients, csvStartRow, contextEnd: nextRow };
+  });
+}
+
+export function wireGuardPoolUsableClients(
+  job: { jobId: string; plannedClients?: number; summary?: { created_clients?: number; ready_clients?: number } },
+  healthRows: Array<{ key: string; ready?: boolean }>
+): number | undefined {
+  const rows = healthRows.filter((row) => row.key.startsWith(`${job.jobId}-`));
+  const count = Math.max(Number(job.summary?.created_clients || 0), Number(job.plannedClients || 0));
+  if (rows.length === count && count > 0) return rows.filter((row) => row.ready).length;
+  return typeof job.summary?.ready_clients === "number" ? Math.max(0, job.summary.ready_clients) : undefined;
+}
+
+export function allocateTunnelServerPorts(port: number, additional: number[] | undefined, agents: number): number[] {
+  const ports = [port, ...(additional || [])];
+  if (ports.some((value) => !Number.isInteger(value) || value < 1 || value > 65535) || new Set(ports).size !== ports.length) {
+    throw new Error("iperf3 服务端口必须在 1-65535 范围内且不能重复");
+  }
+  if (ports.length < agents) {
+    throw new Error(`${agents} 个执行端同时进行吞吐测试需要 ${agents} 个独立的 iperf3 服务端口；请配置并授权附加服务端口，同一端口无法同时承接多个 iperf3 测试`);
+  }
+  return ports.slice(0, agents);
+}
+
+export function allocateWireGuardParticipants(
+  targetClients: number,
+  jobs: Array<{ agentId: string; jobId: string; plannedClients?: number; summary?: any }>,
+  agentIds: string[],
+  weights: Record<string, number>
+): number[] {
+  const plans = planWireGuardPoolAllocation({
+    targetClients,
+    agents: agentIds.map((id) => ({ id, weight: weights[id] })),
+    pools: jobs.map((job) => ({ agentId: job.agentId, jobId: job.jobId, clients: Number(job.summary?.created_clients || job.plannedClients || 0) }))
+  });
+  const allocations = jobs.map(() => 0);
+  for (const plan of plans) {
+    const indices = jobs.map((job, index) => job.agentId === plan.agentId ? index : -1).filter((index) => index >= 0);
+    const ready = indices.map((index) => Math.max(0, Number(jobs[index].summary?.ready_clients || 0)));
+    if (ready.reduce((sum, count) => sum + count, 0) < plan.requestedClients) {
+      throw new Error(`Agent ${plan.agentId} 就绪客户端不足，需要 ${plan.requestedClients}，当前 ${ready.reduce((sum, count) => sum + count, 0)}`);
+    }
+    const shares = splitConcurrency(plan.requestedClients || 1, ready);
+    indices.forEach((index, position) => { allocations[index] = plan.requestedClients > 0 ? shares[position] || 0 : 0; });
+  }
+  return allocations;
 }
 
 // buildStreamingOnboardingCsv pads the onboarding CSV up to requiredRows by

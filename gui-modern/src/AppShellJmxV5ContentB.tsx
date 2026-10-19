@@ -18,6 +18,19 @@ import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyRepor
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { RealBusinessFlowEditor } from "./RealBusinessFlowEditor";
 
+function wireGuardModeMessage(agent: Agent): string {
+  const capability = agent.capability_status?.wireguard_namespace;
+  return typeof capability?.mode_message === "string" ? capability.mode_message : "";
+}
+
+function wireGuardCapabilityTooltip(agent: Agent): string {
+  return wireGuardModeMessage(agent) || agent.capability_status?.wireguard_namespace?.error || "WireGuard 网络命名空间能力";
+}
+
+function wireGuardCapabilityLabel(agent: Agent): string {
+  return agent.capability_status?.wireguard_namespace?.resolved_mode === "userspace" ? "多WG·用户态" : "多WG";
+}
+
 export function AppShellJmxV5ContentB() {
   const {
     APP_VERSION_LABEL,
@@ -1173,6 +1186,38 @@ export function AppShellJmxV5ContentB() {
     workflowStepIndex,
     workflowTitle,
   } = useAppShellJmxV5Context();
+  const checkWireGuard = (agent: Agent) => Modal.confirm({
+    title: `检测 WireGuard · ${agentDisplayName(agent)}`,
+    content: "将创建并清理临时网络命名空间与网卡；内核不支持时尝试加载 wireguard 模块，不安装内核包或重启系统。",
+    okText: "检测并加载模块",
+    cancelText: "取消",
+    onOk: async () => {
+      try {
+        const result = await proxyAgent(agent.base_url, "/api/wireguard/preflight", "POST", { load_module: true }) as {
+          available?: boolean;
+          error?: string;
+          kernel_available?: boolean;
+          userspace_available?: boolean;
+          resolved_mode?: string;
+          resolved_mode_reason?: string;
+        };
+        await fetchAgents();
+        const userspaceFallback = result.resolved_mode === "userspace";
+        Modal.info({
+          title: result.available
+            ? "WireGuard 实测可用"
+            : userspaceFallback ? "WireGuard 将使用用户态" : "WireGuard 未就绪",
+          content: result.available
+            ? `临时网卡创建、wg 查询与清理均成功。${userspaceFallback ? "当前内核不支持 WireGuard，已自动回退到用户态 wireguard-go。" : ""}`
+            : userspaceFallback
+              ? `内核态不可用（${result.error || "内核不支持"}），但已检测到 wireguard-go，创建隧道时会自动使用用户态模式。`
+              : result.error || "检测未通过",
+        });
+      } catch (error) {
+        message.error(`WireGuard 检测失败，请确认 Agent 已更新：${(error as Error).message}`);
+      }
+    },
+  });
   const businessWorkMode = assetMode === "none" && (businessWorkStep === "interfaces" || businessWorkStep === "scenarios")
     ? "execution" as BusinessWorkStep
     : businessWorkStep;
@@ -1366,9 +1411,10 @@ export function AppShellJmxV5ContentB() {
                                   {(agent.capabilities || []).map((capability) => <Tag key={capability} color="green">{capability}</Tag>)}
                                   {capabilityTag(agent.namespace_business_pool, "客户端池", "客户端池缺失")}
                                   {capabilityTag(agent.wg_loader, "wg-loader", "wg-loader缺失", true)}
-                                  {capabilityTag(agent.namespace_mode, "多WG", "多WG未就绪", true)}
+                                  <Tooltip title={wireGuardCapabilityTooltip(agent)}>{capabilityTag(agent.namespace_mode, wireGuardCapabilityLabel(agent), "多WG未就绪", true)}</Tooltip>
                                   {capabilityTag(agent.iperf3_available, "iperf3", "iperf3不可用")}
                                 </Space>
+                                {wireGuardModeMessage(agent) ? <Text type="success" ellipsis style={{ maxWidth: 330 }}>{wireGuardModeMessage(agent)}</Text> : agent.capability_status?.wireguard_namespace?.error && <Tooltip title={agent.capability_status.wireguard_namespace.error}><Text type="danger" ellipsis style={{ maxWidth: 330 }}>{agent.capability_status.wireguard_namespace.error}</Text></Tooltip>}
                                 {agent.iperf3_available ? (
                                   <Text type="secondary" ellipsis>{agent.iperf3_version || "iperf3 可用"} | {agent.iperf3_source || agent.iperf3_path || "-"}</Text>
                                 ) : (
@@ -1416,6 +1462,7 @@ export function AppShellJmxV5ContentB() {
                                   menu={{
                                     items: [
                                       { key: "diagnose", label: "诊断连通性", onClick: () => diagnoseAgent(agent) },
+                                      { key: "wireguard", label: "检测 / 加载 WireGuard 模块", disabled: agent.status !== "online", onClick: () => checkWireGuard(agent) },
                                       { key: "policy", label: "用途 / 标签", onClick: () => openAgentPolicy(agent) },
                                       { key: "runtime", label: "查看运行信息", onClick: () => showAgentRuntimeInfo(agent) },
                                       { key: "token", label: "修改 Token", onClick: () => editAgentToken(agent) },
@@ -3656,9 +3703,10 @@ export function AppShellJmxV5ContentB() {
                         <Space size={4} wrap>
                           {capabilityTag(agent.namespace_business_pool, "客户端池", "客户端池缺失")}
                           {capabilityTag(agent.wg_loader, "wg-loader", "wg-loader缺失", true)}
-                          {capabilityTag(agent.namespace_mode, "多WG", "多WG未就绪", true)}
+                          <Tooltip title={wireGuardCapabilityTooltip(agent)}>{capabilityTag(agent.namespace_mode, wireGuardCapabilityLabel(agent), "多WG未就绪", true)}</Tooltip>
                           {capabilityTag(agent.iperf3_available, "iperf3", "iperf3不可用")}
                         </Space>
+                        {wireGuardModeMessage(agent) ? <Text type="success" ellipsis style={{ maxWidth: 330 }}>{wireGuardModeMessage(agent)}</Text> : agent.capability_status?.wireguard_namespace?.error && <Tooltip title={agent.capability_status.wireguard_namespace.error}><Text type="danger" ellipsis style={{ maxWidth: 330 }}>{agent.capability_status.wireguard_namespace.error}</Text></Tooltip>}
                         {agent.iperf3_available ? (
                           <Text type="secondary" ellipsis>{agent.iperf3_version || "iperf3 可用"} | {agent.iperf3_source || agent.iperf3_path || "-"}</Text>
                         ) : (
@@ -3702,6 +3750,7 @@ export function AppShellJmxV5ContentB() {
                           menu={{
                             items: [
                               { key: "diagnose", label: "诊断连通性", onClick: () => diagnoseAgent(agent) },
+                              { key: "wireguard", label: "检测 / 加载 WireGuard 模块", disabled: agent.status !== "online", onClick: () => checkWireGuard(agent) },
                               { key: "runtime", label: "查看运行信息", onClick: () => showAgentRuntimeInfo(agent) },
                               { key: "token", label: "修改 Token", onClick: () => editAgentToken(agent) },
                               ...(agent.transport === "ssh_tunnel"

@@ -478,7 +478,7 @@ function Build-LinuxRemoteBundle {
   }
   $bundleLeaf = "sdp-agent-v$releaseAgentVersion-amd64"
   $bundle = Join-Path $RootDir "dist\$bundleLeaf"
-  foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")) {
+  foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz", "assets\wireguard-compat\wireguard-linux-compat-1.0.20220627.tar.xz", "assets\wireguard-compat\build-wireguard-compat.sh", "assets\wireguard-compat\check-wireguard-build-env.sh", "assets\wireguard-compat\WIREGUARD-COMPAT.md")) {
     if (-not (Test-Path (Join-Path $bundle $required))) {
       throw "Linux remote bundle missing required file after build: $required"
     }
@@ -553,7 +553,7 @@ $sourceTarGz = Join-Path $rootDir "$portableBundleLeaf.tar.gz"
 if (Test-Path $sourceTarGz) {
   Copy-Item -LiteralPath $sourceTarGz -Destination (Join-Path (Split-Path $portableBundleDir -Parent) "$portableBundleLeaf.tar.gz") -Force
 }
-foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")) {
+foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz", "assets\wireguard-compat\wireguard-linux-compat-1.0.20220627.tar.xz", "assets\wireguard-compat\build-wireguard-compat.sh", "assets\wireguard-compat\check-wireguard-build-env.sh", "assets\wireguard-compat\WIREGUARD-COMPAT.md")) {
   if (-not (Test-Path (Join-Path $portableBundleDir $required))) {
     throw "Portable Linux remote bundle missing required file: $required"
   }

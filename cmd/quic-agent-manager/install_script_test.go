@@ -28,12 +28,13 @@ func TestInstallScriptIncludesNetworkDependencyInstall(t *testing.T) {
 	script := rec.Body.String()
 	for _, want := range []string{
 		"MANAGER_URL='http://manager.local:18081'",
-		"quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader manifest.json install-agent.sh SHA256SUMS",
+		"quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader",
 		"/api/bundle/$file",
-		"/api/bundle/iperf3",
-		"exec bash ./install-agent.sh",
+		"iperf3 samples/users_base_info.csv",
+		`bash "$TMP_DIR/install-agent.sh"`,
 		"--manager-url \"$MANAGER_URL\"",
 		"--mode \"${SDP_AGENT_MODE:-reverse}\"",
+		`"${INSTALL_ARGS[@]}"`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("install script missing %q\nscript:\n%s", want, script)
@@ -74,9 +75,6 @@ func TestOneClickInstallerRebakesBundledManagerDefault(t *testing.T) {
 	}
 }
 
-// `curl ... | sudo bash` 时 $0 是 bash，ROOT 会退化成当前目录（通常是 /root），
-// 直接执行到最后一行就是「没有那个文件或目录」。脚本必须在随包文件缺失时回拉离线包，
-// 拉取的文件清单还要与 install-agent.sh 的校验清单一致，否则它会以 incomplete 退出。
 func TestOneClickInstallScriptBootstrapsWhenPiped(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
 	if err != nil {
@@ -84,15 +82,13 @@ func TestOneClickInstallScriptBootstrapsWhenPiped(t *testing.T) {
 	}
 	script := string(data)
 	for _, want := range []string{
-		`if [ ! -f "$ROOT/install-agent.sh" ]; then`,
+		`if [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "$ROOT/install-agent.sh" ]; then`,
 		`BOOTSTRAP_BASE="${MANAGER_URL:-$DEFAULT_MANAGER_URL}"`,
 		"command -v curl",
 		`BOOTSTRAP_DIR="$(mktemp -d)"`,
 		`trap 'rm -rf "$BOOTSTRAP_DIR"' EXIT`,
-		"install-agent.sh quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader manifest.json SHA256SUMS",
-		`"$BOOTSTRAP_BASE/api/bundle/$file"`,
-		"/api/bundle/iperf3",
-		`ROOT="$BOOTSTRAP_DIR"`,
+		`"$BOOTSTRAP_BASE/api/bundle/bootstrap.sh"`,
+		`bash "$BOOTSTRAP_DIR/bootstrap.sh" --manager-url "$MANAGER_URL" --mode "$MODE" "${EXTRA_ARGS[@]}"`,
 		`"$ROOT/install-agent.sh" --manager-url "$MANAGER_URL" --mode "$MODE"`,
 	} {
 		if !strings.Contains(script, want) {
@@ -114,7 +110,7 @@ func TestAgentInstallerVerifiesOnlyInstalledBundleFiles(t *testing.T) {
 		t.Fatal("Agent installer must not verify unrelated Manager/RPM entries from the full bundle checksum file")
 	}
 	for _, want := range []string{
-		"AGENT_BUNDLE_FILES=(quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader install-agent.sh manifest.json)",
+		"AGENT_BUNDLE_FILES=(quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader wireguard-go install-agent.sh manifest.json)",
 		"verify_bundle_file \"$file\"",
 		"verify_bundle_file iperf3",
 		"SHA256SUMS is missing required Agent file",
@@ -123,6 +119,9 @@ func TestAgentInstallerVerifiesOnlyInstalledBundleFiles(t *testing.T) {
 		"Agent did not become healthy within 20 seconds.",
 		"journalctl -u sdp-perf-agent -n 50 --no-pager",
 		"Agent installed and healthy.",
+		"assets/wireguard-compat/wireguard-linux-compat-1.0.20220627.tar.xz",
+		"WIREGUARD_COMPAT_FILES",
+		"$INSTALL_DIR/wireguard-compat",
 		"cleanup_managed_categraf()",
 		"$INSTALL_DIR/remote-jobs/categraf",
 		"pgrep -f --",
@@ -442,6 +441,14 @@ func TestAgentUpdatePreflightMustConfirmReachableCurrentBundle(t *testing.T) {
 	}
 	paths := []string{}
 	bodies := map[string]string{}
+	currentBundle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/bundle/manifest" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"bundle_revision":"release-revision"}`))
+	}))
+	defer currentBundle.Close()
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		var raw []byte
@@ -451,7 +458,7 @@ func TestAgentUpdatePreflightMustConfirmReachableCurrentBundle(t *testing.T) {
 		bodies[r.URL.Path] = string(raw)
 		switch r.URL.Path {
 		case "/health":
-			_, _ = w.Write([]byte(`{"ok":true,"manager_urls":["http://learned.example:9999/"]}`))
+			_, _ = w.Write([]byte(`{"ok":true,"manager_urls":["` + currentBundle.URL + `"]}`))
 		case "/api/self/update/preflight":
 			_, _ = w.Write([]byte(`{"reachable":true,"bundle_version":"` + expectedLocalAgentVersion + `","bundle_revision":"release-revision"}`))
 		case "/api/self/update":
@@ -477,7 +484,7 @@ func TestAgentUpdatePreflightMustConfirmReachableCurrentBundle(t *testing.T) {
 		t.Fatalf("unexpected agent update request sequence: %v", paths)
 	}
 	for _, path := range []string{"/api/self/update/preflight", "/api/self/update"} {
-		if !strings.Contains(bodies[path], `"manager_url":"http://learned.example:9999"`) {
+		if !strings.Contains(bodies[path], `"manager_url":"`+currentBundle.URL+`"`) {
 			t.Fatalf("%s should use the manager URL the Agent itself polls, got body: %s", path, bodies[path])
 		}
 	}

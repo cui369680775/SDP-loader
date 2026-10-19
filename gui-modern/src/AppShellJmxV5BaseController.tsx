@@ -425,7 +425,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const monitoringSawWorkloadRef = useRef(false);
   const monitoringWorkloadActiveRef = useRef(false);
   const monitoringStartTimerRef = useRef<number | null>(null);
+  const monitoringStartDelayResolveRef = useRef<(() => void) | null>(null);
   const monitoringStartPromiseRef = useRef<Promise<unknown> | null>(null);
+  const monitoringEnsureChainRef = useRef<Promise<boolean> | null>(null);
+  const monitoringReadinessByHistoryRef = useRef<Map<string, boolean>>(new Map());
   const monitoringPollInFlightRef = useRef(false);
   const monitoringRuntimeRef = useRef<{ runId: string; agentBaseUrl: string; historyId: string; nodeIds: string[]; deployments: CategrafDeployment[] }>({ runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [] });
   // Deployments whose terminal state was already reported. A collector that is
@@ -627,6 +630,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const selectedEnvironmentIsActive = selectedEnvironment.id === model.activeEnvironmentId;
   const activeEnvironment = model.environment;
   const environmentController = `${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.controllerPort}`;
+  const environmentAdminBase = `${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.adminPort || 65443}`;
   const csvInputSummary = (preferredPath = "") => {
     const input = getEffectiveCsvInput(preferredPath);
     const rows = input.content ? Math.max(0, input.content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((line) => line.trim()).length - 1) : 0;
@@ -745,8 +749,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   };
 
   const applyEnvironmentToSeedData = () => {
-    patchSeedData({ adminBaseUrl: environmentController });
-    message.success("已使用当前测试环境控制层地址作为管理平台地址");
+    patchSeedData({ adminBaseUrl: environmentAdminBase });
+    message.success("已使用当前测试环境管理平台地址：" + environmentAdminBase);
   };
 
   const seedPlanPreview = () => {
@@ -1306,11 +1310,12 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     return proxyAgentRequest(managerBase, baseUrl, path, method, body, timeoutMs, requestId);
   };
 
-  const monitoringCoordinator = (preferredAgentIds: string[] = []) => {
+  const monitoringCoordinator = (preferredAgentIds: string[] = [], preferTargets = false) => {
     const configured = agents.find((agent) => agent.id === model.monitoring.coordinatorAgentId);
     const usable = (agent?: Agent) => Boolean(agent && agent.status === "online" && agentVersionAtLeast(agent.version || "", EXPECTED_AGENT_VERSION));
-    if (usable(configured)) return configured!;
     const preferred = preferredAgentIds.map((id) => agents.find((agent) => agent.id === id)).find(usable);
+    if (preferTargets && preferred) return preferred;
+    if (usable(configured)) return configured!;
     if (preferred) return preferred;
     const selected = baseFutureDependencies.current.selectedAgents.find(usable);
     if (selected) return selected;
@@ -1370,7 +1375,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     }
     const prometheusNodes = monitoringNodes.filter((node) => node.source === "prometheus");
     const categrafNodes = monitoringNodes.filter((node) => node.source === "categraf");
-    const coordinator = monitoringCoordinator(categrafNodes.map((node) => node.categraf_agent_id?.trim()).filter(Boolean) as string[]);
+    const coordinator = monitoringCoordinator(
+      categrafNodes.map((node) => node.categraf_agent_id?.trim()).filter(Boolean) as string[],
+      categrafNodes.length === 1 && prometheusNodes.length === 0
+    );
     if (!coordinator) {
       return failMonitoringStart(`没有可用的监控执行 Agent，请在终端管理中确保至少一个 Agent 在线并升级到 ${EXPECTED_AGENT_VERSION}`);
     }
@@ -1387,7 +1395,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
             const normalizedId = String(node.node_id || "").trim();
             const bound = boundCategraf.nodes.find((item) => item.node_id === normalizedId);
             return bound && bound.categraf_agent_id !== node.categraf_agent_id
-              ? { ...node, categraf_agent_id: bound.categraf_agent_id }
+              ? { ...node, categraf_agent_id: bound.categraf_agent_id, display_name: bound.display_name }
               : node;
           })
         : model.monitoring.nodes;
@@ -1428,7 +1436,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     }
     const categrafReceiverUrl = resolvedCategrafReceiverUrl(coordinator, model.monitoring.categrafReceiverUrl, Object.keys(categrafNodeIds));
     if (categrafNodes.length && !categrafReceiverUrl) {
-      return failMonitoringStart(`系统无法推导 Categraf 回传地址；请在终端管理中为 Agent ${agentDisplayName(coordinator)} 配置被测服务可访问的主机地址`);
+      return failMonitoringStart(`系统无法确认 Categraf 回传地址或 Agent 实际监听端口；请刷新终端状态，确认 Agent ${agentDisplayName(coordinator)} 已上报监听端口或配置了完整可达地址（含端口）。系统不会默认使用 18080。`);
     }
     if (categrafNodes.length && model.monitoring.categrafReceiverUrl.trim()) {
       const receiverAgent = knownAgentForCategrafReceiver(categrafReceiverUrl, agents);
@@ -1521,57 +1529,73 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   };
 
   const ensureMonitoringForWorkload = async (historyId = activeHistoryIdRef.current, requestedNodeIds = selectedMonitoringNodeIds) => {
-    const activeMonitor = monitoringRuntimeRef.current.runId !== "";
-    if (!model.monitoring.enabled) return true;
-    if (activeMonitor) {
-      if (historyId && monitoringRuntimeRef.current.historyId && monitoringRuntimeRef.current.historyId !== historyId) {
-        try {
-          await finalizeMonitoringForWorkload();
-        } catch {
-          // fall through to re-check below
+    if (historyId && monitoringReadinessByHistoryRef.current.get(historyId) === true) return true;
+    if (monitoringEnsureChainRef.current) return monitoringEnsureChainRef.current;
+
+    const ensure = async (): Promise<boolean> => {
+      if (!model.monitoring.enabled) return true;
+      if (monitoringRuntimeRef.current.runId) {
+        if (historyId && monitoringRuntimeRef.current.historyId && monitoringRuntimeRef.current.historyId !== historyId) {
+          try {
+            await finalizeMonitoringForWorkload();
+          } catch {
+            // fall through to re-check below
+          }
+          if (monitoringRuntimeRef.current.runId) {
+            message.error("上一专项的资源监控仍在运行或归档中，请等待完成后再启动新专项");
+            return false;
+          }
+        } else {
+          return true;
         }
-        if (monitoringRuntimeRef.current.runId !== "") {
-          message.error("上一专项的资源监控仍在运行或归档中，请等待完成后再启动新专项");
-          return false;
+      }
+
+      const workloadNodeIds = [...requestedNodeIds];
+      if (!workloadNodeIds.length) {
+        if (model.monitoring.continueOnFailure) {
+          message.warning("资源监控已启用但未选择监控节点：本次压测不会启动资源监控。");
+          return true;
         }
-      } else {
-        return true;
+        message.error("资源监控已启用但未选择监控节点：请勾选至少一个被测服务节点，或勾选「监控失败仍继续压测」后再启动。");
+        return false;
       }
-    }
-    const workloadNodeIds = [...requestedNodeIds];
-    if (!workloadNodeIds.length) {
-      // 已勾选「监控失败仍继续压测」时是明确的降级，不能再报错误并误导用户去勾选。
-      if (model.monitoring.continueOnFailure) {
-        message.warning("资源监控已启用但未选择监控节点：本次压测不会启动资源监控。");
-        return true;
+
+      const startDelaySec = Math.max(0, Number(model.monitoring.startDelaySec) || 0);
+      monitoringWorkloadActiveRef.current = true;
+      monitoringAutoManagedRef.current = true;
+      monitoringSawWorkloadRef.current = false;
+
+      if (startDelaySec > 0) {
+        if (monitoringStartTimerRef.current !== null) window.clearTimeout(monitoringStartTimerRef.current);
+        await new Promise<void>((resolve) => {
+          monitoringStartDelayResolveRef.current = resolve;
+          monitoringStartTimerRef.current = window.setTimeout(() => {
+            monitoringStartTimerRef.current = null;
+            monitoringStartDelayResolveRef.current = null;
+            resolve();
+          }, startDelaySec * 1000);
+        });
+        if (!monitoringWorkloadActiveRef.current) return false;
       }
-      message.error("资源监控已启用但未选择监控节点：请勾选至少一个被测服务节点，或勾选「监控失败仍继续压测」后再启动。");
-      return false;
-    }
-    const startDelaySec = Math.max(0, Number(model.monitoring.startDelaySec) || 0);
-    monitoringWorkloadActiveRef.current = true;
-    monitoringAutoManagedRef.current = true;
-    monitoringSawWorkloadRef.current = false;
-    if (startDelaySec === 0) {
-      const started = await startMonitoringRun(workloadNodeIds, historyId);
-      if (started) return true;
-      monitoringWorkloadActiveRef.current = false;
-      monitoringAutoManagedRef.current = false;
-      return Boolean(model.monitoring.continueOnFailure);
-    }
-    if (monitoringStartTimerRef.current !== null) window.clearTimeout(monitoringStartTimerRef.current);
-    monitoringStartTimerRef.current = window.setTimeout(() => {
-      monitoringStartTimerRef.current = null;
-      if (!monitoringWorkloadActiveRef.current) return;
+
       const startPromise = startMonitoringRun(workloadNodeIds, historyId);
       monitoringStartPromiseRef.current = startPromise;
-      startPromise.then((started) => {
-        if (!started) message.error("资源监控启动失败；本次压测未关联资源数据");
-      }).finally(() => {
+      try {
+        const started = await startPromise;
+        if (started) return true;
+        monitoringWorkloadActiveRef.current = false;
+        monitoringAutoManagedRef.current = false;
+        return Boolean(model.monitoring.continueOnFailure);
+      } finally {
         if (monitoringStartPromiseRef.current === startPromise) monitoringStartPromiseRef.current = null;
-      });
-    }, startDelaySec * 1000);
-    return true;
+      }
+    };
+
+    const pending = ensure().finally(() => {
+      monitoringEnsureChainRef.current = null;
+    });
+    monitoringEnsureChainRef.current = pending;
+    return pending;
   };
 
   const waitForMonitoringMetricReadiness = async (
@@ -1579,6 +1603,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     requestedNodeIds = selectedMonitoringNodeIds
   ): Promise<boolean> => {
     if (!model.monitoring.enabled || !requestedNodeIds.length) return true;
+    if (historyId && monitoringReadinessByHistoryRef.current.get(historyId) === true) return true;
     const intervalSec = Math.max(2, Number(model.monitoring.intervalSec) || 10);
     const deadline = Date.now() + Math.max(15_000, intervalSec * 4_000);
     const pollMs = Math.min(3_000, Math.max(500, intervalSec * 500));
@@ -1587,6 +1612,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
 
     while (Date.now() < deadline) {
       if (historyId && activeHistoryIdRef.current !== historyId) return false;
+      if (monitoringEnsureChainRef.current) await monitoringEnsureChainRef.current;
       const pendingStart = monitoringStartPromiseRef.current;
       if (pendingStart) await pendingStart;
       const runtime = monitoringRuntimeRef.current;
@@ -1598,7 +1624,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         const latest = monitoringSnapshotRef.current;
         const coverage = monitoringMetricCoverage(latest, requestedNodeIds);
         if (!lastMissing.length || coverage.missing.length < lastMissing.length) lastMissing = coverage.missing;
-        if (coverage.ready) return true;
+        if (coverage.ready) {
+          if (historyId) monitoringReadinessByHistoryRef.current.set(historyId, true);
+          return true;
+        }
         try {
           const fetched = await proxyAgent(
             runtime.agentBaseUrl,
@@ -1610,7 +1639,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
           const merged = mergeMonitoringSnapshot(latest, fetched);
           updateMonitoringSnapshot(merged);
           const nextCoverage = monitoringMetricCoverage(merged, requestedNodeIds);
-          if (nextCoverage.ready) return true;
+          if (nextCoverage.ready) {
+            if (historyId) monitoringReadinessByHistoryRef.current.set(historyId, true);
+            return true;
+          }
           lastMissing = nextCoverage.missing;
         } catch (error) {
           lastError = error instanceof Error ? error.message : String(error);
@@ -1689,7 +1721,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       }
       const monitorID = active ? monitoringRunId : started.snapshot.monitor_run_id;
       const agentURL = active ? monitoringAgentBaseUrl : monitoringRuntimeRef.current.agentBaseUrl || monitoringCoordinator()?.base_url || "";
-      const deadline = Date.now() + Math.max(10_000, model.monitoring.intervalSec * 3_000);
+      const sampleWaitMs = Math.max(10_000, model.monitoring.intervalSec * 3_000);
+      let deadline = Date.now() + sampleWaitMs;
       // A first-time Categraf install pulls the ~55 MiB archive from the
       // Manager on the Agent's own connection, so on a slow link the deploy
       // can legitimately take minutes while the sample window is only tens of
@@ -1701,49 +1734,66 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       // -- see mergeMonitoringSnapshot for why series need point-level merging
       // rather than wholesale replacement.
       let latest: MonitoringSnapshot | null = active ? monitoringSnapshotRef.current : null;
-      let latestDeployments = categrafDeployments;
+      let latestDeployments = started.deployments;
       while (monitorID && agentURL) {
-        let pendingDeployments = pendingCategrafDeployments(latestDeployments);
+        const pendingDeployments = pendingCategrafDeployments(latestDeployments);
+        const wasInstalling = pendingDeployments.some((item) => item.status === "deploying");
+        if (Date.now() >= (wasInstalling ? installDeadline : deadline)) break;
+        let newlyTerminal: CategrafDeployment[] = [];
         if (pendingDeployments.length) {
-          if (Date.now() >= installDeadline) break;
           const deploymentStatus = await fetchOfficialCategrafStatus(managerBase, pendingDeployments.map((item) => item.id));
           const nextDeployments = mergeCategrafDeployments(latestDeployments, deploymentStatus.deployments || []);
-          const newlyTerminal = newlyTerminalCategrafDeployments(latestDeployments, nextDeployments);
+          newlyTerminal = newlyTerminalCategrafDeployments(latestDeployments, nextDeployments);
           latestDeployments = nextDeployments;
           setCategrafDeployments(latestDeployments);
           monitoringRuntimeRef.current.deployments = latestDeployments;
           // A lost collector only shortens the coverage this loop waits for.
           // Aborting here would hide the nodes that are reporting fine, so the
           // shortfall is reported through coverage below instead.
-          notifyCategrafDeploymentTrouble(newlyTerminal);
-          pendingDeployments = pendingCategrafDeployments(latestDeployments);
-        } else if (Date.now() >= deadline) {
-          break;
+          if (wasInstalling && !latestDeployments.some((item) => item.status === "deploying")) {
+            deadline = Date.now() + sampleWaitMs;
+          }
         }
         const fetched = await proxyAgent(agentURL, `/api/monitor/runs/${encodeURIComponent(monitorID)}/snapshot${latest?.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`, "GET", undefined, 120_000) as MonitoringSnapshot;
         latest = mergeMonitoringSnapshot(latest, fetched);
 		updateMonitoringSnapshot(latest);
         if (latest.coverage.expected > 0 && latest.coverage.reporting >= latest.coverage.expected) break;
-        const waitUntil = pendingDeployments.length ? installDeadline : deadline;
+        if (["completed", "partial", "failed"].includes(latest.state)) break;
+        notifyCategrafDeploymentTrouble(newlyTerminal);
+        const installingDeployments = latestDeployments.filter((item) => item.status === "deploying");
+        const waitUntil = installingDeployments.length ? installDeadline : deadline;
         const remainingSec = Math.max(0, Math.ceil((waitUntil - Date.now()) / 1_000));
         setMonitoringVerification({
           status: "checking",
-          detail: pendingDeployments.length
-            ? `正在安装 Categraf 采集端（${pendingDeployments.map((item) => item.node_id || item.target_agent_id || item.id).join("、")}），最多还等待 ${remainingSec} 秒`
+          detail: installingDeployments.length
+            ? `正在安装 Categraf 采集端（${installingDeployments.map((item) => item.node_id || item.target_agent_id || item.id).join("、")}），最多还等待 ${remainingSec} 秒`
             : `等待资源样本回传：${latest.coverage.reporting}/${latest.coverage.expected || model.monitoring.nodes.length} 个节点，最多还等待 ${remainingSec} 秒`
         });
         await new Promise((resolve) => window.setTimeout(resolve, 1_000));
       }
-      const troubled = troubledCategrafDeployments(latestDeployments);
+      const ended = Boolean(latest && ["completed", "partial", "failed"].includes(latest.state));
+      const troubled = troubledCategrafDeployments(latestDeployments).filter((item) =>
+        !categrafIntentionalStopRef.current.has(item.id) && (!ended || item.status === "failed" || Boolean(item.error?.trim()))
+      );
       if (!latest || latest.coverage.reporting < latest.coverage.expected) {
-        const stillPending = pendingCategrafDeployments(latestDeployments);
+        const stillPending = latestDeployments.filter((item) => item.status === "deploying");
         if (stillPending.length) {
           throw new Error(`Categraf 采集端安装未完成（${stillPending.map((item) => item.node_id || item.target_agent_id || item.id).join("、")}）；请检查节点到 Manager 的网络后重试`);
         }
         const collectorSuffix = troubled.length ? `；采集进程异常：${formatCategrafDeploymentFailures(troubled, categrafDeploymentLabel)}` : "";
         const deploymentHint = troubled.map((item) => item.log_tail).filter(Boolean).join("\n");
         const logSuffix = deploymentHint ? `；Categraf 日志：${deploymentHint.slice(-800)}` : "";
-        throw new Error(`仅 ${latest?.coverage.reporting || 0}/${latest?.coverage.expected || model.monitoring.nodes.length} 个节点返回样本${collectorSuffix}${logSuffix}`);
+        const reportingNodes = new Set((latest?.series || []).filter((series) => series.points.some((point) => point.value !== null)).map((series) => series.node_id));
+        const missingDetails = (latest?.nodes || []).filter((node) => !reportingNodes.has(node.node_id)).map((node) => {
+          const gaps = (latest?.gaps || []).filter((gap) => gap.node_id === node.node_id);
+          const reason = gaps[gaps.length - 1]?.reason || (node.source === "categraf"
+            ? "未收到 remote-write 样本，请检查采集端到协调 Agent 的回传地址和网络"
+            : "未收到 Prometheus 样本，请检查查询地址和标签选择器");
+          return `${node.display_name || node.node_id}（${node.source || latest?.source}）：${reason}`;
+        });
+        const sampleSuffix = missingDetails.length ? `；缺样原因：${missingDetails.join("；")}` : "";
+        const endedSuffix = ended ? "；监控运行已结束" : "";
+        throw new Error(`仅 ${latest?.coverage.reporting || 0}/${latest?.coverage.expected || model.monitoring.nodes.length} 个节点返回样本${endedSuffix}${sampleSuffix}${collectorSuffix}${logSuffix}`);
       }
       const collectorNote = troubled.length ? `；${troubled.length} 个采集进程已退出，详见采集部署列表` : "";
       const detail = `${latest.source} 已验证：${latest.coverage.reporting}/${latest.coverage.expected} 个节点已回传资源样本${collectorNote}`;
@@ -1762,7 +1812,9 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       }
     } catch (error) {
       const rawDetail = (error as Error).message || String(error);
-      const detail = /not connected/i.test(rawDetail)
+      const detail = /个节点返回样本/.test(rawDetail)
+        ? rawDetail
+        : /not connected/i.test(rawDetail)
         ? "协调 Agent 的反向连接已断开，请在终端管理中刷新 Agent 状态并确认节点在线后重试。"
         : /timed out|timeout|deadline exceeded|超时/i.test(rawDetail)
           ? "协调 Agent 请求超时，请确认 Manager 到 Agent 的网络链路正常后重试。"
@@ -1808,9 +1860,14 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     if (monitoringStartTimerRef.current !== null) {
       window.clearTimeout(monitoringStartTimerRef.current);
       monitoringStartTimerRef.current = null;
+      const resolveDelay = monitoringStartDelayResolveRef.current;
+      monitoringStartDelayResolveRef.current = null;
+      resolveDelay?.();
     }
     const pendingStart = monitoringStartPromiseRef.current;
     if (pendingStart) await pendingStart;
+    const pendingEnsure = monitoringEnsureChainRef.current;
+    if (pendingEnsure) await pendingEnsure;
     if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
     const runtime = monitoringRuntimeRef.current;
     if (!runtime.runId || !runtime.agentBaseUrl) {

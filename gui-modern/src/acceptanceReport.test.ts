@@ -2,6 +2,7 @@ import { describe, expect, it, beforeEach } from "vitest";
 import {
   acceptanceFigureDataUri,
   acceptanceRate,
+  evaluateAcceptanceResources,
   acceptanceStateLabel,
   buildAcceptanceCsvReport,
   buildAcceptanceFigure,
@@ -65,6 +66,57 @@ describe("acceptanceReport", () => {
     recordAcceptanceVerdict(record());
     off();
     expect(hits).toBe(1);
+  });
+
+  it("资源证据按节点峰值参与门禁并进入导出", () => {
+    const snapshot = {
+      monitor_run_id: "monitor-1", state: "completed", source: "prometheus", interval_sec: 10,
+      started_at: "2026-10-11T23:09:00Z", coverage: { expected: 1, reporting: 1 }, nodes: [], gaps: [], alerts: [],
+      series: [
+        { node_id: "svc-a", metric: "cpu_usage_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 91 }] },
+        { node_id: "svc-a", metric: "memory_used_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 60 }] },
+        { node_id: "svc-a", metric: "disk_io_util_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 40 }] }
+      ]
+    } as any;
+    const evidence = evaluateAcceptanceResources(snapshot);
+    expect(evidence.state).toBe("fail");
+    expect(evidence.checks.find((item) => item.metric === "cpu_usage_pct")?.peak).toBe(91);
+    expect(buildAcceptanceCsvReport([record({ resource: evidence })])).toContain("acceptance_resource_sample");
+    expect(buildAcceptanceMarkdownReport([record({ resource: evidence })])).toContain("svc-a");
+  });
+
+  it("按配置的网卡容量计算 RX/TX 利用率", () => {
+    const snapshot = {
+      monitor_run_id: "monitor-network", state: "completed", source: "prometheus", interval_sec: 10,
+      started_at: "2026-10-11T23:09:00Z", coverage: { expected: 1, reporting: 1 },
+      nodes: [{ node_id: "svc-a", network_interface: "eth0", network_capacity_mbps: 1000 }], gaps: [], alerts: [],
+      series: [
+        { node_id: "svc-a", metric: "cpu_usage_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 40 }] },
+        { node_id: "svc-a", metric: "memory_used_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 40 }] },
+        { node_id: "svc-a", metric: "disk_io_util_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 40 }] },
+        { node_id: "svc-a", metric: "network_rx_bps", unit: "bps", points: [{ at: "2026-10-11T23:09:00Z", value: 950000000 }] },
+        { node_id: "svc-a", metric: "network_tx_bps", unit: "bps", points: [{ at: "2026-10-11T23:09:00Z", value: 100000000 }] }
+      ]
+    } as any;
+    const evidence = evaluateAcceptanceResources(snapshot);
+    expect(evidence.state).toBe("fail");
+    expect(evidence.checks.find((item) => item.metric === "network_rx_bps_util_pct")?.peak).toBe(95);
+    expect(evidence.checks.find((item) => item.metric === "network_tx_bps_util_pct")?.state).toBe("pass");
+  });
+
+  it("配置网卡容量但缺少方向采样时不能判定通过", () => {
+    const snapshot = {
+      monitor_run_id: "monitor-network-gap", state: "completed", source: "prometheus", interval_sec: 10,
+      started_at: "2026-10-11T23:09:00Z", coverage: { expected: 1, reporting: 1 },
+      nodes: [{ node_id: "svc-a", network_capacity_mbps: 1000 }], gaps: [], alerts: [],
+      series: [
+        { node_id: "svc-a", metric: "cpu_usage_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 40 }] },
+        { node_id: "svc-a", metric: "memory_used_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 40 }] },
+        { node_id: "svc-a", metric: "disk_io_util_pct", unit: "%", points: [{ at: "2026-10-11T23:09:00Z", value: 40 }] },
+        { node_id: "svc-a", metric: "network_rx_bps", unit: "bps", points: [{ at: "2026-10-11T23:09:00Z", value: 100000000 }] }
+      ]
+    } as any;
+    expect(evaluateAcceptanceResources(snapshot).state).toBe("inconclusive");
   });
 
   it("终态判定只认达标/未达标/无法判定", () => {

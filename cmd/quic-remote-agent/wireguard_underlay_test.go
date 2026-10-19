@@ -1,8 +1,12 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"quic-loader/internal/jobrunner"
 )
 
 func TestWireGuardUnderlayVethNamesFitInterfaceNameLimit(t *testing.T) {
@@ -70,10 +74,10 @@ func TestWireGuardUnderlayAddressesPlansOneSlash30PerClient(t *testing.T) {
 
 func TestWireGuardUnderlayEndpointHost(t *testing.T) {
 	cases := map[string]string{
-		"192.168.91.243:60002": "192.168.91.243",
+		"192.168.91.243:60002":   "192.168.91.243",
 		" 192.168.91.243:60002 ": "192.168.91.243",
-		"192.168.91.243":       "192.168.91.243",
-		"":                     "",
+		"192.168.91.243":         "192.168.91.243",
+		"":                       "",
 	}
 	for in, want := range cases {
 		if got := wireGuardUnderlayEndpointHost(in); got != want {
@@ -85,13 +89,79 @@ func TestWireGuardUnderlayEndpointHost(t *testing.T) {
 func TestParseRouteDevice(t *testing.T) {
 	cases := map[string]string{
 		"192.168.91.243 via 192.168.91.1 dev ens32 src 192.168.91.201 uid 0": "ens32",
-		"default via 10.0.0.1 dev eth0 proto dhcp metric 100":                       "eth0",
-		"unreachable dev dummy0":                                                     "dummy0",
-		"":                                                                          "",
+		"default via 10.0.0.1 dev eth0 proto dhcp metric 100":                "eth0",
+		"unreachable dev dummy0": "dummy0",
+		"":                       "",
 	}
 	for in, want := range cases {
 		if got := parseRouteDevice(in); got != want {
 			t.Fatalf("route %q: got %q want %q", in, got, want)
 		}
+	}
+}
+
+func TestWireGuardUserspaceEndpointRouteSeparatesEndpointAndPayload(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+
+	var commands []string
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+		commands = append(commands, name+" "+strings.Join(args, " "))
+		return "", nil
+	}
+
+	inst := WireGuardClientInstance{
+		Index:      1,
+		Namespace:  "sdp-client-test-001",
+		Interface:  "wg-test",
+		Address:    "10.11.32.7/32",
+		Endpoint:   "10.19.174.103:60002",
+		AllowedIPs: "10.19.174.103/32,10.255.255.1/32",
+	}
+	job := &jobrunner.Job{ID: "test-userspace-route", OutputDir: t.TempDir()}
+	if err := setupWireGuardUserspaceEndpointRoute(job, inst); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	hostIP, nsIP, _ := wireGuardUnderlayAddresses(inst.Index)
+	_, nsVeth := wireGuardUnderlayVethNames(inst.Namespace)
+	wants := []string{
+		"ip netns exec " + inst.Namespace + " ip route replace 10.19.174.103/32 via " + hostIP + " dev " + nsVeth,
+		"ip netns exec " + inst.Namespace + " ip route replace default via " + hostIP + " dev " + nsVeth + " table " + wireGuardUnderlayRouteTable,
+		"ip netns exec " + inst.Namespace + " ip rule add from " + nsIP + "/32 lookup " + wireGuardUnderlayRouteTable + " priority " + wireGuardUnderlayRulePriority,
+		"ip netns exec " + inst.Namespace + " ip rule add from 10.11.32.7/32 lookup " + wireGuardUserspaceTunnelRouteTable + " priority " + wireGuardUserspaceTunnelRulePriority,
+		"ip netns exec " + inst.Namespace + " ip rule add to 10.19.174.103/32 lookup " + wireGuardUserspaceTunnelRouteTable + " priority " + wireGuardUserspaceTunnelRulePriority,
+		"ip netns exec " + inst.Namespace + " ip rule add to 10.255.255.1/32 lookup " + wireGuardUserspaceTunnelRouteTable + " priority " + wireGuardUserspaceTunnelRulePriority,
+		"ip netns exec " + inst.Namespace + " ip route replace 10.19.174.103/32 dev " + inst.Interface + " table " + wireGuardUserspaceTunnelRouteTable,
+		"ip netns exec " + inst.Namespace + " ip route replace 10.255.255.1/32 dev " + inst.Interface + " table " + wireGuardUserspaceTunnelRouteTable,
+	}
+	for _, want := range wants {
+		found := false
+		for _, command := range commands {
+			if command == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("command %q was not executed; commands: %v", want, commands)
+		}
+	}
+}
+
+func TestWireGuardUserspaceEndpointRouteRejectsMissingTunnelAddress(t *testing.T) {
+	oldFn := jobrunner.CommandOutputWithTimeoutFn
+	defer func() { jobrunner.CommandOutputWithTimeoutFn = oldFn }()
+	jobrunner.CommandOutputWithTimeoutFn = func(timeout time.Duration, name string, args ...string) (string, error) {
+		return "", os.ErrNotExist
+	}
+	job := &jobrunner.Job{ID: "test-userspace-route-missing-address", OutputDir: t.TempDir()}
+	err := setupWireGuardUserspaceEndpointRoute(job, WireGuardClientInstance{
+		Index:     1,
+		Namespace: "sdp-client-test-001",
+		Endpoint:  "10.19.174.103:60002",
+	})
+	if err == nil || !strings.Contains(err.Error(), "no tunnel address") {
+		t.Fatalf("error = %v, want missing tunnel address", err)
 	}
 }

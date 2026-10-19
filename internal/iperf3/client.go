@@ -49,9 +49,34 @@ func BuildIperf3ClientArgs(req jobrunner.TunnelStartRequest) []string {
 	return args
 }
 
+func BuildIperf3ServerArgs(port int, bindAddress string) ([]string, error) {
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid iperf3 server port %d", port)
+	}
+	args := []string{"-s", "-p", strconv.Itoa(port), "--forceflush"}
+	bindAddress = strings.TrimSpace(bindAddress)
+	if bindAddress != "" {
+		if net.ParseIP(bindAddress) == nil {
+			return nil, fmt.Errorf("bind_address must be a local IP address")
+		}
+		args = append(args, "-B", bindAddress)
+	}
+	return args, nil
+}
+
 func WaitForTCPListener(port int, timeout time.Duration) error {
+	return WaitForTCPListenerAt("", port, timeout)
+}
+
+func WaitForTCPListenerAt(bindAddress string, port int, timeout time.Duration) error {
+	bindAddress = strings.TrimSpace(bindAddress)
+	if bindAddress == "" || bindAddress == "0.0.0.0" {
+		bindAddress = "127.0.0.1"
+	} else if bindAddress == "::" {
+		bindAddress = "::1"
+	}
 	deadline := time.Now().Add(timeout)
-	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	address := net.JoinHostPort(bindAddress, strconv.Itoa(port))
 	var lastErr error
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", address, 150*time.Millisecond)

@@ -327,6 +327,32 @@ func TestBuildWireGuardClientInstancesAcceptsTopLevelAliases(t *testing.T) {
 	}
 }
 
+func TestBuildWireGuardClientInstancesAcceptsNestedControlAliases(t *testing.T) {
+	dir := t.TempDir()
+	contextPath := filepath.Join(dir, "user_contexts.jsonl")
+	content := `{"username":"alice","wireguard":{"private_key":"priv1","peer_public_key":"peer1","endpoint":"192.168.91.249:60002","allowed_ips":"10.255.255.1/32"},"control":{"vip4":"10.11.112.136"}}` + "\n" +
+		`{"username":"bob","control":{"private_key":"priv2","peer_public_key":"peer2","endpoint":"192.168.91.249:60002","vip4":"10.11.112.137","allowed_ips":"10.255.255.1/32"}}` + "\n"
+	if err := os.WriteFile(contextPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	contexts, err := loadWireGuardClientContexts(contextPath, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances, err := buildWireGuardClientInstances(contexts, WireGuardClientsStartRequest{
+		ClientCount:              2,
+		NamespacePrefix:          "sdp-client",
+		WireGuardInterfacePrefix: "wg-sdp",
+		CleanupPolicy:            "manual",
+	}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instances[0].Address != "10.11.112.136/32" || instances[1].Address != "10.11.112.137/32" {
+		t.Fatalf("nested control vip4 aliases were not applied: %q, %q", instances[0].Address, instances[1].Address)
+	}
+}
+
 func TestBuildWireGuardClientInstancesRejectsDuplicatePrivateKeys(t *testing.T) {
 	dir := t.TempDir()
 	contexts := []WireGuardClientContext{
@@ -720,7 +746,7 @@ func TestWireGuardClientsCleanupRecoversJobFromDisk(t *testing.T) {
 	}})
 	// 先登记一个池：cleanup 删完命名空间后它必须一起消失，否则页面上会一直
 	// 看到一个“还在”的死池。
-	writeWireGuardClientPoolMeta(outputDir, "wg-clients-cleanup", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client"}, 1, 1)
+	writeWireGuardClientPoolMeta(outputDir, "wg-clients-cleanup", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client"}, 1, 1, 1)
 	if _, err := readWireGuardPoolMeta(outputDir); err != nil {
 		t.Fatalf("pool meta should exist before cleanup: %v", err)
 	}
@@ -986,8 +1012,8 @@ func TestApplyWireGuardDumpHealthParsesPeerLine(t *testing.T) {
 	applyWireGuardDumpHealth(&health, dump, "peer-public")
 	health = finalizeWireGuardClientHealth(health)
 
-	if !health.Ready {
-		t.Fatalf("expected client to be ready: %+v", health)
+	if health.Ready || !health.PeerConfigured {
+		t.Fatalf("expected parsed peer with stale handshake to be unavailable: %+v", health)
 	}
 	if health.Endpoint != "192.168.91.204:60002" {
 		t.Fatalf("endpoint = %q", health.Endpoint)
@@ -1017,8 +1043,8 @@ func TestApplyWireGuardDumpHealthParsesInterfaceScopedPeerLine(t *testing.T) {
 	applyWireGuardDumpHealth(&health, dump, "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=")
 	health = finalizeWireGuardClientHealth(health)
 
-	if !health.Ready {
-		t.Fatalf("expected interface scoped dump to be ready: %+v", health)
+	if health.Ready || !health.PeerConfigured {
+		t.Fatalf("expected parsed interface scoped peer with stale handshake to be unavailable: %+v", health)
 	}
 	if health.Endpoint != "192.168.91.243:60002" {
 		t.Fatalf("endpoint = %q", health.Endpoint)
@@ -1267,6 +1293,10 @@ func TestCreateWireGuardClientInstanceAppliesTcNetemAndUnderlay(t *testing.T) {
 		Interface:      "wg-test",
 		Endpoint:       "192.168.91.243:60002",
 		PrivateKeyFile: confPath,
+		// Pin the implementation: this test asserts tc netem + underlay
+		// wiring, not mode resolution. "auto" now probes the kernel and
+		// would fall back to wireguard-go, which is covered separately.
+		WireGuardMode: "kernel",
 		WeakNetwork: &WeakNetworkProfile{
 			Enabled:     true,
 			DelayMs:     50,
@@ -2152,6 +2182,33 @@ func TestSliceCSVForTopUp(t *testing.T) {
 	}
 }
 
+func TestResetWireGuardStreamingContextOutput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "user_contexts_topup.jsonl")
+	if err := os.WriteFile(path, []byte("previous top-up context\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := resetWireGuardStreamingContextOutput(path); err != nil {
+		t.Fatal(err)
+	}
+	if lines := readLinesFromOffset(path, 0); len(lines) != 0 {
+		t.Fatalf("consumer replayed previous top-up: %v", lines)
+	}
+	if err := resetWireGuardStreamingContextOutput(path); err != nil {
+		t.Fatalf("absent output should be valid: %v", err)
+	}
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "entry"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := resetWireGuardStreamingContextOutput(blocked); err == nil {
+		t.Fatal("reset failure must stop the pipeline before starting its consumer")
+	}
+}
+
 func TestWriteWireGuardClientContextsFileKeepsPoolOrder(t *testing.T) {
 	dir := t.TempDir()
 	writeWireGuardClientContextsFile(dir, []json.RawMessage{json.RawMessage(`{"username":"a"}`), json.RawMessage(`{"username":"b"}`)})
@@ -2262,7 +2319,7 @@ func TestWireGuardClientsTopUpRejectsPoolWithoutClients(t *testing.T) {
 // 的第几行：context_start/end 记的就是这个，topup 后还要把它往后推。
 func TestWireGuardPoolMetaTracksConsumedContextRows(t *testing.T) {
 	dir := t.TempDir()
-	writeWireGuardClientPoolMeta(dir, "job-a", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: 0}, 500, 500)
+	writeWireGuardClientPoolMeta(dir, "job-a", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: 0}, 500, 500, 500)
 	meta, err := readWireGuardPoolMeta(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -2284,7 +2341,7 @@ func TestWireGuardPoolMetaTracksConsumedContextRows(t *testing.T) {
 
 	// 一个从中间起步的池（模拟复用时 csv_start_row 非 0）也要如实记录。
 	dir2 := t.TempDir()
-	writeWireGuardClientPoolMeta(dir2, "job-b", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: 500}, 200, 200)
+	writeWireGuardClientPoolMeta(dir2, "job-b", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: 500}, 200, 200, 200)
 	meta2, err := readWireGuardPoolMeta(dir2)
 	if err != nil {
 		t.Fatal(err)
@@ -2294,10 +2351,50 @@ func TestWireGuardPoolMetaTracksConsumedContextRows(t *testing.T) {
 	}
 }
 
+// A streaming top-up must advance the cursor by the rows it consumed, not by
+// the size of the merged pool. Recording the merged size (3 -> 6 wrote 9) made
+// the next top-up slice rows 7-9, which were already online, so per-user
+// WireGuard keys collided and the pool stalled on "duplicates private_key".
+func TestWireGuardPoolMetaTopUpAdvancesCursorByConsumedRows(t *testing.T) {
+	dir := t.TempDir()
+	// Fresh pool: 3 clients off rows 0-2.
+	writeWireGuardClientPoolMeta(dir, "job-a", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: 0}, 3, 3, 3)
+	meta, err := readWireGuardPoolMeta(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.ContextEnd != 3 {
+		t.Fatalf("fresh pool cursor = %d, want 3", meta.ContextEnd)
+	}
+
+	// Streaming top-up 3 -> 6 consumes three more rows (3-5), so the cursor is
+	// 6. Writing the merged pool size would have produced 3+6 = 9.
+	topUpReq := WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: meta.ContextEnd}
+	writeWireGuardClientPoolMeta(dir, "job-a", topUpReq, 6, 6, 3)
+	meta, err = readWireGuardPoolMeta(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.ContextEnd != 6 {
+		t.Fatalf("top-up 3->6 cursor = %d, want 6 (merged size must not inflate the cursor)", meta.ContextEnd)
+	}
+
+	// A second top-up 6 -> 9 continues from row 6, never replaying rows 3-5.
+	topUpReq = WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: meta.ContextEnd}
+	writeWireGuardClientPoolMeta(dir, "job-a", topUpReq, 9, 9, 3)
+	meta, err = readWireGuardPoolMeta(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.ContextEnd != 9 {
+		t.Fatalf("top-up 6->9 cursor = %d, want 9", meta.ContextEnd)
+	}
+}
+
 func TestWriteWireGuardClientPoolMetaRegistersPoolForReuse(t *testing.T) {
 	dir := t.TempDir()
 	req := WireGuardClientsStartRequest{NamespacePrefix: "sdp-onboard", TokenRefreshSec: 20}
-	writeWireGuardClientPoolMeta(dir, "wg-clients-req-abc", req, 500, 498)
+	writeWireGuardClientPoolMeta(dir, "wg-clients-req-abc", req, 500, 498, 500)
 
 	meta, err := readWireGuardPoolMeta(dir)
 	if err != nil {
@@ -2320,7 +2417,7 @@ func TestWriteWireGuardClientPoolMetaRegistersPoolForReuse(t *testing.T) {
 	}
 
 	explicit := t.TempDir()
-	writeWireGuardClientPoolMeta(explicit, "job-2", WireGuardClientsStartRequest{PoolID: "pool-online-700", PoolTTLHours: 6}, 700, 700)
+	writeWireGuardClientPoolMeta(explicit, "job-2", WireGuardClientsStartRequest{PoolID: "pool-online-700", PoolTTLHours: 6}, 700, 700, 700)
 	meta2, err := readWireGuardPoolMeta(explicit)
 	if err != nil || meta2.PoolID != "pool-online-700" || meta2.TTLHours != 6 {
 		t.Fatalf("explicit pool id/ttl must survive: %+v err=%v", meta2, err)

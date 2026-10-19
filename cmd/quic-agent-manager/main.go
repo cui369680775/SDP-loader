@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
@@ -331,6 +332,7 @@ func main() {
 	http.HandleFunc("/api/monitor/categraf/status", s.handleCategrafStatus)
 	http.HandleFunc("/api/monitor/categraf/archive", s.handleCategrafArchive)
 	http.HandleFunc("/api/bundle/install.sh", s.handleBundleOneClickInstaller)
+	http.HandleFunc("/api/bundle/bootstrap.sh", s.handleInstallScript)
 	http.HandleFunc("/api/bundle/info", s.handleBundleInfo)
 	http.HandleFunc("/api/bundle/manifest", s.handleBundleManifest)
 	http.HandleFunc("/api/bundle/manifest.json", s.handleBundleManifest)
@@ -344,9 +346,11 @@ func main() {
 	http.HandleFunc("/api/bundle/business-loader", s.handleBundleBusinessLoaderBinary)
 	http.HandleFunc("/api/bundle/seed-loader", s.handleBundleSeedLoaderBinary)
 	http.HandleFunc("/api/bundle/wg-loader", s.handleBundleWGLoaderBinary)
+	http.HandleFunc("/api/bundle/wireguard-go", s.handleBundleWireGuardGoBinary)
 	http.HandleFunc("/api/bundle/iperf3", s.handleBundleIperf3Binary)
 	http.HandleFunc("/api/bundle/linux-rpms/", s.handleBundleLinuxRPM)
 	http.HandleFunc("/api/bundle/samples/", s.handleBundleSample)
+	http.HandleFunc("/api/bundle/assets/", s.handleBundleAsset)
 	http.HandleFunc("/api/health", s.handleHealth)
 	http.HandleFunc("/api/assessment/evaluate", s.handleAssessmentEvaluate)
 	http.HandleFunc("/api/analysis/llm", s.handleAnalysisLLM)
@@ -1087,8 +1091,10 @@ func (s *Server) handleAgentUpdate(w http.ResponseWriter, r *http.Request) {
 	// Prefer the Manager URLs the Agent itself polls: they are proven reachable
 	// from that Agent's site, while the advertised LAN address (or -public-url)
 	// can be unroutable there — see learnAgentManagerURL.
-	if learned := s.learnAgentManagerURL(agent); learned != "" {
+	if learned := s.learnAgentManagerURL(agent); learned != "" && s.managerURLServesCurrentBundle(learned) {
 		managerURL = learned
+	} else if learned != "" {
+		log.Printf("ignoring Agent learned Manager URL %s because it does not serve the current bundle revision %s", learned, s.expectedBundleRevision())
 	}
 	preflightData, preflightStatus, preflightErr := s.postAgentJSON(agent, "/api/self/update/preflight", map[string]any{"manager_url": managerURL})
 	preflightMode := "verified"
@@ -1427,23 +1433,7 @@ func (s *Server) postAgentJSONWithTimeout(agent Agent, apiPath string, payload a
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	base := s.managerPublicURL(r.Host)
-	script := fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-MANAGER_URL=%s
-TMP_DIR="$(mktemp -d)"
-cleanup() { rm -rf "$TMP_DIR"; }
-trap cleanup EXIT
-cd "$TMP_DIR"
-for file in quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader manifest.json install-agent.sh SHA256SUMS; do
-  curl -fL "$MANAGER_URL/api/bundle/$file" -o "$file"
-done
-curl -fL "$MANAGER_URL/api/bundle/iperf3" -o iperf3 2>/dev/null || rm -f iperf3
-mkdir -p samples
-curl -fL "$MANAGER_URL/api/bundle/samples/users_base_info.csv" -o samples/users_base_info.csv 2>/dev/null || rm -rf samples
-chmod +x install-agent.sh quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader
-if [ -f iperf3 ]; then chmod +x iperf3; fi
-exec bash ./install-agent.sh --manager-url "$MANAGER_URL" --mode "${SDP_AGENT_MODE:-reverse}"
-	`, shellQuote(base))
+	script := onlineInstallScript(base)
 	w.Header().Set("Content-Type", "text/x-shellscript")
 	_, _ = w.Write([]byte(script))
 }
@@ -1769,6 +1759,32 @@ func (s *Server) learnAgentManagerURL(agent Agent) string {
 	return ""
 }
 
+func (s *Server) managerURLServesCurrentBundle(base string) bool {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/bundle/manifest", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var manifest map[string]any
+	if json.NewDecoder(resp.Body).Decode(&manifest) != nil {
+		return false
+	}
+	return healthString(manifest["bundle_revision"]) == s.expectedBundleRevision()
+}
+
 func (s *Server) managerPublicURLForAgent(agent Agent, requestHost string) string {
 	if strings.TrimSpace(s.publicURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(s.publicURL), "/")
@@ -1851,6 +1867,11 @@ func (s *Server) handleBundleWGLoaderBinary(w http.ResponseWriter, r *http.Reque
 	s.serveBundleBinary(w, r, "wg-loader")
 }
 
+func (s *Server) handleBundleWireGuardGoBinary(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	s.serveBundleBinary(w, r, "wireguard-go")
+}
+
 func (s *Server) handleBundleIperf3Binary(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
 	s.serveBundleBinary(w, r, "iperf3")
@@ -1882,6 +1903,16 @@ func (s *Server) handleBundleSample(w http.ResponseWriter, r *http.Request) {
 	s.serveBundleBinary(w, r, filepath.Join("samples", name))
 }
 
+func (s *Server) handleBundleAsset(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	name := strings.TrimPrefix(r.URL.Path, "/api/bundle/assets/")
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "..") {
+		http.Error(w, "asset not found", http.StatusNotFound)
+		return
+	}
+	s.serveBundleBinary(w, r, filepath.Join("assets", filepath.FromSlash(name)))
+}
+
 func bundleFileExists(bundleDir, name string) bool {
 	s := &Server{bundleDir: bundleDir}
 	return s.bundleFileExists(name)
@@ -1893,7 +1924,7 @@ func (s *Server) bundleFileExists(name string) bool {
 }
 
 func (s *Server) requiredRemoteBundleFiles() []string {
-	return []string{"quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader"}
+	return []string{"quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "wireguard-go"}
 }
 
 func (s *Server) validateRequiredRemoteBundle() error {
@@ -2563,6 +2594,12 @@ func (s *Server) remoteBundleFiles() ([]remoteBundleFile, error) {
 		{RemoteName: "iperf3", Mode: 0o755},
 		{RemoteName: "users_base_info.csv", SubDir: "samples", Mode: 0o644},
 		{RemoteName: "wireguard-tools-1.0.20210914-1.el8.x86_64.rpm", SubDir: "linux-rpms", Mode: 0o644},
+		{RemoteName: "kmod-wireguard.rpm", SubDir: "linux-rpms", Mode: 0o644},
+		{RemoteName: "wireguard-kernel.rpm", SubDir: "linux-rpms", Mode: 0o644},
+		{RemoteName: "wireguard-linux-compat-1.0.20220627.tar.xz", SubDir: "assets/wireguard-compat", Mode: 0o644},
+		{RemoteName: "build-wireguard-compat.sh", SubDir: "assets/wireguard-compat", Mode: 0o755},
+		{RemoteName: "check-wireguard-build-env.sh", SubDir: "assets/wireguard-compat", Mode: 0o755},
+		{RemoteName: "WIREGUARD-COMPAT.md", SubDir: "assets/wireguard-compat", Mode: 0o644},
 	}
 	out := []remoteBundleFile{}
 	for _, spec := range specs {
@@ -3020,6 +3057,13 @@ func (s *Server) probeAgentHealth(a Agent) Agent {
 		if version := strings.TrimSpace(fmt.Sprintf("%v", health["version"])); version != "" && version != "<nil>" {
 			a.Version = version
 		}
+		// Direct Agents report the listener they actually expose. Keep an SSH
+		// tunnel's local forwarding port authoritative: the remote listener is
+		// intentionally different from the Manager's local proxy port.
+		reportedAgentPort := healthInt(health["agent_port"])
+		if a.Transport != "ssh_tunnel" && reportedAgentPort > 0 && reportedAgentPort <= 65535 {
+			a.AgentPort = reportedAgentPort
+		}
 		a.BundleRevision = healthString(health["bundle_revision"])
 		a.BundleBuiltAt = healthString(health["bundle_built_at"])
 		if service := strings.TrimSpace(fmt.Sprintf("%v", health["service"])); service != "" && service != "<nil>" && a.Label == "" {
@@ -3056,6 +3100,9 @@ func (s *Server) probeAgentHealth(a Agent) Agent {
 		a.MixedJourney = healthBool(health["mixed_journey"])
 		a.RealBusiness = healthBool(health["real_business"])
 		a.NamespaceMode = healthBool(health["namespace_mode"])
+		if status, ok := health["capability_status"].(map[string]any); ok {
+			a.CapabilityStatus = status
+		}
 		a.IPCmdPath = healthString(health["ip_cmd_path"])
 		a.IPCmdError = healthString(health["ip_cmd_error"])
 		a.WGCmdPath = healthString(health["wg_cmd_path"])

@@ -92,7 +92,8 @@ if [ "${#ROLES[@]}" -eq 0 ]; then
 fi
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-AGENT_BUNDLE_FILES=(quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader install-agent.sh manifest.json)
+AGENT_BUNDLE_FILES=(quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader wireguard-go install-agent.sh manifest.json)
+# Optional payloads: iperf3 samples/users_base_info.csv
 for file in "${AGENT_BUNDLE_FILES[@]}" SHA256SUMS; do
   if [ ! -f "$ROOT/$file" ]; then
     echo "Offline bundle is incomplete: missing $file" >&2
@@ -100,6 +101,12 @@ for file in "${AGENT_BUNDLE_FILES[@]}" SHA256SUMS; do
   fi
 done
 if command -v sha256sum >/dev/null 2>&1; then
+  WIREGUARD_COMPAT_FILES=(
+    assets/wireguard-compat/wireguard-linux-compat-1.0.20220627.tar.xz
+    assets/wireguard-compat/build-wireguard-compat.sh
+    assets/wireguard-compat/check-wireguard-build-env.sh
+    assets/wireguard-compat/WIREGUARD-COMPAT.md
+  )
   verify_bundle_file() {
     local file="$1"
     local checksum
@@ -116,9 +123,11 @@ if command -v sha256sum >/dev/null 2>&1; then
   if [ -f "$ROOT/iperf3" ]; then
     verify_bundle_file iperf3
   fi
-  if [ -f "$ROOT/samples/users_base_info.csv" ]; then
-    verify_bundle_file samples/users_base_info.csv
-  fi
+  for file in "${WIREGUARD_COMPAT_FILES[@]}"; do
+    if [ -f "$ROOT/$file" ]; then
+      verify_bundle_file "$file"
+    fi
+  done
 else
   echo "sha256sum is required to verify the offline Agent bundle" >&2
   exit 5
@@ -168,29 +177,49 @@ if [ -n "$LISTEN_PORT" ]; then
 fi
 
 install_network_tools() {
-  command -v ip >/dev/null 2>&1 && command -v wg >/dev/null 2>&1 && return 0
+  local kernel="$(uname -r 2>/dev/null || true)"
+  local module_ready=0
+  if command -v modprobe >/dev/null 2>&1 && modprobe -n wireguard >/dev/null 2>&1; then module_ready=1; fi
+  if command -v ip >/dev/null 2>&1 && command -v wg >/dev/null 2>&1 && [ "$module_ready" = 1 ]; then
+    modprobe wireguard >/dev/null 2>&1 || true
+    echo ">> WireGuard tools and kernel module are available ($kernel)"
+    return 0
+  fi
   if [ "$USER_MODE" = 1 ]; then
     echo "User mode: skipping system package install (no sudo). Monitoring and mock server work without ip/wg; WireGuard namespace clients require a sudo install."
     return 0
   fi
   if command -v apt-get >/dev/null 2>&1; then
-    apt-get update && apt-get install -y iproute2 wireguard-tools || true
+    apt-get update || true
+    apt-get install -y iproute2 wireguard-tools linux-modules-extra-"$kernel" || true
+    apt-get install -y linux-headers-"$kernel" wireguard-dkms || true
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y iproute wireguard-tools || true
+    dnf install -y iproute wireguard-tools kernel-modules-extra-"$kernel" || true
+    dnf install -y kmod-wireguard || true
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y iproute wireguard-tools || true
+    yum install -y iproute wireguard-tools kernel-modules-extra-"$kernel" || true
+    yum install -y kmod-wireguard || true
   else
-    echo "No supported package manager found; install iproute/iproute2 and wireguard-tools manually."
+    echo "No supported package manager found; install iproute/iproute2, wireguard-tools and a WireGuard kernel module manually."
   fi
-  # 离线部署时仓库大概率不可用：仓库装不上就兜底解压包里的 rpm。
-  if ! command -v wg >/dev/null 2>&1; then
-    local_rpm="$(find "$ROOT" "$(dirname "$ROOT")" -maxdepth 4 -name 'wireguard-tools-*.rpm' 2>/dev/null | head -1)"
-    if [ -n "$local_rpm" ]; then
-      echo ">> 从离线包安装 WireGuard 工具: $local_rpm"
-      rpm -Uvh --replacepkgs "$local_rpm" || true
-    fi
+  local_rpm="$(find "$ROOT" "$(dirname "$ROOT")" -maxdepth 4 -type f \
+    \( -name 'wireguard-tools-*.rpm' -o -name 'kmod-wireguard-*.rpm' -o -name 'wireguard-kernel-*.rpm' \) 2>/dev/null | head -1)"
+  if [ -n "$local_rpm" ] && command -v rpm >/dev/null 2>&1; then
+    echo ">> 从离线包安装 WireGuard RPM: $local_rpm"
+    rpm -Uvh --replacepkgs "$local_rpm" || true
+  fi
+  if command -v modprobe >/dev/null 2>&1; then
+    depmod -a "$kernel" >/dev/null 2>&1 || true
+    modprobe wireguard >/dev/null 2>&1 || echo ">> WireGuard kernel module is still unavailable for $kernel; Agent will fall back to userspace wireguard-go when it is present in the bundle" >&2
+  fi
+  # Report the resolution up front so an operator can see which implementation
+  # the Agent will use before any test runs. A missing kernel module is only a
+  # problem when neither implementation can work.
+  if [ -x "$ROOT/wireguard-go" ] && command -v ip >/dev/null 2>&1 && command -v wg >/dev/null 2>&1 && [ ! -d "/sys/module/wireguard" ]; then
+    echo ">> WireGuard kernel module unavailable for $kernel; userspace wireguard-go from this bundle will be used automatically"
   fi
 }
+
 install_network_tools
 
 tune_kernel_parameters() {
@@ -284,15 +313,57 @@ tune_kernel_parameters
 mkdir -p "$INSTALL_DIR" "$(dirname "$CONFIG_PATH")" "$INSTALL_DIR/remote-jobs"
 if [ "$USER_MODE" = 1 ]; then
   # Stop a previous user-mode instance owned by this install dir, if any.
-  if [ -f "$INSTALL_DIR/agent.pid" ]; then
-    kill "$(cat "$INSTALL_DIR/agent.pid" 2>/dev/null)" 2>/dev/null || true
-    sleep 1
-    if kill -0 "$(cat "$INSTALL_DIR/agent.pid" 2>/dev/null)" 2>/dev/null; then
-      kill -9 "$(cat "$INSTALL_DIR/agent.pid" 2>/dev/null)" 2>/dev/null || true
+  stop_user_mode_agent() {
+    local target_dir="$INSTALL_DIR"
+    local target_exe="$target_dir/quic-remote-agent"
+    local pid args proc_exe
+    local pids=()
+
+    if [ -f "$target_dir/agent.pid" ]; then
+      pid="$(cat "$target_dir/agent.pid" 2>/dev/null || true)"
+      case "$pid" in
+        ''|*[!0-9]*) ;;
+        *)
+          if kill -0 "$pid" 2>/dev/null; then
+            pids+=("$pid")
+          fi
+          ;;
+      esac
     fi
-    rm -f "$INSTALL_DIR/agent.pid"
-  fi
-  pkill -f "$INSTALL_DIR/quic-remote-agent" 2>/dev/null || true
+
+    if [ -d /proc ]; then
+      for proc_exe in /proc/[0-9]*/exe; do
+        [ -e "$proc_exe" ] || continue
+        [ "$(readlink -f "$proc_exe" 2>/dev/null || true)" = "$target_exe" ] || continue
+        args="$(cat "${proc_exe%/exe}/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
+        case "$args" in
+          *"-config $CONFIG_PATH"*|*"-config $target_dir/agent.yaml"*)
+            pid="${proc_exe#/proc/}"; pid="${pid%/exe}"
+            case "$pid" in
+              ''|*[!0-9]*) ;;
+              *) pids+=("$pid") ;;
+            esac
+            ;;
+        esac
+      done
+    fi
+
+    if [ "${#pids[@]}" -gt 0 ]; then
+      printf '%s\n' "${pids[@]}" | sort -u | while read -r pid; do
+        [ -n "$pid" ] || continue
+        kill "$pid" 2>/dev/null || true
+      done
+      sleep 2
+      printf '%s\n' "${pids[@]}" | sort -u | while read -r pid; do
+        [ -n "$pid" ] || continue
+        if kill -0 "$pid" 2>/dev/null; then
+          kill -9 "$pid" 2>/dev/null || true
+        fi
+      done
+    fi
+    rm -f "$target_dir/agent.pid"
+  }
+  stop_user_mode_agent
 else
   systemctl stop sdp-perf-agent 2>/dev/null || true
   systemctl stop quic-remote-agent 2>/dev/null || true
@@ -359,6 +430,22 @@ done
 if [ -f "$ROOT/iperf3" ]; then
   install -m 0755 "$ROOT/iperf3" "$INSTALL_DIR/iperf3"
 fi
+if [ -f "$ROOT/wireguard-go" ]; then
+  install -m 0755 "$ROOT/wireguard-go" "$INSTALL_DIR/wireguard-go"
+fi
+if [ -d "$ROOT/assets/wireguard-compat" ]; then
+  mkdir -p "$INSTALL_DIR/wireguard-compat"
+  for file in "${WIREGUARD_COMPAT_FILES[@]}"; do
+    if [ -f "$ROOT/$file" ]; then
+      mode=0644
+      case "$file" in
+        *.sh) mode=0755 ;;
+      esac
+      install -m "$mode" "$ROOT/$file" "$INSTALL_DIR/wireguard-compat/$(basename "$file")"
+    fi
+  done
+  echo ">> WireGuard compat assets installed at $INSTALL_DIR/wireguard-compat"
+fi
 # Default user pool lives beside the binary: the service WorkingDirectory is
 # $INSTALL_DIR, so the GUI's default csv_path (samples/users_base_info.csv)
 # resolves without any inline upload.
@@ -383,7 +470,7 @@ else
     printf 'public_url: ""\n'
     printf 'work_dir: "%s/remote-jobs"\n' "$INSTALL_DIR"
     printf 'manager:\n  urls:\n    - "%s"\n  transport: "%s"\n  auth_token: '\''%s'\''\n  enrollment_token: '\''%s'\''\n' "$MANAGER_URL" "$MODE" "$TOKEN" "$ENROLLMENT_TOKEN"
-    printf 'binaries:\n  loader: "%s/quic-loader"\n  business_loader: "%s/business-loader"\n  seed_loader: "%s/seed-loader"\n  wg_loader: "%s/wg-loader"\n  iperf3: "%s/iperf3"\n' "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR"
+    printf 'binaries:\n  loader: "%s/quic-loader"\n  business_loader: "%s/business-loader"\n  seed_loader: "%s/seed-loader"\n  wg_loader: "%s/wg-loader"\n  wireguard_go: "%s/wireguard-go"\n  iperf3: "%s/iperf3"\n' "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR"
     printf 'allowed_roles:\n'
     for role in "${ROLES[@]}"; do printf '  - "%s"\n' "$role"; done
     printf 'labels:\n'

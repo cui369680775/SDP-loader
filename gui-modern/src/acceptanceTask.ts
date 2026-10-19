@@ -3,6 +3,91 @@ export type TunnelAcceptancePhase = "idle" | "starting" | "running" | "done" | "
 export type AcceptanceState = "not_measured" | "running" | "pass" | "fail" | "inconclusive";
 export type CapacityAcceptanceMetric = "online_users" | "concurrent_connections" | "new_connections";
 
+// Offered load must exceed the guarantee line; otherwise timer jitter alone
+// makes a healthy receiver fail while the generator is capped at that line.
+export function newConnectionOfferCps(target: number): number {
+  return Math.ceil(Math.max(1, Number(target) || 1) * 1.25);
+}
+
+export function isReusableWireGuardPool(pool: { alive_clients?: unknown; ready_clients?: unknown; expired?: boolean; namespace_prefix?: unknown }): boolean {
+  return !pool.expired && Number(pool.alive_clients || 0) > 0 && Number(pool.ready_clients || 0) > 0 && Boolean(String(pool.namespace_prefix || "").trim());
+}
+
+export function isUnreadyWireGuardPool(pool: { alive_clients?: unknown; ready_clients?: unknown; expired?: boolean; clients_job_id?: unknown }): boolean {
+  return !pool.expired && Number(pool.alive_clients || 0) > 0 && Number(pool.ready_clients || 0) <= 0 && Boolean(String(pool.clients_job_id || "").trim());
+}
+
+/** A dead or unready pool can leave a stale gateway peer/address mapping. */
+export function isStaleWireGuardPool(pool: { alive_clients?: unknown; ready_clients?: unknown; expired?: boolean; clients_job_id?: unknown }): boolean {
+  return Boolean(String(pool.clients_job_id || "").trim()) && (Boolean(pool.expired) || Number(pool.alive_clients || 0) <= 0 || Number(pool.ready_clients || 0) <= 0);
+}
+
+export function readyWireGuardNamespace(status: unknown): string | undefined {
+  if (!status || typeof status !== "object") return undefined;
+  const healthClients = (status as { summary?: { health_clients?: unknown } }).summary?.health_clients;
+  if (!Array.isArray(healthClients)) return undefined;
+  const readyClient = healthClients.find((client) => {
+    if (!client || typeof client !== "object") return false;
+    const row = client as { ready?: unknown; namespace?: unknown };
+    return row.ready === true && Boolean(String(row.namespace || "").trim());
+  }) as { namespace?: unknown } | undefined;
+  return readyClient ? String(readyClient.namespace).trim() : undefined;
+}
+
+export function wireGuardNamespaceFromStatus(status: unknown): string | undefined {
+  if (!status || typeof status !== "object") return undefined;
+  const healthClients = (status as { summary?: { health_clients?: unknown } }).summary?.health_clients;
+  if (!Array.isArray(healthClients)) return undefined;
+  const client = healthClients.find((row) => {
+    if (!row || typeof row !== "object") return false;
+    const item = row as { namespace?: unknown; namespace_exists?: unknown; interface_exists?: unknown; peer_configured?: unknown };
+    return Boolean(String(item.namespace || "").trim()) && item.namespace_exists !== false && item.interface_exists !== false && item.peer_configured !== false;
+  }) as { namespace?: unknown } | undefined;
+  return client ? String(client.namespace).trim() : undefined;
+}
+
+export function hasUdpReceiverProof(clientLog: unknown): boolean {
+  if (typeof clientLog !== "string") return false;
+  for (const line of clientLog.split(/\r?\n/).reverse()) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line) as { event?: string; data?: { sum_received?: { bits_per_second?: unknown; packets?: unknown } } };
+      if (event.event !== "end" || !event.data?.sum_received) continue;
+      return Number(event.data.sum_received.bits_per_second) > 0 && Number(event.data.sum_received.packets) > 0;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+export function tunnelServerStatusMatchesPort(status: unknown, port: number, bindAddress = ""): boolean {
+  if (!status || typeof status !== "object" || !Number.isInteger(port) || port <= 0) return false;
+  const value = status as { status?: unknown; command?: unknown };
+  if (String(value.status || "").toLowerCase() !== "running" || typeof value.command !== "string") return false;
+  if (bindAddress.trim()) {
+    const binding = value.command.match(/(?:^|\s)(?:-B|--bind)(?:=|\s+)([^\s]+)(?=\s|$)/);
+    if (binding?.[1] !== bindAddress.trim()) return false;
+  }
+  const matches = value.command.matchAll(/(?:^|\s)(?:-p|--port)(?:=|\s+)(\d+)(?=\s|$)/g);
+  for (const match of matches) {
+    if (Number(match[1]) === port) return true;
+  }
+  return false;
+}
+
+export function runningTunnelServerJobIds(payload: unknown): string[] {
+  if (!payload || typeof payload !== "object") return [];
+  const jobs = (payload as { jobs?: unknown }).jobs;
+  if (!Array.isArray(jobs)) return [];
+  return jobs.flatMap((job) => {
+    if (!job || typeof job !== "object") return [];
+    const row = job as { job_id?: unknown; status?: unknown };
+    const jobId = String(row.job_id || "").trim();
+    return jobId.startsWith("tunnel-server-") && String(row.status || "").toLowerCase() === "running" ? [jobId] : [];
+  });
+}
+
 export type CapacityAcceptanceResult = {
   state: AcceptanceState;
   target: number;
@@ -176,7 +261,8 @@ export type AgentResourceGate = {
 
 export function agentResourceGate(
   snapshot?: AgentValiditySnapshot | AgentValiditySnapshot[] | null,
-  target?: number
+  target?: number,
+  weights?: number[]
 ): AgentResourceGate {
   const snapshots = (Array.isArray(snapshot) ? snapshot : snapshot ? [snapshot] : [])
     .filter((item): item is AgentValiditySnapshot => Boolean(item));
@@ -191,7 +277,16 @@ export function agentResourceGate(
     .filter((value): value is number => value !== undefined);
   const reasons = [...new Set(snapshots.flatMap((item) => (item.reasons || []).filter((line) => String(line).trim())))];
   // 多台参与机的容量相加；只统计报了建议容量的那些，缺字段的机器不冒充上限。
-  const suggested = suggestedValues.length ? suggestedValues.reduce((sum, value) => sum + value, 0) : undefined;
+  const safeWeights = snapshots.map((_, index) => Math.max(0, Number(weights?.[index]) || 0));
+  const weightTotal = safeWeights.reduce((sum, value) => sum + value, 0);
+  const weightedLimits = snapshots.map((item, index) => {
+    const limit = finiteNumber(item.suggested_max_online_users);
+    const weight = weightTotal > 0 ? safeWeights[index] / weightTotal : 1 / snapshots.length;
+    return limit !== undefined && weight > 0 ? Math.floor(limit / weight) : undefined;
+  }).filter((value): value is number => value !== undefined);
+  const suggested = weights && weightedLimits.length
+    ? Math.min(...weightedLimits)
+    : suggestedValues.length ? suggestedValues.reduce((sum, value) => sum + value, 0) : undefined;
   const headroom = suggested !== undefined && target !== undefined
     ? suggested - target
     : headroomValues.length ? Math.min(...headroomValues) : undefined;

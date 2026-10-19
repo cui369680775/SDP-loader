@@ -28,8 +28,10 @@ describe("resource monitoring report data", () => {
     expect(tooltipHtml).not.toContain("154517504.0%");
   });
 
-  it("renders saved resource series in the HTML report", () => {
+  it("embeds monitoring screenshots and downloadable raw samples without redrawing charts", () => {
     const html = buildHtmlReport([], [], {
+      jobId: "task-1",
+      monitoringScreenshots: [{ testRunId: "task-1", nodeId: "node-1", title: "CPU 使用率", dataUrl: "data:image/png;base64,aGVsbG8=" }],
       monitoring: {
         source: "prometheus",
         state: "completed",
@@ -40,14 +42,17 @@ describe("resource monitoring report data", () => {
         ] }]
       }
     });
-    expect(html).toContain("资源监控趋势");
-    expect(html).toContain("资源 CPU 使用率");
+    expect(html).toContain("资源监控截图");
+    expect(html).toContain("data:image/png;base64,aGVsbG8=");
+    expect(html).not.toContain("<svg");
     expect(html).toContain("资源监控证据");
     expect(html).toContain("采样点");
     expect(html).toContain("最新");
     expect(html).toContain("平均");
     expect(html).not.toContain("资源原始采样");
-    expect(html).not.toContain("2026-01-01T00:00:10Z");
+    const jsonDownload = /download="monitoring.json" href="data:application\/json;charset=utf-8,([^"]+)"/.exec(html);
+    expect(JSON.parse(decodeURIComponent(jsonDownload![1])).series[0].points).toHaveLength(2);
+    expect(html).toContain('download="monitoring.csv"');
   });
 
   it("keeps raw monitoring samples in CSV instead of the report body", () => {
@@ -63,7 +68,7 @@ describe("resource monitoring report data", () => {
     expect(csv).toContain("2026-01-01T00:00:10Z");
   });
 
-  it("limits resource charts to key series per node", () => {
+  it("keeps every collected metric instead of limiting evidence to six key series", () => {
     const metrics = [
       "cpu_usage_pct",
       "cpu_user_pct",
@@ -78,10 +83,8 @@ describe("resource monitoring report data", () => {
         series: metrics.map((metric) => ({ metric, points: [{ at: "2026-01-01T00:00:00Z", value: 1 }] }))
       }
     });
-    expect((html.match(/<section class="chart-card">/g) || []).length).toBe(6);
-    expect(html).toContain("网络发送带宽");
-    expect(html).toContain("网络接收带宽");
-    expect(html).not.toContain("资源 CPU 用户态");
+    expect(html).not.toContain("<svg");
+    for (const metric of metrics) expect(html).toContain(`<td>${metric}</td>`);
   });
 
   it("summarizes configuration metadata instead of dumping nested JSON", () => {

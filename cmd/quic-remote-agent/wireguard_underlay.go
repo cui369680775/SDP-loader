@@ -28,9 +28,13 @@ const (
 	// wireGuardUnderlayRouteTable holds the namespace default route via the
 	// host end of the veth pair; it is consulted for marked packets only.
 	wireGuardUnderlayRouteTable = "100"
+	// wireGuardUserspaceTunnelRouteTable keeps tunnel payload routes separate
+	// from the endpoint route required by wireguard-go.
+	wireGuardUserspaceTunnelRouteTable = "200"
 	// wireGuardUnderlayRulePriority places the fwmark rule ahead of the main
 	// table (priority 32766) for marked packets only.
-	wireGuardUnderlayRulePriority = "100"
+	wireGuardUnderlayRulePriority        = "100"
+	wireGuardUserspaceTunnelRulePriority = "110"
 	// wireGuardUnderlayNet is the aggregate underlay network; the masquerade
 	// rule covers it wholesale so a new client needs no extra NAT rule.
 	wireGuardUnderlayNet = "10.253.0.0/16"
@@ -132,7 +136,8 @@ func wireGuardUnderlayUplinkInterface(endpoint string) string {
 // that lets the far end answer packets sourced from the underlay subnet.
 // Only WireGuard transport traffic is marked, so tunnel payloads (iperf3 to
 // the target service) keep going through wg-sdpN.
-func setupWireGuardClientUnderlay(job *jobrunner.Job, inst WireGuardClientInstance) error {
+func setupWireGuardClientUnderlay(job *jobrunner.Job, inst WireGuardClientInstance, userspace ...bool) error {
+	userspaceMode := len(userspace) > 0 && userspace[0]
 	hostVeth, nsVeth := wireGuardUnderlayVethNames(inst.Namespace)
 	if hostVeth == "" {
 		return fmt.Errorf("underlay: namespace is empty")
@@ -159,10 +164,15 @@ func setupWireGuardClientUnderlay(job *jobrunner.Job, inst WireGuardClientInstan
 		{"ip", "link", "set", nsVeth, "netns", inst.Namespace},
 		{"ip", "netns", "exec", inst.Namespace, "ip", "addr", "replace", nsIP + "/30", "dev", nsVeth},
 		{"ip", "netns", "exec", inst.Namespace, "ip", "link", "set", nsVeth, "up"},
-		{"ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", "default", "via", hostIP, "dev", nsVeth, "table", wireGuardUnderlayRouteTable},
-		{"ip", "netns", "exec", inst.Namespace, "ip", "rule", "add", "fwmark", wireGuardUnderlayFwMark, "lookup", wireGuardUnderlayRouteTable, "priority", wireGuardUnderlayRulePriority},
-		{"ip", "netns", "exec", inst.Namespace, "wg", "set", inst.Interface, "fwmark", wireGuardUnderlayFwMark},
+		{"ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", "default", "via", hostIP, "dev", nsVeth},
 		{"sysctl", "-q", "-w", "net.ipv4.ip_forward=1"},
+	}
+	if !userspaceMode {
+		steps = append(steps,
+			[]string{"ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", "default", "via", hostIP, "dev", nsVeth, "table", wireGuardUnderlayRouteTable},
+			[]string{"ip", "netns", "exec", inst.Namespace, "ip", "rule", "add", "fwmark", wireGuardUnderlayFwMark, "lookup", wireGuardUnderlayRouteTable, "priority", wireGuardUnderlayRulePriority},
+			[]string{"ip", "netns", "exec", inst.Namespace, "wg", "set", inst.Interface, "fwmark", wireGuardUnderlayFwMark},
+		)
 	}
 	for _, cmd := range steps {
 		if err := jobrunner.RunJobCommand(job, cmd[0], cmd[1:]...); err != nil {
@@ -170,9 +180,55 @@ func setupWireGuardClientUnderlay(job *jobrunner.Job, inst WireGuardClientInstan
 			return fmt.Errorf("underlay %s: %w", inst.Namespace, err)
 		}
 	}
+	if err := ensureWireGuardUnderlayForwarding(job, uplink); err != nil {
+		_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", hostVeth)
+		return fmt.Errorf("underlay %s: %w", inst.Namespace, err)
+	}
 	if err := ensureWireGuardUnderlayMasquerade(job, uplink); err != nil {
 		_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", hostVeth)
 		return fmt.Errorf("underlay %s: %w", inst.Namespace, err)
+	}
+	return nil
+}
+
+func setupWireGuardUserspaceEndpointRoute(job *jobrunner.Job, inst WireGuardClientInstance) error {
+	endpointHost := wireGuardUnderlayEndpointHost(inst.Endpoint)
+	parsed := net.ParseIP(endpointHost)
+	if parsed == nil {
+		return fmt.Errorf("underlay: endpoint host %s is not an IP address", endpointHost)
+	}
+	hostIP, nsIP, ok := wireGuardUnderlayAddresses(inst.Index)
+	if !ok {
+		return fmt.Errorf("underlay: client index %d exceeds the %d-client plan (%s)", inst.Index, wireGuardUnderlayMaxClients, wireGuardUnderlayNet)
+	}
+	_, nsVeth := wireGuardUnderlayVethNames(inst.Namespace)
+	prefix := endpointHost + "/32"
+	if parsed.To4() == nil {
+		prefix = endpointHost + "/128"
+	}
+	tunnelAddress := normalizeCIDRAddress(inst.Address)
+	if tunnelAddress == "" {
+		return fmt.Errorf("underlay: client %d has no tunnel address", inst.Index)
+	}
+	commands := [][]string{
+		{"ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", prefix, "via", hostIP, "dev", nsVeth},
+		{"ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", "default", "via", hostIP, "dev", nsVeth, "table", wireGuardUnderlayRouteTable},
+		{"ip", "netns", "exec", inst.Namespace, "ip", "rule", "add", "from", nsIP + "/32", "lookup", wireGuardUnderlayRouteTable, "priority", wireGuardUnderlayRulePriority},
+		{"ip", "netns", "exec", inst.Namespace, "ip", "rule", "add", "from", tunnelAddress, "lookup", wireGuardUserspaceTunnelRouteTable, "priority", wireGuardUserspaceTunnelRulePriority},
+	}
+	for _, route := range splitAllowedIPs(inst.AllowedIPs) {
+		// The endpoint may also be a business target. A source-only rule is
+		// insufficient because iperf3 does not bind the tunnel address; an
+		// unbound payload would otherwise follow the main-table endpoint route.
+		// Transport packets sourced from the underlay address are caught by the
+		// higher-priority table-100 rule above and still leave through the veth.
+		commands = append(commands, []string{"ip", "netns", "exec", inst.Namespace, "ip", "rule", "add", "to", route, "lookup", wireGuardUserspaceTunnelRouteTable, "priority", wireGuardUserspaceTunnelRulePriority})
+		commands = append(commands, []string{"ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", route, "dev", inst.Interface, "table", wireGuardUserspaceTunnelRouteTable})
+	}
+	for _, command := range commands {
+		if err := jobrunner.RunJobCommand(job, command[0], command[1:]...); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -196,6 +252,31 @@ const (
 
 func wireGuardIptablesArgs(rest ...string) []string {
 	return append([]string{"-w", wireGuardIptablesWaitSec}, rest...)
+}
+
+// ensureWireGuardUnderlayForwarding opens the aggregate underlay path used by
+// all client namespaces. Hosts with a default FORWARD DROP policy otherwise
+// drop the tunnel packets even though INPUT and the WireGuard handshake are healthy.
+var wireGuardForwardMu sync.Mutex
+
+func ensureWireGuardUnderlayForwarding(job *jobrunner.Job, uplink string) error {
+	wireGuardForwardMu.Lock()
+	defer wireGuardForwardMu.Unlock()
+	forward := wireGuardIptablesArgs("-C", "FORWARD", "-s", wireGuardUnderlayNet, "-o", uplink, "-j", "ACCEPT")
+	if err := jobrunner.CommandOK("iptables", forward...); err != nil {
+		add := wireGuardIptablesArgs("-I", "FORWARD", "1", "-s", wireGuardUnderlayNet, "-o", uplink, "-j", "ACCEPT")
+		if err := jobrunner.RunJobCommand(job, "iptables", add...); err != nil {
+			return fmt.Errorf("forward underlay %s -> %s: %w", wireGuardUnderlayNet, uplink, err)
+		}
+	}
+	returnRule := wireGuardIptablesArgs("-C", "FORWARD", "-i", uplink, "-d", wireGuardUnderlayNet, "-j", "ACCEPT")
+	if err := jobrunner.CommandOK("iptables", returnRule...); err != nil {
+		add := wireGuardIptablesArgs("-I", "FORWARD", "1", "-i", uplink, "-d", wireGuardUnderlayNet, "-j", "ACCEPT")
+		if err := jobrunner.RunJobCommand(job, "iptables", add...); err != nil {
+			return fmt.Errorf("forward return %s -> %s: %w", uplink, wireGuardUnderlayNet, err)
+		}
+	}
+	return nil
 }
 
 // ensureWireGuardUnderlayMasquerade makes the underlay subnet routable from
@@ -235,6 +316,8 @@ func deleteWireGuardUnderlay(job *jobrunner.Job, namespace string) {
 	hostVeth, _ := wireGuardUnderlayVethNames(namespace)
 	if hostVeth == "" {
 		return
+	}
+	if uplink := wireGuardUnderlayUplinkInterface(""); uplink != "" {
 	}
 	_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", hostVeth)
 }

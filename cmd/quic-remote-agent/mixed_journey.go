@@ -2132,11 +2132,8 @@ func defaultWireGuardEndpointForScenario(body map[string]any) string {
 }
 
 func runMixedWireGuardStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, diag *readyDiagnostics) (int, error) {
-	if _, err := exec.LookPath("ip"); err != nil {
-		return 0, fmt.Errorf("ip command unavailable: %w", err)
-	}
-	if _, err := exec.LookPath("wg"); err != nil {
-		return 0, fmt.Errorf("wg command unavailable: %w", err)
+	if probe := probeWireGuard(true); !probe.Available {
+		return 0, errors.New(probe.Error)
 	}
 	wgReq := WireGuardClientsStartRequest{
 		ClientCount:              maxInt(1, limit),

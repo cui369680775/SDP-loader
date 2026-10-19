@@ -26,24 +26,24 @@ import (
 )
 
 type WireGuardClientsStartRequest struct {
-	ClientCount              int     `json:"client_count"`
-	NamespacePrefix          string  `json:"namespace_prefix"`
-	WireGuardInterfacePrefix string  `json:"wireguard_interface_prefix"`
-	ContextContent           string  `json:"context_content"`
-	ContextName              string  `json:"context_name"`
-	ContextPath              string  `json:"context_path"`
-	CleanupPolicy            string  `json:"cleanup_policy"`
-	CleanupExisting          bool    `json:"cleanup_existing"`
-	TokenRefreshSec          int     `json:"token_refresh_sec,omitempty"`
-	InsecureTLS              bool    `json:"insecure_tls,omitempty"`
-	ScenarioContent          string  `json:"scenario_content,omitempty"`
-	CSVContent               string  `json:"csv_content,omitempty"`
+	ClientCount              int    `json:"client_count"`
+	NamespacePrefix          string `json:"namespace_prefix"`
+	WireGuardInterfacePrefix string `json:"wireguard_interface_prefix"`
+	ContextContent           string `json:"context_content"`
+	ContextName              string `json:"context_name"`
+	ContextPath              string `json:"context_path"`
+	CleanupPolicy            string `json:"cleanup_policy"`
+	CleanupExisting          bool   `json:"cleanup_existing"`
+	TokenRefreshSec          int    `json:"token_refresh_sec,omitempty"`
+	InsecureTLS              bool   `json:"insecure_tls,omitempty"`
+	ScenarioContent          string `json:"scenario_content,omitempty"`
+	CSVContent               string `json:"csv_content,omitempty"`
 	// CSVPath lets the GUI hand over a pool the Agent already holds on disk
 	// instead of re-pushing tens of MB through the reverse tunnel on every
 	// start. An empty CSVContent keeps the classic inline route.
-	CSVPath                  string  `json:"csv_path,omitempty"`
-	CSVName                  string  `json:"csv_name,omitempty"`
-	RampUpSec                int     `json:"ramp_up_sec,omitempty"`
+	CSVPath   string `json:"csv_path,omitempty"`
+	CSVName   string `json:"csv_name,omitempty"`
+	RampUpSec int    `json:"ramp_up_sec,omitempty"`
 	// IndexOffset continues the per-job instance numbering from an existing pool
 	// (incremental top-up). Namespaces are named after the index, so a top-up
 	// that restarted at 1 would collide with the clients already online.
@@ -51,27 +51,28 @@ type WireGuardClientsStartRequest struct {
 	// CSVStartRow skips the already-consumed user rows when a streaming top-up
 	// reuses the CSV the Agent already holds (csv_path): the new clients must
 	// authenticate as users that are not already in the pool.
-	CSVStartRow int `json:"csv_start_row,omitempty"`
-	ControlHost              string  `json:"control_host,omitempty"`
-	ControlPort              int     `json:"control_port,omitempty"`
-	ControlPublicKey         string  `json:"control_public_key,omitempty"`
-	ControlPeerPublicKey     string  `json:"control_peer_public_key,omitempty"`
-	ControlEndpoint          string  `json:"control_endpoint,omitempty"`
-	ControlKeyStrategy       string  `json:"control_key_strategy,omitempty"`
-	ControlInsecureTLS       bool    `json:"control_insecure_tls,omitempty"`
-	ControlTimeoutSec        int     `json:"control_timeout_sec,omitempty"`
-	CapacityInitialClients   int     `json:"capacity_initial_clients,omitempty"`
-	CapacityStepClients      int     `json:"capacity_step_clients,omitempty"`
-	CapacityHoldSec          int     `json:"capacity_hold_sec,omitempty"`
-	CapacityMinReadyRate     float64 `json:"capacity_min_ready_rate,omitempty"`
-	CapacityMaxFailureRate   float64 `json:"capacity_max_failure_rate,omitempty"`
-	PoolTTLHours             float64 `json:"pool_ttl_hours,omitempty"`
-	PoolID                   string  `json:"pool_id,omitempty"`
-	WeakNetworkRatio         float64 `json:"weak_network_ratio,omitempty"`
-	WeakNetworkDelayMs       int     `json:"weak_network_delay_ms,omitempty"`
-	WeakNetworkJitterMs      int     `json:"weak_network_jitter_ms,omitempty"`
-	WeakNetworkLossPercent   float64 `json:"weak_network_loss_percent,omitempty"`
-	WeakNetworkRateKbps      int     `json:"weak_network_rate_kbps,omitempty"`
+	CSVStartRow            int     `json:"csv_start_row,omitempty"`
+	ControlHost            string  `json:"control_host,omitempty"`
+	ControlPort            int     `json:"control_port,omitempty"`
+	ControlPublicKey       string  `json:"control_public_key,omitempty"`
+	ControlPeerPublicKey   string  `json:"control_peer_public_key,omitempty"`
+	ControlEndpoint        string  `json:"control_endpoint,omitempty"`
+	ControlKeyStrategy     string  `json:"control_key_strategy,omitempty"`
+	ControlInsecureTLS     bool    `json:"control_insecure_tls,omitempty"`
+	ControlTimeoutSec      int     `json:"control_timeout_sec,omitempty"`
+	CapacityInitialClients int     `json:"capacity_initial_clients,omitempty"`
+	CapacityStepClients    int     `json:"capacity_step_clients,omitempty"`
+	CapacityHoldSec        int     `json:"capacity_hold_sec,omitempty"`
+	CapacityMinReadyRate   float64 `json:"capacity_min_ready_rate,omitempty"`
+	CapacityMaxFailureRate float64 `json:"capacity_max_failure_rate,omitempty"`
+	PoolTTLHours           float64 `json:"pool_ttl_hours,omitempty"`
+	PoolID                 string  `json:"pool_id,omitempty"`
+	WeakNetworkRatio       float64 `json:"weak_network_ratio,omitempty"`
+	WireGuardMode          string  `json:"wireguard_mode,omitempty"`
+	WeakNetworkDelayMs     int     `json:"weak_network_delay_ms,omitempty"`
+	WeakNetworkJitterMs    int     `json:"weak_network_jitter_ms,omitempty"`
+	WeakNetworkLossPercent float64 `json:"weak_network_loss_percent,omitempty"`
+	WeakNetworkRateKbps    int     `json:"weak_network_rate_kbps,omitempty"`
 }
 
 type WeakNetworkProfile struct {
@@ -103,6 +104,7 @@ type WireGuardClientInstance struct {
 	Username        string              `json:"username,omitempty"`
 	DevID           string              `json:"devId,omitempty"`
 	WeakNetwork     *WeakNetworkProfile `json:"weak_network,omitempty"`
+	WireGuardMode   string              `json:"wireguard_mode,omitempty"`
 }
 
 const defaultWireGuardPoolTTLHours = 2.0
@@ -111,16 +113,17 @@ const defaultWireGuardPoolTTLHours = 2.0
 // Agent. The pool outlives individual jobs: reuse refreshes LastUsedAt, and a
 // background sweeper reclaims pools past their TTL.
 type WireGuardClientPoolMeta struct {
-	PoolID          string    `json:"pool_id"`
-	ClientsJobID    string    `json:"clients_job_id"`
-	NamespacePrefix string    `json:"namespace_prefix,omitempty"`
-	ClientCount     int       `json:"client_count"`
-	ReadyClients    int       `json:"ready_clients"`
-	CreatedAt       time.Time `json:"created_at"`
-	LastUsedAt      time.Time `json:"last_used_at"`
-	TTLHours        float64   `json:"ttl_hours"`
-	OwnerHistory    string    `json:"owner_history,omitempty"`
-	KeepaliveOn     bool      `json:"keepalive_on"`
+	PoolID             string    `json:"pool_id"`
+	ClientsJobID       string    `json:"clients_job_id"`
+	NamespacePrefix    string    `json:"namespace_prefix,omitempty"`
+	ClientCount        int       `json:"client_count"`
+	ReadyClients       int       `json:"ready_clients"`
+	CreatedAt          time.Time `json:"created_at"`
+	LastUsedAt         time.Time `json:"last_used_at"`
+	TTLHours           float64   `json:"ttl_hours"`
+	OwnerHistory       string    `json:"owner_history,omitempty"`
+	KeepaliveOn        bool      `json:"keepalive_on"`
+	ControlInsecureTLS bool      `json:"control_insecure_tls,omitempty"`
 	// ContextStart/ContextEnd record how many CSV rows this pool has consumed,
 	// so a later session can top the pool up from the correct next user row
 	// instead of restarting at the top of the file.
@@ -367,9 +370,26 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// A host without kernel WireGuard is still usable through wireguard-go, so
+	// only reject when neither implementation can work. Explicit mode requests
+	// are honoured as-is; "auto" is resolved later, per client instance.
+	if mode, reason := resolveWireGuardMode(req.WireGuardMode); mode == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": reason})
+		return
+	}
 
-	// Stop any existing observe jobs when creating a new client pool.
+	s.wireGuardPoolLifecycleMu.Lock()
+	defer s.wireGuardPoolLifecycleMu.Unlock()
+	if activeID, ok := s.activeWireGuardClientJob(""); ok {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "wireguard client pool operation already running: " + activeID})
+		return
+	}
+	// Stop observers and reclaim every non-healthy pool before allocating a new
+	// pool. A dead pool can keep the gateway peer/address reservation alive even
+	// after its job says done; allowing a second pool here makes both peers race
+	// for the same tunnel address and produces a one-way WireGuard link.
 	s.stopActiveWireGuardObserveJobs("")
+	s.reclaimStaleWireGuardPoolsLocked()
 
 	jobID, handled := s.beginRequestScopedStart(w, r, "wg-clients-", "wg-clients-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
 	if handled {
@@ -389,6 +409,7 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	req.NamespacePrefix = poolScopedNamespacePrefix(req.NamespacePrefix, jobID)
+	req.WireGuardInterfacePrefix = poolScopedWireGuardInterfacePrefix(req.WireGuardInterfacePrefix, jobID)
 	if mode == "streaming" {
 		command := fmt.Sprintf("stream create %d wireguard namespace clients from scenario prefix=%s", req.ClientCount, req.NamespacePrefix)
 		job := &jobrunner.Job{
@@ -527,10 +548,19 @@ func (s *Server) handleWireGuardClientsRun(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
+		s.wireGuardPoolLifecycleMu.Lock()
+		defer s.wireGuardPoolLifecycleMu.Unlock()
 		s.stopActiveWireGuardObserveJobs("")
 		job, err := s.resolveWireGuardClientsJob(id)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		job.Mu.Lock()
+		jobStatus := job.Status
+		job.Mu.Unlock()
+		if jobStatus == "running" || jobStatus == "starting" || jobStatus == "stopping" {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot cleanup a pool while its job is " + jobStatus})
 			return
 		}
 		// namespace 名（sdp-client-001）是池无关的，两个池会撞同名。成功 cleanup
@@ -631,20 +661,20 @@ func (s *Server) listWireGuardClientPools() []map[string]any {
 		instances, _ := readWireGuardClientInstances(outputDir)
 		alive := 0
 		if len(instances) > 0 {
-			alive = countWireGuardNamespaceAlive(instances)
+			alive = countWireGuardInterfaceAlive(instances)
 		}
 		out = append(out, map[string]any{
 			"pool_id":          meta.PoolID,
 			"clients_job_id":   meta.ClientsJobID,
 			"namespace_prefix": meta.NamespacePrefix,
 			"client_count":     meta.ClientCount,
-			"ready_clients":    meta.ReadyClients,
+			"ready_clients":    minInt(meta.ReadyClients, alive),
 			"alive_clients":    alive,
 			"created_at":       meta.CreatedAt,
 			"last_used_at":     meta.LastUsedAt,
 			"ttl_hours":        meta.TTLHours,
-		"context_start":    meta.ContextStart,
-		"context_end":      meta.ContextEnd,
+			"context_start":    meta.ContextStart,
+			"context_end":      meta.ContextEnd,
 			"expired":          meta.expired(now),
 			"owner_history":    meta.OwnerHistory,
 			"keepalive_on":     meta.KeepaliveOn,
@@ -661,6 +691,33 @@ func countWireGuardNamespaceAlive(instances []WireGuardClientInstance) int {
 		}
 	}
 	return alive
+}
+
+func countWireGuardInterfaceAlive(instances []WireGuardClientInstance) int {
+	alive := 0
+	for _, inst := range instances {
+		if !wireGuardInterfacePresent(inst) {
+			continue
+		}
+		alive++
+	}
+	return alive
+}
+
+func wireGuardInterfacePresent(inst WireGuardClientInstance) bool {
+	if strings.TrimSpace(inst.Namespace) == "" || strings.TrimSpace(inst.Interface) == "" {
+		return false
+	}
+	out, err := jobrunner.CommandOutput("ip", "netns", "exec", inst.Namespace, "wg", "show", "interfaces")
+	if err != nil {
+		return false
+	}
+	for _, iface := range strings.Fields(out) {
+		if iface == inst.Interface {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleWireGuardPools(w http.ResponseWriter, r *http.Request) {
@@ -849,6 +906,9 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if meta, metaErr := readWireGuardPoolMeta(parent.OutputDir); metaErr == nil && meta != nil {
+		req.ControlInsecureTLS = meta.ControlInsecureTLS
+	}
 	req.CapacityMode = strings.ToLower(strings.TrimSpace(req.CapacityMode))
 	if req.CapacityMode != "" && req.CapacityMode != "concurrent_connections" && req.CapacityMode != "new_connections" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "capacity_mode must be concurrent_connections or new_connections"})
@@ -856,6 +916,10 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 	}
 	if req.ConnectionsPerClient < 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "connections_per_client must be >= 0"})
+		return
+	}
+	if req.TotalConnections != nil && *req.TotalConnections < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "total_connections must be >= 0"})
 		return
 	}
 	instances, err := readWireGuardClientInstances(parent.OutputDir)
@@ -874,6 +938,14 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 	}
 	limit := req.ClientCount
 	if limit <= 0 || limit > len(instances) {
+		limit = len(instances)
+	}
+	if len(req.ClientNamespaces) > 0 {
+		instances, contexts, err = selectWireGuardBusinessClients(instances, contexts, req.ClientNamespaces)
+		if err != nil || (req.ClientCount > 0 && len(instances) != req.ClientCount) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid client namespace allocation: count=%d requested=%d error=%v", len(instances), req.ClientCount, err)})
+			return
+		}
 		limit = len(instances)
 	}
 	jobID := "wg-business-" + time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", time.Now().UnixNano()%100000)
@@ -975,6 +1047,9 @@ func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *ht
 	if err := decodeJSON(r.Body, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
+	}
+	if meta, metaErr := readWireGuardPoolMeta(parent.OutputDir); metaErr == nil && meta != nil {
+		req.InsecureTLS = req.InsecureTLS || meta.ControlInsecureTLS
 	}
 	// duration_sec 为 0 表示持续在线观测，直到用户主动停止或清理客户端池。
 	if req.DurationSec < 0 {
@@ -1146,6 +1221,12 @@ func poolScopedNamespacePrefix(prefix, jobID string) string {
 		scoped = scoped[:40]
 	}
 	return scoped
+}
+
+func poolScopedWireGuardInterfacePrefix(prefix, jobID string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(jobID))
+	return "wg" + fmt.Sprintf("%06x", h.Sum32()&0xffffff)
 }
 
 func classifyWireGuardClientsStartInput(req *WireGuardClientsStartRequest) (string, error) {
@@ -1352,7 +1433,61 @@ func buildSingleWireGuardClientInstance(ctx WireGuardClientContext, index int, r
 		Username:        ctx.Username,
 		DevID:           ctx.DevID,
 		WeakNetwork:     weakProfile,
+		WireGuardMode:   normalizeWireGuardMode(req.WireGuardMode),
 	}, nil
+}
+
+func normalizeWireGuardMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "userspace", "user", "wireguard-go":
+		return "userspace"
+	case "kernel":
+		return "kernel"
+	default:
+		return "auto"
+	}
+}
+
+// resolveWireGuardMode turns the requested mode into the mode that will really
+// be used. "auto" means "prefer the kernel implementation, fall back to
+// wireguard-go when the running kernel has no usable WireGuard device type" —
+// it must never be treated as plain "kernel", otherwise every host without
+// kernel WireGuard support fails the client build instead of degrading.
+var (
+	wireGuardKernelFallbackProbeMu sync.Mutex
+	wireGuardKernelFallbackProbe   bool
+	wireGuardKernelFallbackProbeAt time.Time
+)
+
+func resolveWireGuardMode(requested string) (string, string) {
+	mode := normalizeWireGuardMode(requested)
+	if mode != "auto" {
+		return mode, ""
+	}
+	if wireGuardKernelSupported() {
+		return "kernel", ""
+	}
+	if strings.TrimSpace(wireGuardGoBin) == "" {
+		return "", "WireGuard kernel module is unavailable for this kernel and wireguard-go is not installed; " +
+			"set binaries.wireguard_go in the agent config or install the wireguard-go binary from the offline bundle"
+	}
+	return "userspace", "kernel WireGuard is unavailable on this host; falling back to userspace wireguard-go"
+}
+
+// wireGuardKernelSupported answers the cached probe so repeated client builds
+// do not each pay for a namespace create/attach/cleanup cycle.
+func wireGuardKernelSupported() bool {
+	if cachedWireGuardKernelProbe != nil {
+		return cachedWireGuardKernelProbe()
+	}
+	wireGuardKernelFallbackProbeMu.Lock()
+	defer wireGuardKernelFallbackProbeMu.Unlock()
+	if !wireGuardKernelFallbackProbeAt.IsZero() && time.Since(wireGuardKernelFallbackProbeAt) < time.Minute {
+		return wireGuardKernelFallbackProbe
+	}
+	wireGuardKernelFallbackProbe = probeWireGuard(false).Available
+	wireGuardKernelFallbackProbeAt = time.Now()
+	return wireGuardKernelFallbackProbe
 }
 
 func buildWireGuardClientInstances(contexts []WireGuardClientContext, req WireGuardClientsStartRequest, outputDir string) ([]WireGuardClientInstance, error) {
@@ -1395,6 +1530,8 @@ func readLinesFromOffset(path string, skipLines int) []string {
 }
 
 func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req WireGuardClientsStartRequest, base *wireGuardStreamingAppendBase) {
+	s.wireGuardPoolLifecycleMu.Lock()
+	defer s.wireGuardPoolLifecycleMu.Unlock()
 	outputDir := job.OutputDir
 	jobDir := filepath.Dir(outputDir)
 	indexOffset := 0
@@ -1466,6 +1603,14 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 		// The loader only knows about the new users; the pool's context file is
 		// rewritten from base+new once the added clients are known.
 		contextOut = filepath.Join(jobDir, "user_contexts_topup.jsonl")
+	}
+	// The consumer starts before the loader opens its output. Never replay a
+	// previous top-up's contexts during that startup window.
+	if err := resetWireGuardStreamingContextOutput(contextOut); err != nil {
+		job.Mu.Lock()
+		job.Status, job.ExitCode, job.Error, job.FinishedAt = "failed", 1, err.Error(), time.Now()
+		job.Mu.Unlock()
+		return
 	}
 	controlDuration := "60s"
 	if req.RampUpSec > 0 {
@@ -1579,7 +1724,7 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 				instances,
 				rawContexts,
 				req.TokenRefreshSec,
-				req.InsecureTLS,
+				req.InsecureTLS || req.ControlInsecureTLS,
 				true,
 				keepaliveStop,
 				&keepaliveWG,
@@ -1634,6 +1779,14 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 				}
 				continue
 			}
+			if conflictErr := s.cleanupDuplicateWireGuardPrivateKeyPools(job, []WireGuardClientInstance{inst}); conflictErr != nil {
+				failedCount++
+				if len(failureMessages) < 5 {
+					failureMessages = append(failureMessages, conflictErr.Error())
+				}
+				jobrunner.AppendJobLog(job, "[ERR] "+conflictErr.Error())
+				continue
+			}
 			if provErr := createWireGuardClientInstance(job, inst, req.CleanupExisting); provErr == nil {
 				created = append(created, inst)
 				if base != nil {
@@ -1669,6 +1822,12 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 	}
 
 pipelineFinished:
+	// consumedRows is how many onboarding rows this round took off the CSV.
+	// The loader is handed exactly req.ClientCount rows (a top-up hands over the
+	// missing ones only), so the cursor must advance by that count even when a
+	// row failed to build: re-slicing a row that already produced a live client
+	// would collide on that user's per-user WireGuard key.
+	consumedRows := req.ClientCount
 	if base != nil {
 		mergedRaw := make([]json.RawMessage, 0, len(base.contexts)+len(appendedRaw))
 		mergedRaw = append(mergedRaw, base.contexts...)
@@ -1701,7 +1860,7 @@ pipelineFinished:
 	// to a few seconds. Fabricated ready flags for an unsampled tail would
 	// undermine the ready-count acceptance evidence, so never inherit the
 	// creation-time baseline as "checked" health here.
-	health := collectWireGuardClientHealth(job, created)
+	health := collectWireGuardReadyClientHealth(job, created)
 	jobrunner.AppendJobLog(job, fmt.Sprintf("terminal health sampling mode=full sample=%d total=%d", len(health), len(created)))
 	finalError := strings.Join(failureMessages, "; ")
 	if finalError == "" && !wireGuardJobStopped(job) && len(created) < plannedTotal {
@@ -1714,11 +1873,13 @@ pipelineFinished:
 	}
 	writeWireGuardClientSummaryWithHealth(outputDir, created, created, health, finalError, req.CleanupPolicy)
 	_ = os.Remove(filepath.Join(outputDir, "live_summary.json"))
-	if finalError == "" {
+	if finalError == "" || base != nil {
+		// A partial append remains a failed task, but every retained live client
+		// and consumed CSV row must be registered for safe reuse and cleanup.
 		// 流式上线是验收页面真正走的管线，它和普通管线一样必须把池登记成
 		// 可复用资产：漏写 pool_meta.json 会让 /api/wireguard/pools 看不到
 		// 这个池，后续任务既不能复用也不能增量扩容，只能整池重建。
-		writeWireGuardClientPoolMeta(outputDir, job.ID, req, len(created), countReadyWireGuardClients(health))
+		writeWireGuardClientPoolMeta(outputDir, job.ID, req, len(created), countReadyWireGuardClients(health), consumedRows)
 	}
 
 	job.Mu.Lock()
@@ -1737,9 +1898,9 @@ pipelineFinished:
 // wireGuardPipelineControlSummary mirrors the loader control summary fields that
 // explain why an onboarding pipeline produced fewer client contexts than asked.
 type wireGuardPipelineControlSummary struct {
-	TotalSteps       int `json:"total_steps"`
-	SuccessfulSteps  int `json:"successful_steps"`
-	FailedSteps      int `json:"failed_steps"`
+	TotalSteps       int            `json:"total_steps"`
+	SuccessfulSteps  int            `json:"successful_steps"`
+	FailedSteps      int            `json:"failed_steps"`
 	ErrorMsgCounter  map[string]int `json:"error_msg_counter"`
 	ErrorTypeCounter map[string]int `json:"error_type_counter"`
 	FailureSamples   []struct {
@@ -1929,6 +2090,15 @@ func (s *Server) handleWireGuardClientsTopUp(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pool contexts unavailable: " + ctxErr.Error()})
 		return
 	}
+	// The Agent owns the onboarding-row cursor. pool_meta.json records how many
+	// rows this pool has already consumed, so a top-up always continues past the
+	// users that are online instead of trusting whatever offset a client sent.
+	// A stale/rewound offset re-authenticates live users, whose per-user
+	// WireGuard keys then collide ("duplicates private_key") and stall the pool.
+	if meta, metaErr := readWireGuardPoolMeta(job.OutputDir); metaErr == nil && meta != nil && meta.ContextEnd > req.CSVStartRow {
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[INFO] top-up csv cursor overridden by pool meta: %d -> %d", req.CSVStartRow, meta.ContextEnd))
+		req.CSVStartRow = meta.ContextEnd
+	}
 	// The pool scheme always wins for the prefixes: the payload may omit them,
 	// and honoring a different prefix could collide with the live namespaces.
 	nsPrefix, ifacePrefix := deriveWireGuardTopUpPrefixes(instances)
@@ -1978,6 +2148,8 @@ func (s *Server) handleWireGuardClientsTopUp(w http.ResponseWriter, r *http.Requ
 // mirrors runWireGuardClientsJob but merges into the existing clients.json /
 // user_contexts.jsonl instead of overwriting them.
 func (s *Server) runWireGuardClientsTopUpBatch(job *jobrunner.Job, req WireGuardClientsStartRequest, base *wireGuardStreamingAppendBase) {
+	s.wireGuardPoolLifecycleMu.Lock()
+	defer s.wireGuardPoolLifecycleMu.Unlock()
 	outputDir := job.OutputDir
 	jobDir := filepath.Dir(outputDir)
 	failTopUp := func(format string, args ...any) {
@@ -2023,7 +2195,7 @@ func (s *Server) runWireGuardClientsTopUpBatch(job *jobrunner.Job, req WireGuard
 	var keepalive *wireGuardTokenKeepaliveStats
 	if req.TokenRefreshSec > 0 {
 		keepaliveStop = make(chan struct{})
-		keepalive = startWireGuardTokenKeepaliveDeferred(job, planned, mergedContexts, req.TokenRefreshSec, req.InsecureTLS, true, keepaliveStop, &keepaliveWG, nil)
+		keepalive = startWireGuardTokenKeepaliveDeferred(job, planned, mergedContexts, req.TokenRefreshSec, req.InsecureTLS || req.ControlInsecureTLS, true, keepaliveStop, &keepaliveWG, nil)
 		if keepalive != nil {
 			writeJSONFile(filepath.Join(outputDir, "token_keepalive_runtime.json"), keepalive.snapshot())
 		}
@@ -2060,7 +2232,7 @@ func (s *Server) runWireGuardClientsTopUpBatch(job *jobrunner.Job, req WireGuard
 	merged = append(merged, created...)
 	sort.Slice(merged, func(i, j int) bool { return merged[i].Index < merged[j].Index })
 	writeWireGuardClientInstances(outputDir, merged)
-	health := collectWireGuardClientHealth(job, merged)
+	health := collectWireGuardReadyClientHealth(job, merged)
 	ready := countReadyWireGuardClients(health)
 	finalError := strings.Join(failureMessages, "; ")
 	if failedCount > len(failureMessages) {
@@ -2076,7 +2248,8 @@ func (s *Server) runWireGuardClientsTopUpBatch(job *jobrunner.Job, req WireGuard
 		meta.LastUsedAt = time.Now()
 		// The top-up consumed the next slice of user rows; a later session that
 		// discovers this pool must continue after them, not rewind.
-		meta.ContextEnd = req.CSVStartRow + len(created)
+		// Advance by the rows this top-up consumed, not by the merged pool size.
+		meta.ContextEnd = req.CSVStartRow + req.ClientCount
 		writeWireGuardPoolMeta(outputDir, meta)
 	}
 	jobrunner.AppendJobLog(job, fmt.Sprintf("top-up done: pool %d clients, ready %d", len(merged), ready))
@@ -2144,6 +2317,22 @@ func createWireGuardClientBatch(job *jobrunner.Job, instances []WireGuardClientI
 }
 
 func (s *Server) runWireGuardClientsJob(job *jobrunner.Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
+	s.wireGuardPoolLifecycleMu.Lock()
+	defer s.wireGuardPoolLifecycleMu.Unlock()
+	// A context carries a per-user private key. Never let two pools with the same
+	// identity live at once: the gateway stores one endpoint per peer key, so an
+	// older pool would steal the endpoint and create a one-way tunnel.
+	if err := s.cleanupDuplicateWireGuardPrivateKeyPools(job, instances); err != nil {
+		jobrunner.AppendJobLog(job, "[ERR] "+err.Error())
+		job.Mu.Lock()
+		job.Status = "failed"
+		job.ExitCode = 1
+		job.Error = err.Error()
+		job.FinishedAt = time.Now()
+		job.Mu.Unlock()
+		writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, nil, nil, err.Error(), req.CleanupPolicy)
+		return
+	}
 	writeWireGuardClientInstances(job.OutputDir, instances)
 	writeWireGuardClientProgress(job.OutputDir, len(instances), nil, 0, "", req.CleanupPolicy, nil)
 	var keepaliveStop chan struct{}
@@ -2152,7 +2341,7 @@ func (s *Server) runWireGuardClientsJob(job *jobrunner.Job, instances []WireGuar
 	if req.TokenRefreshSec > 0 {
 		if rawContexts, err := loadWireGuardClientRawContexts(filepath.Join(job.OutputDir, "user_contexts.jsonl")); err == nil {
 			keepaliveStop = make(chan struct{})
-			keepalive = startWireGuardTokenKeepaliveDeferred(job, instances, rawContexts, req.TokenRefreshSec, req.InsecureTLS, true, keepaliveStop, &keepaliveWG, nil)
+			keepalive = startWireGuardTokenKeepaliveDeferred(job, instances, rawContexts, req.TokenRefreshSec, req.InsecureTLS || req.ControlInsecureTLS, true, keepaliveStop, &keepaliveWG, nil)
 		}
 	}
 	activateCreated := func(batch []WireGuardClientInstance) {
@@ -2255,7 +2444,7 @@ func (s *Server) runWireGuardClientsJob(job *jobrunner.Job, instances []WireGuar
 	}
 	health := latestHealth
 	if len(health) != len(created) {
-		health = collectWireGuardClientHealth(job, created)
+		health = collectWireGuardReadyClientHealth(job, created)
 	}
 	if failed != "" {
 		if req.CleanupPolicy == "always" {
@@ -2281,7 +2470,7 @@ func (s *Server) runWireGuardClientsJob(job *jobrunner.Job, instances []WireGuar
 	jobrunner.AppendJobLog(job, fmt.Sprintf("created %d wireguard namespace clients, ready=%d", len(created), ready))
 	writeWireGuardClientSummaryWithHealth(job.OutputDir, instances, created, health, "", req.CleanupPolicy)
 	_ = os.Remove(filepath.Join(job.OutputDir, "live_summary.json"))
-	writeWireGuardClientPoolMeta(job.OutputDir, job.ID, req, len(created), ready)
+	writeWireGuardClientPoolMeta(job.OutputDir, job.ID, req, len(created), ready, len(created))
 	if req.CleanupPolicy == "on_success" || req.CleanupPolicy == "always" {
 		cleanupWireGuardClientInstances(job, created)
 	}
@@ -2300,37 +2489,88 @@ func createWireGuardClientInstance(job *jobrunner.Job, inst WireGuardClientInsta
 		jobrunner.AppendJobLog(job, fmt.Sprintf("creating client %d namespace=%s interface=%s address=%s endpoint=%s", inst.Index, inst.Namespace, inst.Interface, inst.Address, inst.Endpoint))
 	}
 	if cleanupExisting {
-		_ = jobrunner.RunJobCommand(job, "ip", "netns", "delete", inst.Namespace)
+		if err := purgeWireGuardNamespace(job, inst.Namespace); err != nil {
+			return err
+		}
 		_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", inst.Interface)
-		deleteWireGuardUnderlay(job, inst.Namespace)
-		_ = removeWireGuardNamespaceResolver(inst.Namespace)
 	}
 	if err := writeWireGuardNamespaceResolver(inst); err != nil {
 		return err
 	}
-	commands := [][]string{
-		{"ip", "netns", "add", inst.Namespace},
-		{"ip", "link", "add", inst.Interface, "type", "wireguard"},
-		{"ip", "link", "set", inst.Interface, "netns", inst.Namespace},
-		{"ip", "netns", "exec", inst.Namespace, "wg", "set", inst.Interface, "private-key", inst.PrivateKeyFile, "peer", inst.PeerPublicKey, "endpoint", inst.Endpoint, "allowed-ips", inst.AllowedIPs, "persistent-keepalive", "25"},
-		{"ip", "netns", "exec", inst.Namespace, "ip", "addr", "add", inst.Address, "dev", inst.Interface},
-		{"ip", "netns", "exec", inst.Namespace, "ip", "link", "set", inst.Interface, "up"},
+	mode, fallbackNote := resolveWireGuardMode(inst.WireGuardMode)
+	if mode == "" {
+		return fmt.Errorf("client %d: %s", inst.Index, fallbackNote)
 	}
+	if fallbackNote != "" {
+		jobrunner.AppendJobLog(job, fmt.Sprintf("client %d: %s", inst.Index, fallbackNote))
+	}
+	createdNamespace := false
+	createdInterface := false
+	rollback := func() {
+		if createdNamespace {
+			_ = purgeWireGuardNamespace(job, inst.Namespace)
+		} else {
+			stopWireGuardGoDaemons(job, inst.Namespace)
+		}
+		if createdInterface {
+			_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", inst.Interface)
+		}
+		deleteWireGuardUnderlay(job, inst.Namespace)
+		_ = removeWireGuardNamespaceResolver(inst.Namespace)
+	}
+	commands := [][]string{{"ip", "netns", "add", inst.Namespace}}
+	if mode == "userspace" {
+		if err := jobrunner.RunJobCommand(job, commands[0][0], commands[0][1:]...); err != nil {
+			return err
+		}
+		createdNamespace = true
+		if err := setupWireGuardClientUnderlay(job, inst, true); err != nil {
+			rollback()
+			return err
+		}
+		if err := startWireGuardGoDaemon(job, inst.Namespace, inst.Interface); err != nil {
+			rollback()
+			return err
+		}
+		createdInterface = true
+		commands = commands[1:]
+	} else {
+		commands = append(commands, []string{"ip", "link", "add", inst.Interface, "type", "wireguard"}, []string{"ip", "link", "set", inst.Interface, "netns", inst.Namespace})
+	}
+	commands = append(commands,
+		[]string{"ip", "netns", "exec", inst.Namespace, "wg", "set", inst.Interface, "private-key", inst.PrivateKeyFile, "peer", inst.PeerPublicKey, "endpoint", inst.Endpoint, "allowed-ips", inst.AllowedIPs, "persistent-keepalive", "25"},
+		[]string{"ip", "netns", "exec", inst.Namespace, "ip", "addr", "add", inst.Address, "dev", inst.Interface},
+		[]string{"ip", "netns", "exec", inst.Namespace, "ip", "link", "set", inst.Interface, "up"},
+	)
 	if mtu := strings.TrimSpace(instMTU(inst)); mtu != "" {
 		commands = append(commands[:len(commands)-1], []string{"ip", "netns", "exec", inst.Namespace, "ip", "link", "set", "mtu", mtu, "dev", inst.Interface}, commands[len(commands)-1])
 	}
 	for _, cmd := range commands {
 		if err := jobrunner.RunJobCommand(job, cmd[0], cmd[1:]...); err != nil {
-			if cleanupExisting {
-				_ = jobrunner.RunJobCommand(job, "ip", "netns", "delete", inst.Namespace)
-				_ = jobrunner.RunJobCommand(job, "ip", "link", "delete", inst.Interface)
-				_ = removeWireGuardNamespaceResolver(inst.Namespace)
+			if cmd[0] == "ip" && len(cmd) >= 4 && cmd[1] == "link" && cmd[2] == "add" {
+				createdInterface = true
 			}
+			rollback()
 			return err
 		}
+		if cmd[0] == "ip" && len(cmd) >= 4 && cmd[1] == "netns" && cmd[2] == "add" {
+			createdNamespace = true
+		}
 	}
-	for _, route := range splitAllowedIPs(inst.AllowedIPs) {
-		if err := jobrunner.RunJobCommand(job, "ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", route, "dev", inst.Interface); err != nil {
+	if mode != "userspace" {
+		for _, route := range splitAllowedIPs(inst.AllowedIPs) {
+			if err := jobrunner.RunJobCommand(job, "ip", "netns", "exec", inst.Namespace, "ip", "route", "replace", route, "dev", inst.Interface); err != nil {
+				rollback()
+				return err
+			}
+		}
+	}
+	// wireguard-go does not implement the kernel fwmark UAPI on older hosts;
+	// keep its endpoint route in the main table while kernel WireGuard uses the
+	// marked underlay route above.
+	if mode == "userspace" {
+		if err := setupWireGuardUserspaceEndpointRoute(job, inst); err != nil {
+			rollback()
 			return err
 		}
 	}
@@ -2339,8 +2579,11 @@ func createWireGuardClientInstance(job *jobrunner.Job, inst WireGuardClientInsta
 	// out and every load test over the tunnel dies on the first connect. Only
 	// WireGuard transport packets carry the fwmark; tunnel payloads stay on
 	// the wg interface.
-	if err := setupWireGuardClientUnderlay(job, inst); err != nil {
-		return err
+	if mode != "userspace" {
+		if err := setupWireGuardClientUnderlay(job, inst); err != nil {
+			rollback()
+			return err
+		}
 	}
 	if inst.WeakNetwork != nil && inst.WeakNetwork.Enabled {
 		tcCmd := buildNetemTcCommand(inst.Namespace, inst.Interface, inst.WeakNetwork)
@@ -2351,6 +2594,7 @@ func createWireGuardClientInstance(job *jobrunner.Job, inst WireGuardClientInsta
 		}
 	}
 	if err := jobrunner.RunJobCommand(job, "ip", "netns", "exec", inst.Namespace, "wg", "show", inst.Interface); err != nil {
+		rollback()
 		return err
 	}
 	return nil
@@ -2383,6 +2627,14 @@ func instMTU(inst WireGuardClientInstance) string { return strings.TrimSpace(ins
 
 func wireGuardNamespaceResolverContent(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "[") {
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			if normalized := stringFromAny(parsed); normalized != "" {
+				raw = normalized
+			}
+		}
+	}
 	if raw == "" {
 		return "", nil
 	}
@@ -2481,6 +2733,14 @@ type wireGuardCleanupResult struct {
 // successor now uses). Cleanup failures and unreadable client lists keep the
 // meta for the next sweep instead of silently leaking namespaces forever.
 func (s *Server) sweepExpiredWireGuardPools() int {
+	s.wireGuardPoolLifecycleMu.Lock()
+	defer s.wireGuardPoolLifecycleMu.Unlock()
+	return s.sweepExpiredWireGuardPoolsLocked()
+}
+
+// sweepExpiredWireGuardPoolsLocked is the lock-free body used by the
+// background sweeper while it already owns wireGuardPoolLifecycleMu.
+func (s *Server) sweepExpiredWireGuardPoolsLocked() int {
 	now := time.Now()
 	entries, err := os.ReadDir(s.workDir)
 	if err != nil {
@@ -2603,9 +2863,224 @@ func (s *Server) startWireGuardPoolSweeper() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for range ticker.C {
-			s.sweepExpiredWireGuardPools()
+			s.wireGuardPoolLifecycleMu.Lock()
+			s.sweepExpiredWireGuardPoolsLocked()
+			s.reclaimStaleWireGuardPoolsLocked()
+			s.wireGuardPoolLifecycleMu.Unlock()
 		}
 	}()
+}
+
+// reclaimStaleWireGuardPools is the invariant enforcement path for pool
+// ownership. TTL cleanup alone is insufficient: a failed job can leave a
+// namespace/interface record with alive_clients=0, and the gateway may still
+// retain its peer. Such a pool must never be advertised or coexist with a new
+// pool. Healthy pools (alive and ready) are left untouched.
+func (s *Server) reclaimStaleWireGuardPools() int {
+	s.wireGuardPoolLifecycleMu.Lock()
+	defer s.wireGuardPoolLifecycleMu.Unlock()
+	return s.reclaimStaleWireGuardPoolsLocked()
+}
+
+func (s *Server) reclaimStaleWireGuardPoolsLocked() int {
+	entries, err := os.ReadDir(s.workDir)
+	if err != nil {
+		return 0
+	}
+	claimed := make(map[string]struct{})
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "wg-clients-") {
+			continue
+		}
+		outputDir := filepath.Join(s.workDir, entry.Name(), "output")
+		meta, metaErr := readWireGuardPoolMeta(outputDir)
+		if metaErr != nil || meta == nil {
+			continue
+		}
+		job, _ := s.resolveWireGuardClientsJob(entry.Name())
+		if job != nil && (job.Status == "running" || job.Status == "starting" || job.Status == "stopping") {
+			claimWireGuardPoolNamespaces(outputDir, claimed)
+			continue
+		}
+		instances, readErr := readWireGuardClientInstances(outputDir)
+		if readErr != nil {
+			continue
+		}
+		alive := countWireGuardInterfaceAlive(instances)
+		ready := minInt(meta.ReadyClients, alive)
+		if alive > 0 && ready > 0 && !meta.expired(time.Now()) {
+			claimWireGuardPoolNamespaces(outputDir, claimed)
+		}
+	}
+	removed := 0
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "wg-clients-") {
+			continue
+		}
+		outputDir := filepath.Join(s.workDir, entry.Name(), "output")
+		meta, metaErr := readWireGuardPoolMeta(outputDir)
+		if metaErr != nil || meta == nil {
+			continue
+		}
+		job, _ := s.resolveWireGuardClientsJob(entry.Name())
+		if job != nil && (job.Status == "running" || job.Status == "starting" || job.Status == "stopping") {
+			continue
+		}
+		instances, readErr := readWireGuardClientInstances(outputDir)
+		if readErr != nil {
+			continue
+		}
+		alive := countWireGuardInterfaceAlive(instances)
+		ready := minInt(meta.ReadyClients, alive)
+		if alive > 0 && ready > 0 && !meta.expired(time.Now()) {
+			continue
+		}
+		reclaimable := make([]WireGuardClientInstance, 0, len(instances))
+		for _, inst := range instances {
+			if _, keep := claimed[strings.TrimSpace(inst.Namespace)]; !keep {
+				reclaimable = append(reclaimable, inst)
+			}
+		}
+		cleanupJob := job
+		if cleanupJob == nil {
+			cleanupJob = &jobrunner.Job{ID: entry.Name(), OutputDir: outputDir, LogMode: "quiet"}
+		}
+		result := cleanupWireGuardClientInstances(cleanupJob, reclaimable)
+		if result.Failed > 0 {
+			log.Printf("[wireguard-pool] stale pool cleanup incomplete dir=%s deleted=%d failed=%d: %s", entry.Name(), result.Deleted, result.Failed, strings.Join(result.Failures, "; "))
+			continue
+		}
+		_ = os.Remove(wireGuardPoolMetaPath(outputDir))
+		removed++
+	}
+	return removed
+}
+
+func (s *Server) activeWireGuardClientJob(exceptID string) (string, bool) {
+	s.mu.Lock()
+	jobs := make([]*jobrunner.Job, 0, len(s.jobs))
+	for _, job := range s.jobs {
+		jobs = append(jobs, job)
+	}
+	s.mu.Unlock()
+	for _, job := range jobs {
+		if job == nil || job.ID == exceptID || job.Kind != "wireguard_clients" {
+			continue
+		}
+		job.Mu.Lock()
+		active := job.Status == "running" || job.Status == "starting" || job.Status == "stopping"
+		jobID := job.ID
+		job.Mu.Unlock()
+		if active {
+			return jobID, true
+		}
+	}
+	return "", false
+}
+
+// wireGuardPoolIdentityKeys is the invariant used before a new pool is
+// created.  A WireGuard gateway has one effective peer/address mapping; two
+// namespaces using the same tunnel address, device identity, or private key
+// make the newer peer one-way even though both local interfaces look healthy.
+// The address key is deliberately first because it catches the production
+// failure where the control plane returned the same 10.11.x.x address again
+// with a newly generated key.
+func wireGuardPoolIdentityKeys(inst WireGuardClientInstance) []string {
+	keys := make([]string, 0, 4)
+	if address := wireGuardIdentityAddress(inst.Address); address != "" {
+		keys = append(keys, "address:"+address)
+	}
+	if devID := strings.ToLower(strings.TrimSpace(inst.DevID)); devID != "" {
+		keys = append(keys, "dev:"+devID)
+	}
+	if username := strings.ToLower(strings.TrimSpace(inst.Username)); username != "" && strings.TrimSpace(inst.DevID) != "" {
+		keys = append(keys, "identity:"+username+"|"+strings.ToLower(strings.TrimSpace(inst.DevID)))
+	}
+	if b, err := os.ReadFile(inst.PrivateKeyFile); err == nil {
+		if privateKey := strings.TrimSpace(string(b)); privateKey != "" {
+			keys = append(keys, "private:"+privateKey)
+		}
+	}
+	return keys
+}
+
+func wireGuardIdentityAddress(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if ip, _, err := net.ParseCIDR(value); err == nil {
+		return ip.String()
+	}
+	if ip := net.ParseIP(strings.Trim(value, "[]")); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(value)
+}
+
+func wireGuardPoolIdentityOverlap(left, right []WireGuardClientInstance) bool {
+	seen := make(map[string]struct{}, len(left)*2)
+	for _, inst := range left {
+		for _, key := range wireGuardPoolIdentityKeys(inst) {
+			seen[key] = struct{}{}
+		}
+	}
+	for _, inst := range right {
+		for _, key := range wireGuardPoolIdentityKeys(inst) {
+			if _, ok := seen[key]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cleanupDuplicateWireGuardPrivateKeyPools retires a completed pool before a
+// replacement can install the same gateway identity.  The historical helper
+// only compared private keys; that missed the more common case where a fresh
+// control-plane response reused the tunnel address but rotated the key.
+func (s *Server) cleanupDuplicateWireGuardPrivateKeyPools(job *jobrunner.Job, instances []WireGuardClientInstance) error {
+	if len(instances) == 0 {
+		return nil
+	}
+	entries, err := os.ReadDir(s.workDir)
+	if err != nil {
+		return fmt.Errorf("scan existing WireGuard pools: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "wg-clients-") || entry.Name() == job.ID {
+			continue
+		}
+		outputDir := filepath.Join(s.workDir, entry.Name(), "output")
+		// Only an advertised pool has a proven ownership record.  Do not delete
+		// an untracked namespace by guessing its owner; the sweeper keeps such
+		// records observable for a later explicit recovery.
+		if _, metaErr := readWireGuardPoolMeta(outputDir); metaErr != nil {
+			continue
+		}
+		oldInstances, readErr := readWireGuardClientInstances(outputDir)
+		if readErr != nil || !wireGuardPoolIdentityOverlap(instances, oldInstances) {
+			continue
+		}
+		oldJob, _ := s.resolveWireGuardClientsJob(entry.Name())
+		if oldJob != nil {
+			oldJob.Mu.Lock()
+			oldStatus := oldJob.Status
+			oldJob.Mu.Unlock()
+			if oldStatus == "running" || oldStatus == "starting" || oldStatus == "stopping" {
+				return fmt.Errorf("WireGuard identity conflict with active pool %s (status=%s); wait for it to finish or clean it explicitly", entry.Name(), oldStatus)
+			}
+		}
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[INFO] retiring duplicate WireGuard pool %s before creating the replacement", entry.Name()))
+		cleanup := cleanupWireGuardClientInstances(job, oldInstances)
+		if cleanup.Failed > 0 {
+			return fmt.Errorf("duplicate pool %s cleanup incomplete: %d/%d namespaces failed", entry.Name(), cleanup.Failed, cleanup.Requested)
+		}
+		if removeErr := os.Remove(wireGuardPoolMetaPath(outputDir)); removeErr != nil && !os.IsNotExist(removeErr) {
+			return fmt.Errorf("remove duplicate pool %s metadata: %w", entry.Name(), removeErr)
+		}
+	}
+	return nil
 }
 
 func cleanupWireGuardClientInstances(job *jobrunner.Job, instances []WireGuardClientInstance) wireGuardCleanupResult {
@@ -2634,6 +3109,13 @@ func cleanupWireGuardClientInstances(job *jobrunner.Job, instances []WireGuardCl
 	return result
 }
 
+func resetWireGuardStreamingContextOutput(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("reset streaming context output: %w", err)
+	}
+	return nil
+}
+
 func deleteWireGuardNamespace(job *jobrunner.Job, namespace string) (deleted, alreadyAbsent bool, cleanupErr error) {
 	namespace = strings.TrimSpace(namespace)
 	if namespace == "" {
@@ -2649,22 +3131,62 @@ func deleteWireGuardNamespace(job *jobrunner.Job, namespace string) (deleted, al
 		}
 		return false, true, nil
 	}
-	if err := jobrunner.RunJobCommand(job, "ip", "netns", "delete", namespace); err != nil {
-		if isMissingWireGuardNamespaceError(err) {
-			jobrunner.AppendJobLog(job, fmt.Sprintf("namespace %s already absent, cleanup skipped", namespace))
-			if removeErr := removeWireGuardNamespaceResolver(namespace); removeErr != nil {
-				return false, false, removeErr
-			}
-			return false, true, nil
-		}
-		jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] cleanup namespace=%s failed: %v", namespace, err))
-		return false, false, fmt.Errorf("namespace %s: %w", namespace, err)
-	}
-	deleteWireGuardUnderlay(job, namespace)
-	if err := removeWireGuardNamespaceResolver(namespace); err != nil {
-		return false, false, fmt.Errorf("namespace resolver %s: %w", namespace, err)
+	if err := purgeWireGuardNamespace(job, namespace); err != nil {
+		return false, false, err
 	}
 	return true, false, nil
+}
+
+// purgeWireGuardNamespace is the only destructive cleanup path for a client
+// namespace. A plain ip netns delete is not enough: wireguard-go can keep a
+// TUN fd open after the namespace name is unlinked, and failed pool attempts
+// can leave extra WireGuard interfaces in the next incarnation of the same
+// namespace. Remove every process and every WG link, then retry the namespace
+// deletion until the name is really gone.
+func purgeWireGuardNamespace(job *jobrunner.Job, namespace string) error {
+	namespace = strings.TrimSpace(namespace)
+	if namespace == "" {
+		return fmt.Errorf("namespace is empty")
+	}
+	stopWireGuardGoDaemons(job, namespace)
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		exists, err := wireGuardNamespaceExists(namespace)
+		if err != nil {
+			lastErr = err
+		} else if !exists {
+			deleteWireGuardUnderlay(job, namespace)
+			if removeErr := removeWireGuardNamespaceResolver(namespace); removeErr != nil {
+				return fmt.Errorf("namespace resolver %s: %w", namespace, removeErr)
+			}
+			return nil
+		}
+
+		killWireGuardNamespaceProcesses(job, namespace)
+		if out, listErr := jobrunner.CommandOutput("ip", "netns", "exec", namespace, "wg", "show", "interfaces"); listErr == nil {
+			for _, iface := range strings.Fields(out) {
+				if strings.TrimSpace(iface) == "" {
+					continue
+				}
+				_ = jobrunner.RunJobCommand(job, "ip", "netns", "exec", namespace, "ip", "link", "delete", iface)
+			}
+		}
+		killWireGuardNamespaceProcesses(job, namespace)
+		if deleteErr := jobrunner.RunJobCommand(job, "ip", "netns", "delete", namespace); deleteErr == nil || isMissingWireGuardNamespaceError(deleteErr) {
+			deleteWireGuardUnderlay(job, namespace)
+			if removeErr := removeWireGuardNamespaceResolver(namespace); removeErr != nil {
+				return fmt.Errorf("namespace resolver %s: %w", namespace, removeErr)
+			}
+			return nil
+		} else {
+			lastErr = deleteErr
+		}
+		if attempt < 3 {
+			time.Sleep(time.Duration(attempt+1) * 250 * time.Millisecond)
+		}
+	}
+	jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] cleanup namespace=%s failed after retries: %v", namespace, lastErr))
+	return fmt.Errorf("namespace %s: %w", namespace, lastErr)
 }
 
 func wireGuardNamespaceExists(namespace string) (bool, error) {
@@ -2741,6 +3263,29 @@ func collectWireGuardClientHealth(job *jobrunner.Job, instances []WireGuardClien
 	return out
 }
 
+func collectWireGuardReadyClientHealth(job *jobrunner.Job, instances []WireGuardClientInstance) []WireGuardClientHealth {
+	health := collectWireGuardClientHealth(job, instances)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		pending := make([]WireGuardClientInstance, 0)
+		indices := make([]int, 0)
+		for index, item := range health {
+			if !item.Ready {
+				pending = append(pending, instances[index])
+				indices = append(indices, index)
+			}
+		}
+		if len(pending) == 0 || (job != nil && wireGuardJobStopped(job)) {
+			break
+		}
+		time.Sleep(time.Second)
+		for index, item := range collectWireGuardClientHealth(job, pending) {
+			health[indices[index]] = item
+		}
+	}
+	return health
+}
+
 func inspectWireGuardClientHealth(inst WireGuardClientInstance) WireGuardClientHealth {
 	health := WireGuardClientHealth{
 		Index:                 inst.Index,
@@ -2776,9 +3321,9 @@ func inspectWireGuardClientHealth(inst WireGuardClientInstance) WireGuardClientH
 	} else {
 		health.Warnings = append(health.Warnings, "读取接口地址失败: "+err.Error())
 	}
-	if out, err := jobrunner.CommandOutput("ip", "netns", "exec", inst.Namespace, "ip", "route", "show", "dev", inst.Interface); err == nil {
-		health.RoutesConfigured = countNonEmptyLines(out)
-		health.ObservedRoutes = splitNonEmptyLines(out)
+	if routes, err := collectWireGuardInterfaceRoutes(inst); err == nil {
+		health.RoutesConfigured = len(routes)
+		health.ObservedRoutes = routes
 		if health.RoutesConfigured == 0 {
 			health.Warnings = append(health.Warnings, "未发现指向 wg interface 的路由")
 		}
@@ -2793,8 +3338,35 @@ func inspectWireGuardClientHealth(inst WireGuardClientInstance) WireGuardClientH
 	return finalizeWireGuardClientHealth(health)
 }
 
+func collectWireGuardInterfaceRoutes(inst WireGuardClientInstance) ([]string, error) {
+	routes := make([]string, 0)
+	mainRoutes, err := jobrunner.CommandOutput("ip", "netns", "exec", inst.Namespace, "ip", "route", "show", "dev", inst.Interface)
+	if err != nil {
+		return nil, err
+	}
+	userspaceRoutes, err := jobrunner.CommandOutput(
+		"ip", "netns", "exec", inst.Namespace, "ip", "route", "show",
+		"table", wireGuardUserspaceTunnelRouteTable, "dev", inst.Interface,
+	)
+	if err != nil {
+		return routes, err
+	}
+	return wireGuardHealthRouteLines(mainRoutes, userspaceRoutes), nil
+}
+
+func wireGuardHealthRouteLines(mainRoutes, userspaceRoutes string) []string {
+	routes := splitNonEmptyLines(mainRoutes)
+	if len(routes) > 0 {
+		return routes
+	}
+	for _, route := range splitNonEmptyLines(userspaceRoutes) {
+		routes = append(routes, fmt.Sprintf("table %s: %s", wireGuardUserspaceTunnelRouteTable, route))
+	}
+	return routes
+}
+
 func finalizeWireGuardClientHealth(health WireGuardClientHealth) WireGuardClientHealth {
-	health.Ready = health.NamespaceExists && health.InterfaceExists && health.AddressConfigured && health.RoutesConfigured > 0 && health.PeerConfigured
+	health.Ready = health.NamespaceExists && health.InterfaceExists && health.AddressConfigured && health.RoutesConfigured > 0 && health.PeerConfigured && health.LatestHandshakeUnix > 0 && health.LatestHandshakeAgeSec <= 180
 	if !health.PeerConfigured {
 		if len(health.ObservedPeerPublicKeys) > 0 {
 			health.Warnings = append(health.Warnings, fmt.Sprintf("peer 未匹配: expected=%s observed=%s", shortPeerKey(health.ExpectedPeerPublicKey), strings.Join(shortPeerKeys(health.ObservedPeerPublicKeys), ",")))
@@ -2804,6 +3376,8 @@ func finalizeWireGuardClientHealth(health WireGuardClientHealth) WireGuardClient
 	}
 	if health.LatestHandshakeUnix == 0 {
 		health.Warnings = append(health.Warnings, "尚未发生 WireGuard handshake，首次业务流量或 keepalive 后再观察")
+	} else if health.LatestHandshakeAgeSec > 180 {
+		health.Warnings = append(health.Warnings, "WireGuard handshake 超过 180 秒未更新，隧道当前未就绪")
 	}
 	if len(health.Warnings) == 0 {
 		health.Warnings = nil
@@ -3158,7 +3732,7 @@ func restartStreamingKeepalive(job *jobrunner.Job, req WireGuardClientsStartRequ
 		wg.Wait()
 	}
 	freshStop := make(chan struct{})
-	fresh := startWireGuardTokenKeepaliveDeferred(job, orderedInst, orderedRaw, req.TokenRefreshSec, req.InsecureTLS, true, freshStop, wg, nil)
+	fresh := startWireGuardTokenKeepaliveDeferred(job, orderedInst, orderedRaw, req.TokenRefreshSec, req.InsecureTLS || req.ControlInsecureTLS, true, freshStop, wg, nil)
 	if fresh == nil {
 		return freshStop, old
 	}
@@ -3703,7 +4277,7 @@ func (s *Server) runWireGuardClientsBusinessJob(job *jobrunner.Job, scenarioPath
 	var keepaliveWG sync.WaitGroup
 	var keepaliveStats *wireGuardTokenKeepaliveStats
 	if req.TokenRefreshSec > 0 {
-		keepaliveStats = startWireGuardTokenKeepalive(job, instances, contexts, req.TokenRefreshSec, businessReq.InsecureTLS, keepaliveStop, &keepaliveWG, nil)
+		keepaliveStats = startWireGuardTokenKeepalive(job, instances, contexts, req.TokenRefreshSec, businessReq.InsecureTLS || req.ControlInsecureTLS, keepaliveStop, &keepaliveWG, nil)
 		if keepaliveStats != nil {
 			jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard token keepalive enabled interval=%ds clients=%d workers=%d", req.TokenRefreshSec, keepaliveStats.Clients, keepaliveStats.Workers))
 		}
@@ -3764,6 +4338,12 @@ func (s *Server) runWireGuardClientsBusinessJob(job *jobrunner.Job, scenarioPath
 	work := make(chan int)
 	runClient := func(i int) {
 		inst := instances[i]
+		clientConcurrency := wireGuardClientConnectionBudget(req, businessReq.Concurrency, i, len(instances))
+		if clientConcurrency == 0 {
+			results[i] = result{Index: inst.Index, Namespace: inst.Namespace, User: inst.Username}
+			atomic.AddInt64(&completedClients, 1)
+			return
+		}
 		if mixedJobStopping(job) {
 			results[i] = result{Index: inst.Index, Namespace: inst.Namespace, User: inst.Username, ExitCode: 130, Error: "stopped before business-loader started"}
 			atomic.AddInt64(&completedClients, 1)
@@ -3791,7 +4371,7 @@ func (s *Server) runWireGuardClientsBusinessJob(job *jobrunner.Job, scenarioPath
 			"-context-file", contextPath,
 			"-duration", businessReq.Duration,
 			"-iterations", fmt.Sprintf("%d", maxInt(0, businessReq.Iterations)),
-			"-concurrency", fmt.Sprintf("%d", maxInt(1, businessReq.Concurrency*maxInt(1, req.ConnectionsPerClient))),
+			"-concurrency", fmt.Sprintf("%d", clientConcurrency),
 			"-rps", fmt.Sprintf("%.4f", businessReq.RPS),
 			"-timeout", businessReq.Timeout,
 			fmt.Sprintf("-insecure-tls=%t", businessReq.InsecureTLS),
@@ -4065,6 +4645,11 @@ func wireGuardObserveSummary(started time.Time, instances []WireGuardClientInsta
 func (s *Server) runWireGuardClientsObserveJob(job *jobrunner.Job, instances []WireGuardClientInstance, contexts []json.RawMessage, baselineHealth []WireGuardClientHealth, req WireGuardClientsObserveStartRequest) {
 	started := time.Now()
 	stop := make(chan struct{})
+	// The pool can grow underneath a running observation (incremental top-up),
+	// so the keepalive stop channel has to be swappable: the syncPoolGrowth
+	// closure below retires the old one and installs a new one covering the
+	// whole enlarged pool.
+	keepaliveStop := stop
 	var keepaliveWG sync.WaitGroup
 	refreshInterval := req.RefreshIntervalSec
 	keepalive := startWireGuardTokenKeepalive(job, instances, contexts, refreshInterval, req.InsecureTLS, stop, &keepaliveWG, nil)
@@ -4096,7 +4681,68 @@ func (s *Server) runWireGuardClientsObserveJob(job *jobrunner.Job, instances []W
 		lastLiveWrite = time.Now()
 	}
 	jobrunner.AppendJobLog(job, fmt.Sprintf("wireguard health observation mode=%s sample=%d total=%d", healthMode, healthSampleSize, len(instances)))
+	// An observation is started with the pool as it exists right then. Incremental
+	// top-up later appends namespaces to the same pool job, and the frozen
+	// snapshot used to make the new clients invisible forever: their rows stayed
+	// on "等待首次 refreshToken" and the online-user verdict was computed from a
+	// stale client set. Re-read the pool at the top of every health round and
+	// widen both the health set and the token keepalive to cover the additions.
+	syncPoolGrowth := func() {
+		parent := job.ParentJob
+		if parent == nil {
+			return
+		}
+		latest, err := readWireGuardClientInstances(parent.OutputDir)
+		if err != nil || len(latest) <= len(instances) {
+			return
+		}
+		rawContexts, ctxErr := loadWireGuardClientRawContexts(filepath.Join(parent.OutputDir, "user_contexts.jsonl"))
+		if ctxErr != nil || len(rawContexts) == 0 {
+			jobrunner.AppendJobLog(job, fmt.Sprintf("[WARN] pool grew to %d clients but contexts are unavailable: %v", len(latest), ctxErr))
+			return
+		}
+		previousCount := len(instances)
+		instances = latest
+		contexts = rawContexts
+		if refreshInterval > 0 {
+			previous := keepalive
+			if keepaliveStop != nil {
+				close(keepaliveStop)
+				keepaliveWG.Wait()
+			}
+			keepaliveStop = make(chan struct{})
+			keepalive = startWireGuardTokenKeepaliveDeferred(job, instances, contexts, refreshInterval, req.InsecureTLS, true, keepaliveStop, &keepaliveWG, nil)
+			if keepalive != nil {
+				// Carry the already-running refreshers across the rebuild so their
+				// counters keep advancing instead of snapping back to zero.
+				if previous != nil {
+					previous.mu.RLock()
+					for _, task := range previous.byIndex {
+						if task != nil && task.active.Load() && !task.terminal {
+							keepalive.activateByNamespace(task.instance.Namespace)
+						}
+					}
+					previous.mu.RUnlock()
+				}
+				for _, inst := range instances {
+					keepalive.activateByNamespace(inst.Namespace)
+				}
+				writeJSONFile(filepath.Join(job.OutputDir, "token_keepalive_runtime.json"), keepalive.snapshot())
+			}
+		}
+		// Seed the added namespaces from the pool's own health summary so they
+		// enter the list as live clients instead of "no baseline yet".
+		for _, health := range readWireGuardClientHealth(parent.OutputDir, 0) {
+			if _, ok := healthByIndex[health.Index]; !ok {
+				healthByIndex[health.Index] = health
+			}
+		}
+		healthSampleSize = wireGuardObserveHealthSampleSize(len(instances), req.HealthSampleSize)
+		lastHealth = wireGuardObserveHealthSnapshot(instances, healthByIndex)
+		jobrunner.AppendJobLog(job, fmt.Sprintf("[INFO] pool grew %d -> %d clients; observation and token keepalive expanded to cover the new namespaces", previousCount, len(instances)))
+	}
 	for {
+		syncPoolGrowth()
 		if mixedJobStopping(job) || (!deadline.IsZero() && !time.Now().Before(deadline)) {
 			break
 		}
@@ -4141,7 +4787,7 @@ func (s *Server) runWireGuardClientsObserveJob(job *jobrunner.Job, instances []W
 			}
 		}
 	}
-	close(stop)
+	close(keepaliveStop)
 	keepaliveWG.Wait()
 	if lastSummary == nil {
 		lastSummary = wireGuardObserveSummary(started, instances, lastHealth, lastSample, healthSampleSize, len(baselineHealth), len(observed), req.FailureSampleLimit, keepalive)
@@ -4474,29 +5120,85 @@ func wireGuardPoolMetaPath(outputDir string) string {
 	return filepath.Join(outputDir, "pool_meta.json")
 }
 
+func wireGuardClientConnectionBudget(req WireGuardClientsBusinessStartRequest, concurrency, index, clients int) int {
+	if req.TotalConnections != nil && clients > 0 {
+		budget := maxInt(0, *req.TotalConnections) / clients
+		if index < *req.TotalConnections%clients {
+			budget++
+		}
+		return budget
+	}
+	return maxInt(1, concurrency*maxInt(1, req.ConnectionsPerClient))
+}
+
+func selectWireGuardBusinessClients(instances []WireGuardClientInstance, contexts []json.RawMessage, namespaces []string) ([]WireGuardClientInstance, []json.RawMessage, error) {
+	wanted := make(map[string]bool, len(namespaces))
+	for _, namespace := range namespaces {
+		if namespace == "" || wanted[namespace] {
+			return nil, nil, fmt.Errorf("empty or duplicate namespace %q", namespace)
+		}
+		wanted[namespace] = true
+	}
+	selected := make([]WireGuardClientInstance, 0, len(namespaces))
+	selectedContexts := make([]json.RawMessage, 0, len(namespaces))
+	for index, instance := range instances {
+		if wanted[instance.Namespace] {
+			if index >= len(contexts) {
+				return nil, nil, fmt.Errorf("namespace %s has no context", instance.Namespace)
+			}
+			selected = append(selected, instance)
+			selectedContexts = append(selectedContexts, contexts[index])
+		}
+	}
+	if len(selected) != len(namespaces) {
+		return nil, nil, fmt.Errorf("some allocated namespaces are absent from the pool")
+	}
+	return selected, selectedContexts, nil
+}
+
 // writeWireGuardClientPoolMeta registers a finished client pool as a reusable
 // asset. Every creation path must go through here: a pool without
 // pool_meta.json is invisible to /api/wireguard/pools, so later tasks can
 // neither reuse it nor top it up.
-func writeWireGuardClientPoolMeta(outputDir, jobID string, req WireGuardClientsStartRequest, clientCount, ready int) {
+//
+// consumedRows is how many user rows this round took off the onboarding CSV.
+// The cursor must advance by that count, never by the size of the merged pool:
+// a top-up that grows 3 -> 6 consumes three rows, and recording six would push
+// the cursor past rows 7-9, which a later top-up then re-authenticates against
+// the live namespaces (per-user WireGuard keys, so a repeat user collides and
+// the pool stalls on "duplicates private_key").
+func writeWireGuardClientPoolMeta(outputDir, jobID string, req WireGuardClientsStartRequest, clientCount, ready, consumedRows int) {
 	poolID := strings.TrimSpace(req.PoolID)
 	if poolID == "" {
 		poolID = "pool-" + jobID
 	}
+	if consumedRows <= 0 {
+		// Batch pools built from an explicit context have no separate row count:
+		// the clients themselves are the rows.
+		consumedRows = clientCount
+	}
 	now := time.Now()
-	writeWireGuardPoolMeta(outputDir, &WireGuardClientPoolMeta{
-		PoolID:          poolID,
-		ClientsJobID:    jobID,
-		NamespacePrefix: req.NamespacePrefix,
-		ClientCount:     clientCount,
-		ReadyClients:    ready,
-		CreatedAt:       now,
-		LastUsedAt:      now,
-		TTLHours:        normalizeWireGuardPoolTTLHours(req.PoolTTLHours),
-		KeepaliveOn:     req.TokenRefreshSec > 0,
-		ContextStart:    req.CSVStartRow,
-		ContextEnd:      req.CSVStartRow + clientCount,
-	})
+	meta := &WireGuardClientPoolMeta{
+		PoolID:             poolID,
+		ClientsJobID:       jobID,
+		NamespacePrefix:    req.NamespacePrefix,
+		ClientCount:        clientCount,
+		ReadyClients:       ready,
+		CreatedAt:          now,
+		LastUsedAt:         now,
+		TTLHours:           normalizeWireGuardPoolTTLHours(req.PoolTTLHours),
+		KeepaliveOn:        req.TokenRefreshSec > 0,
+		ControlInsecureTLS: req.ControlInsecureTLS,
+		ContextStart:       req.CSVStartRow,
+		ContextEnd:         req.CSVStartRow + consumedRows,
+	}
+	if previous, err := readWireGuardPoolMeta(outputDir); err == nil && previous.ClientsJobID == jobID {
+		meta.PoolID = previous.PoolID
+		meta.CreatedAt = previous.CreatedAt
+		meta.ContextStart = previous.ContextStart
+		meta.ContextEnd = maxInt(previous.ContextEnd, meta.ContextEnd)
+	}
+	writeWireGuardPoolMeta(outputDir, meta)
 }
 
 func writeWireGuardPoolMeta(outputDir string, meta *WireGuardClientPoolMeta) {
@@ -4728,6 +5430,12 @@ func mergeWireGuardContextAliases(line []byte, ctx *WireGuardClientContext) {
 			}
 		}
 	}
+	// Older and externally generated contexts keep access-policy fields under
+	// `control` instead of `wireguard`. Preserve existing wireguard values, but
+	// copy missing fields so aliases such as control.vip4 remain usable when the
+	// client instances are built below.
+	control, _ := raw["control"].(map[string]any)
+	nestedWireGuard, _ := raw["wireguard"].(map[string]any)
 	aliases := map[string][]string{
 		"private_key":     {"private_key", "wireguard_private_key", "wg_private_key"},
 		"public_key":      {"public_key", "wireguard_public_key", "wg_public_key"},
@@ -4745,8 +5453,11 @@ func mergeWireGuardContextAliases(line []byte, ctx *WireGuardClientContext) {
 		if strings.TrimSpace(ctx.WireGuard[target]) != "" {
 			continue
 		}
-		if value := stringFromAny(firstRawValue(raw, keys...)); value != "" {
-			ctx.WireGuard[target] = value
+		for _, source := range []map[string]any{nestedWireGuard, control, raw} {
+			if value := stringFromAny(firstRawValue(source, keys...)); value != "" {
+				ctx.WireGuard[target] = value
+				break
+			}
 		}
 	}
 	if len(ctx.WireGuard) == 0 {

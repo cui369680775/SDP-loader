@@ -79,15 +79,14 @@ describe("assessment report export", () => {
     expect(buildMarkdownReport([], [], realBusiness)).toContain("真实业务场景业务链路诊断建议");
   });
 
-  it("includes dual-axis trend charts for control and business performance", () => {
+  it("keeps trend data without drawing replacement charts in HTML", () => {
     const controlTrend = [
       { at: "2026-08-04T00:00:00Z", samples: 10, success: 10, fail: 0, tps: 100, avgMs: 15, p95: 25, p99: 30, concurrency: 50 },
       { at: "2026-08-04T00:00:10Z", samples: 20, success: 20, fail: 0, tps: 200, avgMs: 20, p95: 35, p99: 45, concurrency: 100 }
     ];
     const html = buildHtmlReport([], [], meta, [], {}, undefined, controlTrend);
-    expect(html).toContain("控制器吞吐量与响应时间趋势");
-    expect(html).toContain("控制器并发量与响应时间趋势");
-    expect(html).toContain("chart-legend");
+    expect(html).not.toContain("<svg");
+    expect(JSON.parse(buildJsonReport([], [], meta, [], {}, undefined, controlTrend)).controlTrend).toEqual(controlTrend);
   });
 
   it("includes client business evidence and audit records in a client specialty report", () => {

@@ -115,6 +115,31 @@ describe("diagnoseTunnelConnectivity", () => {
     expect(res.actionSuggestions.some((s) => s.includes("-l 1280"))).toBe(true);
   });
 
+  it("blocks a completed UDP probe without receiver-side packets", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "10.255.255.10",
+      serverPort: 10022,
+      allowedIps: ["10.255.255.0/24"],
+      username: "test_user_01",
+      rawError: "UDP receiver reported zero or missing packets (no positive server-side sum_received proof)"
+    });
+    expect(res.category).toBe("stream_socket_error");
+    expect(res.steps[2].detail).toContain("UDP receiver reported zero or missing packets");
+  });
+
+  it("classifies timed-out UDP preflight without receiver proof as a UDP data-path failure", () => {
+    const res = diagnoseTunnelConnectivity({
+      serverIp: "10.19.174.103",
+      serverPort: 10022,
+      username: "test_user_01",
+      rawError: "UDP preflight timed out after 16 seconds without positive server-side sum_received evidence; the probe was stopped for cleanup. Verify that the SDP policy permits UDP to 10.19.174.103:10022; TCP control reachability is not UDP data-plane proof."
+    });
+    expect(res.category).toBe("stream_socket_error");
+    expect(res.title).toContain("UDP 数据流传输异常");
+    expect(res.summary).toContain("SDP 控制台应用协议未放行 UDP");
+    expect(res.actionSuggestions[0]).toContain("UDP");
+  });
+
   it("identifies data_plane_unreachable when the handshake probe never established", () => {
     const res = diagnoseTunnelConnectivity({
       serverIp: "192.168.91.243",

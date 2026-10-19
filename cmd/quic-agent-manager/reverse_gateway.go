@@ -392,6 +392,9 @@ func (s *Server) upsertReverseSnapshot(agentID, authToken string, session *rever
 	_, hasCapabilities := snapshot["capabilities"]
 	s.mu.Lock()
 	if existing, exists := s.agents[agentID]; exists {
+		if _, hasPort := snapshot["agent_port"]; !hasPort {
+			incoming.AgentPort = existing.AgentPort
+		}
 		if existing.DisplayName != "" && !isLegacyAgentDisplayName(existing.DisplayName) {
 			incoming.DisplayName = existing.DisplayName
 		}

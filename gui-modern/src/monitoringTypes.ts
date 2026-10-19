@@ -5,6 +5,8 @@ export type MonitoringState = "disabled" | "validating" | "ready" | "collecting"
 export interface MonitoringNodeConfig {
   node_id: string;
   display_name?: string;
+  network_interface?: string;
+  network_capacity_mbps?: number;
   /** Per-service-node collection mode. Older configurations inherit MonitoringConfig.source. */
   source?: MonitoringNodeSource;
   /** Agent where Categraf is deployed when this node uses Categraf Remote Write. */

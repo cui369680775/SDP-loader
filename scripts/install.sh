@@ -139,14 +139,7 @@ echo ""
 export SDP_AGENT_ENROLLMENT_TOKEN="$TOKEN"
 export SDP_AGENT_TOKEN="$TOKEN"
 
-# 管道执行兜底：`curl ... | sudo bash` 时 $0 是 bash，上面算出的 ROOT 会退化成
-# 当前目录（通常是 /root），拿不到与脚本同目录的 install-agent.sh 和二进制，
-# 最后一行会报「没有那个文件或目录」。这里从控制中心拉取离线包文件到临时目录，
-# 再让 ROOT 指向它；从解压后的离线包里直接运行时不会进入这个分支。
-if [ ! -f "$ROOT/install-agent.sh" ]; then
-  # 优先用本次显式传入的 Manager 地址（Agent 自更新会带上它，且是 Agent 侧
-  # 实测可达的那一个），而不是打包时烤进来的构建机地址。两者不一致时回拉离线包
-  # 会打到一个 Agent 根本连不上的地址上。
+if [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "$ROOT/install-agent.sh" ]; then
   BOOTSTRAP_BASE="${MANAGER_URL:-$DEFAULT_MANAGER_URL}"
   if [ -z "$BOOTSTRAP_BASE" ]; then
     echo "[错误] 脚本未携带控制中心地址，无法拉取离线包。" >&2
@@ -160,23 +153,13 @@ if [ ! -f "$ROOT/install-agent.sh" ]; then
   fi
   BOOTSTRAP_DIR="$(mktemp -d)"
   trap 'rm -rf "$BOOTSTRAP_DIR"' EXIT
-  echo ">> 当前目录没有离线包，正在从控制中心拉取文件: $BOOTSTRAP_BASE"
-  # 与 install-agent.sh 的 AGENT_BUNDLE_FILES + SHA256SUMS 完全一致，否则它会
-  # 以「Offline bundle is incomplete」退出；iperf3 是可选件，拉不到就不装。
-  for file in install-agent.sh quic-remote-agent agentctl quic-loader business-loader seed-loader wg-loader manifest.json SHA256SUMS; do
-    if ! curl -fsSL "$BOOTSTRAP_BASE/api/bundle/$file" -o "$BOOTSTRAP_DIR/$file"; then
-      echo "[错误] 拉取 $file 失败: $BOOTSTRAP_BASE/api/bundle/$file" >&2
-      exit 1
-    fi
-  done
-  curl -fsSL "$BOOTSTRAP_BASE/api/bundle/iperf3" -o "$BOOTSTRAP_DIR/iperf3" 2>/dev/null || rm -f "$BOOTSTRAP_DIR/iperf3"
-  # 仓库里没有 wireguard-tools 时 install-agent.sh 会兜底用离线 rpm，所以把它也拉下来。
-  mkdir -p "$BOOTSTRAP_DIR/linux-rpms"
-  if ! curl -fsSL "$BOOTSTRAP_BASE/api/bundle/linux-rpms/wireguard-tools-1.0.20210914-1.el8.x86_64.rpm" -o "$BOOTSTRAP_DIR/linux-rpms/wireguard-tools-1.0.20210914-1.el8.x86_64.rpm"; then
-    echo "[Warn] 拉取 wireguard-tools rpm 失败；安装时若源里也没有，请手工安装 WireGuard 工具。" >&2
-    rm -f "$BOOTSTRAP_DIR/linux-rpms/wireguard-tools-1.0.20210914-1.el8.x86_64.rpm"
+  echo ">> 当前目录没有离线包，正在按组件检查更新: $BOOTSTRAP_BASE"
+  if ! curl -fsSL "$BOOTSTRAP_BASE/api/bundle/bootstrap.sh" -o "$BOOTSTRAP_DIR/bootstrap.sh"; then
+    echo "[错误] 拉取在线安装脚本失败: $BOOTSTRAP_BASE/api/bundle/bootstrap.sh" >&2
+    exit 1
   fi
-  ROOT="$BOOTSTRAP_DIR"
+  bash "$BOOTSTRAP_DIR/bootstrap.sh" --manager-url "$MANAGER_URL" --mode "$MODE" "${EXTRA_ARGS[@]}"
+  exit 0
 fi
 
 chmod +x "$ROOT/install-agent.sh" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" 2>/dev/null || true

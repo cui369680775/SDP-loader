@@ -24,6 +24,20 @@ func TestBuildDiagCommandWhitelistKinds(t *testing.T) {
 	}
 }
 
+func TestBuildDiagCommandNetworkIncludesUserSpaceRouteTable(t *testing.T) {
+	argv, _, err := buildDiagCommand(diagCollectRequest{Kind: "network"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := strings.Join(argv, " ")
+ if strings.Count(script, "ip route show table 200") < 2 {
+   t.Fatalf("network diagnostics must include host and namespace table 200 routes: %s", script)
+ }
+ if !strings.Contains(script, "wg show all") || strings.Contains(script, "wg show all dump") {
+   t.Fatalf("network diagnostics must show runtime state without private-key dump output")
+ }
+}
+
 func TestBuildDiagCommandRejectsUnknownKind(t *testing.T) {
 	if _, _, err := buildDiagCommand(diagCollectRequest{Kind: "rm_rf"}); err == nil {
 		t.Fatal("unknown kind must be rejected")

@@ -107,7 +107,7 @@ func (s *Server) handleTunnelHandshakeProbe(w http.ResponseWriter, r *http.Reque
 		})
 		return
 	}
-	interfaces := splitNonEmptyLines(out)
+	interfaces := strings.Fields(out)
 	if len(interfaces) == 0 {
 		writeJSON(w, http.StatusOK, tunnelHandshakeProbeResponse{
 			OK:        false,
@@ -293,11 +293,16 @@ func probeTunnelTargetReachable(ns, targetIP string, targetPort int) (bool, stri
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	script := fmt.Sprintf("exec 3<>/dev/tcp/%s/%d", targetIP, targetPort)
-	dial := exec.CommandContext(ctx, "bash", "-c", script)
+	// The TCP dial must run inside the candidate namespace; a host-side dial
+	// only proves the Agent host route, not the WireGuard data plane.
+	dial := exec.CommandContext(ctx, "ip", "netns", "exec", ns, "bash", "-c", script)
 	applyHiddenProcess(dial)
 	out, err := dial.CombinedOutput()
 	if err == nil {
 		return true, strings.TrimSpace(string(out))
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		return false, fmt.Sprintf("TCP dial timed out after %s inside namespace %s", 5*time.Second, ns)
 	}
 	detail := strings.TrimSpace(string(out))
 	if detail == "" {

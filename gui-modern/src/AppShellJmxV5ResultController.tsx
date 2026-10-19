@@ -1,5 +1,6 @@
 import { monitoringReadiness } from "./monitoringReadiness";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { wireGuardPoolUsableClients } from "./appShellDataHelpers";
 import { Alert, Button, Card, Checkbox, Collapse, DatePicker, Dropdown, Input, InputNumber, Layout, Menu, Modal, Popconfirm, Progress, Radio, Segmented, Select, Space, Steps, Switch, Table, Tabs, Tag, Tooltip, Tree, Typography, message } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
 import ReactECharts from "echarts-for-react";
@@ -663,10 +664,10 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
         const observedHealth = Array.isArray(observe?.summary?.health_clients)
           ? observe.summary.health_clients.find((health: any) => String(health.namespace || "") === String(item.namespace || fallback.namespace || ""))
           : undefined;
-        const isObservedActive = observedHealth && (observedHealth.ready || observedHealth.error);
+        const isObservedActive = observedHealth && typeof observedHealth.ready === "boolean";
 		const health = isObservedActive ? { ...item, ...observedHealth } : capacityReady
 		  ? { ...item, ready: true, namespace_exists: true, interface_exists: true, address_configured: true, routes_configured: 1, peer_configured: true }
-		  : (observedHealth ? { ...item, ...observedHealth, ready: item.ready ?? observedHealth.ready } : item);
+          : item;
 		const namespace = String(health.namespace || fallback.namespace || "");
 		const jobKeepalive = job.summary?.token_keepalive as any;
 		const observeKeepalive = observe?.summary?.token_keepalive as any;
@@ -691,12 +692,12 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
         const tokenKeepaliveSucceeded = Number(clientKeepalive?.succeeded || 0);
         const tokenKeepaliveFailed = Number(clientKeepalive?.failed || 0);
         const hasExplicitError = Boolean(health.error || (observedHealth && observedHealth.error));
-        const provisioned = !hasExplicitError && (
+        const provisioned = !hasExplicitError && (typeof health.ready === "boolean" ? health.ready : (
           Boolean(health.ready) ||
           Boolean(item.ready) ||
           capacityReady ||
           Boolean(health.namespace_exists && health.interface_exists)
-        );
+        ));
         const phaseLabel = keepalivePhase === "steady" ? "稳态" : "创建期";
         const tokenKeepalive = !keepalive
           ? (provisioned ? "等待首次 refreshToken" : "未启动")
@@ -759,12 +760,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 		});
 	}, [wireGuardClientHealthRows.length]);
   const wireGuardClientReadyCount = useMemo(() => {
-    const fromRows = wireGuardClientHealthRows.filter((row) => row.ready).length;
-    const fromJobs = wireGuardClientsJobs.reduce(
-      (sum, job) => sum + Number(job.summary?.ready_clients ?? 0),
-      0
-    );
-    return Math.max(fromRows, fromJobs);
+    return wireGuardClientsJobs.reduce((sum, job) => sum + (wireGuardPoolUsableClients(job, wireGuardClientHealthRows) ?? 0), 0);
   }, [wireGuardClientHealthRows, wireGuardClientsJobs]);
   const wireGuardTokenKeepaliveTotals = useMemo(() => wireGuardClientHealthRows.reduce((totals, row) => ({
     attempts: totals.attempts + Number(row.tokenKeepaliveAttempts || 0),

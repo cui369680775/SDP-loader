@@ -172,6 +172,9 @@ func (s *Server) registrationSnapshot() map[string]any {
 	snapshot["display_name"] = s.displayName
 	snapshot["base_url"] = "reverse://" + s.agentID
 	snapshot["transport"] = "reverse"
+	if port := agentupdate.ListenPort(s.listen); port > 0 {
+		snapshot["agent_port"] = port
+	}
 	if host := agentupdate.FirstNonLoopbackIPv4(); host != "" {
 		snapshot["host"] = host
 	}

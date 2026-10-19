@@ -277,9 +277,18 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 	if req.Port <= 0 {
 		req.Port = 10020
 	}
+	args, err := iperf3.BuildIperf3ServerArgs(req.Port, req.BindAddress)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	iperf3Info := s.resolveIperf3()
 	if !iperf3Info.Available {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "iperf3 unavailable: " + iperf3Info.Error})
+		return
+	}
+	if err := ensureTunnelGatewayInputRule(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "WireGuard gateway input rule failed: " + err.Error()})
 		return
 	}
 
@@ -295,7 +304,6 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	args := []string{"-s", "-p", fmt.Sprintf("%d", req.Port), "--forceflush"}
 	cmd := exec.Command(iperf3Info.Path, args...)
 	cmd.Dir = jobDir
 	applyHiddenProcess(cmd)
@@ -342,7 +350,7 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 	job.Mu.Unlock()
 	go jobrunner.StreamLogs(job, stdout, "[OUT] ")
 	go jobrunner.StreamLogs(job, stderr, "[ERR] ")
-	if err := iperf3.WaitForTCPListener(req.Port, 3*time.Second); err != nil {
+	if err := iperf3.WaitForTCPListenerAt(req.BindAddress, req.Port, 3*time.Second); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		errorDetail := "iperf3 server did not become ready: " + err.Error()
@@ -361,6 +369,15 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		Status:  "running",
 		Command: job.Command,
 	})
+}
+
+func ensureTunnelGatewayInputRule() error {
+	check := []string{"-w", "15", "-C", "INPUT", "-i", "xd-sdp", "-s", "10.11.0.0/16", "-j", "ACCEPT"}
+	if err := jobrunner.CommandOK("iptables", check...); err == nil {
+		return nil
+	}
+	add := []string{"-w", "15", "-I", "INPUT", "1", "-i", "xd-sdp", "-s", "10.11.0.0/16", "-j", "ACCEPT"}
+	return jobrunner.CommandOK("iptables", add...)
 }
 
 func (s *Server) handleTunnelIperfRun(w http.ResponseWriter, r *http.Request) {

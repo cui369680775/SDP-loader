@@ -213,9 +213,13 @@ func TestRegistrationSnapshotAlwaysIncludesConfiguredPolicy(t *testing.T) {
 		displayName:  "sdp-agent-test",
 		allowedRoles: []string{"load_generator", "network_client"},
 		labels:       map[string]string{"zone": "a"},
+		listen:       "127.0.0.1:18082",
 		handler:      http.NewServeMux(),
 	}
 	snapshot := server.registrationSnapshot()
+	if snapshot["agent_port"] != 18082 {
+		t.Fatalf("actual listener port missing from cold-start snapshot: %#v", snapshot["agent_port"])
+	}
 	roles, _ := snapshot["allowed_roles"].([]string)
 	if len(roles) != 2 || roles[0] != "load_generator" || roles[1] != "network_client" {
 		t.Fatalf("allowed_roles missing from cold-start snapshot: %#v", snapshot["allowed_roles"])

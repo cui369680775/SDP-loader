@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"quic-loader/internal/agentcapacity"
 	"quic-loader/internal/agentconfig"
+	"quic-loader/internal/agentupdate"
 	"quic-loader/internal/iperf3"
 	"quic-loader/internal/jobrunner"
 	"runtime"
@@ -27,7 +28,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	ipPath, ipErr := exec.LookPath("ip")
 	wgPath, wgErr := exec.LookPath("wg")
 	curlPath, curlErr := exec.LookPath("curl")
-	namespaceSupported := runtime.GOOS == "linux" && ipErr == nil && wgErr == nil
+	wireGuard := s.wireGuardCapability(false, false)
+	namespaceSupported := s.wireGuardClientModeAvailable(wireGuard)
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	s.mu.Lock()
@@ -45,63 +47,79 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	runtimeState := s.currentAgentRuntime(host.CPUCount, runningJobs)
 	capacity := agentcapacity.Evaluate(host, runtimeState, agentcapacity.Request{})
 	capabilities, capabilityStatus := s.detectedCapabilities(namespaceSupported, iperf3Info)
+	probeWithMode := wireGuard
+	annotateWireGuardResolvedMode(&probeWithMode)
+	// A missing kernel device is diagnostic information when userspace wireguard-go is available, not a capability failure.
+	capabilityStatus["wireguard_namespace"]["error"] = wireGuard.Error
+	if probeWithMode.ResolvedMode == "userspace" {
+		capabilityStatus["wireguard_namespace"]["error"] = ""
+		capabilityStatus["wireguard_namespace"]["mode_message"] = "用户态 wireguard-go 已就绪（内核态不可用，auto 已自动回退）"
+	}
+	capabilityStatus["wireguard_namespace"]["probe"] = probeWithMode
+	if resolved := probeWithMode.ResolvedMode; resolved != "" {
+		capabilityStatus["wireguard_namespace"]["resolved_mode"] = resolved
+		capabilityStatus["wireguard_namespace"]["resolved_mode_reason"] = probeWithMode.ResolvedModeReason
+	}
 	categrafPath, categrafErr := s.resolveCategraf()
 	_, categrafFingerprint := s.managedCategrafFingerprint()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                      true,
-		"service":                 "quic-remote-agent",
-		"agent_id":                s.agentID,
-		"display_name":            s.displayName,
-		"transport":               s.transport,
-		"manager_urls":            append([]string(nil), s.managerURLs...),
-		"capabilities":            capabilities,
-		"capability_status":       capabilityStatus,
-		"allowed_roles":           append([]string(nil), s.allowedRoles...),
-		"labels":                  cloneStringMap(s.labels),
-		"version":                 agentVersion,
-		"bundle_revision":         bundleRevision,
-		"bundle_built_at":         bundleBuiltAt,
-		"pid":                     os.Getpid(),
-		"os":                      runtime.GOOS,
-		"arch":                    runtime.GOARCH,
-		"cpu_num":                 runtime.NumCPU(),
-		"goroutines":              runtime.NumGoroutine(),
-		"uptime_sec":              int64(time.Since(processStartedAt).Seconds()),
-		"started_at":              processStartedAt.Format(time.RFC3339),
-		"mem_alloc_mb":            float64(mem.Alloc) / 1024 / 1024,
-		"mem_sys_mb":              float64(mem.Sys) / 1024 / 1024,
-		"jobs_total":              totalJobs,
-		"jobs_running":            runningJobs,
-		"host_metrics":            host,
-		"capacity":                capacity,
-		"agent_validity":          capacity,
-		"business_loader":         strings.TrimSpace(s.businessLoaderBin) != "",
-		"business_loader_path":    s.businessLoaderBin,
-		"namespace_business_pool": true,
-		"client_runtime":          "namespace_quic_worker_pool_v2",
-		"seed_loader":             strings.TrimSpace(s.seedLoaderBin) != "",
-		"seed_loader_path":        s.seedLoaderBin,
-		"wg_loader":               strings.TrimSpace(s.wgLoaderBin) != "",
-		"wg_loader_path":          s.wgLoaderBin,
-		"mixed_journey":           true,
-		"real_business":           true,
-		"namespace_mode":          namespaceSupported,
-		"ip_cmd_path":             ipPath,
-		"ip_cmd_error":            errorText(ipErr),
-		"wg_cmd_path":             wgPath,
-		"wg_cmd_error":            errorText(wgErr),
-		"curl_cmd_path":           curlPath,
-		"curl_cmd_error":          errorText(curlErr),
-		"categraf_available":      categrafPath != "",
-		"categraf_path":           categrafPath,
-		"categraf_error":          errorText(categrafErr),
-		"categraf_fingerprint":    categrafFingerprint,
-		"iperf3_available":        iperf3Info.Available,
-		"iperf3_path":             iperf3Info.Path,
-		"iperf3_source":           iperf3Info.Source,
-		"iperf3_version":          iperf3Info.Version,
-		"iperf3_error":            iperf3Info.Error,
-		"time":                    time.Now().Format(time.RFC3339),
+		"ok":                       true,
+		"service":                  "quic-remote-agent",
+		"agent_id":                 s.agentID,
+		"display_name":             s.displayName,
+		"transport":                s.transport,
+		"agent_port":               agentupdate.ListenPort(s.listen),
+		"manager_urls":             append([]string(nil), s.managerURLs...),
+		"capabilities":             capabilities,
+		"capability_status":        capabilityStatus,
+		"allowed_roles":            append([]string(nil), s.allowedRoles...),
+		"labels":                   cloneStringMap(s.labels),
+		"version":                  agentVersion,
+		"bundle_revision":          bundleRevision,
+		"bundle_built_at":          bundleBuiltAt,
+		"pid":                      os.Getpid(),
+		"os":                       runtime.GOOS,
+		"arch":                     runtime.GOARCH,
+		"cpu_num":                  runtime.NumCPU(),
+		"goroutines":               runtime.NumGoroutine(),
+		"uptime_sec":               int64(time.Since(processStartedAt).Seconds()),
+		"started_at":               processStartedAt.Format(time.RFC3339),
+		"mem_alloc_mb":             float64(mem.Alloc) / 1024 / 1024,
+		"mem_sys_mb":               float64(mem.Sys) / 1024 / 1024,
+		"jobs_total":               totalJobs,
+		"jobs_running":             runningJobs,
+		"host_metrics":             host,
+		"capacity":                 capacity,
+		"agent_validity":           capacity,
+		"business_loader":          strings.TrimSpace(s.businessLoaderBin) != "",
+		"business_loader_path":     s.businessLoaderBin,
+		"namespace_business_pool":  true,
+		"client_runtime":           "namespace_quic_worker_pool_v2",
+		"seed_loader":              strings.TrimSpace(s.seedLoaderBin) != "",
+		"seed_loader_path":         s.seedLoaderBin,
+		"wg_loader":                strings.TrimSpace(s.wgLoaderBin) != "",
+		"wg_loader_path":           s.wgLoaderBin,
+		"mixed_journey":            true,
+		"real_business":            true,
+		"namespace_mode":           namespaceSupported,
+		"wireguard_mode":           probeWithMode.ResolvedMode,
+		"wireguard_userspace_path": probeWithMode.UserspacePath,
+		"ip_cmd_path":              ipPath,
+		"ip_cmd_error":             errorText(ipErr),
+		"wg_cmd_path":              wgPath,
+		"wg_cmd_error":             errorText(wgErr),
+		"curl_cmd_path":            curlPath,
+		"curl_cmd_error":           errorText(curlErr),
+		"categraf_available":       categrafPath != "",
+		"categraf_path":            categrafPath,
+		"categraf_error":           errorText(categrafErr),
+		"categraf_fingerprint":     categrafFingerprint,
+		"iperf3_available":         iperf3Info.Available,
+		"iperf3_path":              iperf3Info.Path,
+		"iperf3_source":            iperf3Info.Source,
+		"iperf3_version":           iperf3Info.Version,
+		"iperf3_error":             iperf3Info.Error,
+		"time":                     time.Now().Format(time.RFC3339),
 	})
 }
 
@@ -179,12 +197,8 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) assessAgentCapacity(req agentcapacity.Request) agentcapacity.Assessment {
-	namespaceSupported := false
-	if runtime.GOOS == "linux" {
-		_, ipErr := exec.LookPath("ip")
-		_, wgErr := exec.LookPath("wg")
-		namespaceSupported = ipErr == nil && wgErr == nil
-	}
+	wireGuard := s.wireGuardCapability(req.RequireNamespace, req.RequireNamespace)
+	namespaceSupported := s.wireGuardClientModeAvailable(wireGuard)
 	s.mu.Lock()
 	runningJobs := 0
 	for _, job := range s.jobs {
@@ -197,7 +211,29 @@ func (s *Server) assessAgentCapacity(req agentcapacity.Request) agentcapacity.As
 	s.mu.Unlock()
 	host := agentcapacity.CollectHost(namespaceSupported)
 	runtimeState := s.currentAgentRuntime(host.CPUCount, runningJobs)
-	return agentcapacity.Evaluate(host, runtimeState, req)
+	assessment := agentcapacity.Evaluate(host, runtimeState, req)
+	if req.RequireNamespace && !namespaceSupported {
+		assessment.Reasons = append(assessment.Reasons, wireGuard.Error)
+		if mode, reason := resolveWireGuardMode("auto"); mode == "" {
+			assessment.Reasons = append(assessment.Reasons, reason)
+		}
+	}
+	return assessment
+}
+
+// wireGuardClientModeAvailable reports whether this Agent can create
+// WireGuard clients at all. Kernel WireGuard is preferred, but a host whose
+// kernel has no WireGuard device type can still build tunnels through
+// wireguard-go, so reporting those hosts as unsupported would wrongly lock
+// them out of the whole multi-WG workflow.
+func (s *Server) wireGuardClientModeAvailable(probe wireGuardProbeResult) bool {
+	mode, _ := resolveWireGuardMode("auto")
+	if mode != "" {
+		return true
+	}
+	// Fall back to the cached probe so a host that was healthy a moment ago is
+	// not flipped to unsupported by a transient probe failure.
+	return probe.Available
 }
 
 func installedBundleMetadata() (string, string) {

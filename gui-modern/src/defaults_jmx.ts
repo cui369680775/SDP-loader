@@ -152,6 +152,7 @@ const DEFAULT_ENVIRONMENT: TestEnvironmentConfig = {
   name: "默认测试环境",
   controllerHost: "192.168.91.243",
   controllerPort: 60001,
+  adminPort: 65443,
   controllerScheme: "https",
   businessBaseUrl: "https://10.0.0.10",
   gatewayHost: "",

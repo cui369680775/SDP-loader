@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -109,16 +110,18 @@ type MonitoringPrometheusConfig struct {
 }
 
 type MonitoringNode struct {
-	NodeID        string `json:"node_id"`
-	DisplayName   string `json:"display_name,omitempty"`
-	Source        string `json:"source,omitempty"`
-	CategrafAgent string `json:"categraf_agent_id,omitempty"`
-	Selector      string `json:"selector,omitempty"`
-	PrometheusURL string `json:"prometheus_url,omitempty"`
-	BearerToken   string `json:"prometheus_bearer_token,omitempty"`
-	InsecureTLS   bool   `json:"prometheus_insecure_tls,omitempty"`
-	LabelName     string `json:"label_name,omitempty"`
-	LabelValue    string `json:"label_value,omitempty"`
+	NodeID              string  `json:"node_id"`
+	DisplayName         string  `json:"display_name,omitempty"`
+	NetworkInterface    string  `json:"network_interface,omitempty"`
+	NetworkCapacityMbps float64 `json:"network_capacity_mbps,omitempty"`
+	Source              string  `json:"source,omitempty"`
+	CategrafAgent       string  `json:"categraf_agent_id,omitempty"`
+	Selector            string  `json:"selector,omitempty"`
+	PrometheusURL       string  `json:"prometheus_url,omitempty"`
+	BearerToken         string  `json:"prometheus_bearer_token,omitempty"`
+	InsecureTLS         bool    `json:"prometheus_insecure_tls,omitempty"`
+	LabelName           string  `json:"label_name,omitempty"`
+	LabelValue          string  `json:"label_value,omitempty"`
 }
 
 type MonitoringPoint struct {
@@ -340,6 +343,11 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 			hostsRun = true
 		}
 	}
+	configTOML, err := s.managedCategrafConfig(req, hostsRun)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if err := writeCategrafJobMeta(dir, categrafJobMeta{MonitorRunID: req.MonitorRunID, NodeID: req.NodeID, HostsRun: hostsRun}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("write Categraf job metadata: %v", err)})
 		return
@@ -349,7 +357,7 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	configPath := filepath.Join(dir, "conf", "config.toml")
-	if err := os.WriteFile(configPath, []byte(req.ConfigTOML), 0o600); err != nil {
+	if err := os.WriteFile(configPath, []byte(configTOML), 0o600); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -402,6 +410,34 @@ func (s *Server) handleCategrafStart(w http.ResponseWriter, r *http.Request) {
 		_ = os.Remove(filepath.Join(item.RemoteDir, "pid"))
 	}()
 	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) managedCategrafConfig(req ManagedCategrafRequest, hostsRun bool) (string, error) {
+	if !hostsRun || strings.TrimSpace(s.listen) == "" {
+		return req.ConfigTOML, nil
+	}
+	if s.monitoring == nil {
+		return "", fmt.Errorf("local monitoring manager is unavailable")
+	}
+	run, err := s.monitoring.get(req.MonitorRunID)
+	if err != nil {
+		return "", err
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(s.listen))
+	if err != nil {
+		return "", fmt.Errorf("invalid Agent listen address for local Categraf receiver: %w", err)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", fmt.Errorf("invalid Agent listen port for local Categraf receiver")
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return buildCategrafRemoteWriteConfig(run, "http://"+net.JoinHostPort(host, port), req.NodeID)
 }
 
 func writeCategrafKernelInputs(confDir string) error {
@@ -1372,7 +1408,12 @@ func (m *monitoringManager) collectPrometheusOnce(ctx context.Context, run *moni
 			run.promClients[node.NodeID] = client
 		}
 		for _, metric := range monitoringMetricDefinitions {
-			query := metric.query(node.Selector)
+			querySelector := node.Selector
+			if (metric.name == "network_rx_bps" || metric.name == "network_tx_bps") && strings.TrimSpace(node.NetworkInterface) != "" {
+				// 网络资源验收按配置网卡采样，避免把多块网卡的总流量误当成目标链路利用率。
+				querySelector = appendPrometheusDeviceMatcher(querySelector, node.NetworkInterface)
+			}
+			query := metric.query(querySelector)
 			points, err := queryPrometheusInstant(ctx, client, cfg, node, query, now)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -1405,6 +1446,19 @@ func promMatcher(selector string) string {
 		return ""
 	}
 	return "," + selector
+}
+
+// appendPrometheusDeviceMatcher 为网络查询追加安全转义后的 device 标签。
+func appendPrometheusDeviceMatcher(selector, device string) string {
+	device = strings.TrimSpace(device)
+	if device == "" {
+		return selector
+	}
+	selector = strings.TrimSpace(strings.Trim(selector, "{}"))
+	if selector == "" {
+		return "device=" + strconv.Quote(device)
+	}
+	return selector + ",device=" + strconv.Quote(device)
 }
 
 var monitoringMetricDefinitions = []monitoringMetricDefinition{

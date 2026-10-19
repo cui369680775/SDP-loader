@@ -962,6 +962,10 @@ func applyExtracts(resp APIResponse, extracts map[string]string, ctx map[string]
 			continue
 		}
 		ctx[key] = strings.TrimSpace(fmt.Sprintf("%v", v))
+		if normalized := normalizeListContextValue(v); normalized != "" {
+			ctx[key] = normalized
+			continue
+		}
 	}
 }
 
@@ -2134,6 +2138,9 @@ func applyAccessPolicyWireGuardContext(resp APIResponse, cfg Config, ctx map[str
 	if value := joinStringList(dc["allowIps"]); value != "" {
 		setWireGuardContextAliases(ctx, "allowed_ips", value)
 	}
+	if value := joinStringList(dc["dnsServers"]); value != "" {
+		setWireGuardContextAliases(ctx, "dns", value)
+	}
 	if endpoint := resolveWireGuardEndpoint(cfg); endpoint != "" {
 		setWireGuardContextAliases(ctx, "endpoint", endpoint)
 	}
@@ -2175,6 +2182,21 @@ func extractStringFromMap(m map[string]any, key string) string {
 	}
 }
 
+func normalizeListContextValue(raw any) string {
+	switch value := raw.(type) {
+	case []any, []string:
+		return joinStringList(value)
+	case string:
+		text := strings.TrimSpace(value)
+		if strings.HasPrefix(text, "[") {
+			var parsed any
+			if err := json.Unmarshal([]byte(text), &parsed); err == nil {
+				return joinStringList(parsed)
+			}
+		}
+	}
+	return ""
+}
 func joinStringList(raw any) string {
 	switch items := raw.(type) {
 	case []any:
@@ -2239,6 +2261,10 @@ func setWireGuardContextAliases(ctx map[string]string, name, value string) {
 		ctx["wireguard_allowed_ips"] = value
 		ctx["wg_allowed_ips"] = value
 		ctx["allowed_ips"] = value
+	case "dns":
+		ctx["wireguard_dns"] = value
+		ctx["wg_dns"] = value
+		ctx["dns"] = value
 	case "endpoint":
 		ctx["wireguard_endpoint"] = value
 		ctx["wg_endpoint"] = value
@@ -2285,10 +2311,14 @@ func buildRiskData(u User, cfg Config) any {
 }
 
 func doPOST(client *http.Client, cfg Config, path string, headers map[string]string, body any) (APIResponse, int, string, error) {
-	return doRequest(client, cfg, http.MethodPost, path, headers, body, nil, false)
+	return doRequestWithHTTPFallback(client, cfg, http.MethodPost, path, headers, body, nil, false)
 }
 
 func doRequest(client *http.Client, cfg Config, method, path string, headers map[string]string, body any, successCodes map[string]struct{}, skipBusinessCode bool) (APIResponse, int, string, error) {
+	return doRequestWithHTTPFallback(client, cfg, method, path, headers, body, successCodes, skipBusinessCode)
+}
+
+func doRequestWithHTTPFallback(client *http.Client, cfg Config, method, path string, headers map[string]string, body any, successCodes map[string]struct{}, skipBusinessCode bool) (APIResponse, int, string, error) {
 	body = coerceStructuredBody(body, headers)
 	body = normalizeRequestBody(path, body)
 	var bodyReader io.Reader
@@ -2313,7 +2343,7 @@ func doRequest(client *http.Client, cfg Config, method, path string, headers map
 		req.Header.Set(k, v)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := doRequestWithTransportFallback(client, cfg, req, body)
 	if err != nil {
 		return APIResponse{}, 0, "", err
 	}
@@ -2354,6 +2384,56 @@ func doRequest(client *http.Client, cfg Config, method, path string, headers map
 	}
 
 	return apiResp, resp.StatusCode, string(respBody), nil
+}
+
+func doRequestWithTransportFallback(client *http.Client, cfg Config, req *http.Request, body any) (*http.Response, error) {
+	resp, err := client.Do(req)
+	if err == nil || !isQUICTransportFailure(err) {
+		return resp, err
+	}
+
+	// Some customer networks forward TCP/443 but drop or mishandle QUIC
+	// packets to the same endpoint. The SDP control endpoint advertises both
+	// transports, so retry only QUIC handshakes/idle timeouts over HTTP/1.1.
+	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.Insecure} //nolint:gosec // Internal test endpoints use self-signed certificates.
+	transport := &http.Transport{
+		TLSClientConfig:   tlsConfig,
+		DisableKeepAlives: cfg.Mode == ModeNewConnection,
+	}
+	defer transport.CloseIdleConnections()
+	fallbackClient := &http.Client{Transport: transport, Timeout: cfg.Timeout}
+	fallbackReq, err := cloneRequest(req, body)
+	if err != nil {
+		return nil, err
+	}
+	return fallbackClient.Do(fallbackReq)
+}
+
+func cloneRequest(req *http.Request, body any) (*http.Request, error) {
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	clone, err := http.NewRequest(req.Method, req.URL.String(), reader)
+	if err != nil {
+		return nil, err
+	}
+	clone.Header = req.Header.Clone()
+	return clone, nil
+}
+
+func isQUICTransportFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "timeout: no recent network activity") ||
+		strings.Contains(message, "handshake timeout") ||
+		strings.Contains(message, "no recent network activity")
 }
 
 func requestEvidence(method string, cfg Config, path string, headers map[string]string, body any) string {

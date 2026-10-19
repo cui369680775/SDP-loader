@@ -1,5 +1,73 @@
 import { describe, expect, it } from "vitest";
-import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, nextCapacityPeakProbe, nextTunnelPeakProbe, resolvePeakProbeBounds, udpOfferMbps } from "./acceptanceTask";
+import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, hasUdpReceiverProof, isReusableWireGuardPool, isStaleWireGuardPool, isUnreadyWireGuardPool, newConnectionOfferCps, nextCapacityPeakProbe, nextTunnelPeakProbe, readyWireGuardNamespace, resolvePeakProbeBounds, runningTunnelServerJobIds, tunnelServerStatusMatchesPort, udpOfferMbps, wireGuardNamespaceFromStatus } from "./acceptanceTask";
+
+describe("tunnel preflight evidence", () => {
+  it("reuses an iperf server only when its live job command listens on the requested port", () => {
+    expect(tunnelServerStatusMatchesPort({ status: "running", command: "iperf3 -s -p 10022 --forceflush" }, 10022)).toBe(true);
+    expect(tunnelServerStatusMatchesPort({ status: "running", command: "iperf3 -s --port=10022" }, 10022)).toBe(true);
+    expect(tunnelServerStatusMatchesPort({ status: "stopped", command: "iperf3 -s -p 10022" }, 10022)).toBe(false);
+    expect(tunnelServerStatusMatchesPort({ status: "running", command: "iperf3 -s -p 10023" }, 10022)).toBe(false);
+    expect(tunnelServerStatusMatchesPort({ status: "running" }, 10022)).toBe(false);
+  });
+
+  it("does not reuse wildcard or wrong-address servers when a UDP reply address is required", () => {
+    expect(tunnelServerStatusMatchesPort({ status: "running", command: "iperf3 -s -p 10022 -B 10.19.174.103" }, 10022, "10.19.174.103")).toBe(true);
+    expect(tunnelServerStatusMatchesPort({ status: "running", command: "iperf3 -s --port=10022 --bind=10.19.174.103" }, 10022, "10.19.174.103")).toBe(true);
+    expect(tunnelServerStatusMatchesPort({ status: "running", command: "iperf3 -s -p 10022" }, 10022, "10.19.174.103")).toBe(false);
+    expect(tunnelServerStatusMatchesPort({ status: "running", command: "iperf3 -s -p 10022 -B 10.255.255.1" }, 10022, "10.19.174.103")).toBe(false);
+  });
+
+  it("recovers only running tunnel-server jobs from the live Agent job list", () => {
+    expect(runningTunnelServerJobIds({ jobs: [
+      { job_id: "tunnel-server-live", status: "running" },
+      { job_id: "tunnel-server-old", status: "done" },
+      { job_id: "tunnel-client-live", status: "running" }
+    ] })).toEqual(["tunnel-server-live"]);
+    expect(runningTunnelServerJobIds({ jobs: [] })).toEqual([]);
+    expect(runningTunnelServerJobIds(null)).toEqual([]);
+  });
+
+  it("requires nonzero server-reported UDP receiver packets", () => {
+    expect(hasUdpReceiverProof('{"event":"end","data":{"sum_sent":{"bits_per_second":1000000,"packets":80},"sum_received":{"bits_per_second":950000,"packets":76}}}')).toBe(true);
+    expect(hasUdpReceiverProof('{"event":"end","data":{"sum_sent":{"bits_per_second":1000000,"packets":80}}}')).toBe(false);
+    expect(hasUdpReceiverProof('{"event":"end","data":{"sum_received":{"bits_per_second":0,"packets":0}}}')).toBe(false);
+    expect(hasUdpReceiverProof("not json")).toBe(false);
+  });
+
+  it("does not reuse live but unready or expired WireGuard pools", () => {
+    expect(isReusableWireGuardPool({ alive_clients: 1, ready_clients: 1, namespace_prefix: "client" })).toBe(true);
+    expect(isReusableWireGuardPool({ alive_clients: 1, ready_clients: 0, namespace_prefix: "client" })).toBe(false);
+    expect(isReusableWireGuardPool({ alive_clients: 0, ready_clients: 1, namespace_prefix: "client" })).toBe(false);
+    expect(isReusableWireGuardPool({ alive_clients: 1, ready_clients: 1, namespace_prefix: "client", expired: true })).toBe(false);
+  });
+
+  it("only schedules live pools with zero ready clients for targeted cleanup", () => {
+    expect(isUnreadyWireGuardPool({ clients_job_id: "job", alive_clients: 1, ready_clients: 0 })).toBe(true);
+    expect(isUnreadyWireGuardPool({ clients_job_id: "job", alive_clients: 1, ready_clients: 1 })).toBe(false);
+    expect(isUnreadyWireGuardPool({ clients_job_id: "job", alive_clients: 0, ready_clients: 0 })).toBe(false);
+    expect(isUnreadyWireGuardPool({ clients_job_id: "job", alive_clients: 1, ready_clients: 0, expired: true })).toBe(false);
+  });
+
+  it("requires a fresh job status to contain an explicitly ready namespace", () => {
+    expect(readyWireGuardNamespace({ status: "done" })).toBeUndefined();
+    expect(readyWireGuardNamespace({ summary: { health_clients: [{ ready: false, namespace: "client-001" }] } })).toBeUndefined();
+    expect(readyWireGuardNamespace({ summary: { health_clients: [{ ready: true, namespace: "client-001" }] } })).toBe("client-001");
+  });
+
+  it("returns only a namespace that the fresh job status says still exists", () => {
+    expect(wireGuardNamespaceFromStatus({ summary: { health_clients: [{ namespace: "client-001", namespace_exists: true, interface_exists: true, peer_configured: true }] } })).toBe("client-001");
+    expect(wireGuardNamespaceFromStatus({ summary: { health_clients: [{ namespace: "client-001", namespace_exists: false }] } })).toBeUndefined();
+    expect(wireGuardNamespaceFromStatus({ status: "done" })).toBeUndefined();
+  });
+});
+
+describe("newConnectionOfferCps", () => {
+  it("offers headroom without changing the acceptance guarantee", () => {
+    expect(newConnectionOfferCps(800)).toBe(1000);
+    expect(newConnectionOfferCps(2000)).toBe(2500);
+    expect(newConnectionOfferCps(6101)).toBe(7627);
+  });
+});
 
 describe("acceptanceServicePorts", () => {
 	it("keeps throughput and new-connection services apart on the shipped defaults", () => {
@@ -301,6 +369,15 @@ describe("tunnel acceptance task", () => {
 });
 
 describe("agent resource gate", () => {
+  it("cannot pass a completed online observation below target or without keepalive evidence", () => {
+    expect(evaluateCapacityAcceptance({ metric:"online_users", target:960, phase:"done", readyClients:959, healthRows:960 })).toMatchObject({state:"fail", actual:959});
+    expect(evaluateCapacityAcceptance({ metric:"online_users", target:960, phase:"done", readyClients:960, healthRows:960, observationFailed:true })).toMatchObject({state:"inconclusive"});
+  });
+  it("limits total load by each assigned share instead of summed capacity", () => {
+    const agents = [{ suggested_max_online_users: 1000 }, { suggested_max_online_users: 100 }];
+    expect(agentResourceGate(agents, 201, [50, 50])).toMatchObject({ suggested: 200, exhausted: true });
+    expect(agentResourceGate(agents, 900, [90, 10])).toMatchObject({ suggested: 1000, exhausted: false });
+  });
 	it("stays open without an Agent snapshot so unsupplied evaluations behave exactly as before", () => {
 		expect(agentResourceGate(undefined)).toEqual({ exhausted: false, reasons: [], explanation: "" });
 		expect(agentResourceGate(null)).toMatchObject({ exhausted: false });
@@ -494,4 +571,13 @@ describe("capacity peak probe", () => {
 	it("reports inconclusive when a step never reached a terminal verdict", () => {
 		expect(nextCapacityPeakProbe({ currentTarget: 3000, currentState: "running", ceiling: 8000, resolution: 100 })).toMatchObject({ state: "inconclusive" });
 	});
+});
+
+
+describe("wireguard stale pool cleanup", () => {
+  it("cleans dead pools even when the previous job is not marked unready", () => {
+    expect(isStaleWireGuardPool({ clients_job_id: "old", alive_clients: 0, ready_clients: 0, expired: false })).toBe(true);
+    expect(isStaleWireGuardPool({ clients_job_id: "unready", alive_clients: 1, ready_clients: 0, expired: false })).toBe(true);
+    expect(isStaleWireGuardPool({ clients_job_id: "healthy", alive_clients: 1, ready_clients: 1, expired: false, namespace_prefix: "sdp-client-x" })).toBe(false);
+  });
 });

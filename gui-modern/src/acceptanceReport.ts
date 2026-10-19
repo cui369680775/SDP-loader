@@ -7,6 +7,8 @@
  * Markdown / HTML / CSV / JSON 四种导出，图用自绘 SVG 内嵌，不依赖运行时图表库。
  */
 
+import type { MonitoringSnapshot } from './monitoringTypes';
+
 export type AcceptanceMetricKey = "tunnel" | "online_users" | "concurrent_connections" | "new_connections";
 
 export type AcceptanceVerdictState = "pass" | "fail" | "inconclusive";
@@ -15,7 +17,19 @@ export type AcceptanceSeriesPoint = { time: string; value: number };
 
 export type AcceptanceProbeRow = { target: number; actual?: number; state: string; explanation: string };
 
+/** 资源红线的逐节点证据，避免集群平均值掩盖热点节点。 */
+export type AcceptanceResourceCheck = {
+  node: string; metric: string; label: string; threshold: number; peak: number | null; unit: string;
+  state: "pass" | "fail" | "inconclusive"; sampleCount: number; firstViolationAt?: string;
+};
+
+export type AcceptanceResourceEvidence = {
+  state: "pass" | "fail" | "inconclusive"; summary: string;
+  checks: AcceptanceResourceCheck[]; snapshot?: MonitoringSnapshot;
+};
+
 export type AcceptanceVerdictRecord = {
+  testRunId?: string;
   metric: AcceptanceMetricKey;
   metricLabel: string;
   state: AcceptanceVerdictState;
@@ -34,6 +48,8 @@ export type AcceptanceVerdictRecord = {
   seriesTitle?: string;
   series: AcceptanceSeriesPoint[];
   probeRows?: AcceptanceProbeRow[];
+  /** 本次验收对应的服务端资源证据，随结论和历史记录保存。 */
+  resource?: AcceptanceResourceEvidence;
 };
 
 export const ACCEPTANCE_METRIC_ORDER: AcceptanceMetricKey[] = ["tunnel", "online_users", "concurrent_connections", "new_connections"];
@@ -66,6 +82,85 @@ export function isTerminalAcceptanceState(state: string | undefined): state is A
 export function acceptanceRate(record: Pick<AcceptanceVerdictRecord, "target" | "actual">): string {
   if (record.actual === null || record.target <= 0) return "-";
   return `${((record.actual / record.target) * 100).toFixed(1)}%`;
+}
+
+const RESOURCE_POLICIES = [
+  { metric: "cpu_usage_pct", label: "CPU 使用率", threshold: 90, unit: "%" },
+  { metric: "memory_used_pct", label: "内存使用率", threshold: 90, unit: "%" },
+  { metric: "disk_io_util_pct", label: "磁盘 I/O 使用率", threshold: 90, unit: "%" }
+] as const;
+
+const NETWORK_RESOURCE_THRESHOLD = 90;
+
+/** 将监控序列统一换算为 Mbps，避免 bps/MBps 单位差异污染带宽利用率。 */
+function toMbps(value: number, unit: string): number {
+  const normalized = unit.toLowerCase().replace(/\s+/g, "");
+  if (normalized.includes("mbps") || normalized.includes("mbit")) return value;
+  if (normalized.includes("kbps") || normalized.includes("kbit")) return value / 1000;
+  if (normalized.includes("mb/s") || normalized.includes("mbyte")) return value * 8;
+  if (normalized.includes("kb/s") || normalized.includes("kbyte")) return value * 8 / 1000;
+  return value / 1_000_000;
+}
+
+/** 按本次快照的有效采样做资源门禁；缺少 CPU 证据时不能宣称资源满足。 */
+export function evaluateAcceptanceResources(snapshot: MonitoringSnapshot | null | undefined): AcceptanceResourceEvidence {
+  if (!snapshot) return { state: "inconclusive", summary: "缺少本次验收对应的服务端资源快照。", checks: [] };
+  const checks: AcceptanceResourceCheck[] = [];
+  for (const series of snapshot.series || []) {
+    const policy = RESOURCE_POLICIES.find((item) => item.metric === series.metric);
+    if (!policy) continue;
+    const values = (series.points || []).filter((point) => Number.isFinite(Number(point.value)));
+    if (!values.length) continue;
+    const peak = Math.max(...values.map((point) => Number(point.value)));
+    checks.push({ node: series.node_id, metric: series.metric, label: policy.label, threshold: policy.threshold, peak, unit: series.unit || policy.unit,
+      state: peak >= policy.threshold ? "fail" : "pass", sampleCount: values.length, firstViolationAt: values.find((point) => Number(point.value) >= policy.threshold)?.at });
+  }
+  // 网络只有在节点显式配置单向容量后才进入门禁；未配置时保留提示但不猜测链路速率。
+  for (const node of snapshot.nodes || []) {
+    const capacity = Number(node.network_capacity_mbps);
+    if (!Number.isFinite(capacity) || capacity <= 0) continue;
+    for (const direction of ["rx", "tx"] as const) {
+      const metric = `network_${direction}_bps`;
+      const series = (snapshot.series || []).find((item) => item.node_id === node.node_id && item.metric === metric);
+      const values = (series?.points || []).filter((point) => Number.isFinite(Number(point.value)));
+      const label = `网络 ${direction.toUpperCase()} 利用率${node.network_interface ? `（${node.network_interface}）` : ""}`;
+      if (!series || !values.length) {
+        checks.push({ node: node.node_id, metric: `${metric}_util_pct`, label, threshold: NETWORK_RESOURCE_THRESHOLD, peak: null, unit: "%", state: "inconclusive", sampleCount: 0 });
+        continue;
+      }
+      const peak = Math.max(...values.map((point) => (toMbps(Number(point.value), series.unit) / capacity) * 100));
+      checks.push({ node: node.node_id, metric: `${metric}_util_pct`, label, threshold: NETWORK_RESOURCE_THRESHOLD, peak, unit: "%", state: peak >= NETWORK_RESOURCE_THRESHOLD ? "fail" : "pass", sampleCount: values.length, firstViolationAt: values.find((point) => (toMbps(Number(point.value), series.unit) / capacity) * 100 >= NETWORK_RESOURCE_THRESHOLD)?.at });
+    }
+  }
+  const requiredMetrics = ["cpu_usage_pct", "memory_used_pct", "disk_io_util_pct"];
+  const requiredNodeIds = [...new Set((snapshot.nodes || []).map((node) => node.node_id).filter(Boolean))];
+  const scopedNodeIds = requiredNodeIds.length ? requiredNodeIds : [...new Set(checks.map((item) => item.node))];
+  const missingMetrics = scopedNodeIds.flatMap((nodeId) => requiredMetrics
+    .filter((metric) => !checks.some((item) => item.node === nodeId && item.metric === metric))
+    .map((metric) => `${nodeId}:${metric}`));
+  if (missingMetrics.length) return { state: "inconclusive", summary: `缺少资源采样：${missingMetrics.join("、")}，资源门禁无法完整判定。`, checks, snapshot };
+  const state = checks.some((item) => item.state === "fail") ? "fail" : checks.some((item) => item.state === "inconclusive") ? "inconclusive" : "pass";
+  const configuredNetworkNodes = (snapshot.nodes || []).filter((node) => Number(node.network_capacity_mbps) > 0);
+  const summary = state === "fail"
+    ? `服务端资源突破 90% 红线（${checks.filter((item) => item.state === "fail").map((item) => `${item.node}/${item.label}`).join("、")}）。`
+    : state === "inconclusive"
+      ? "已配置网卡容量，但 RX/TX 资源采样不完整，网络资源门禁无法判定。"
+    : configuredNetworkNodes.length
+      ? "服务端 CPU、内存、磁盘 I/O 和已配置网卡利用率均未突破 90% 验收红线。"
+      : "服务端 CPU、内存和磁盘 I/O 均未突破 90% 验收红线；网络带宽因缺少接口容量基线未纳入判定。";
+  return { state, summary, checks, snapshot };
+}
+
+/** 将资源门禁合并到业务结论，并保留原始资源证据供报告导出。 */
+export function attachAcceptanceResources(record: AcceptanceVerdictRecord, snapshot: MonitoringSnapshot | null | undefined): AcceptanceVerdictRecord {
+  const resource = evaluateAcceptanceResources(snapshot);
+  const state = record.state === "fail" || resource.state === "fail" ? "fail" : record.state === "inconclusive" || resource.state === "inconclusive" ? "inconclusive" : "pass";
+  return { ...record, state, resource, description: [record.description, `资源门禁：${resource.summary}`].filter(Boolean).join("。") };
+}
+
+/** 将同一轮资源快照绑定到全部验收指标，保证四项指标导出使用同一份设备证据。 */
+export function attachAcceptanceResourcesToRecords(records: AcceptanceVerdictRecord[], snapshot: MonitoringSnapshot | null | undefined): AcceptanceVerdictRecord[] {
+  return (records || []).map((record) => attachAcceptanceResources(record, snapshot));
 }
 
 /* ---------------- 结论仓库：每个验收项只保留最近一条终态结论 ---------------- */
@@ -232,6 +327,19 @@ function overviewTableRows(records: AcceptanceVerdictRecord[]): string[][] {
   ]);
 }
 
+function resourceMarkdown(record: AcceptanceVerdictRecord): string[] {
+  if (!record.resource) return ["- 资源门禁：未绑定本次资源快照（旧记录）。"];
+  const lines = [`- 资源门禁：${record.resource.summary}`, "", "资源检查：", "| 节点 | 指标 | 红线 | 峰值 | 采样点 | 状态 |", "| --- | --- | --- | --- | --- | --- |"];
+  lines.push(...record.resource.checks.map((item) => `| ${item.node} | ${item.label} | ${item.threshold} ${item.unit} | ${item.peak === null ? "-" : formatValue(item.peak)} ${item.unit} | ${item.sampleCount} | ${acceptanceStateLabel(item.state)} |`));
+  return lines;
+}
+
+function resourceHtml(record: AcceptanceVerdictRecord): string {
+  if (!record.resource) return "<p>资源门禁：未绑定本次资源快照（旧记录）。</p>";
+  const rows = record.resource.checks.map((item) => `<tr><td>${escapeXml(item.node)}</td><td>${escapeXml(item.label)}</td><td>${escapeXml(`${item.threshold} ${item.unit}`)}</td><td>${escapeXml(item.peak === null ? "-" : `${formatValue(item.peak)} ${item.unit}`)}</td><td>${item.sampleCount}</td><td>${escapeXml(acceptanceStateLabel(item.state))}</td></tr>`).join("");
+  return `<h4>资源门禁</h4><p>${escapeXml(record.resource.summary)}</p><table><thead><tr><th>节点</th><th>指标</th><th>红线</th><th>峰值</th><th>采样点</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
 function csvCell(value: unknown): string {
   const text = String(value ?? "");
   return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
@@ -267,7 +375,8 @@ export function buildAcceptanceMarkdownReport(records: AcceptanceVerdictRecord[]
       `- 目标：${targetText(record)}；实测：${actualText(record)}；达成率：${acceptanceRate(record)}`,
       `- 判定说明：${record.description || "-"}`,
       `- 首个失败样本：${record.firstFailure || "-"}`,
-      `- 判定时间：${record.judgedAt}`
+      `- 判定时间：${record.judgedAt}`,
+      ...resourceMarkdown(record)
     );
     if (record.probeRows?.length) {
       lines.push(
@@ -317,6 +426,7 @@ export function buildAcceptanceHtmlReport(records: AcceptanceVerdictRecord[], op
     <tr><th>首个失败样本</th><td>${esc(record.firstFailure || "-")}</td></tr>
     <tr><th>判定时间</th><td>${esc(record.judgedAt)}</td></tr>
   </tbody></table>
+  ${resourceHtml(record)}
   ${figure ? `<img alt="${esc(figure.title)}" src="${acceptanceFigureDataUri(figure.svg)}" style="width:100%;max-width:960px;border:1px solid #e2e8f0;border-radius:6px;margin:8px 0 16px"/>` : ""}
   ${series ? `<details><summary>采样数据（共 ${record.series.length} 点${record.series.length > SERIES_PREVIEW ? `，展示最近 ${SERIES_PREVIEW} 点` : ""}）</summary><table><thead><tr><th>时间</th><th>数值(${esc(record.unit)})</th></tr></thead><tbody>${series}</tbody></table></details>` : ""}
 </section>`;
@@ -354,7 +464,7 @@ export function buildAcceptanceCsvReport(records: AcceptanceVerdictRecord[], opt
   const generatedAt = options.generatedAt || new Date().toLocaleString();
   const sections: string[] = [
     [
-      "acceptance_verdict,metric,target,target_unit,actual,actual_unit,state,rate,judged_at,agents,target_endpoint,headline,description,first_failure",
+      "acceptance_verdict,metric,target,target_unit,actual,actual_unit,state,rate,judged_at,agents,target_endpoint,headline,description,first_failure,resource_state,resource_summary",
       ...records.map((record) => [
         "acceptance_verdict",
         csvCell(record.metricLabel),
@@ -369,7 +479,9 @@ export function buildAcceptanceCsvReport(records: AcceptanceVerdictRecord[], opt
         csvCell(record.targetEndpoint || ""),
         csvCell(record.headline),
         csvCell(record.description),
-        csvCell(record.firstFailure || "")
+        csvCell(record.firstFailure || ""),
+        csvCell(record.resource?.state || ""),
+        csvCell(record.resource?.summary || "")
       ].join(","))
     ].join("\n")
   ];
@@ -385,6 +497,25 @@ export function buildAcceptanceCsvReport(records: AcceptanceVerdictRecord[], opt
         csvCell(record.unit)
       ].join(","))
     ].join("\n"));
+    if (record.resource?.checks.length) {
+      sections.push([
+        "acceptance_resource,metric,node,label,threshold,peak,unit,state,sample_count,first_violation_at",
+        ...record.resource.checks.map((item) => [
+          "acceptance_resource", csvCell(item.metric), csvCell(item.node), csvCell(item.label), csvCell(item.threshold),
+          csvCell(item.peak === null ? "" : item.peak), csvCell(item.unit), csvCell(acceptanceStateLabel(item.state)), csvCell(item.sampleCount), csvCell(item.firstViolationAt || "")
+        ].join(","))
+      ].join("\n"));
+    }
+    // CSV 额外输出原始设备采样，便于验收后按节点和时间窗复核峰值。
+    const resourceSeries = record.resource?.snapshot?.series || [];
+    if (resourceSeries.length) {
+      sections.push([
+        "acceptance_resource_sample,metric,node,time,value,unit",
+        ...resourceSeries.flatMap((series) => (series.points || []).map((point) => [
+          "acceptance_resource_sample", csvCell(series.metric), csvCell(series.node_id), csvCell(point.at), csvCell(point.value ?? ""), csvCell(series.unit)
+        ].join(",")))
+      ].join("\n"));
+    }
   });
   sections.push(`report_meta,generated_at,verdict_count,verdicts,${csvCell(generatedAt)},${records.length},${csvCell(acceptanceStateLabelSummary(records))}`);
   return sections.join("\n\n");

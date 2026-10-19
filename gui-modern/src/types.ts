@@ -87,6 +87,8 @@ export interface TestEnvironmentConfig {
   name: string;
   controllerHost: string;
   controllerPort: number;
+  /** 管理平台端口；铺底数据「取测试环境地址」按控制器主机 + 该端口拼接。 */
+  adminPort: number;
   controllerScheme: "http" | "https";
   businessBaseUrl: string;
   gatewayHost: string;
@@ -153,6 +155,7 @@ export interface TunnelTestConfig {
   protocol: "tcp" | "udp";
   server: string;
   port: number;
+  additionalServerPorts?: number[];
   durationSec: number;
   parallel: number;
   bandwidth: string;
@@ -240,6 +243,9 @@ export interface BusinessTestConfig {
   maxErrorRatePercent: number;
   maxP95Ms: number;
   mockServerPort?: number;
+  mockServerAgentId?: string;
+  acceptancePoolSize?: number;
+  acceptanceParticipantCount?: number;
   minSamplesForAutoStop: number;
   wireguardInterface: string;
   contextPath: string;

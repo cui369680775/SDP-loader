@@ -136,6 +136,13 @@ export function monitoringNodeDisplayName(node: MonitoringNodeConfig, agents: Ag
   return String(node.node_id || "").trim() || "未命名节点";
 }
 
+export function bindCategrafNodeToAgent(node: MonitoringNodeConfig, agentId: string | undefined, agents: Agent[]): MonitoringNodeConfig {
+  const previous = agents.find((agent) => agent.id === node.categraf_agent_id);
+  const displayName = String(node.display_name || "").trim();
+  const automatic = !displayName || Boolean(previous && displayName === agentDisplayName(previous));
+  return { ...node, categraf_agent_id: agentId || "", display_name: automatic ? "" : node.display_name };
+}
+
 export function monitoringRunSource(nodes: MonitoringNodeConfig[], fallback: MonitoringSource): MonitoringSource {
   const sources = new Set(nodes.map((node) => monitoringNodeSource(node, fallback)));
   if (sources.size > 1) return "mixed";
@@ -189,7 +196,7 @@ export function resolveCategrafNodeBindings(
     claimed.add(candidate.id);
     if (candidate.id === current) return node;
     changed = true;
-    return { ...node, categraf_agent_id: candidate.id };
+    return bindCategrafNodeToAgent(node, candidate.id, agents);
   });
   return { nodes: next, changed };
 }
@@ -1029,6 +1036,21 @@ export function agentHostName(agent: Agent): string {
   }
 }
 
+function categrafListenerPort(agent: Agent): number | null {
+  if (agent.transport !== "ssh_tunnel") {
+    const reported = Number(agent.agent_port);
+    if (Number.isInteger(reported) && reported > 0 && reported <= 65535) return reported;
+  }
+  const listenerURL = agent.transport === "ssh_tunnel" ? agent.remote_agent_url : agent.base_url;
+  try {
+    const parsed = new URL(String(listenerURL || "").trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+  } catch {
+    return null;
+  }
+}
+
 export function categrafReceiverUrlForCoordinator(agent: Agent | null): string {
   if (!agent) return "";
   const baseURL = String(agent.base_url || "").trim();
@@ -1038,7 +1060,8 @@ export function categrafReceiverUrlForCoordinator(agent: Agent | null): string {
   const host = (agent.transport === "ssh_tunnel" ? agent.ssh_host : agent.host) || agent.host || "";
   const normalizedHost = String(host).trim();
   if (!normalizedHost) return "";
-  const port = Number(agent.agent_port || 18080);
+  const port = categrafListenerPort(agent);
+  if (!port) return "";
   const hostWithBrackets = normalizedHost.includes(":") && !normalizedHost.startsWith("[") ? `[${normalizedHost}]` : normalizedHost;
   return `http://${hostWithBrackets}:${port}`;
 }
@@ -1046,16 +1069,15 @@ export function categrafReceiverUrlForCoordinator(agent: Agent | null): string {
 export function resolvedCategrafReceiverUrl(coordinator: Agent | null, configuredURL: string, targetAgentIDs: string[]): string {
   const explicit = configuredURL.trim();
   if (explicit) return explicit;
-  const reachableCoordinatorURL = categrafReceiverUrlForCoordinator(coordinator);
-  if (reachableCoordinatorURL) return reachableCoordinatorURL;
   if (coordinator && targetAgentIDs.length > 0 && targetAgentIDs.every((agentID) => agentID === coordinator.id)) {
-    return `http://127.0.0.1:${Number(coordinator.agent_port || 18080)}`;
+    const port = categrafListenerPort(coordinator);
+    return port ? `http://127.0.0.1:${port}` : "";
   }
-  return "";
+  return categrafReceiverUrlForCoordinator(coordinator);
 }
 
 export function categrafReceiverEndpoint(agent: Agent): { host: string; port: number } | null {
-  const baseURL = String(agent.base_url || "").trim();
+  const baseURL = String(agent.transport === "ssh_tunnel" ? categrafReceiverUrlForCoordinator(agent) : agent.base_url || "").trim();
   if (/^https?:\/\//i.test(baseURL)) {
     try {
       const parsed = new URL(baseURL);
@@ -1065,7 +1087,8 @@ export function categrafReceiverEndpoint(agent: Agent): { host: string; port: nu
     }
   }
   const host = String(agent.host || "").trim().toLowerCase();
-  return host ? { host, port: Number(agent.agent_port || 18080) } : null;
+  const port = categrafListenerPort(agent);
+  return host && port ? { host, port } : null;
 }
 
 export function knownAgentForCategrafReceiver(receiverURL: string, agents: Agent[]): Agent | null {

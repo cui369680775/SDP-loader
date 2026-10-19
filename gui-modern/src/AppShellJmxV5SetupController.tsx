@@ -47,7 +47,7 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { semanticVersionAtLeast } from "./version";
 import { hasRealBusinessResult, realBusinessActionHasEvidence, realBusinessScenarioMetrics, visibleRealBusinessUserStates } from "./realBusinessResult";
-import { resolveTrackedAgent } from "./appShellDataHelpers";
+import { agentUpdateConfirmed, resolveTrackedAgent } from "./appShellDataHelpers";
 import sdpPerfLogo from "./assets/sdp-perf-logo.svg";
 
 import {
@@ -176,7 +176,6 @@ import {
   realBusinessAssetOutputVars,
   effectiveRealBusinessOutputsWithAssets,
   analyzeRealBusinessScenarioDependencies,
-  agentVersionAtLeast,
   agentVersionState,
   agentUpdateState,
   agentBuildRevisionLabel,
@@ -1721,7 +1720,8 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       const resp = await updateAgent(managerBase, { id: agent.id, base_url: agent.base_url });
       const jobText = resp.job_id ? `任务 ${resp.job_id}` : "更新请求";
       const expectedVersion = resp.expected_version || EXPECTED_AGENT_VERSION;
-      message.loading({ content: resp.message || `${jobText} 已下发，等待 ${agentDisplayName(agent)} 重启并确认版本 ...`, key: `agent-update-${agent.id}` });
+      const expectedBuild = String(resp.expected_bundle_revision || "").trim();
+      message.loading({ content: resp.message || `${jobText} 已下发，等待 ${agentDisplayName(agent)} 重启并确认版本与构建修订 ...`, key: `agent-update-${agent.id}` });
       let latestVersion = agent.version || "";
       let latestBuild = agent.bundle_revision || "";
       let latestStatus = agent.status || "unknown";
@@ -1744,9 +1744,10 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
           latestBuild = updated?.bundle_revision || latestBuild;
           latestStatus = updated?.status || latestStatus;
           latestError = updated?.last_error || latestError;
-          // 先看版本：版本到位就说明更新已生效，此时任务日志里的任何噪音都不该反判为失败。
-          const versionConfirmed = agentVersionAtLeast(updated?.version || "", expectedVersion);
-          if (updated && versionConfirmed) {
+          // Version can stay unchanged across bundle rebuilds; confirm the
+          // Manager's exact bundle revision before reporting update success.
+          const updateConfirmed = agentUpdateConfirmed(updated, expectedVersion, expectedBuild);
+          if (updated && updateConfirmed) {
             message.success({ content: `${agentDisplayName(updated)} 已更新完成：${agentBuildRevisionLabel(updated)}`, key: `agent-update-${agent.id}`, duration: 5 });
             return;
           }
@@ -1783,7 +1784,8 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
         }
       }
       const identityNote = trackedId === agent.id ? "" : `；Agent 身份已变更，本次跟踪的是重装后的新记录（${trackedId}）`;
-      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 3 分钟内完成版本确认。期望版本 ${expectedVersion}；当前状态 ${latestStatus}、版本 ${latestVersion || "未知"}${latestBuild ? `、构建 ${latestBuild.slice(0, 8)}` : ""}${latestError ? `；最近错误 ${latestError}` : ""}${identityNote}${lastJobDetail ? `；更新任务日志：${lastJobDetail.slice(-500)}` : ""}。请执行诊断或使用 SSH/安装命令更新。`);
+      const expectedBuildText = expectedBuild ? `、期望构建 ${expectedBuild.slice(0, 8)}` : "、Manager 未返回期望构建修订";
+      throw new Error(`更新任务已下发，但 ${agentDisplayName(agent)} 未在 3 分钟内完成版本确认。期望版本 ${expectedVersion}${expectedBuildText}；当前状态 ${latestStatus}、版本 ${latestVersion || "未知"}${latestBuild ? `、构建 ${latestBuild.slice(0, 8)}` : "、构建未知"}${latestError ? `；最近错误 ${latestError}` : ""}${identityNote}${lastJobDetail ? `；更新任务日志：${lastJobDetail.slice(-500)}` : ""}。请执行诊断或使用 SSH/安装命令更新。`);
     } catch (e) {
       message.error({ content: `更新 Agent 失败: ${(e as Error).message}`, key: `agent-update-${agent.id}` });
       await fetchAgents();
@@ -2134,6 +2136,18 @@ const overrideCsv = String(options?.csvOverride || "").trim();
     // 会把控制层任务的 payload 放大到 20MB 级别。路径模式不内联任何内容，
     // Agent 直接按 csv_path 读取，避免合成 CSV 覆盖同名缓存文件。
     const contextCsvContent = contextCsvInput.content ? sliceContextCsvContent(contextCsvInput.content, target) : "";
+    const configuredControllerHost = String(
+      model.tunnel?.controllerHost?.trim()
+      || activeEnvironment.controllerHost
+      || model.run.host
+      || ""
+    ).trim();
+    const configuredControllerPort = Number(
+      model.tunnel?.controllerPort
+      || activeEnvironment.controllerPort
+      || model.run.port
+      || 60001
+    );
     wireGuardContextGeneratingRef.current = true;
     setWireGuardContextGenerating(true);
     try {
@@ -2142,7 +2156,7 @@ const overrideCsv = String(options?.csvOverride || "").trim();
       const remoteContextAgent = model.run.remoteEnabled
         ? pickWireGuardContextAgent([...wireGuardSelectedAgents, ...pressureTestAgents], {
             wireGuardSelectedIds: wireGuardSelectedAgentIds,
-            controllerHost: String(activeEnvironment.controllerHost || model.run.host || "").trim(),
+            controllerHost: configuredControllerHost,
             allAgents: agents
           })
         : undefined;
@@ -2151,8 +2165,22 @@ const overrideCsv = String(options?.csvOverride || "").trim();
       }
       const executionBaseUrl = remoteContextAgent?.base_url || (await ensureManagedLocalAgent()).base_url || "http://127.0.0.1:18080";
       const scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true }, { includePhases: false });
-      const { load_plan: _loadPlan, ...payload } = createRunPayload(scenarioContent, 1, { targetBaseUrl: executionBaseUrl });
-      const generationConcurrency = Math.min(20, target);
+      const contextScenarioContent = (() => {
+        try {
+          const parsed = JSON.parse(scenarioContent) as Record<string, unknown>;
+          parsed.duration = "1s";
+          parsed.concurrency = 1;
+          delete parsed.phases;
+          delete parsed.loadPlan;
+          return JSON.stringify(parsed);
+        } catch {
+          return scenarioContent;
+        }
+      })();
+      const { load_plan: _loadPlan, ...payload } = createRunPayload(contextScenarioContent, 1, { targetBaseUrl: executionBaseUrl });
+      payload.host = configuredControllerHost;
+      payload.port = configuredControllerPort;
+      const generationConcurrency = 1;
       const started = await proxyAgent(executionBaseUrl, "/api/run/start", "POST", {
         ...payload,
         csv_content: contextCsvContent,
@@ -2182,7 +2210,25 @@ const overrideCsv = String(options?.csvOverride || "").trim();
       const file = await proxyAgent(executionBaseUrl, `/api/run/${started.job_id}/file?name=user_contexts.jsonl`) as RemoteJobFileResponse;
       if (file.truncated) throw new Error("生成的上下文文件超过读取上限，无法安全同步到客户端专项");
       const contextContent = String(file.content || "").trim();
-      const contextRows = splitWireGuardContextLines(contextContent).length;
+       const contextRows = splitWireGuardContextLines(contextContent).length;
+       const invalidContextRows = splitWireGuardContextLines(contextContent).reduce((rows, line, index) => {
+         try {
+           const item = JSON.parse(line);
+           const privateKey = String(wireGuardValue(item, ["private_key", "wireguard_private_key"])).trim();
+           const publicKey = String(wireGuardValue(item, ["public_key", "wireguard_public_key"])).trim();
+           const endpoint = String(wireGuardValue(item, ["endpoint", "wireguard_endpoint", "wg_endpoint"])).trim();
+           const address = String(wireGuardValue(item, ["address", "wireguard_address", "wg_address", "tunnel_address", "vip4"])).trim();
+           const allowedIps = splitWireGuardAllowedIps(wireGuardValue(item, ["allowed_ips", "wireguard_allowed_ips", "wg_allowed_ips", "allowIps"]));
+           const dns = wireGuardValue(item, ["dns", "wireguard_dns", "wg_dns", "dnsServers"]); if (typeof dns === "string" && dns.trim().startsWith("[")) { throw new Error("DNS 列表格式错误: " + dns.trim()); }
+           if (!privateKey || !publicKey || !endpoint || !address || !allowedIps.length) rows.push(index + 1);
+         } catch {
+           rows.push(index + 1);
+         }
+         return rows;
+       }, [] as number[]);
+       if (invalidContextRows.length) {
+         throw new Error(`生成的上下文有 ${invalidContextRows.length}/${contextRows} 行缺少 WireGuard address/vip4、endpoint 或 allowed_ips（行号: ${invalidContextRows.slice(0, 8).join(",")}），请检查控制层策略返回后重试`);
+       }
       const failedSteps = Math.max(0, Number(status.summary?.failed_steps || 0));
       const failureSamples = Array.isArray(status.summary?.failure_samples) ? status.summary.failure_samples : [];
       const failure = failureSamples[0];
@@ -2209,7 +2255,7 @@ const overrideCsv = String(options?.csvOverride || "").trim();
         `客户端专项已独立生成 ${contextRows}/${target} 条上下文: ${file.path || "user_contexts.jsonl"}`,
         `上下文生成任务ID: ${started.job_id}`,
         `上下文执行端: ${remoteContextAgent?.display_name || remoteContextAgent?.host || executionBaseUrl}`,
-        `生成并发: ${generationConcurrency}（不使用控制层压测模型）`,
+        `生成并发: ${generationConcurrency}（串行获取 accessPolicy，避免策略接口丢失 dataCenterList）`,
         `上下文摘要: 私钥 ${stats.uniquePrivateKeys} 个，公钥 ${stats.uniquePublicKeys} 个`,
         ...(contextRows < target ? [`部分用户生成失败（失败步骤 ${failedSteps}）: ${failureDetail}`] : [])
       ].slice(-240));

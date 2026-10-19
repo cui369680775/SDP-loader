@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+var wireGuardGoBin string
+
 type Server struct {
 	loaderBin               string
 	businessLoaderBin       string
@@ -42,6 +44,10 @@ type Server struct {
 	handler                 http.Handler
 	startReservations       map[string]time.Time
 	categrafJobs            map[string]*managedCategraf
+	// Serializes namespace-backed pool creation, cleanup, and reclamation.
+	wireGuardPoolLifecycleMu sync.Mutex
+	wireGuardProbeMu         sync.Mutex
+	wireGuardProbe           wireGuardProbeResult
 	// uninstalling guards the one-shot self-uninstall: the destructive part
 	// runs in-process, so a second request must not start it again.
 	uninstalling atomic.Bool
@@ -123,6 +129,7 @@ func main() {
 		log.Printf("seed-loader-bin not found: %v", err)
 	}
 	resolvedWGLoaderBin, _ := resolveOptionalBin(cfg.Binaries.WGLoader)
+	wireGuardGoBin, _ = resolveOptionalBin(cfg.Binaries.WireGuardGo)
 	effectiveAuthToken := firstNonEmptyString(cfg.Manager.AuthToken, cfg.Manager.EnrollmentToken)
 
 	s := &Server{
@@ -150,6 +157,15 @@ func main() {
 		categrafJobs:      map[string]*managedCategraf{},
 	}
 
+	probe := s.wireGuardCapability(true, true)
+	// Client creation resolves wireguard_mode=auto per instance; share this
+	// probe so a 1000-client pool does not repeat the namespace probe 1000
+	// times, and so both surfaces agree on which implementation is in use.
+	cachedWireGuardKernelProbe = func() bool {
+		return s.wireGuardCapability(false, false).Available
+	}
+	annotateWireGuardResolvedMode(&probe)
+	log.Printf("WireGuard capability kernel=%t resolved_mode=%s userspace=%s module_load_attempted=%t error=%s", probe.KernelAvailable, probe.ResolvedMode, probe.UserspacePath, probe.ModuleLoadAttempted, probe.Error)
 	mux := buildAgentMux(s)
 	// Wrapped once here so both the real listener and the reverse channel's
 	// direct handler calls (reverse_session.go) are covered.

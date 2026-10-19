@@ -7,6 +7,20 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Linux shell scripts must be LF without BOM. A CRLF shebang fails on Linux as
+# bash\r, and "fixing" it after SHA256SUMS is generated breaks bundle verification.
+# Normalize every .sh as it enters the bundle so the packaged checksum always
+# matches the shipped bytes.
+function Write-LinuxShellText {
+  param([string]$Text, [string]$Destination)
+  $content = $Text -replace "`r`n", "`n"
+  [System.IO.File]::WriteAllText($Destination, $content, [System.Text.UTF8Encoding]::new($false))
+}
+function Write-LinuxShellFile {
+  param([string]$Source, [string]$Destination)
+  Write-LinuxShellText -Text ([System.IO.File]::ReadAllText($Source)) -Destination $Destination
+}
+
 if (-not (Test-Path $GoExe)) {
   throw "go not found: $GoExe"
 }
@@ -70,6 +84,31 @@ try {
     $iperfBundled = $true
   } else {
     Remove-Item -LiteralPath (Join-Path $bundle "iperf3") -Force -ErrorAction SilentlyContinue
+  }
+
+  $wireguardGoSource = Join-Path $root "tools\wireguard-go-linux-amd64"
+  $wireguardGoBundled = $false
+  if (Test-Path $wireguardGoSource) { Copy-Item -LiteralPath $wireguardGoSource -Destination (Join-Path $bundle "wireguard-go") -Force; $wireguardGoBundled = $true }
+
+  $wireguardCompatBundleDir = Join-Path $bundle "assets\wireguard-compat"
+  $wireguardCompatFiles = @(
+    "wireguard-linux-compat-1.0.20220627.tar.xz",
+    "build-wireguard-compat.sh",
+    "check-wireguard-build-env.sh",
+    "WIREGUARD-COMPAT.md"
+  )
+  [void](New-Item -ItemType Directory -Path $wireguardCompatBundleDir -Force)
+  foreach ($compatName in $wireguardCompatFiles) {
+    $compatSource = Join-Path $root ("tools\" + $compatName)
+    if (-not (Test-Path $compatSource)) {
+      throw "Offline WireGuard compat asset is required: $compatSource"
+    }
+    $compatDest = Join-Path $wireguardCompatBundleDir $compatName
+    if ($compatName.EndsWith(".sh")) {
+      Write-LinuxShellFile -Source $compatSource -Destination $compatDest
+    } else {
+      Copy-Item -LiteralPath $compatSource -Destination $compatDest -Force
+    }
   }
 
   $categrafBundleDir = Join-Path $bundle "assets"
@@ -136,7 +175,8 @@ try {
   $manifest.iperf3_bundled = $iperfBundled
   $manifest.linux_rpms = $rpmBundled
   $manifest.samples = $sampleBundled
-  Copy-Item -LiteralPath (Join-Path $root "scripts\install-agent.sh") -Destination (Join-Path $bundle "install-agent.sh") -Force
+  $manifest.wireguard_compat = $wireguardCompatFiles | ForEach-Object { "assets\wireguard-compat\$_" }
+  Write-LinuxShellFile -Source (Join-Path $root "scripts\install-agent.sh") -Destination (Join-Path $bundle "install-agent.sh")
   $primaryLANIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and $_.InterfaceAlias -notmatch 'tap|vpn|vmnet|virtual|wsl|loopback' } | Select-Object -First 1 -ExpandProperty IPAddress)
   if (-not $primaryLANIP) {
     $primaryLANIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1 -ExpandProperty IPAddress)
@@ -146,17 +186,47 @@ try {
   if (Test-Path (Join-Path $root "scripts\install.sh")) {
     $installShContent = Get-Content -LiteralPath (Join-Path $root "scripts\install.sh") -Raw
     $installShContent = $installShContent -replace 'DEFAULT_MANAGER_URL=".*?"', "DEFAULT_MANAGER_URL=`"$defaultManagerUrl`""
-    # Shell scripts must be LF without BOM; Set-Content -Encoding UTF8 writes CRLF and breaks bash ($'\r': command not found).
     $installShContent = $installShContent -replace "`r`n", "`n"
     [System.IO.File]::WriteAllText((Join-Path $bundle "install.sh"), $installShContent, [System.Text.UTF8Encoding]::new($false))
   }
   if (Test-Path (Join-Path $root "scripts\uninstall.sh")) {
-    Copy-Item -LiteralPath (Join-Path $root "scripts\uninstall.sh") -Destination (Join-Path $bundle "uninstall.sh") -Force
+    Write-LinuxShellFile -Source (Join-Path $root "scripts\uninstall.sh") -Destination (Join-Path $bundle "uninstall.sh")
   }
-  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh", "install.sh", "uninstall.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
+  $runSh = @'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$ROOT/remote-jobs"
+chmod +x "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/install-agent.sh"
+if [ -f "$ROOT/iperf3" ]; then
+  chmod +x "$ROOT/iperf3"
+fi
+CONFIG="${SDP_AGENT_CONFIG:-$ROOT/agent.yaml}"
+if [ ! -f "$CONFIG" ]; then
+  echo "Agent config not found: $CONFIG" >&2
+  echo "Run: sudo ./install-agent.sh --manager-url <url> --mode reverse" >&2
+  exit 4
+fi
+exec "$ROOT/quic-remote-agent" -config "$CONFIG"
+'@
+  Write-LinuxShellText -Text $runSh -Destination (Join-Path $bundle "run-agent.sh")
+
+  $runMgr = @'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$ROOT/manager-data"
+  chmod +x "$ROOT/quic-agent-manager" "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/sdp-perf"
+  exec "$ROOT/quic-agent-manager" -port 18081 -bundle-dir "$ROOT" -work-dir "$ROOT/manager-data" -store "$ROOT/manager-data/agents.json"
+'@
+  Write-LinuxShellText -Text $runMgr -Destination (Join-Path $bundle "run-manager.sh")
+
+  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh", "install.sh", "uninstall.sh", "run-agent.sh", "run-manager.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
   if ($iperfBundled) {
     $fileNames += "iperf3"
   }
+  if ($wireguardGoBundled) { $fileNames += "wireguard-go" }
+  foreach ($compatName in $wireguardCompatFiles) { $fileNames += ("assets\wireguard-compat\" + $compatName) }
   foreach ($rpmName in $rpmBundled) {
     $fileNames += ("linux-rpms\" + $rpmName)
   }
@@ -174,6 +244,12 @@ try {
       size = $item.Length
       sha256 = $hash
     }
+  }
+  $assetFiles = Get-ChildItem -LiteralPath (Join-Path $bundle "assets") -Recurse -File
+  foreach ($asset in $assetFiles) {
+    $relativePath = [System.IO.Path]::GetRelativePath($bundle, $asset.FullName).Replace('\', '/')
+    if ($manifest.files.Contains($relativePath)) { continue }
+    $fileNames += $relativePath
   }
   $revisionFileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "agentctl", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
   if ($iperfBundled) {
@@ -193,6 +269,7 @@ try {
     $fingerprintSHA.Dispose()
   }
   $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $bundle "manifest.json") -Encoding UTF8
+	$fileNames = @($fileNames | Select-Object -Unique)
   $sumLines = @()
   foreach ($name in ($fileNames | Sort-Object)) {
     $sum = (Get-FileHash -LiteralPath (Join-Path $bundle $name) -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -263,34 +340,6 @@ Manual UDP smoke:
 iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 5201 -t 30
 "@ -Encoding UTF8
 
-  $runSh = @'
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p "$ROOT/remote-jobs"
-chmod +x "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/install-agent.sh"
-if [ -f "$ROOT/iperf3" ]; then
-  chmod +x "$ROOT/iperf3"
-fi
-CONFIG="${SDP_AGENT_CONFIG:-$ROOT/agent.yaml}"
-if [ ! -f "$CONFIG" ]; then
-  echo "Agent config not found: $CONFIG" >&2
-  echo "Run: sudo ./install-agent.sh --manager-url <url> --mode reverse" >&2
-  exit 4
-fi
-exec "$ROOT/quic-remote-agent" -config "$CONFIG"
-'@
-  Set-Content -LiteralPath (Join-Path $bundle "run-agent.sh") -Value $runSh -Encoding UTF8
-
-  $runMgr = @'
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p "$ROOT/manager-data"
-  chmod +x "$ROOT/quic-agent-manager" "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/sdp-perf"
-  exec "$ROOT/quic-agent-manager" -port 18081 -bundle-dir "$ROOT" -work-dir "$ROOT/manager-data" -store "$ROOT/manager-data/agents.json"
-'@
-  Set-Content -LiteralPath (Join-Path $bundle "run-manager.sh") -Value $runMgr -Encoding UTF8
 
   $archiveName = "$bundleLeaf.tar.gz"
   $outArchive = Join-Path $OutDir $archiveName

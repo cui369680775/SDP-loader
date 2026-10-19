@@ -37,10 +37,17 @@ func (s *Server) prepareIperfRequest(agent Agent, requestPath string, body []byt
 	lease := iperfLease{AgentID: agent.ID, Port: port, ExpiresAt: time.Now().Add(2 * time.Hour)}
 	key := iperfLeaseKey(agent.ID, port)
 	s.mu.Lock()
-	if current, exists := s.iperfLeases[key]; exists && current.ExpiresAt.After(time.Now()) {
+	current, exists := s.iperfLeases[key]
+	s.mu.Unlock()
+	if exists && current.ExpiresAt.After(time.Now()) {
+		if s.isIperfLeaseActive(agent, current) {
+			return body, nil, fmt.Errorf("iperf3 server port %d is already leased by Agent %s", port, agent.ID)
+		}
+		s.mu.Lock()
+		delete(s.iperfLeases, key)
 		s.mu.Unlock()
-		return body, nil, fmt.Errorf("iperf3 server port %d is already leased by Agent %s", port, agent.ID)
 	}
+	s.mu.Lock()
 	if s.iperfLeases == nil {
 		s.iperfLeases = map[string]iperfLease{}
 	}
@@ -53,6 +60,37 @@ func (s *Server) prepareIperfRequest(agent Agent, requestPath string, body []byt
 		return body, nil, err
 	}
 	return updated, &lease, nil
+}
+
+// isIperfLeaseActive prevents a Manager restart or Agent restart from leaving a
+// two-hour port lease that blocks every later acceptance run. A lease is active
+// only when the Agent still reports the job as non-terminal. Transport errors
+// keep the lease: releasing an unreachable live server would allow a duplicate
+// start and could terminate an in-flight measurement.
+func (s *Server) isIperfLeaseActive(agent Agent, lease iperfLease) bool {
+	if strings.TrimSpace(lease.JobID) == "" || strings.TrimSpace(agent.BaseURL) == "" {
+		return true
+	}
+	path := "/api/tunnel/iperf3/" + lease.JobID + "/status"
+	response, err := s.dispatchAgentRequest(agent, http.MethodGet, path, nil, nil, 5*time.Second)
+	if err != nil {
+		return true
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return false
+	}
+	var status struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(response.Body, &status); err != nil {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(status.Status)) {
+	case "", "starting", "running", "stopping":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) commitIperfLease(lease *iperfLease, response []byte) {

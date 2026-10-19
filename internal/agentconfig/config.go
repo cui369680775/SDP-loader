@@ -46,6 +46,7 @@ type BinaryConfig struct {
 	BusinessLoader string `json:"business_loader" yaml:"business_loader"`
 	SeedLoader     string `json:"seed_loader" yaml:"seed_loader"`
 	WGLoader       string `json:"wg_loader" yaml:"wg_loader"`
+	WireGuardGo    string `json:"wireguard_go,omitempty" yaml:"wireguard_go,omitempty"`
 	Iperf3         string `json:"iperf3,omitempty" yaml:"iperf3,omitempty"`
 	Categraf       string `json:"categraf,omitempty" yaml:"categraf,omitempty"`
 }
@@ -63,6 +64,7 @@ func Default() Config {
 			BusinessLoader: "./business-loader",
 			SeedLoader:     "./seed-loader",
 			WGLoader:       "./wg-loader",
+			WireGuardGo:    "./wireguard-go",
 		},
 		AllowedRoles: []string{"load_generator", "network_client", "network_server"},
 		Labels:       map[string]string{},
