@@ -718,6 +718,17 @@ func TestCategrafDeploymentConfigUsesStableNodeLabelAndReceiver(t *testing.T) {
 	if _, err := buildCategrafRemoteWriteConfig(run, "not-a-url", "app-01"); err == nil {
 		t.Fatal("expected receiver URL validation error")
 	}
+
+	ipConfig, err := buildCategrafRemoteWriteConfig(run, "http://10.19.174.104:18082", "10.19.174.104")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ipConfig, `node_id = "10.19.174.104"`) {
+		t.Fatalf("missing IP node ID in config: %s", ipConfig)
+	}
+	if _, err := buildCategrafRemoteWriteConfig(run, "http://10.19.174.104:18082", "bad\nnode"); err == nil {
+		t.Fatal("expected unsafe node ID validation error")
+	}
 }
 
 func TestNormalizeOfficialCategrafMetrics(t *testing.T) {

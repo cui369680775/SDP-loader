@@ -1970,6 +1970,18 @@ func safeMonitoringID(value string) bool {
 	return true
 }
 
+func safeMonitoringNodeID(value string) bool {
+	if value == "" || len(value) > 96 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return strings.Count(value, ".") <= 3
+}
+
 func safeMonitoringFileName(value string) string {
 	if safeMonitoringID(value) {
 		return value
@@ -2025,7 +2037,7 @@ func buildCategrafRemoteWriteConfig(run *monitoringRun, receiverURL, nodeID stri
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return "", fmt.Errorf("receiver_url must be an absolute http(s) URL")
 	}
-	if !safeMonitoringID(nodeID) {
+	if !safeMonitoringNodeID(nodeID) {
 		return "", fmt.Errorf("invalid node_id")
 	}
 	remoteURL := fmt.Sprintf("%s/api/monitor/runs/%s/remote-write", receiverURL, run.id)
