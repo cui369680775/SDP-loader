@@ -1796,7 +1796,7 @@ export function AppShellJmxV5ContentA() {
                         fixed: "right" as const,
                         width: 180,
                         render: (_: unknown, record: MonitoringRunEntry) => {
-                          const local = monitoringRuntimeRef.current.runId === record.monitor_run_id && monitoringRuntimeRef.current.agentBaseUrl === record.coordinator_base_url;
+                          const local = monitoringRuntimeRef.current.runs.some((run) => run.runId === record.monitor_run_id && run.agentBaseUrl === record.coordinator_base_url);
                           return <Space>
                             {!isMonitoringTerminalState(record.state) ? <Button danger size="small" icon={<StopOutlined />} loading={monitoringRunsLoading} onClick={() => stopMonitoringTask(record)}>停止并归档</Button> : null}
                             {local && isMonitoringTerminalState(record.state) ? <Button size="small" icon={<ClearOutlined />} onClick={() => clearMonitoringLocalState(record)}>清理本地占用</Button> : null}

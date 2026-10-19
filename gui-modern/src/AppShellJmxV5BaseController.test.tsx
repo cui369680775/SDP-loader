@@ -184,6 +184,76 @@ describe("monitoring configuration verification", () => {
   });
 });
 
+describe("multi-node Categraf self-coordination", () => {
+  it("creates one local run per collector Agent and deploys with a loopback receiver", async () => {
+    const current = await mountVerificationController(false);
+    const nodes = [
+      { node_id: "10.19.174.104", display_name: "node-104", source: "categraf" as const, categraf_agent_id: "agent-104" },
+      { node_id: "10.19.214.27", display_name: "node-214", source: "categraf" as const, categraf_agent_id: "agent-214" }
+    ];
+    await act(async () => {
+      current().setModel((model) => ({
+        ...model,
+        monitoring: {
+          ...model.monitoring,
+          enabled: true,
+          source: "categraf",
+          coordinatorAgentId: "agent-104",
+          categrafReceiverUrl: "",
+          nodes
+        }
+      }));
+      current().setAgents([
+        { id: "agent-104", name: "node-104", host: "10.19.174.104", agent_port: 18082, base_url: "reverse://agent-104", transport: "reverse", status: "online", last_seen: "", version: EXPECTED_AGENT_VERSION },
+        { id: "agent-214", name: "node-214", host: "10.19.214.27", agent_port: 18082, base_url: "reverse://agent-214", transport: "reverse", status: "online", last_seen: "", version: EXPECTED_AGENT_VERSION }
+      ]);
+    });
+    vi.mocked(proxyAgentRequest).mockImplementation(async (_manager, _agent, requestPath, _method, body: any) => {
+      if (requestPath === "/api/monitor/runs/start") {
+        const node = body.nodes[0];
+        return {
+          ...verificationSnapshot,
+          monitor_run_id: body.monitor_run_id,
+          state: "collecting",
+          source: "categraf",
+          coverage: { expected: 1, reporting: 0 },
+          nodes: [node],
+          series: [],
+          gaps: []
+        } as MonitoringSnapshot;
+      }
+      return verificationSnapshot;
+    });
+    vi.mocked(deployOfficialCategraf).mockImplementation(async (_manager, payload) => ({
+      deployments: [{
+        ...verificationDeployment,
+        id: "deployment-" + payload.target_agent_ids[0],
+        monitor_run_id: payload.monitor_run_id,
+        coordinator_agent_id: payload.coordinator_agent_id,
+        target_agent_id: payload.target_agent_ids[0],
+        node_id: payload.node_ids[payload.target_agent_ids[0]],
+        status: "running"
+      }]
+    }));
+
+    let started: any;
+    await act(async () => { started = await current().startMonitoringRun(); });
+
+    expect(started).not.toBe(false);
+    const startCalls = vi.mocked(proxyAgentRequest).mock.calls.filter((call) => call[2] === "/api/monitor/runs/start");
+    expect(startCalls).toHaveLength(2);
+    expect(new Set(startCalls.map((call) => (call[4] as any).monitor_run_id)).size).toBe(1);
+    expect(startCalls.map((call) => call[1]).sort()).toEqual(["reverse://agent-104", "reverse://agent-214"]);
+
+    const deploys = vi.mocked(deployOfficialCategraf).mock.calls.map((call) => call[1]);
+    expect(deploys).toHaveLength(2);
+    for (const payload of deploys) {
+      expect(payload.coordinator_agent_id).toBe(payload.target_agent_ids[0]);
+      expect(payload.receiver_url).toBe("http://127.0.0.1:18082");
+    }
+  });
+});
+
 describe("capacity monitoring lifecycle", () => {
   it("settles a cancelled startup delay and permits the next acceptance run", async () => {
     vi.useFakeTimers();

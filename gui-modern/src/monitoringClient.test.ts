@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CategrafDeployment } from "./managerClient";
-import { constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
+import { combineMonitoringSnapshots, constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
 import type { MonitoringSnapshot } from "./monitoringTypes";
 
 function makeDeployment(overrides: Partial<CategrafDeployment> = {}): CategrafDeployment {
@@ -118,6 +118,40 @@ describe("mergeMonitoringSnapshot", () => {
     expect(merged.state).toBe("finalizing");
     expect(merged.coverage).toEqual({ expected: 2, reporting: 2 });
     expect(merged.cursor).toBe("123");
+  });
+});
+
+describe("combineMonitoringSnapshots", () => {
+  it("unions disjoint per-Agent runs into one logical snapshot", () => {
+    const first = makeSnapshot({
+      monitor_run_id: "monitor-shared",
+      nodes: [{ node_id: "10.19.174.104", source: "categraf", categraf_agent_id: "agt-104" }],
+      coverage: { expected: 1, reporting: 1 },
+      series: [{ node_id: "10.19.174.104", metric: "cpu_usage_pct", unit: "pct", points: [{ at: "2026-01-01T00:00:10Z", value: 10 }] }]
+    });
+    const second = makeSnapshot({
+      monitor_run_id: "monitor-shared",
+      nodes: [{ node_id: "10.19.214.27", source: "categraf", categraf_agent_id: "agt-214" }],
+      coverage: { expected: 1, reporting: 1 },
+      series: [{ node_id: "10.19.214.27", metric: "cpu_usage_pct", unit: "pct", points: [{ at: "2026-01-01T00:00:10Z", value: 20 }] }]
+    });
+
+    const combined = combineMonitoringSnapshots([first, second], "monitor-shared");
+
+    expect(combined?.monitor_run_id).toBe("monitor-shared");
+    expect(combined?.nodes.map((node) => node.node_id)).toEqual(["10.19.174.104", "10.19.214.27"]);
+    expect(combined?.series.map((series) => series.node_id)).toEqual(["10.19.174.104", "10.19.214.27"]);
+    expect(combined?.coverage).toEqual({ expected: 2, reporting: 2 });
+    expect(combined?.state).toBe("collecting");
+  });
+
+  it("keeps the session active until every child run reaches a terminal state", () => {
+    const completed = makeSnapshot({ state: "completed", coverage: { expected: 1, reporting: 1 } });
+    const collecting = makeSnapshot({ state: "collecting", coverage: { expected: 1, reporting: 0 } });
+
+    expect(combineMonitoringSnapshots([completed, collecting], "monitor-shared")?.state).toBe("collecting");
+    expect(combineMonitoringSnapshots([completed, { ...collecting, state: "failed" }], "monitor-shared")?.state).toBe("partial");
+    expect(combineMonitoringSnapshots([completed, { ...collecting, state: "completed" }], "monitor-shared")?.state).toBe("completed");
   });
 });
 

@@ -67,6 +67,121 @@ export function mergeMonitoringSnapshot(previous: MonitoringSnapshot | null, inc
   return { ...incoming, series: Array.from(bySeriesKey.values()) };
 }
 
+function isTerminalMonitoringState(state: string): boolean {
+  return state === "completed" || state === "partial" || state === "failed";
+}
+
+/**
+ * combineMonitoringSnapshots aggregates the per-Agent runs that make up one
+ * logical monitoring session. Each Categraf collector hosts its own run and
+ * remote-writes to its local Agent, so the GUI sees several snapshots with
+ * disjoint nodes. Node/series state is unioned; run state is derived from all
+ * children (any active run keeps the session collecting, while a fully
+ * terminal session is only "completed" when every child completed).
+ */
+export function combineMonitoringSnapshots(
+  snapshots: Array<MonitoringSnapshot | null | undefined>,
+  monitorRunId = "",
+  maxPointsPerSeries = 720
+): MonitoringSnapshot | null {
+  const items = (snapshots || []).filter(Boolean) as MonitoringSnapshot[];
+  if (!items.length) return null;
+  const first = items[0];
+  const nodes = new Map<string, MonitoringSnapshot["nodes"][number]>();
+  const bySeriesKey = new Map<string, MonitoringSeries>();
+  const gaps: MonitoringSnapshot["gaps"] = [];
+  const alerts: MonitoringSnapshot["alerts"] = [];
+  const seenGaps = new Set<string>();
+  const seenAlerts = new Set<string>();
+  const errors: string[] = [];
+  let startedAt = first.started_at;
+  let finishedAt = "";
+  let lastSampleAt = "";
+  let truncated = false;
+
+  for (const item of items) {
+    for (const node of item.nodes || []) nodes.set(node.node_id, node);
+    for (const series of item.series || []) {
+      const key = series.node_id + "\u0000" + series.metric;
+      const existing = bySeriesKey.get(key);
+      if (!existing) {
+        bySeriesKey.set(key, { ...series, points: [...(series.points || [])] });
+        continue;
+      }
+      const seenAt = new Set(existing.points.map((point) => point.at));
+      const merged = existing.points.concat((series.points || []).filter((point) => !seenAt.has(point.at)));
+      merged.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+      const points = maxPointsPerSeries > 0 && merged.length > maxPointsPerSeries ? merged.slice(merged.length - maxPointsPerSeries) : merged;
+      bySeriesKey.set(key, { ...series, points });
+    }
+    for (const gap of item.gaps || []) {
+      const key = (gap.node_id || "") + "\u0000" + (gap.metric || "") + "\u0000" + gap.at + "\u0000" + gap.reason;
+      if (seenGaps.has(key)) continue;
+      seenGaps.add(key);
+      gaps.push(gap);
+    }
+    for (const alert of item.alerts || []) {
+      const key = alert.node_id + "\u0000" + alert.metric + "\u0000" + alert.at + "\u0000" + alert.threshold + "\u0000" + alert.value;
+      if (seenAlerts.has(key)) continue;
+      seenAlerts.add(key);
+      alerts.push(alert);
+    }
+    if (item.started_at && (!startedAt || item.started_at < startedAt)) startedAt = item.started_at;
+    if (item.finished_at && item.finished_at > finishedAt) finishedAt = item.finished_at;
+    if (item.last_sample_at && item.last_sample_at > lastSampleAt) lastSampleAt = item.last_sample_at;
+    if (item.truncated) truncated = true;
+    const error = String(item.error || "").trim();
+    if (error && !errors.includes(error)) errors.push(error);
+  }
+
+  const states = items.map((item) => item.state);
+  const terminal = states.every(isTerminalMonitoringState);
+  let state = first.state;
+  if (terminal) {
+    if (states.every((value) => value === "completed")) state = "completed";
+    else if (states.every((value) => value === "failed")) state = "failed";
+    else state = "partial";
+  } else if (states.includes("collecting")) state = "collecting";
+  else if (states.includes("finalizing")) state = "finalizing";
+  else if (states.includes("ready")) state = "ready";
+  else if (states.includes("validating")) state = "validating";
+
+  const combinedNodes = Array.from(nodes.values());
+  const combinedSeries = Array.from(bySeriesKey.values());
+  const reportingNodes = new Set(
+    combinedSeries
+      .filter((series) => (series.points || []).some((point) => point.value !== null && Number.isFinite(Number(point.value))))
+      .map((series) => series.node_id)
+  );
+  const expectedCount = combinedNodes.length || items.reduce((total, item) => total + Math.max(0, item.coverage?.expected || 0), 0);
+  // Agents report coverage from their own run, including samples whose series
+  // may have been trimmed out of a response. Sum the child counters, but never
+  // claim more nodes than the combined run actually contains.
+  const childReporting = items.reduce((total, item) => total + Math.max(0, item.coverage?.reporting || 0), 0);
+  const nodeSources = new Set(combinedNodes.map((node) => node.source).filter(Boolean));
+  const source = nodeSources.size > 1
+    ? "mixed"
+    : (nodeSources.values().next().value || first.source);
+
+  return {
+    ...first,
+    monitor_run_id: monitorRunId || first.monitor_run_id,
+    source,
+    state,
+    started_at: startedAt,
+    finished_at: terminal && finishedAt ? finishedAt : undefined,
+    last_sample_at: lastSampleAt || undefined,
+    coverage: { expected: expectedCount, reporting: Math.min(expectedCount, Math.max(reportingNodes.size, childReporting)) },
+    nodes: combinedNodes,
+    series: combinedSeries,
+    gaps,
+    alerts,
+    error: errors.join("；") || undefined,
+    cursor: undefined,
+    truncated
+  };
+}
+
 export function constrainMonitoringSnapshot(snapshot: MonitoringSnapshot, nodeIds: string[]): MonitoringSnapshot {
   const selected = new Set(nodeIds.filter(Boolean));
   if (!selected.size) return snapshot;

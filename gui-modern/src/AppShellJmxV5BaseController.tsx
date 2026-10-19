@@ -18,7 +18,7 @@ import { probeLicense, readLicenseStartupFailure } from "./licenseBridge";
 import { isLicenseBlocking } from "./licenseStatus";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, openBundleFolder, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
-import { constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
+import { combineMonitoringSnapshots, constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
 import { monitoringMetricCoverage } from "./monitoringReadiness";
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
@@ -132,10 +132,7 @@ import {
   valueWithDelta,
   latencyPercentileText,
   agentHostName,
-  categrafReceiverUrlForCoordinator,
   resolvedCategrafReceiverUrl,
-  categrafReceiverEndpoint,
-  knownAgentForCategrafReceiver,
   normalizeLegacyAgentLabel,
   agentDisplayName,
   agentCanCollect,
@@ -263,6 +260,23 @@ import {
   type HistoryCompareRow,
   type CsvShardInfo,
 } from "./AppShellJmxV5Shared";
+
+type MonitoringRuntimeRun = {
+  runId: string;
+  agentBaseUrl: string;
+  agentId?: string;
+  nodeIds: string[];
+  snapshot?: MonitoringSnapshot;
+};
+
+type MonitoringRuntime = {
+  runId: string;
+  agentBaseUrl: string;
+  historyId: string;
+  nodeIds: string[];
+  deployments: CategrafDeployment[];
+  runs: MonitoringRuntimeRun[];
+};
 
 type AppShellJmxV5BaseFutureDependencies = {
   patchModel: (next: AppModel) => void;
@@ -430,7 +444,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const monitoringEnsureChainRef = useRef<Promise<boolean> | null>(null);
   const monitoringReadinessByHistoryRef = useRef<Map<string, boolean>>(new Map());
   const monitoringPollInFlightRef = useRef(false);
-  const monitoringRuntimeRef = useRef<{ runId: string; agentBaseUrl: string; historyId: string; nodeIds: string[]; deployments: CategrafDeployment[] }>({ runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [] });
+  const monitoringRuntimeRef = useRef<MonitoringRuntime>({ runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [], runs: [] });
   // Deployments whose terminal state was already reported. A collector that is
   // gone must warn on the transition, not on every poll that follows it.
   const categrafTroubleNotifiedRef = useRef<Set<string>>(new Set());
@@ -452,10 +466,29 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const clearMonitoringRuntime = () => {
     setMonitoringRunId("");
     setMonitoringAgentBaseUrl("");
-    monitoringRuntimeRef.current = { runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [] };
+    monitoringRuntimeRef.current = { runId: "", agentBaseUrl: "", historyId: "", nodeIds: [], deployments: [], runs: [] };
     monitoringSawWorkloadRef.current = false;
     categrafTroubleNotifiedRef.current.clear();
     categrafIntentionalStopRef.current.clear();
+  };
+  const currentMonitoringRuns = (): MonitoringRuntimeRun[] => {
+    const runtime = monitoringRuntimeRef.current;
+    if (runtime.runs.length) return runtime.runs;
+    // Keep state written by older callers/tests working: a singular run id plus
+    // Agent URL is migrated into the multi-run shape on first use.
+    if (monitoringRunId && monitoringAgentBaseUrl) {
+      const fallback: MonitoringRuntimeRun = {
+        runId: monitoringRunId,
+        agentBaseUrl: monitoringAgentBaseUrl,
+        nodeIds: runtime.nodeIds,
+        snapshot: monitoringSnapshotRef.current || undefined
+      };
+      runtime.runs = [fallback];
+      runtime.runId = monitoringRunId;
+      runtime.agentBaseUrl = monitoringAgentBaseUrl;
+      return runtime.runs;
+    }
+    return [];
   };
   const notifyCategrafDeploymentTrouble = (deployments: CategrafDeployment[]) => {
     const fresh = deployments.filter((item) => item.id && !categrafTroubleNotifiedRef.current.has(item.id) && !categrafIntentionalStopRef.current.has(item.id));
@@ -1380,13 +1413,13 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       categrafNodes.length === 1 && prometheusNodes.length === 0
     );
     if (!coordinator) {
-      return failMonitoringStart(`没有可用的监控执行 Agent，请在终端管理中确保至少一个 Agent 在线并升级到 ${EXPECTED_AGENT_VERSION}`);
+      return failMonitoringStart("没有可用的监控执行 Agent，请在终端管理中确保至少一个 Agent 在线并升级到 " + EXPECTED_AGENT_VERSION);
     }
     if (coordinator.status !== "online") {
-      return failMonitoringStart(`监控协调 Agent ${agentDisplayName(coordinator)} 当前不在线，请刷新终端状态并确认 Agent 服务已启动`);
+      return failMonitoringStart("监控协调 Agent " + agentDisplayName(coordinator) + " 当前不在线，请刷新终端状态并确认 Agent 服务已启动");
     }
     if (!agentVersionAtLeast(coordinator.version || "", EXPECTED_AGENT_VERSION)) {
-      return failMonitoringStart(`资源监控协调 Agent 必须更新到 ${EXPECTED_AGENT_VERSION}；当前 ${agentDisplayName(coordinator)} 为 ${coordinator.version || "未知"}。旧版仍使用范围查询，可能产生错误曲线和采集缺口。`);
+      return failMonitoringStart("资源监控协调 Agent 必须更新到 " + EXPECTED_AGENT_VERSION + "；当前 " + agentDisplayName(coordinator) + " 为 " + (coordinator.version || "未知") + "。旧版仍使用范围查询，可能产生错误曲线和采集缺口。");
     }
     const coordinatorAgentIdChanged = (model.monitoring.coordinatorAgentId || "") !== coordinator.id;
     if (boundCategraf.changed || coordinatorAgentIdChanged) {
@@ -1411,95 +1444,147 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     const runSource = monitoringRunSource(monitoringNodes, model.monitoring.source);
     const nodesWithoutPrometheusUrl = prometheusNodes.filter((node) => !node.prometheus_url?.trim());
     if (prometheusNodes.length && !model.monitoring.prometheusUrl.trim() && nodesWithoutPrometheusUrl.length) {
-      return failMonitoringStart(`请为 Prometheus 服务节点填写地址：${nodesWithoutPrometheusUrl.map((node) => node.display_name || node.node_id).join("、")}`);
+      return failMonitoringStart("请为 Prometheus 服务节点填写地址：" + nodesWithoutPrometheusUrl.map((node) => node.display_name || node.node_id).join("、"));
     }
+
     const categrafNodeIds: Record<string, string> = {};
-    if (categrafNodes.length) {
-      for (const node of categrafNodes) {
-        const targetAgentID = node.categraf_agent_id?.trim();
-        if (!targetAgentID) {
-          return failMonitoringStart(`请为 Categraf 服务节点 ${node.display_name || node.node_id} 选择采集端`);
-        }
-        const targetAgent = agents.find((agent) => agent.id === targetAgentID);
-        if (!targetAgent) {
-          return failMonitoringStart(`Categraf 采集端 ${targetAgentID} 已不在 Agent 列表中，请刷新终端状态后重新选择`);
-        }
-        const targetIsReverse = targetAgent.transport === "reverse" || String(targetAgent.base_url || "").toLowerCase().startsWith("reverse://");
-        if (targetIsReverse && targetAgent.status !== "online") {
-          return failMonitoringStart(`Categraf 采集端 ${agentDisplayName(targetAgent)} 的反向连接未建立，请确认节点 Agent 在线后重试`);
-        }
-        if (categrafNodeIds[targetAgentID]) {
-          return failMonitoringStart(`采集端 ${targetAgentID} 已关联多个服务节点；每个 Categraf 采集端一次只能对应一个服务节点`);
-        }
-        categrafNodeIds[targetAgentID] = node.node_id;
+    for (const node of categrafNodes) {
+      const targetAgentID = node.categraf_agent_id?.trim();
+      if (!targetAgentID) {
+        return failMonitoringStart("请为 Categraf 服务节点 " + (node.display_name || node.node_id) + " 选择采集端");
       }
-    }
-    const categrafReceiverUrl = resolvedCategrafReceiverUrl(coordinator, model.monitoring.categrafReceiverUrl, Object.keys(categrafNodeIds));
-    if (categrafNodes.length && !categrafReceiverUrl) {
-      return failMonitoringStart(`系统无法确认 Categraf 回传地址或 Agent 实际监听端口；请刷新终端状态，确认 Agent ${agentDisplayName(coordinator)} 已上报监听端口或配置了完整可达地址（含端口）。系统不会默认使用 18080。`);
-    }
-    if (categrafNodes.length && model.monitoring.categrafReceiverUrl.trim()) {
-      const receiverAgent = knownAgentForCategrafReceiver(categrafReceiverUrl, agents);
-      if (receiverAgent && receiverAgent.id !== coordinator.id) {
-        return failMonitoringStart(`Categraf 回传地址指向 ${agentDisplayName(receiverAgent)}，但监控运行实际创建在 ${agentDisplayName(coordinator)}；请清空回传地址，或改为协调 Agent 的可达地址后重试`);
+      const targetAgent = agents.find((agent) => agent.id === targetAgentID);
+      if (!targetAgent) {
+        return failMonitoringStart("Categraf 采集端 " + targetAgentID + " 已不在 Agent 列表中，请刷新终端状态后重新选择");
       }
+      const targetIsReverse = targetAgent.transport === "reverse" || String(targetAgent.base_url || "").toLowerCase().startsWith("reverse://");
+      if (targetIsReverse && targetAgent.status !== "online") {
+        return failMonitoringStart("Categraf 采集端 " + agentDisplayName(targetAgent) + " 的反向连接未建立，请确认节点 Agent 在线后重试");
+      }
+      if (!agentVersionAtLeast(targetAgent.version || "", EXPECTED_AGENT_VERSION)) {
+        return failMonitoringStart("Categraf 采集端必须更新到 " + EXPECTED_AGENT_VERSION + "；当前 " + agentDisplayName(targetAgent) + " 为 " + (targetAgent.version || "未知") + "。");
+      }
+      if (categrafNodeIds[targetAgentID]) {
+        return failMonitoringStart("采集端 " + targetAgentID + " 已关联多个服务节点；每个 Categraf 采集端一次只能对应一个服务节点");
+      }
+      categrafNodeIds[targetAgentID] = node.node_id;
     }
+    const categrafReceivers: Record<string, string> = {};
+    for (const node of categrafNodes) {
+      const targetAgentID = node.categraf_agent_id?.trim() || "";
+      const targetAgent = agents.find((agent) => agent.id === targetAgentID);
+      if (!targetAgent) {
+        return failMonitoringStart("Categraf 采集端 " + targetAgentID + " 已不在 Agent 列表中，请刷新终端状态后重新选择");
+      }
+      const receiverURL = resolvedCategrafReceiverUrl(targetAgent, "", [targetAgentID]);
+      if (!receiverURL) {
+        return failMonitoringStart("系统无法确认 Categraf 采集端 " + agentDisplayName(targetAgent) + " 的实际监听端口；请刷新终端状态，确认 Agent 已上报监听端口。系统不会默认使用 18080。");
+      }
+      categrafReceivers[targetAgentID] = receiverURL;
+    }
+
+    // 每个 Categraf 采集端各自创建一个本地监控运行：采集端 remote-write
+    // 到本机 Agent 的 127.0.0.1:<agent_port>，不再跨主机回传。Prometheus
+    // 节点仍由协调 Agent 查询，因此可能和该 Agent 的 Categraf 节点合并到同
+    // 一个运行里。所有运行共享同一个 monitor_run_id，便于统一停止和归档。
+    const groups: Array<{ agent: Agent; nodes: MonitoringNodeConfig[] }> = [];
+    const addGroupNodes = (agent: Agent, nodes: MonitoringNodeConfig[]) => {
+      if (!nodes.length) return;
+      const existing = groups.find((item) => item.agent.id === agent.id);
+      if (existing) existing.nodes.push(...nodes);
+      else groups.push({ agent, nodes: [...nodes] });
+    };
+    if (prometheusNodes.length) addGroupNodes(coordinator, prometheusNodes);
+    for (const node of categrafNodes) {
+      const targetAgent = agents.find((agent) => agent.id === node.categraf_agent_id?.trim());
+      if (targetAgent) addGroupNodes(targetAgent, [node]);
+    }
+    if (!groups.length) {
+      return failMonitoringStart("没有可用的监控执行 Agent，请检查节点与采集端绑定");
+    }
+    const coordinatorGroupIndex = groups.findIndex((group) => group.agent.id === coordinator.id);
+    if (coordinatorGroupIndex > 0) groups.unshift(groups.splice(coordinatorGroupIndex, 1)[0]);
+
+    const now = new Date();
+    const pad = (value: number) => String(value).padStart(2, "0");
+    const runID = "monitor-" + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + "-" + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds()) + "-" + Math.random().toString(16).slice(2, 10);
+
     setMonitoringLoading(true);
     let deployments: CategrafDeployment[] = [];
+    const startedRuns: MonitoringRuntimeRun[] = [];
     try {
       updateMonitoringSnapshot(null);
-      const result: any = await proxyAgent(coordinator.base_url, "/api/monitor/runs/start", "POST", {
-		test_run_id: historyId || `test-${Date.now()}`,
-        source: runSource,
-        interval_sec: model.monitoring.intervalSec,
-        baseline_sec: model.monitoring.baselineSec,
-        tail_sec: model.monitoring.tailSec,
-        prometheus: { url: model.monitoring.prometheusUrl, bearer_token: model.monitoring.prometheusBearerToken, insecure_tls: model.monitoring.prometheusInsecureTLS },
-        // Fill the display name before dispatch: an empty display_name would let the
-        // Agent fall back to node_id, and every result view would show "node-2"
-        // instead of the bound Agent name (e.g. perftest-243).
-        nodes: monitoringNodes.map((node) => ({ ...node, display_name: monitoringNodeDisplayName(node, agents) }))
-      });
-      const snapshot = result.snapshot || result;
-		updateMonitoringSnapshot(snapshot);
-      setMonitoringRunId(snapshot.monitor_run_id || "");
-      setMonitoringAgentBaseUrl(coordinator.base_url);
-      monitoringRuntimeRef.current = { runId: snapshot.monitor_run_id || "", agentBaseUrl: coordinator.base_url, historyId, nodeIds: monitoringNodes.map((node) => node.node_id), deployments: [] };
-      if (categrafNodes.length) {
-        const targetAgentIds = Object.keys(categrafNodeIds);
-        const deployed = await deployOfficialCategraf(managerBase, {
-          coordinator_agent_id: coordinator.id,
-          monitor_run_id: snapshot.monitor_run_id,
-          receiver_url: categrafReceiverUrl,
-          target_agent_ids: targetAgentIds,
-          node_ids: categrafNodeIds,
-          install_dir: model.monitoring.categrafInstallDir.trim(),
-          cleanup_on_stop: model.monitoring.categrafCleanupOnStop
+      for (const group of groups) {
+        const result: any = await proxyAgent(group.agent.base_url, "/api/monitor/runs/start", "POST", {
+          monitor_run_id: runID,
+          test_run_id: historyId || ("test-" + Date.now()),
+          source: monitoringRunSource(group.nodes, model.monitoring.source),
+          interval_sec: model.monitoring.intervalSec,
+          baseline_sec: model.monitoring.baselineSec,
+          tail_sec: model.monitoring.tailSec,
+          prometheus: { url: model.monitoring.prometheusUrl, bearer_token: model.monitoring.prometheusBearerToken, insecure_tls: model.monitoring.prometheusInsecureTLS },
+          nodes: group.nodes.map((node) => ({ ...node, display_name: monitoringNodeDisplayName(node, agents) }))
         });
-        deployments = deployed.deployments || [];
-        setCategrafDeployments(deployments);
-        monitoringRuntimeRef.current.deployments = deployments;
+        const snapshot = (result.snapshot || result) as MonitoringSnapshot;
+        if (!snapshot?.monitor_run_id) throw new Error("Agent " + agentDisplayName(group.agent) + " 未返回监控运行 ID");
+        startedRuns.push({
+          runId: snapshot.monitor_run_id,
+          agentBaseUrl: group.agent.base_url,
+          agentId: group.agent.id,
+          nodeIds: group.nodes.map((node) => node.node_id),
+          snapshot
+        });
+      }
+      const combined = combineMonitoringSnapshots(startedRuns.map((run) => run.snapshot), runID);
+      if (!combined) throw new Error("监控运行未返回有效快照");
+      updateMonitoringSnapshot(combined);
+      setMonitoringRunId(runID);
+      setMonitoringAgentBaseUrl(groups[0].agent.base_url);
+      monitoringRuntimeRef.current = {
+        runId: runID,
+        agentBaseUrl: groups[0].agent.base_url,
+        historyId,
+        nodeIds: monitoringNodes.map((node) => node.node_id),
+        deployments: [],
+        runs: startedRuns
+      };
+
+      if (categrafNodes.length) {
+        for (const node of categrafNodes) {
+          const targetAgentID = node.categraf_agent_id?.trim() || "";
+          const targetAgent = agents.find((agent) => agent.id === targetAgentID);
+          if (!targetAgent) throw new Error("Categraf 采集端 " + targetAgentID + " 已不在 Agent 列表中");
+          const receiverURL = categrafReceivers[targetAgentID];
+          if (!receiverURL) throw new Error("Categraf 采集端 " + agentDisplayName(targetAgent) + " 缺少本机回传地址");
+          const deployed = await deployOfficialCategraf(managerBase, {
+            coordinator_agent_id: targetAgentID,
+            monitor_run_id: runID,
+            receiver_url: receiverURL,
+            target_agent_ids: [targetAgentID],
+            node_ids: { [targetAgentID]: node.node_id },
+            install_dir: model.monitoring.categrafInstallDir.trim(),
+            cleanup_on_stop: model.monitoring.categrafCleanupOnStop
+          });
+          deployments = deployments.concat(deployed.deployments || []);
+          setCategrafDeployments([...deployments]);
+          monitoringRuntimeRef.current.deployments = [...deployments];
+        }
         const failed = deployments.filter((item) => item.status === "failed");
-        if (failed.length) throw new Error(`Categraf 部署失败: ${failed.map((item) => `${item.target_agent_id}: ${item.error || item.status}`).join("；")}`);
+        if (failed.length) throw new Error("Categraf 部署失败: " + failed.map((item) => item.target_agent_id + ": " + (item.error || item.status)).join("；"));
       }
       message.success("资源监控已启动");
-      return { snapshot: snapshot as MonitoringSnapshot, deployments };
+      return { snapshot: (monitoringSnapshotRef.current || combined) as MonitoringSnapshot, deployments };
     } catch (error) {
       const detail = (error as Error).message;
-		// A multi-node deployment may have started earlier collectors before a
-		// later node failed. Stop those collectors before abandoning the run;
-      // otherwise they keep retrying remote-write against a run that no longer
-      // has a usable GUI owner and produce misleading 404 log noise.
       const startedDeploymentIds = deployments.map((item) => item.id).filter(Boolean);
       if (startedDeploymentIds.length) {
         markCategrafIntentionalStop(startedDeploymentIds);
         await stopOfficialCategraf(managerBase, startedDeploymentIds, model.monitoring.categrafCleanupOnStop).catch(() => undefined);
       }
-      const failedRunId = monitoringRuntimeRef.current.runId;
       let monitoringStopError: unknown;
-      if (failedRunId && coordinator?.base_url) {
+      for (const run of startedRuns) {
         try {
-          await stopMonitoringAtAgent(coordinator.base_url, failedRunId);
+          await stopMonitoringAtAgent(run.agentBaseUrl, run.runId);
         } catch (cleanupError) {
           monitoringStopError = cleanupError;
         }
@@ -1517,12 +1602,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         alerts: [],
         error: detail
       });
-      // A start can fail after the Agent has already created the run (for
-      // example, when Categraf deployment fails).
-      // Release the GUI owner only after the remote run was stopped; otherwise
-      // the next workload is blocked by a terminal, stale run.
-      if (failedRunId && !monitoringStopError) clearMonitoringRuntime();
-      return failMonitoringStart(`资源监控启动失败: ${detail}`);
+      if (startedRuns.length && !monitoringStopError) clearMonitoringRuntime();
+      return failMonitoringStart("资源监控启动失败: " + detail);
     } finally {
       setMonitoringLoading(false);
     }
@@ -1615,8 +1696,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       if (monitoringEnsureChainRef.current) await monitoringEnsureChainRef.current;
       const pendingStart = monitoringStartPromiseRef.current;
       if (pendingStart) await pendingStart;
-      const runtime = monitoringRuntimeRef.current;
-      if (!runtime.runId || !runtime.agentBaseUrl) {
+      const runs = currentMonitoringRuns();
+      if (!runs.length) {
         if (monitoringStartTimerRef.current === null) {
           lastError = "资源监控未启动";
         }
@@ -1629,15 +1710,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
           return true;
         }
         try {
-          const fetched = await proxyAgent(
-            runtime.agentBaseUrl,
-            `/api/monitor/runs/${encodeURIComponent(runtime.runId)}/snapshot${latest && latest.monitor_run_id === runtime.runId && latest.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`,
-            "GET",
-            undefined,
-              30_000
-          ) as MonitoringSnapshot;
-          const merged = mergeMonitoringSnapshot(latest, fetched);
-          updateMonitoringSnapshot(merged);
+          await pollMonitoringRuntimeRuns();
+          const merged = monitoringSnapshotRef.current;
           const nextCoverage = monitoringMetricCoverage(merged, requestedNodeIds);
           if (nextCoverage.ready) {
             if (historyId) monitoringReadinessByHistoryRef.current.set(historyId, true);
@@ -1654,8 +1728,42 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     return false;
   };
 
+  const pollMonitoringRuntimeRuns = async (): Promise<MonitoringSnapshot | null> => {
+    const runs = currentMonitoringRuns();
+    if (!runs.length) return null;
+    const results = await Promise.allSettled(runs.map(async (run) => {
+      const since = run.snapshot?.cursor;
+      const path = "/api/monitor/runs/" + encodeURIComponent(run.runId) + "/snapshot" + (since ? "?since=" + encodeURIComponent(since) : "");
+      const fetched = await proxyAgent(run.agentBaseUrl, path, "GET", undefined, 120_000) as MonitoringSnapshot;
+      run.snapshot = mergeMonitoringSnapshot(run.snapshot || null, fetched);
+      return fetched;
+    }));
+    const errors = results
+      .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+      .map((result) => (result.reason instanceof Error ? result.reason.message : String(result.reason)));
+    if (errors.length === runs.length) {
+      if (errors.every((detail) => /monitor run not found/i.test(detail))) {
+        updateMonitoringSnapshot(null);
+        clearMonitoringRuntime();
+        monitoringAutoManagedRef.current = false;
+        return null;
+      }
+      throw new Error(errors[0]);
+    }
+    if (errors.length) {
+      message.warning("部分监控运行暂时无法刷新: " + errors.join("；"));
+    }
+    const combined = combineMonitoringSnapshots(
+      runs.map((run) => run.snapshot),
+      monitoringRuntimeRef.current.runId || runs[0].runId
+    );
+    if (combined) updateMonitoringSnapshot(combined);
+    return combined;
+  };
+
   const refreshMonitoringRun = async () => {
     if (!monitoringRunId || !monitoringAgentBaseUrl || monitoringPollInFlightRef.current) return;
+    if (!currentMonitoringRuns().length) return;
     monitoringPollInFlightRef.current = true;
     setMonitoringLoading(true);
     try {
@@ -1674,20 +1782,14 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         // for the rest of the test.
         notifyCategrafDeploymentTrouble(newlyTerminal);
       }
-      // Poll incrementally once we have a cursor from a previous response: the
-      // Agent's per-series point history has no upper bound on its own size
-      // (each poll used to re-fetch the full series every time), and that full
-      // response is proxied through the reverse command channel's fixed-size
-      // ceiling. `since` keeps each response small regardless of how long the
-      // run has been going; mergeMonitoringSnapshot folds the new points into
-      // what's already rendered instead of replacing it.
-      const since = monitoringSnapshotRef.current?.cursor;
-      const snapshot = await proxyAgent(monitoringAgentBaseUrl, `/api/monitor/runs/${encodeURIComponent(monitoringRunId)}/snapshot${since ? `?since=${encodeURIComponent(since)}` : ""}`, "GET", undefined, 120_000) as MonitoringSnapshot;
-		updateMonitoringSnapshot(mergeMonitoringSnapshot(monitoringSnapshotRef.current, snapshot));
+      // Poll incrementally once we have a cursor from a previous response.
+      // Each Agent owns its own cursor; folding them into one combined
+      // snapshot keeps every node's history while avoiding full series pulls.
+      await pollMonitoringRuntimeRuns();
     } catch (error) {
       const detail = (error as Error).message;
       if (/monitor run not found/i.test(detail)) {
-		updateMonitoringSnapshot(null);
+        updateMonitoringSnapshot(null);
         clearMonitoringRuntime();
         monitoringAutoManagedRef.current = false;
         return;
@@ -1695,7 +1797,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       // Reverse Agents may be busy finishing another command while this poll
       // arrives. Keep the last good snapshot and retry on the next interval.
       if (!/not connected|timed out|timeout|超时|HTTP 502|gateway timeout|connection reset|EOF/i.test(detail)) {
-        message.warning(`资源监控暂时无法刷新: ${detail}`);
+        message.warning("资源监控暂时无法刷新: " + detail);
       }
     } finally {
       monitoringPollInFlightRef.current = false;
@@ -1708,7 +1810,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       message.warning("请先启用资源监控");
       return;
     }
-    const active = monitoringRunId && monitoringAgentBaseUrl && !["completed", "partial", "failed"].includes(monitoringSnapshot?.state || "");
+    const active = Boolean((monitoringRuntimeRef.current.runs.length > 0 || (monitoringRunId && monitoringAgentBaseUrl)) && !["completed", "partial", "failed"].includes(monitoringSnapshot?.state || ""));
     monitoringStartFailureRef.current = "";
     setMonitoringVerification({ status: "checking", detail: active ? "正在读取当前监控运行的最新样本…" : "正在启动临时监控并等待首个有效样本…" });
     try {
@@ -1719,8 +1821,6 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         monitoringStartFailureRef.current = "";
         throw new Error(recordedError || startFailure || "监控启动失败；请查看上方提示并检查配置和 Agent 连通性");
       }
-      const monitorID = active ? monitoringRunId : started.snapshot.monitor_run_id;
-      const agentURL = active ? monitoringAgentBaseUrl : monitoringRuntimeRef.current.agentBaseUrl || monitoringCoordinator()?.base_url || "";
       const sampleWaitMs = Math.max(10_000, model.monitoring.intervalSec * 3_000);
       let deadline = Date.now() + sampleWaitMs;
       // A first-time Categraf install pulls the ~55 MiB archive from the
@@ -1735,7 +1835,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       // rather than wholesale replacement.
       let latest: MonitoringSnapshot | null = active ? monitoringSnapshotRef.current : null;
       let latestDeployments = started.deployments;
-      while (monitorID && agentURL) {
+      while (currentMonitoringRuns().length) {
         const pendingDeployments = pendingCategrafDeployments(latestDeployments);
         const wasInstalling = pendingDeployments.some((item) => item.status === "deploying");
         if (Date.now() >= (wasInstalling ? installDeadline : deadline)) break;
@@ -1754,9 +1854,12 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
             deadline = Date.now() + sampleWaitMs;
           }
         }
-        const fetched = await proxyAgent(agentURL, `/api/monitor/runs/${encodeURIComponent(monitorID)}/snapshot${latest?.cursor ? `?since=${encodeURIComponent(latest.cursor)}` : ""}`, "GET", undefined, 120_000) as MonitoringSnapshot;
-        latest = mergeMonitoringSnapshot(latest, fetched);
-		updateMonitoringSnapshot(latest);
+        await pollMonitoringRuntimeRuns();
+        latest = monitoringSnapshotRef.current;
+        if (!latest) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1_000));
+          continue;
+        }
         if (latest.coverage.expected > 0 && latest.coverage.reporting >= latest.coverage.expected) break;
         if (["completed", "partial", "failed"].includes(latest.state)) break;
         notifyCategrafDeploymentTrouble(newlyTerminal);
@@ -1787,7 +1890,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         const missingDetails = (latest?.nodes || []).filter((node) => !reportingNodes.has(node.node_id)).map((node) => {
           const gaps = (latest?.gaps || []).filter((gap) => gap.node_id === node.node_id);
           const reason = gaps[gaps.length - 1]?.reason || (node.source === "categraf"
-            ? "未收到 remote-write 样本，请检查采集端到协调 Agent 的回传地址和网络"
+            ? "未收到 remote-write 样本，请检查采集端本机 Agent 的监听端口和进程状态"
             : "未收到 Prometheus 样本，请检查查询地址和标签选择器");
           return `${node.display_name || node.node_id}（${node.source || latest?.source}）：${reason}`;
         });
@@ -1804,10 +1907,11 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
           markCategrafIntentionalStop(started.deployments.map((item) => item.id));
           await stopOfficialCategraf(managerBase, started.deployments.map((item) => item.id), model.monitoring.categrafCleanupOnStop);
         }
-        const stopped = await stopMonitoringAtAgent(agentURL, monitorID);
-		updateMonitoringSnapshot(stopped);
+        for (const run of currentMonitoringRuns()) {
+          await stopMonitoringAtAgent(run.agentBaseUrl, run.runId);
+        }
         setCategrafDeployments([]);
-		updateMonitoringSnapshot(null);
+        updateMonitoringSnapshot(null);
         clearMonitoringRuntime();
       }
     } catch (error) {
@@ -1815,13 +1919,13 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       const detail = /个节点返回样本/.test(rawDetail)
         ? rawDetail
         : /not connected/i.test(rawDetail)
-        ? "协调 Agent 的反向连接已断开，请在终端管理中刷新 Agent 状态并确认节点在线后重试。"
+        ? "监控 Agent 的反向连接已断开，请在终端管理中刷新 Agent 状态并确认节点在线后重试。"
         : /timed out|timeout|deadline exceeded|超时/i.test(rawDetail)
-          ? "协调 Agent 请求超时，请确认 Manager 到 Agent 的网络链路正常后重试。"
+          ? "监控 Agent 请求超时，请确认 Manager 到 Agent 的网络链路正常后重试。"
           : rawDetail;
       setMonitoringVerification({ status: "failed", detail, checkedAt: new Date().toISOString() });
       message.error(`资源监控验证失败: ${detail}`);
-      if (!active && monitoringRuntimeRef.current.runId && monitoringRuntimeRef.current.agentBaseUrl) {
+      if (!active && currentMonitoringRuns().length) {
         try {
           await finalizeMonitoringForWorkload();
         } catch {
@@ -1870,7 +1974,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     if (pendingEnsure) await pendingEnsure;
     if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
     const runtime = monitoringRuntimeRef.current;
-    if (!runtime.runId || !runtime.agentBaseUrl) {
+    const runs = currentMonitoringRuns().filter((run) => run.runId && run.agentBaseUrl);
+    if (!runs.length) {
       clearMonitoringRuntime();
       return null;
     }
@@ -1880,13 +1985,27 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
       setCategrafDeployments(stopped.deployments || []);
     }
-    const stoppedSnapshot = await stopMonitoringAtAgent(runtime.agentBaseUrl, runtime.runId);
-    if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
-    if (runtime.historyId && stoppedSnapshot.test_run_id && stoppedSnapshot.test_run_id !== runtime.historyId) {
-      throw new Error(`监控任务归属不一致：期望 ${runtime.historyId}，实际 ${stoppedSnapshot.test_run_id}`);
+    const stoppedSnapshots: MonitoringSnapshot[] = [];
+    const stopErrors: string[] = [];
+    for (const run of runs) {
+      try {
+        const stoppedSnapshot = await stopMonitoringAtAgent(run.agentBaseUrl, run.runId);
+        if (runtime.historyId && stoppedSnapshot.test_run_id && stoppedSnapshot.test_run_id !== runtime.historyId) {
+          throw new Error("监控任务归属不一致：期望 " + runtime.historyId + "，实际 " + stoppedSnapshot.test_run_id);
+        }
+        stoppedSnapshots.push(stoppedSnapshot);
+      } catch (error) {
+        stopErrors.push((error as Error).message || String(error));
+      }
     }
-    const snapshot = constrainMonitoringSnapshot(stoppedSnapshot, runtime.nodeIds);
-		updateMonitoringSnapshot(snapshot);
+    if (expectedHistoryId && activeHistoryIdRef.current !== expectedHistoryId) return null;
+    if (stopErrors.length) {
+      throw new Error("监控停止失败：" + stopErrors.join("；"));
+    }
+    const combined = combineMonitoringSnapshots(stoppedSnapshots, runtime.runId);
+    if (!combined) throw new Error("监控停止后未返回有效快照");
+    const snapshot = constrainMonitoringSnapshot(combined, runtime.nodeIds);
+    updateMonitoringSnapshot(snapshot);
     const monitoringHistoryId = runtime.historyId;
     clearMonitoringRuntime();
     if (monitoringHistoryId) {
@@ -1901,8 +2020,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     setMonitoringRunsLoading(true);
     let collectorWarning = "";
     try {
-      const runtime = monitoringRuntimeRef.current;
-      if (runtime.runId === task.monitor_run_id && runtime.agentBaseUrl === task.coordinator_base_url) {
+      const runtimeRuns = currentMonitoringRuns();
+      if (runtimeRuns.some((run) => run.runId === task.monitor_run_id && run.agentBaseUrl === task.coordinator_base_url)) {
         const stopped = await finalizeMonitoringForWorkload();
         if (!stopped) throw new Error("当前监控运行未找到本地归属，无法安全归档");
       } else {
@@ -1915,8 +2034,19 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         } catch (error) {
           collectorWarning = `Categraf 回收失败：${(error as Error).message}`;
         }
-        const stopped = await stopMonitoringAtAgent(task.coordinator_base_url, task.monitor_run_id);
-        if (!isMonitoringTerminalState(stopped.state)) throw new Error(`远端返回非终态：${stopped.state || "未知"}`);
+        // A logical run now spans one Agent per Categraf node. Stopping any
+        // row in the run list must stop every Agent that hosts that run id.
+        const targets = new Map<string, string>();
+        for (const entry of monitoringRuns) {
+          if (entry.monitor_run_id === task.monitor_run_id && entry.coordinator_base_url) {
+            targets.set(entry.coordinator_base_url, entry.monitor_run_id);
+          }
+        }
+        targets.set(task.coordinator_base_url, task.monitor_run_id);
+        for (const [agentURL, runID] of targets) {
+          const stopped = await stopMonitoringAtAgent(agentURL, runID);
+          if (!isMonitoringTerminalState(stopped.state)) throw new Error("远端返回非终态：" + (stopped.state || "未知"));
+        }
       }
       await refreshMonitoringRuns();
       if (collectorWarning) message.warning(`监控任务已归档，但${collectorWarning}`);
@@ -1930,8 +2060,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   };
 
   const clearMonitoringLocalState = (task?: MonitoringRunEntry) => {
-    const runtime = monitoringRuntimeRef.current;
-    if (task && runtime.runId !== task.monitor_run_id) return;
+    const runtimeRuns = currentMonitoringRuns();
+    if (task && !runtimeRuns.some((run) => run.runId === task.monitor_run_id)) return;
     if (task && !isMonitoringTerminalState(task.state)) {
       message.warning("远端监控仍未结束，请先执行“停止并归档”");
       return;
