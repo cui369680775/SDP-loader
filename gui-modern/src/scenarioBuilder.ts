@@ -1,4 +1,4 @@
-import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, RealBusinessFlowNode, ScenarioModel, ScenarioStep, ThreeStagePhaseConfig } from "./types";
+import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, RealBusinessFlowNode, ScenarioModel, ScenarioStep, ThreeStagePhaseConfig } from "./types";
 import { normalizeLoadModel } from "./loadModel";
 
 const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
@@ -185,6 +185,37 @@ function controlFlowSteps(root: RealBusinessFlowNode | undefined): ScenarioStep[
   };
   visit(root);
   return steps;
+}
+
+/**
+ * Variables the chain genuinely adds. A step that consumes a variable and extracts it
+ * again (refreshToken) is renewing the same value, not producing a new one; counting it
+ * twice makes the scenario list claim more outputs than the chain actually creates.
+ */
+export function controlScenarioFreshProduces(
+  steps: ScenarioStep[],
+  templates: Array<Pick<InterfaceTemplate, "id" | "extractors">>,
+): string[] {
+  const produced = new Set<string>();
+  const out: string[] = [];
+  for (const step of steps) {
+    const template = templates.find((item) => item.id === step.templateId);
+    if (!template) continue;
+    const inbound = new Set<string>([
+      ...(step.variableBindings || []).map((item) => item.to),
+      ...((step.dependsOn || []).flatMap((dep) => {
+        const upstream = templates.find((item) => item.id === dep);
+        return upstream ? upstream.extractors.map((extractor) => extractor.key) : [];
+      })),
+    ]);
+    for (const extractor of template.extractors || []) {
+      const key = extractor.key;
+      if (inbound.has(key) || produced.has(key)) continue;
+      produced.add(key);
+      out.push(key);
+    }
+  }
+  return out;
 }
 
 export function effectiveControlScenarioSteps(scenario: ScenarioModel): ScenarioStep[] {

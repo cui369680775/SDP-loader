@@ -123,18 +123,67 @@ function normalizeRealBusinessFlow(node: any): any | undefined {
 }
 
 // 旧配置里 iperf 吞吐与 Mock 新建连接共用 5201，两类验收指标会互相抢端口。
-// 这里只在配置里还没有独立的 business.mockServerPort 时做一次性迁移，
-// 说明保存过一次之后用户手工改回 5201 不会被再次改写。
-const LEGACY_SHARED_PORT = 5201;
+// 后续还出现过 10020/10021（iperf/mock 相邻）和 10022/10027 这两代历史口径，
+// 其中 10022 恰好等于现行 Mock 端口，会让页面上 iperf 与 Mock 直接撞车。
+// 这里把「已知历史口径且未落在现行契约上」的组合一次性迁移到 10021/10022；
+// 用户自选的其它端口（如 5301）保持原样，不会被反复改写。
+export const CONTRACT_IPERF_PORT = 10021;
+export const CONTRACT_MOCK_PORT = 10022;
+// 只迁移「成对出现」的历史口径，避免覆盖用户手工保存的端口组合。
+// 5201 单独出现时按旧规则处理（mock 未配置才拆分），5201+5201 视为用户有意保留。
+const LEGACY_PAIRS: Array<[number, number]> = [
+  [10022, 10027],
+  [10020, 10021],
+  [10022, 10021]
+];
+const LEGACY_IPERF_PORTS = new Set([5201, 10020, 10021, 10022]);
+
+function normalizeContractPorts(
+  tunnel: Record<string, any> | undefined,
+  business: Record<string, any> | undefined
+): { iperfPort: number; mockPort: number; migrated: boolean } {
+  const tunnelPort = Number(tunnel?.port) || 0;
+  const rawMock = business?.mockServerPort;
+  const mockConfigured = rawMock != null && Number(rawMock) > 0;
+  const mockPort = Number(rawMock) || 0;
+
+  if (tunnelPort === CONTRACT_IPERF_PORT && mockPort === CONTRACT_MOCK_PORT) {
+    return { iperfPort: CONTRACT_IPERF_PORT, mockPort: CONTRACT_MOCK_PORT, migrated: false };
+  }
+
+  const pairIsLegacy = LEGACY_PAIRS.some(([a, b]) => tunnelPort === a && mockPort === b);
+  const tunnelIsLegacy = tunnelPort === 0 || LEGACY_IPERF_PORTS.has(tunnelPort);
+
+  if (pairIsLegacy || (tunnelIsLegacy && !mockConfigured)) {
+    return { iperfPort: CONTRACT_IPERF_PORT, mockPort: CONTRACT_MOCK_PORT, migrated: true };
+  }
+
+  return {
+    iperfPort: tunnelPort > 0 ? tunnelPort : CONTRACT_IPERF_PORT,
+    mockPort: mockPort > 0 ? mockPort : CONTRACT_MOCK_PORT,
+    migrated: false
+  };
+}
+
 function migrateLegacySharedPort(tunnel: Record<string, any> | undefined, business: Record<string, any> | undefined): number {
-  const port = Number(tunnel?.port) || 0;
-  if (port === LEGACY_SHARED_PORT && business && business.mockServerPort == null) {
-    return 10020;
-  }
-  if (port > 0) {
-    return port;
-  }
-  return DEFAULT_MODEL.tunnel.port;
+  return normalizeContractPorts(tunnel, business).iperfPort;
+}
+
+function migrateLegacyMockPort(business: Record<string, any> | undefined, tunnel: Record<string, any> | undefined): number {
+  return normalizeContractPorts(tunnel, business).mockPort;
+}
+
+function migrateLegacySeedPorts(seed: Record<string, any> | undefined): { iperfAppPort: number; mockAppPort: number } {
+  const iperf = Number(seed?.iperfAppPort) || 0;
+  const mock = Number(seed?.mockAppPort) || 0;
+  const atContract = iperf === CONTRACT_IPERF_PORT && mock === CONTRACT_MOCK_PORT;
+  if (atContract) return { iperfAppPort: iperf, mockAppPort: mock };
+  const legacyPair = (iperf === 0 || iperf === 10020 || iperf === 5201) && (mock === 0 || mock === 10021 || mock === 5201);
+  if (legacyPair) return { iperfAppPort: CONTRACT_IPERF_PORT, mockAppPort: CONTRACT_MOCK_PORT };
+  return {
+    iperfAppPort: iperf > 0 ? iperf : CONTRACT_IPERF_PORT,
+    mockAppPort: mock > 0 ? mock : CONTRACT_MOCK_PORT
+  };
 }
 
 export function loadModel(): AppModel {
@@ -151,6 +200,7 @@ export function loadModel(): AppModel {
       ? { plan: validateWorkloadPlan(parsed.workloadPlan), warnings: [] }
       : migrateLegacyWorkloadPlan(parsed);
     const normalizedSeedData = { ...DEFAULT_MODEL.seedData, ...(parsed.seedData || {}) };
+    Object.assign(normalizedSeedData, migrateLegacySeedPorts(parsed.seedData));
     if ((normalizedSeedData as any).authMode === "cookie") {
       normalizedSeedData.authMode = "token";
     }
@@ -198,7 +248,7 @@ export function loadModel(): AppModel {
       workloadMigrationWarnings: migratedWorkload.warnings,
       run,
       tunnel: { ...DEFAULT_MODEL.tunnel, ...(parsed.tunnel || {}), port: migrateLegacySharedPort(parsed.tunnel, parsed.business) },
-      business: { ...DEFAULT_MODEL.business, ...(parsed.business || {}), loadProfile: normalizeLoadModel((parsed.business as any)?.loadProfile), loadPlan: normalizeUnifiedLoadPlan((parsed.business as any)?.loadPlan || parsed.business, (DEFAULT_MODEL.business as any).loadPlan) },
+      business: { ...DEFAULT_MODEL.business, ...(parsed.business || {}), mockServerPort: migrateLegacyMockPort(parsed.business, parsed.tunnel), loadProfile: normalizeLoadModel((parsed.business as any)?.loadProfile), loadPlan: normalizeUnifiedLoadPlan((parsed.business as any)?.loadPlan || parsed.business, (DEFAULT_MODEL.business as any).loadPlan) },
       composite: { ...DEFAULT_MODEL.composite, ...(parsed.composite || {}) },
       realBusiness: {
         ...DEFAULT_MODEL.realBusiness,

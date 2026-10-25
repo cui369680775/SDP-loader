@@ -159,3 +159,36 @@ export type TrendPoint = { at: string; elapsedSec: number; activeConcurrency?: n
 export type ResultSeries = { intervalSec: number; points: TrendPoint[] };
 export function normalizeLoadModel(value: unknown): LoadModel { return ["staircase", "staged", "three_stage", "step"].includes(String(value || "").trim()) ? "staircase" : "fixed"; }
 export function loadModelLabel(value: unknown): string { return normalizeLoadModel(value) === "staircase" ? "阶梯压测" : "固定并发"; }
+
+export type StaircaseStageView = { id: string; name: string; durationSec: number; concurrency: number };
+export type StaircaseCursor = { stage: StaircaseStageView; elapsedSec: number; plannedSec: number };
+
+/**
+ * 连续阶梯（Agent 侧一次性下发 load_plan、任务不带 phaseId）的“当前阶段”定位。
+ *
+ * 必须满足两条：
+ * 1) 任务已到终态时，钉在最后一档，且耗时保留真实值（计划 90s、实际 112s 要能看出来）；
+ * 2) 任务未到终态但总耗时已超过全部阶段之和时，也钉在最后一档，绝不回卷到阶段 1。
+ *
+ * 回卷的后果是页面显示“执行中 / 阶段 1 已耗时 12s”，用户会再点一次开始，样本数与 TPS
+ * 被重复统计放大——这是 2026-10-21 页面控制层在线用户验证出现 1,316 样本 / 14.62 TPS 的
+ * 直接原因之一。
+ */
+export function resolveStaircaseCursor(
+  stages: StaircaseStageView[],
+  totalElapsedSec: number,
+  completed: boolean
+): StaircaseCursor {
+  const list = stages.length ? stages : [{ id: "fixed", name: "固定并发", durationSec: Math.max(1, totalElapsedSec), concurrency: 1 }];
+  const plannedSec = list.reduce((acc, stage) => acc + Math.max(0, Number(stage.durationSec || 0)), 0);
+  const last = list[list.length - 1];
+  if (completed || (plannedSec > 0 && totalElapsedSec >= plannedSec)) {
+    return { stage: last, elapsedSec: Math.max(0, totalElapsedSec), plannedSec: Math.max(0, plannedSec) };
+  }
+  let remaining = Math.max(0, totalElapsedSec);
+  for (const stage of list) {
+    if (remaining < stage.durationSec) return { stage, elapsedSec: remaining, plannedSec };
+    remaining -= stage.durationSec;
+  }
+  return { stage: last, elapsedSec: last.durationSec, plannedSec };
+}

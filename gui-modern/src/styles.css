@@ -44,6 +44,20 @@
   --ui-surface-muted: #f7f9fc;
   --ui-surface-sunken: #f2f5f9;
 
+  /*
+   * 语义文字色：--ui-success / --ui-error 是品牌色（用于描边、标签底），
+   * 直接拿来写字对比度不足（#52c41a on #fff ≈ 2.5:1）。小字号正文与数字
+   * 必须用下面这组深色变体才够 AA，因此单独开一组，不改旧值以免全站变色。
+   */
+  --ui-text-muted: #5f6c80;
+  --ui-brand-text: #0a4bb0;
+  --ui-success-text: #237804;
+  --ui-warning-text: #8a5300;
+  --ui-error-text: #a8071a;
+  /* 比例条填充：够淡才不抢文字，同时和 --ui-*-text 同色系 */
+  --ui-success-bar: #95de64;
+  --ui-error-bar: #ffa39e;
+
   --ui-shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04);
   --ui-shadow-raised: 0 2px 8px rgba(16, 24, 40, 0.06);
 }
@@ -87,6 +101,30 @@ body,
 /* =============================================================
    顶部品牌 + 流程指示
    ============================================================= */
+/* 构建过期提示：横幅占据头部下方整行，不挤压原有的三段式头部布局。 */
+.build-freshness-banner {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 var(--ui-space-lg) 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: var(--ui-radius-md, 6px);
+}
+
+.build-freshness-banner code {
+  padding: 0 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: #fef3c7;
+  border-radius: 3px;
+}
+
 .app-command-header {
   min-height: 64px;
   padding: 0 var(--ui-space-lg);
@@ -743,6 +781,61 @@ body,
   min-width: 0;
 }
 
+/* 可收敛分区：标题即开关，避免配置页堆成一条长滚动条 */
+.ui-section-collapsible > .ui-section-head {
+  margin-bottom: var(--ui-space-md);
+}
+
+.ui-section-collapsed > .ui-section-head {
+  margin-bottom: 0;
+}
+
+.ui-section-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ui-section-toggle:hover {
+  color: var(--ui-accent, var(--ui-text-1));
+}
+
+.ui-section-toggle:focus-visible {
+  outline: 2px solid var(--ui-accent, #1677ff);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.ui-section-caret {
+  flex: 0 0 auto;
+  width: 0;
+  height: 0;
+  border-left: 5px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transform: rotate(90deg);
+  transform-origin: 40% 50%;
+  transition: transform 120ms ease;
+}
+
+.ui-section-collapsed .ui-section-caret {
+  transform: rotate(0deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-section-caret {
+    transition: none;
+  }
+}
+
 /* 分区里再嵌分区时去掉内层边框，改用浅底，避免边框套边框 */
 .ui-section-body .ui-section {
   background: var(--ui-surface-muted);
@@ -946,6 +1039,29 @@ body,
   bottom: 0;
   z-index: 6;
   box-shadow: var(--ui-shadow-raised);
+  /* 贴底时下面留一点空隙，否则滚动条与最后一行控件会被压在窗口边缘上。 */
+  margin-bottom: 0;
+  backdrop-filter: blur(6px);
+}
+
+/*
+ * 卡片正文才是真正的滚动容器（.tree-content > .ant-card > .ant-card-body），
+ * sticky 的参照系因此是它。底栏贴住它的可视底边时，正文最后一段内容会停在
+ * 底栏后面滚不出来——加一段与底栏等高的尾部留白，保证最后一行能滚到栏上方。
+ */
+.tree-content > .ant-card > .ant-card-body {
+  scroll-padding-bottom: 96px;
+}
+
+.tree-content > .ant-card > .ant-card-body > .ui-stack:has(> .ui-action-bar-sticky) {
+  padding-bottom: 12px;
+}
+
+/* 与 sticky 底栏等高的占位块：保证最后一段内容能滚到底栏上方 */
+.ui-action-bar-spacer {
+  flex: 0 0 auto;
+  height: 0;
+  margin-bottom: 76px;
 }
 
 .ui-action-bar-primary,
@@ -1003,6 +1119,477 @@ body,
   color: var(--ui-text-1);
   font-size: var(--ui-fs-body);
   overflow-wrap: anywhere;
+}
+
+/* =============================================================
+   控制层结果：结论带 / 逐跳比例条 / 归因排行 / 明细页签
+   只在本页使用 .cr- 前缀，避免影响其它七个专项结果页。
+   ============================================================= */
+.cr-verdict {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 372px;
+  overflow: hidden;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-surface);
+}
+
+/*
+ * 两栏区：链路行数通常少于归因，用 stretch 让两张卡等高收口。
+ * 若改成 align-items:start，矮的那张会在下方留下一个明显的缺口，
+ * 视觉上像内容没加载完，反而不如等高整齐。
+ */
+.cr-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--ui-space-md);
+}
+
+/* 等高时把说明文字压到底部，中间留白落在图与注之间，而不是卡片末尾一块空洞 */
+.cr-two-col > .ui-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.cr-two-col > .ui-section > .ui-section-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+.cr-two-col .cr-caption {
+  margin-top: auto;
+  padding-top: var(--ui-space-md);
+}
+
+.cr-verdict-main {
+  min-width: 0;
+  padding: var(--ui-space-lg) var(--ui-space-xl);
+}
+
+.cr-verdict-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ui-space-sm) var(--ui-space-md);
+}
+
+.cr-verdict-title {
+  margin: 0;
+  color: var(--ui-text-1);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+.cr-verdict-summary {
+  margin: var(--ui-space-sm) 0 0;
+  max-width: 68ch;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-strong);
+  line-height: 1.75;
+}
+
+.cr-verdict-summary strong {
+  color: var(--ui-text-1);
+  font-weight: 600;
+}
+
+/* 四宫格：右栏底色区分，指标名在上、值在下，值统一等宽 */
+.cr-verdict-facts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: var(--ui-surface-muted);
+  border-left: 1px solid var(--ui-border);
+}
+
+.cr-fact {
+  min-width: 0;
+  padding: var(--ui-space-md) var(--ui-space-lg);
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.cr-fact:nth-child(odd) {
+  border-right: 1px solid var(--ui-border);
+}
+
+.cr-fact:nth-last-child(-n + 2) {
+  border-bottom: 0;
+}
+
+.cr-fact dt {
+  margin: 0 0 2px;
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+  line-height: 18px;
+}
+
+.cr-fact dd {
+  margin: 0;
+  color: var(--ui-text-1);
+  font-family: var(--ui-font-mono);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 26px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cr-fact dd small {
+  margin-left: 2px;
+  color: var(--ui-text-muted);
+  font-family: var(--ui-font);
+  font-size: var(--ui-fs-caption);
+  font-weight: 400;
+}
+
+.cr-fact dd.is-bad { color: var(--ui-error-text); }
+.cr-fact dd.is-good { color: var(--ui-success-text); }
+
+/* 逐跳比例条：条长按样本数等比，段内按成功/失败切分 */
+.cr-hops {
+  display: flex;
+  flex-direction: column;
+}
+
+.cr-hop {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) 60px 56px 44px;
+  align-items: center;
+  gap: var(--ui-space-md);
+  padding: var(--ui-space-sm) 0;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.cr-hop:last-child {
+  border-bottom: 0;
+}
+
+.cr-hop-name {
+  min-width: 0;
+  color: var(--ui-text-1);
+  font-size: var(--ui-fs-body);
+  font-weight: 500;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cr-hop-track {
+  display: flex;
+  height: 14px;
+  overflow: hidden;
+  background: var(--ui-surface-muted);
+  border: 1px solid var(--ui-border);
+  border-radius: 2px;
+}
+
+.cr-hop-track > i {
+  display: block;
+  height: 100%;
+}
+
+.cr-hop-ok { background: var(--ui-success-bar); }
+.cr-hop-bad { background: var(--ui-error-bar); }
+
+.cr-hop-count,
+.cr-hop-rate {
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-fs-body);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.cr-hop-count { color: var(--ui-text-2); }
+
+.cr-hop-rate { font-weight: 600; }
+.cr-hop-rate.is-good { color: var(--ui-success-text); }
+.cr-hop-rate.is-mid { color: var(--ui-warning-text); }
+.cr-hop-rate.is-bad { color: var(--ui-error-text); }
+
+/* 「样本」入口：只出现在有失败的步骤上，压到行尾不抢比例条的宽度 */
+.cr-hop-action {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cr-hop-action .ant-btn-link {
+  height: auto;
+  padding: 0;
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+}
+
+.cr-hop:hover .cr-hop-action .ant-btn-link,
+.cr-hop:focus-within .cr-hop-action .ant-btn-link {
+  color: var(--ui-brand-text);
+}
+
+.cr-hop-action .ant-btn-link:focus-visible {
+  color: var(--ui-brand-text);
+  outline: 2px solid var(--ui-brand-surface);
+  outline-offset: 2px;
+}
+
+/*
+ * 端到端完成率：链路逐跳只能看出每一步的失败率，看不出整条链路跑通了多少。
+ * 这一行把「进入第一步的样本」和「走完最后一步的样本」摆在一起，直接回答。
+ */
+.cr-e2e {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--ui-space-sm) var(--ui-space-md);
+  margin-top: var(--ui-space-md);
+  padding-top: var(--ui-space-md);
+  border-top: 1px dashed var(--ui-border-strong);
+}
+
+.cr-e2e-label {
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
+}
+
+.cr-e2e-value {
+  color: var(--ui-text-1);
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-fs-title);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cr-e2e-value small {
+  margin-left: 2px;
+  color: var(--ui-text-muted);
+  font-family: var(--ui-font);
+  font-size: var(--ui-fs-caption);
+  font-weight: 400;
+}
+
+.cr-e2e-note {
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+  line-height: 1.6;
+}
+
+/* 归因排行：一行一条，右侧数值与左侧条长同刻度 */
+.cr-errors {
+  display: flex;
+  flex-direction: column;
+}
+
+.cr-error {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px 52px;
+  align-items: center;
+  gap: var(--ui-space-md);
+  padding: 7px 0;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.cr-error:last-child {
+  border-bottom: 0;
+}
+
+/* 有采样报文的归因行才能点；只给指针和悬停底色，不额外加图标免得一屏都是箭头 */
+.cr-error.is-linked {
+  cursor: pointer;
+}
+
+.cr-error.is-linked:hover,
+.cr-error.is-linked:focus-visible {
+  background: var(--ui-brand-surface);
+  outline: none;
+}
+
+.cr-error.is-linked:hover .cr-error-name,
+.cr-error.is-linked:focus-visible .cr-error-name {
+  color: var(--ui-brand-text);
+}
+
+.cr-error-name {
+  display: block;
+  color: var(--ui-text-1);
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-fs-body);
+  font-weight: 500;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cr-error-desc {
+  display: block;
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cr-error-track {
+  height: 10px;
+  overflow: hidden;
+  background: var(--ui-surface-muted);
+  border: 1px solid var(--ui-border);
+  border-radius: 2px;
+}
+
+.cr-error-track > i {
+  display: block;
+  height: 100%;
+  background: var(--ui-error-bar);
+}
+
+.cr-error.is-hot .cr-error-track > i {
+  background: var(--ui-error);
+}
+
+.cr-error-count {
+  color: var(--ui-text-1);
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-fs-body);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* 图注：解释口径而不是重复标题 */
+.cr-caption {
+  margin: var(--ui-space-md) 0 0;
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+  line-height: 1.7;
+}
+
+.cr-caption strong {
+  color: var(--ui-text-2);
+  font-weight: 600;
+}
+
+/* 口径提示条：解释分位数为什么这么取，不占告警级别 */
+.cr-note {
+  display: flex;
+  gap: var(--ui-space-sm);
+  align-items: flex-start;
+  margin-top: var(--ui-space-md);
+  padding: var(--ui-space-sm) var(--ui-space-md);
+  color: var(--ui-brand-text);
+  font-size: var(--ui-fs-body);
+  line-height: 1.65;
+  background: var(--ui-brand-surface);
+  border: 1px solid var(--ui-brand-border);
+  border-radius: var(--ui-radius-md);
+}
+
+.cr-note-icon {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--ui-brand);
+  font-size: var(--ui-fs-caption);
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+
+.cr-note strong {
+  font-weight: 600;
+}
+
+/* 明细工具条：筛选 chip 与右侧计数同一行，窄屏自动换行 */
+.cr-detail-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ui-space-sm);
+  padding: var(--ui-space-sm) 0 var(--ui-space-md);
+}
+
+.cr-detail-count {
+  margin-left: auto;
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+}
+
+.cr-tab-caption {
+  margin: 0 0 var(--ui-space-md);
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+  line-height: 1.7;
+}
+
+/* 主要错误列：一行主因 + 一行明细，长错误串在单元格内折行而不是撑宽表格 */
+.cr-cell-main {
+  display: block;
+  color: var(--ui-text-1);
+  font-size: var(--ui-fs-body);
+}
+
+.cr-cell-sub {
+  display: block;
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+  line-height: 1.6;
+}
+
+.cr-empty {
+  padding: var(--ui-space-xl);
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-body);
+  text-align: center;
+}
+
+.cr-empty code {
+  padding: 1px 4px;
+  color: var(--ui-text-2);
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-fs-caption);
+  background: var(--ui-surface-muted);
+  border: 1px solid var(--ui-border);
+  border-radius: 2px;
+}
+
+/* 失败样本的请求/响应报文：等宽、限高、可滚动，避免长报文把表格撑破 */
+.cr-payload {
+  margin: 0;
+  max-height: 220px;
+  padding: var(--ui-space-sm) var(--ui-space-md);
+  overflow: auto;
+  color: var(--ui-text-2);
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-fs-caption);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--ui-surface-muted);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-sm);
+}
+
+@media (max-width: 1280px) {
+  .cr-verdict { grid-template-columns: 1fr; }
+  .cr-verdict-facts { border-top: 1px solid var(--ui-border); border-left: 0; }
+}
+
+/*
+ * 侧栏固定约 230px，视口 1150 以下留给内容区的宽度不足 920，
+ * 再并排两栏时每栏只剩 340 左右——比例条会被压成一条短线，
+ * 归因的错误码也会开始截断。此时改为上下堆叠。
+ */
+@media (max-width: 1150px) {
+  .cr-two-col { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 760px) {
+  .cr-hop { grid-template-columns: 80px minmax(0, 1fr) 52px 52px 40px; gap: var(--ui-space-sm); }
+  .cr-error { grid-template-columns: minmax(0, 1fr) 64px 48px; }
 }
 
 /* =============================================================

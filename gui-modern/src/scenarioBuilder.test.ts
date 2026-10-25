@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_MODEL } from "./defaults_jmx";
-import { buildBusinessInterfaceDebugScenarioContent, buildControlInterfaceDebugSteps, buildDebugScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, buildScenarioContent, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps } from "./scenarioBuilder";
+import { buildBusinessInterfaceDebugScenarioContent, buildControlInterfaceDebugSteps, buildDebugScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, buildScenarioContent, controlScenarioFreshProduces, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps } from "./scenarioBuilder";
 
 describe("buildScenarioContent", () => {
   it("includes a control scenario flow when configured", () => {
@@ -206,5 +206,33 @@ describe("interface library debug payloads", () => {
     expect(payload.scenarios[0].steps).toHaveLength(1);
     expect(payload.scenarios[0].steps[0].interface).toBe("health");
     expect(CONTROL_DEBUG_FALLBACK_CSV).toBe("username\nanonymous-debug\n");
+  });
+});
+
+describe("controlScenarioFreshProduces", () => {
+  const templates = [
+    { id: "authInfo", extractors: [] },
+    { id: "mfa", extractors: [{ key: "preTicket", jsonPath: "$.data.preTicket" }] },
+    { id: "login", extractors: [{ key: "token", jsonPath: "$.data.token" }] },
+    { id: "accessPolicy", extractors: [{ key: "policy", jsonPath: "$.data.policy" }] },
+    { id: "refreshToken", extractors: [{ key: "token", jsonPath: "$.data.token" }, { key: "refreshResult", jsonPath: "$.code" }] },
+  ];
+  const chain = [
+    { templateId: "authInfo", alias: "authInfo", dependsOn: [], variableBindings: [] },
+    { templateId: "mfa", alias: "mfa", dependsOn: ["authInfo"], variableBindings: [] },
+    { templateId: "login", alias: "login", dependsOn: ["mfa"], variableBindings: [{ from: "mfa.preTicket", to: "preTicket" }] },
+    { templateId: "accessPolicy", alias: "accessPolicy", dependsOn: ["login"], variableBindings: [{ from: "login.token", to: "token" }] },
+    { templateId: "refreshToken", alias: "refreshToken", dependsOn: ["login"], variableBindings: [{ from: "login.token", to: "token" }] },
+  ];
+
+  it("does not count a token that refreshToken only renews", () => {
+    // token comes from login; refreshToken re-extracts it, which is a renewal,
+    // not an additional output. Only refreshResult is genuinely new here.
+    expect(controlScenarioFreshProduces(chain, templates)).toEqual(["preTicket", "token", "policy", "refreshResult"]);
+  });
+
+  it("keeps every extractor when no step reuses upstream values", () => {
+    const plain = chain.slice(0, 2);
+    expect(controlScenarioFreshProduces(plain, templates)).toEqual(["preTicket"]);
   });
 });

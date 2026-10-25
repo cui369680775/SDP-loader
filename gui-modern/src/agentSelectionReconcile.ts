@@ -1,5 +1,6 @@
 import type { Agent } from "./managerClient";
 import type { AppModel } from "./types";
+import { agentHostName } from "./AppShellJmxV5Shared";
 
 // Agent 重装/重连后 id 会变（agt-xxxx 是每次安装生成的新 id），而 GUI 持久化的配置里
 // 还留着旧 id。Select 找不到匹配 option 时会直接把原始 id 文本显示出来（agt-xxxx），
@@ -70,6 +71,14 @@ export function reconcileAgentSelection(model: AppModel, agents: Agent[]): AppMo
         nodesChanged = true;
         return { ...node, categraf_agent_id: "" };
       }
+      if (boundId) {
+        const agent = agents.find((item) => item.id === boundId);
+        const nodeHost = String(node?.node_id || "").trim();
+        if (agent && nodeHost && !nodeHostMatchesAgent(nodeHost, agent)) {
+          nodesChanged = true;
+          return { ...node, categraf_agent_id: "" };
+        }
+      }
       return node;
     });
     if (nodesChanged) {
@@ -77,6 +86,24 @@ export function reconcileAgentSelection(model: AppModel, agents: Agent[]): AppMo
     }
   }
   return next;
+}
+
+// node_id is either a routable address or an opaque label ("node-1", "103").
+// Only addresses are compared: a short label like "103" must never be treated
+// as a mismatch, or every hand-written node would silently unbind (and the
+// collector set would then swallow the load agents again).
+function nodeHostMatchesAgent(nodeId: string, agent: Agent): boolean {
+  if (!isAddressLike(nodeId)) return true;
+  const host = String(agentHostName(agent) || "").trim();
+  if (!host) return true;
+  return nodeId === host;
+}
+
+function isAddressLike(value: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) return true;
+  if (value.includes(":")) return true;
+  // Hostnames need a dot; bare words/numbers are labels, not addresses.
+  return /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(value);
 }
 
 // 供 UI 做提示去重：把"这次对账清掉了哪些字段、原本是什么 id"编码成一个签名。

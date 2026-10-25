@@ -118,7 +118,7 @@ export const FLOW_NODE_KIND_OPTIONS = Object.entries(FLOW_NODE_KIND_LABELS).map(
 
 export const FLOW_BRANCH_KEY_PREFIX = "flow-branch:";
 
-export function monitoringNodeSource(node: MonitoringNodeConfig, fallback: MonitoringSource): "prometheus" | "categraf" {
+export function monitoringNodeSource(node: MonitoringNodeConfig, fallback: string): "prometheus" | "categraf" {
   if (node.source === "categraf" || node.source === "prometheus") return node.source;
   return fallback === "categraf" ? "categraf" : "prometheus";
 }
@@ -611,7 +611,7 @@ export function mixedJobErrorDetail(job: { label?: string; status?: string; erro
   return topText || summary.error || job.error || job.status || "-";
 }
 
-export type ViewKey = "seed" | "environment" | "monitoring" | "interfaces" | "scenario" | "run" | "result" | "report" | "agents" | "history" | "acceptance" | "aiAssessment" | "license";
+export type ViewKey = "seed" | "environment" | "monitoring" | "interfaces" | "scenario" | "run" | "result" | "report" | "agents" | "history" | "acceptance" | "aiAssessment" | "aiDiagnostics" | "license";
 export type MonitoringRunEntry = MonitoringSnapshot & { coordinator_agent_id: string; coordinator_agent_name: string; coordinator_base_url: string };
 export type AcceptanceSubMetric = "tunnel" | "online_users" | "concurrent_connections" | "new_connections";
 export type NavKey =
@@ -622,6 +622,7 @@ export type NavKey =
   | "assetControlScenarios"
   | "assetBusinessInterfaces"
   | "assetBusinessScenarios"
+  | "aiAssist"
   | "runControl"
   | "runBusiness"
   | "runWireguard"
@@ -1203,8 +1204,20 @@ export function agentResourceRows(agent: Agent): AgentResourceRows {
   const diskTotal = Number(metrics.disk_total_bytes || 0) || summed;
   let disk: string;
   if (disks.length) {
-    const kinds = new Set(disks.map((item) => (item.rotational ? "机械" : "SSD")));
-    const kindText = kinds.size > 1 ? "SSD+机械" : disks[0].rotational ? "机械" : "SSD";
+    // media_type 是 Agent 归一化后的结论：虚拟/云盘一律 unknown，因为它们的
+    // rotational 由 hypervisor 声明（QEMU 默认 rotational=1），并不代表宿主机
+    // 真实介质。只有缺少 media_type 的旧 Agent 才回退到 rotational。
+    const mediaOf = (item: { media_type?: string; rotational?: boolean }) => {
+      const declared = String(item.media_type || "").trim().toLowerCase();
+      if (declared === "ssd" || declared === "hdd" || declared === "unknown") return declared;
+      return item.rotational ? "hdd" : "ssd";
+    };
+    const label = (media: string) => (media === "ssd" ? "SSD" : media === "hdd" ? "机械" : "介质未识别");
+    const kinds = new Set(disks.map(mediaOf));
+    const kindText =
+      kinds.size > 1
+        ? [...kinds].map(label).join("+")
+        : label(kinds.values().next().value as string);
     const parts: string[] = [];
     if (diskTotal > 0) parts.push(`合计 ${agentBytesText(diskTotal)}`);
     parts.push(`${disks.length} 块 · ${kindText}`);

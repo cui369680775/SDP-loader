@@ -140,6 +140,52 @@ describe("extractSuspiciousPoints", () => {
     expect(extractSuspiciousPoints(undefined)).toEqual([]);
   });
 
+  it("flags control-layer errors without any monitoring snapshot", () => {
+    const points = extractSuspiciousPoints(
+      record({
+        monitoringSnapshot: undefined,
+        rows: [
+          { key: "login", label: "login", samples: 1000, success: 940, fail: 60, avgMs: 800, minMs: 20, maxMs: 5000, stddev: 100, errorRate: 6, tps: 120, p95: 1800, p99: 2600 }
+        ]
+      })
+    );
+    const err = points.find((point) => point.metric === "control_error_rate");
+    expect(err).toBeTruthy();
+    expect(err!.severity).toBe("critical");
+    expect(err!.peak_value).toBe(6);
+    expect(err!.reason).toContain("login");
+    expect(err!.reason).toContain("失败 60/1000 样本");
+  });
+
+  it("flags control-layer latency against the configured p95 limit", () => {
+    const points = extractSuspiciousPoints(
+      record({
+        monitoringSnapshot: undefined,
+        run: { maxP95Ms: 3000 } as RunHistoryRecord["run"],
+        rows: [
+          { key: "refresh", label: "refreshToken", samples: 500, success: 500, fail: 0, avgMs: 4600, minMs: 900, maxMs: 9000, stddev: 400, errorRate: 0, tps: 150, p95: 5200, p99: 8100 }
+        ]
+      })
+    );
+    const latency = points.find((point) => point.metric === "control_p95_ms");
+    expect(latency).toBeTruthy();
+    expect(latency!.peak_value).toBe(5200);
+    expect(latency!.reason).toContain("3000ms");
+    expect(latency!.reason).toContain("refreshToken");
+  });
+
+  it("does not invent control-layer points when everything is healthy", () => {
+    const points = extractSuspiciousPoints(
+      record({
+        monitoringSnapshot: undefined,
+        rows: [
+          { key: "login", label: "login", samples: 900, success: 900, fail: 0, avgMs: 210, minMs: 30, maxMs: 800, stddev: 40, errorRate: 0, tps: 180, p95: 480, p99: 700 }
+        ]
+      })
+    );
+    expect(points).toEqual([]);
+  });
+
   it("explains relative jumps with label, ratio, baseline and judgment", () => {
     const diskSeries = {
       node_id: "svc-a",

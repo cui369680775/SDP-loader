@@ -40,4 +40,37 @@ describe("reconcileAgentSelection", () => {
     const next = reconcileAgentSelection(model, [agent("agt-live")]);
     expect(next.monitoring.coordinatorAgentId).toBe("");
   });
+
+  it("节点地址与绑定 Agent 不一致时解绑，避免采集端挤掉发压端", () => {
+    const model = structuredClone(DEFAULT_MODEL);
+    model.monitoring.nodes = [
+      { node_id: "10.19.174.103", display_name: "103被测端", source: "categraf", categraf_agent_id: "agt-28" } as any
+    ];
+    const next = reconcileAgentSelection(model, [
+      { id: "agt-28", host: "10.19.240.28" } as Agent
+    ]);
+    expect(next.monitoring.nodes[0].categraf_agent_id).toBe("");
+  });
+
+  it("节点地址与绑定 Agent 一致时保留绑定", () => {
+    const model = structuredClone(DEFAULT_MODEL);
+    model.monitoring.nodes = [
+      { node_id: "10.19.174.103", display_name: "103被测端", source: "categraf", categraf_agent_id: "agt-103" } as any
+    ];
+    const next = reconcileAgentSelection(model, [
+      { id: "agt-103", host: "10.19.174.103" } as Agent
+    ]);
+    expect(next.monitoring.nodes[0].categraf_agent_id).toBe("agt-103");
+  });
+
+  it("短标签节点名不当作地址，避免手工节点被误解绑", () => {
+    const model = structuredClone(DEFAULT_MODEL);
+    model.monitoring.nodes = [
+      { node_id: "103", display_name: "103被测端", source: "categraf", categraf_agent_id: "agt-103" } as any
+    ];
+    const next = reconcileAgentSelection(model, [
+      { id: "agt-103", host: "10.19.174.103" } as Agent
+    ]);
+    expect(next.monitoring.nodes[0].categraf_agent_id).toBe("agt-103");
+  });
 });

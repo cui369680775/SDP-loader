@@ -70,3 +70,8 @@ cmd/quic-remote-agent/token_keepalive_runtime.json
 real_*.png
 stderr.log
 stdout.log
+
+# Vitest/Vite caches can appear in nested src dirs when the runner is
+# started from a subfolder; they are not source.
+src/node_modules/
+gui-modern/src/node_modules/

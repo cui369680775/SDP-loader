@@ -1,0 +1,174 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it } from "vitest";
+import { ControlResultView } from "./ControlResultView";
+import type { ControlFailureSample } from "./ControlResultView";
+import type { LayeredResultRow } from "./resultGrouper";
+import type { ResultRow } from "./types";
+
+let root: Root | null = null;
+let host: HTMLDivElement | null = null;
+
+afterEach(() => {
+  act(() => root?.unmount());
+  host?.remove();
+  root = null;
+  host = null;
+});
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+// antd 的 Table/Tabs 会读响应式断点，jsdom 里没有这两个 API
+if (!window.matchMedia) {
+  window.matchMedia = ((query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false
+  })) as unknown as typeof window.matchMedia;
+}
+
+if (!globalThis.ResizeObserver) {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
+
+const row = (overrides: Partial<ResultRow> & Pick<ResultRow, "key" | "label">): ResultRow => ({
+  samples: 0,
+  success: 0,
+  fail: 0,
+  avgMs: 0,
+  minMs: 0,
+  maxMs: 0,
+  stddev: 0,
+  errorRate: 0,
+  tps: 0,
+  p95: 0,
+  p99: 0,
+  ...overrides
+});
+
+const overallRow = row({ key: "overall", label: "总体", samples: 100, success: 90, fail: 10, tps: 3, avgMs: 20, p95: 40, p99: 50 });
+
+const hop = (
+  stepId: string,
+  label: string,
+  samples: number,
+  fail: number
+): LayeredResultRow => ({
+  ...row({ key: `scenario-1:${stepId}`, label, samples, success: samples - fail, fail }),
+  level: "interface"
+});
+
+const layeredRows: LayeredResultRow[] = [
+  {
+    ...row({ key: "scenario-1", label: "登录流程", samples: 100, success: 90, fail: 10 }),
+    level: "scenario",
+    scenarioId: "scenario-1",
+    scenarioName: "登录流程",
+    children: [
+      hop("authInfo", "authInfo", 100, 10),
+      hop("mfa", "mfa", 90, 0),
+      hop("accessPolicy", "accessPolicy", 30, 30)
+    ]
+  }
+];
+
+const failureDetails = [
+  { key: "accessPolicy_timeout", label: "accessPolicy", errorType: "timeout", errorMsg: "deadline exceeded", count: 6 },
+  { key: "authInfo_biz_1112b0201", label: "authInfo", errorType: "biz_1112b0201", errorMsg: "msg=参数错误", count: 4 }
+];
+
+const samples: ControlFailureSample[] = [
+  {
+    key: "s1",
+    at: "2026-10-11T07:44:53+08:00",
+    user: "test1",
+    step: "accessPolicy",
+    statusCode: 200,
+    errorType: "timeout",
+    errorMsg: "deadline exceeded",
+    request: "{}",
+    response: "{}",
+    sampleCount: 6
+  }
+];
+
+function render(parts: { samples?: ControlFailureSample[]; failureDetails?: typeof failureDetails } = {}) {
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  act(() => {
+    root!.render(
+      <ControlResultView
+        overallRow={overallRow}
+        summaryRaw={{}}
+        layeredRows={layeredRows}
+        stageRows={[]}
+        trendPoints={[]}
+        trendDisplayRows={[]}
+        failureDetails={parts.failureDetails ?? failureDetails}
+        failureSamples={parts.samples ?? samples}
+        failureTotal={10}
+        scenarioLabel="登录流程"
+      />
+    );
+  });
+  return host;
+}
+
+const click = (element: Element | null) => {
+  act(() => {
+    element!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+};
+
+describe("ControlResultView 失败样本跳转", () => {
+  // antd Table/Tabs 在 jsdom 里首次挂载要 1s 以上，默认 5s 超时不够
+  const TIMEOUT = 20000;
+
+  it("点逐跳行的「样本」跳到失败样本页签并按步骤筛选", () => {
+    const el = render();
+    const accessRow = [...el.querySelectorAll(".cr-hop")].find((node) => node.textContent?.includes("拉取访问策略"));
+    click(accessRow?.querySelector(".cr-hop-action .ant-btn-link") ?? null);
+
+    expect(el.querySelector(".ant-tabs-tab-active")?.textContent).toContain("失败样本");
+    const pane = el.querySelector(".ant-tabs-tabpane-active");
+    expect(pane?.textContent).toContain("仅看 拉取访问策略 的失败样本");
+    expect(pane?.querySelector(".cr-detail-count")?.textContent).toContain("1 / 1");
+  }, TIMEOUT);
+
+  it("有失败计数但没有采样报文时说明原因，而不是显示空表", () => {
+    const el = render();
+    const authRow = [...el.querySelectorAll(".cr-hop")].find((node) => node.textContent?.includes("取认证信息"));
+    click(authRow?.querySelector(".cr-hop-action .ant-btn-link") ?? null);
+
+    const pane = el.querySelector(".ant-tabs-tabpane-active");
+    expect(pane?.querySelector(".cr-empty")?.textContent).toContain("没有留下这个步骤的采样报文");
+    expect(pane?.querySelector("table")).toBeNull();
+  }, TIMEOUT);
+
+  it("归因行只有存在采样报文时才可点", () => {
+    const el = render();
+    const linked = el.querySelectorAll(".cr-error.is-linked");
+    expect(linked).toHaveLength(1);
+    click(linked[0]);
+    expect(el.querySelector(".ant-tabs-tabpane-active")?.textContent).toContain("仅看 timeout");
+  }, TIMEOUT);
+
+  it("全成功的步骤不提供样本入口", () => {
+    const el = render();
+    const mfaRow = [...el.querySelectorAll(".cr-hop")].find((node) => node.textContent?.includes("MFA 校验"));
+    expect(mfaRow?.querySelector(".cr-hop-action .ant-btn-link")).toBeNull();
+    // 另外两步都失败过，各自有一个入口
+    expect(el.querySelectorAll(".cr-hop-action .ant-btn-link")).toHaveLength(2);
+  }, TIMEOUT);
+});

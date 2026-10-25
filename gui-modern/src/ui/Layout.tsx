@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
 /**
@@ -169,16 +170,60 @@ export function ActionBar({
   note?: ReactNode;
   sticky?: boolean;
 }) {
+  // sticky 底栏悬浮在滚动内容之上，最后一段内容会被它压住滚不出来。
+  // 这里在底栏之后补一个等高的占位块（只在 sticky 时），把滚动区间撑够，
+  // 让最后一行能停在栏上方而不是藏在栏后面。
+  if (!sticky) {
+    return (
+      <div className="ui-action-bar">
+        <div className="ui-action-bar-primary">{primary}</div>
+        {note ? <div className="ui-action-bar-note">{note}</div> : null}
+        {secondary ? <div className="ui-action-bar-secondary">{secondary}</div> : null}
+      </div>
+    );
+  }
   return (
-    <div className={sticky ? "ui-action-bar ui-action-bar-sticky" : "ui-action-bar"}>
-      <div className="ui-action-bar-primary">{primary}</div>
-      {note ? <div className="ui-action-bar-note">{note}</div> : null}
-      {secondary ? <div className="ui-action-bar-secondary">{secondary}</div> : null}
-    </div>
+    <>
+      <div className="ui-action-bar ui-action-bar-sticky">
+        <div className="ui-action-bar-primary">{primary}</div>
+        {note ? <div className="ui-action-bar-note">{note}</div> : null}
+        {secondary ? <div className="ui-action-bar-secondary">{secondary}</div> : null}
+      </div>
+      <div className="ui-action-bar-spacer" aria-hidden="true" />
+    </>
   );
 }
 
-/** 页面内分区：统一标题字号与上下间距，替代深层嵌套 Card */
+/** 读折叠状态：没有记录时用默认值，存储不可用时也不报错 */
+export function readCollapsedState(storageKey: string | undefined, fallback: boolean): boolean {
+  if (!storageKey) return fallback;
+  try {
+    const stored = window.localStorage.getItem(storageKey);
+    if (stored === "1") return true;
+    if (stored === "0") return false;
+  } catch {
+    // 隐私模式/禁用存储：按默认值处理，不影响页面
+  }
+  return fallback;
+}
+
+/** 写折叠状态：存不下就算了，折叠本身仍然生效 */
+export function writeCollapsedState(storageKey: string | undefined, collapsed: boolean): void {
+  if (!storageKey) return;
+  try {
+    window.localStorage.setItem(storageKey, collapsed ? "1" : "0");
+  } catch {
+    // 忽略配额/隐私模式错误
+  }
+}
+
+/**
+ * 页面内分区：统一标题字号与上下间距，替代深层嵌套 Card。
+ *
+ * collapsible 让分区可收敛：配置类页面条目多，展开时一屏放不下，滚动找
+ * 字段很容易看串行。折叠状态记在 localStorage，按 storageKey 区分，
+ * 刷新后保持操作者上次的取舍；默认展开，不改变既有页面的行为。
+ */
 export function Section({
   title,
   description,
@@ -187,6 +232,9 @@ export function Section({
   bordered = true,
   className,
   id,
+  collapsible = false,
+  defaultCollapsed = false,
+  storageKey,
 }: {
   title?: ReactNode;
   description?: ReactNode;
@@ -197,22 +245,72 @@ export function Section({
   className?: string;
   /** 页内锚点，供「跳到某个分区」的按钮 scrollIntoView 使用 */
   id?: string;
+  /** 标题可点击收起/展开；只对有标题的分区生效 */
+  collapsible?: boolean;
+  defaultCollapsed?: boolean;
+  /** 记住折叠状态的键；不传则只在本次会话内生效 */
+  storageKey?: string;
 }) {
+  const canCollapse = collapsible && Boolean(title || extra);
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    if (!canCollapse) return false;
+    if (!storageKey) return defaultCollapsed;
+    try {
+      const stored = window.localStorage.getItem(storageKey);
+      if (stored === "1") return true;
+      if (stored === "0") return false;
+    } catch {
+      // 隐私模式/禁用存储时按默认值处理，不影响页面
+    }
+    return defaultCollapsed;
+  });
+
+  const toggle = () => {
+    if (!canCollapse) return;
+    setCollapsed((previous) => {
+      const next = !previous;
+      if (storageKey) {
+        try {
+          window.localStorage.setItem(storageKey, next ? "1" : "0");
+        } catch {
+          // 存不下就算了，折叠仍然生效
+        }
+      }
+      return next;
+    });
+  };
+
   const classes = ["ui-section"];
   if (!bordered) classes.push("ui-section-plain");
+  if (canCollapse) classes.push("ui-section-collapsible");
+  if (canCollapse && collapsed) classes.push("ui-section-collapsed");
   if (className) classes.push(className);
   return (
     <section className={classes.join(" ")} id={id}>
       {title || extra ? (
         <header className="ui-section-head">
           <div className="ui-section-heading">
-            <h3 className="ui-section-title">{title}</h3>
+            <h3 className="ui-section-title">
+              {canCollapse ? (
+                <button
+                  type="button"
+                  className="ui-section-toggle"
+                  aria-expanded={!collapsed}
+                  onClick={toggle}
+                >
+                  <span className="ui-section-caret" aria-hidden="true" />
+                  <span>{title}</span>
+                </button>
+              ) : (
+                title
+              )}
+            </h3>
             {description ? <p className="ui-section-desc">{description}</p> : null}
           </div>
           {extra ? <div className="ui-section-extra">{extra}</div> : null}
         </header>
       ) : null}
-      <div className="ui-section-body">{children}</div>
+      {collapsed ? null : <div className="ui-section-body">{children}</div>}
     </section>
   );
 }

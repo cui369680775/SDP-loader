@@ -36,6 +36,8 @@ export interface MonitoringConfig {
   categrafTargetAgentIds: string[];
   categrafInstallDir: string;
   categrafCleanupOnStop: boolean;
+  /** 允许把承担 Categraf 采集的 Agent 同时用作发压端（被测端机器同时发压/采集会互相干扰，默认关闭）。 */
+  allowCollectorAsLoadAgent?: boolean;
   /** Service nodes selected for the next workload run. Empty means no run-time monitoring target is selected. */
   selectedNodeIds: string[];
   nodes: MonitoringNodeConfig[];
@@ -89,6 +91,7 @@ export const DEFAULT_MONITORING_CONFIG: MonitoringConfig = {
   categrafTargetAgentIds: [],
   categrafInstallDir: "",
   categrafCleanupOnStop: true,
+  allowCollectorAsLoadAgent: false,
   selectedNodeIds: [],
   nodes: []
 };

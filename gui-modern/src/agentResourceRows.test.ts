@@ -49,6 +49,47 @@ describe("agentResourceRows", () => {
     expect(rows.disk).toContain("SSD+机械");
   });
 
+
+  // QEMU/VMware 等虚拟盘的 rotational 由 hypervisor 声明（QEMU 默认 1），
+  // 与宿主机真实介质无关。这类盘必须显示「介质未识别」，不能误报成机械。
+  it("does not report virtual disks as mechanical even when rotational is 1", () => {
+    const rows = agentResourceRows({
+      host_metrics: {
+        cpu_count: 16,
+        disk_devices: [
+          { name: "sda", size_bytes: 536870912000, rotational: true, model: "QEMU HARDDISK", media_type: "unknown" },
+          { name: "sdb", size_bytes: 53687091200, rotational: true, model: "QEMU HARDDISK", media_type: "unknown" },
+        ],
+      },
+    } as never);
+    expect(rows.disk).toContain("2 块");
+    expect(rows.disk).toContain("介质未识别");
+    expect(rows.disk).not.toContain("机械");
+  });
+
+  it("still reports real SSD and HDD from media_type", () => {
+    const rows = agentResourceRows({
+      host_metrics: {
+        cpu_count: 8,
+        disk_devices: [
+          { name: "nvme0n1", size_bytes: 1024 ** 4, rotational: false, model: "SAMSUNG MZQL", media_type: "ssd" },
+          { name: "sda", size_bytes: 1024 ** 4, rotational: true, model: "ST4000NM", media_type: "hdd" },
+        ],
+      },
+    } as never);
+    expect(rows.disk).toContain("SSD+机械");
+  });
+
+  it("falls back to rotational only for older agents without media_type", () => {
+    const rows = agentResourceRows({
+      host_metrics: {
+        cpu_count: 4,
+        disk_devices: [{ name: "sda", size_bytes: 1024 ** 4, rotational: false }],
+      },
+    } as never);
+    expect(rows.disk).toContain("SSD");
+  });
+
   it("falls back to 未识别 instead of guessing when metrics are missing", () => {
     const rows = agentResourceRows({ host_metrics: { cpu_count: 2 } } as never);
     expect(rows.os).toBe("未识别");

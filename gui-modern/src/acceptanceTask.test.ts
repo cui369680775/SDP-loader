@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, hasUdpReceiverProof, isReusableWireGuardPool, isStaleWireGuardPool, isUnreadyWireGuardPool, newConnectionOfferCps, nextCapacityPeakProbe, nextTunnelPeakProbe, readyWireGuardNamespace, resolvePeakProbeBounds, runningTunnelServerJobIds, tunnelServerStatusMatchesPort, udpOfferMbps, wireGuardNamespaceFromStatus } from "./acceptanceTask";
+import { acceptanceServicePorts, agentResourceGate, assertAcceptanceServicePorts, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, hasUdpReceiverProof, isReusableWireGuardPool, isStaleWireGuardPool, isUnreadyWireGuardPool, newConnectionOfferCps, nextCapacityPeakProbe, nextTunnelPeakProbe, readyWireGuardNamespace, resolvePeakProbeBounds, runningTunnelServerJobIds, tunnelServerStatusMatchesPort, udpOfferMbps, wireGuardNamespaceFromStatus } from "./acceptanceTask";
 
 describe("tunnel preflight evidence", () => {
   it("reuses an iperf server only when its live job command listens on the requested port", () => {
@@ -71,11 +71,11 @@ describe("newConnectionOfferCps", () => {
 
 describe("acceptanceServicePorts", () => {
 	it("keeps throughput and new-connection services apart on the shipped defaults", () => {
-		const ports = acceptanceServicePorts(10020, 10021);
+		const ports = acceptanceServicePorts(10021, 10022);
 
 		expect(ports.conflict).toBe(false);
-		expect(ports.iperfPort).toBe(10020);
-		expect(ports.mockPort).toBe(10021);
+		expect(ports.iperfPort).toBe(10021);
+		expect(ports.mockPort).toBe(10022);
 	});
 
 	it("flags the legacy shared port that made the two tasks fight over the listener", () => {
@@ -83,13 +83,63 @@ describe("acceptanceServicePorts", () => {
 	});
 
 	it("flags a deliberately collapsed configuration too", () => {
-		expect(acceptanceServicePorts(10020, 10020).conflict).toBe(true);
+		expect(acceptanceServicePorts(10021, 10021).conflict).toBe(true);
 	});
 
 	it("treats unset ports as no conflict rather than as a collapsed pair", () => {
 		expect(acceptanceServicePorts(0, 10021).conflict).toBe(false);
-		expect(acceptanceServicePorts(10020, 0).conflict).toBe(false);
+		expect(acceptanceServicePorts(10021, 0).conflict).toBe(false);
 		expect(acceptanceServicePorts(0, 0).conflict).toBe(false);
+	});
+
+	it("marks the shipped pair as contract compliant", () => {
+		const ports = acceptanceServicePorts(10021, 10022);
+
+		expect(ports.contractCompliant).toBe(true);
+		expect(ports.problems).toEqual([]);
+	});
+
+	it("rejects the historical 10022/10027 pair that a conflict-only check accepted", () => {
+		const ports = acceptanceServicePorts(10022, 10027);
+
+		expect(ports.conflict).toBe(false);
+		expect(ports.contractCompliant).toBe(false);
+		expect(ports.problems).toHaveLength(2);
+	});
+
+	it("rejects a swapped pair even though the ports differ", () => {
+		const ports = acceptanceServicePorts(10022, 10021);
+
+		expect(ports.conflict).toBe(false);
+		expect(ports.contractCompliant).toBe(false);
+	});
+
+	it("does not claim compliance when a port is missing", () => {
+		expect(acceptanceServicePorts(0, 10022).contractCompliant).toBe(false);
+		expect(acceptanceServicePorts(10021, 0).contractCompliant).toBe(false);
+	});
+});
+
+describe("assertAcceptanceServicePorts", () => {
+	it("passes the contract pair through unchanged", () => {
+		const ports = assertAcceptanceServicePorts(10021, 10022);
+
+		expect(ports.contractCompliant).toBe(true);
+		expect(ports.problems).toEqual([]);
+	});
+
+	it("explains a missing port instead of silently allowing execution", () => {
+		const ports = assertAcceptanceServicePorts(10021, 0);
+
+		expect(ports.contractCompliant).toBe(false);
+		expect(ports.problems.join(" ")).toContain("必须填写");
+	});
+
+	it("explains a collapsed pair", () => {
+		const ports = assertAcceptanceServicePorts(10022, 10022);
+
+		expect(ports.contractCompliant).toBe(false);
+		expect(ports.problems.join(" ")).toContain("同一端口");
 	});
 });
 

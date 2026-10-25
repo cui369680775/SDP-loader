@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::thread;
 use std::time::Duration;
+#[cfg(desktop)]
+use tauri::Manager;
 
 #[derive(Debug, Deserialize)]
 struct RunConfig {
@@ -1096,8 +1098,49 @@ fn open_offline_bundle_folder() -> Result<String, String> {
     Ok(candidate.to_string_lossy().to_string())
 }
 
+/// 把主窗口收进当前显示器的可用区域。
+///
+/// 窗口默认 1600x940，遇到 1024x768 这类小屏（远程桌面、笔记本外接、
+/// 虚拟机控制台）会超出屏幕：右侧内容被裁、底部操作条压在任务栏下面，
+/// 用户看到的就是"页面没有完全展示"。这里在启动时按屏幕可用尺寸夹一次，
+/// 并保证不超出最小可用尺寸，避免窗口小到无法操作。
+#[cfg(desktop)]
+fn fit_main_window_to_screen(window: &tauri::WebviewWindow) {
+    let Ok(Some(monitor)) = window.current_monitor() else { return };
+    let scale = monitor.scale_factor();
+    let size = monitor.size().to_logical::<f64>(scale);
+    let position = monitor.position().to_logical::<f64>(scale);
+    // 预留任务栏与窗口边框：Windows 上可用高度通常比物理高度少 40~80px。
+    let max_width = (size.width - 16.0).max(1024.0);
+    let max_height = (size.height - 80.0).max(640.0);
+    let current = window.outer_size().map(|value| value.to_logical::<f64>(scale)).ok();
+    let width = current.map(|value| value.width.min(max_width)).unwrap_or(max_width);
+    let height = current.map(|value| value.height.min(max_height)).unwrap_or(max_height);
+    let _ = window.set_size(tauri::LogicalSize::new(width, height));
+    // 夹小之后如果仍越界，把窗口挪回显示器内（多屏时也适用）。
+    let max_x = position.x + size.width - width - 8.0;
+    let max_y = position.y + size.height - height - 8.0;
+    let current_pos = window.outer_position().map(|value| value.to_logical::<f64>(scale)).ok();
+    if let Some(pos) = current_pos {
+        let x = pos.x.min(max_x).max(position.x + 8.0);
+        let y = pos.y.min(max_y).max(position.y + 8.0);
+        if (x - pos.x).abs() > 1.0 || (y - pos.y).abs() > 1.0 {
+            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+        }
+    }
+}
+
+#[cfg(not(desktop))]
+fn fit_main_window_to_screen(_window: &tauri::WebviewWindow) {}
+
 fn main() {
     tauri::Builder::default()
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                fit_main_window_to_screen(&window);
+            }
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();

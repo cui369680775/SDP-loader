@@ -167,22 +167,71 @@ function successfulDialBuckets(capacity: any): Array<{ second: number; value: nu
 export const minSteadyDialBuckets = 5;
 export const minDialBucketCoverage = 0.5;
 
+// RBAC 只放行 iperf3=10021、mock=10022 这一对端口，其它端口在回程会被 DROP，
+// iperf3 表现为 "unable to receive cookie at server"，看起来像隧道故障。
+// 这两个常量必须与 internal/contract 的 IperfPort/MockPort 一致。
+export const CONTRACT_IPERF_PORT = 10021;
+export const CONTRACT_MOCK_PORT = 10022;
+
 // 吞吐压测（iperf3 -s）与新建连接验收（Mock 服务）跑在同一个 Agent 上，
 // 两端口相同会让后启动的一方绑定失败，或让前者的存活探测误判后者已就绪。
 export type AcceptanceServicePorts = {
   iperfPort: number;
   mockPort: number;
   conflict: boolean;
+  /**
+   * 端口是否落在 RBAC 契约上（10021/10022）。
+   * 注意 conflict 只说明"两个端口不撞车"，不说明端口正确：
+   * 10022/10027 既不冲突也都错，历史上正是这样放行的。
+   */
+  contractCompliant: boolean;
+  /** 给界面直接展示的问题描述；合规时为空数组。 */
+  problems: string[];
 };
 
 export function acceptanceServicePorts(tunnelPort: number, mockPort: number): AcceptanceServicePorts {
   const iperfPort = Number(tunnelPort) || 0;
   const activeMockPort = Number(mockPort) || 0;
+  const problems: string[] = [];
+  if (iperfPort > 0 && activeMockPort > 0) {
+    if (iperfPort !== CONTRACT_IPERF_PORT) {
+      problems.push(`iperf3 端口应为 ${CONTRACT_IPERF_PORT}（RBAC 仅放行 ${CONTRACT_IPERF_PORT}/${CONTRACT_MOCK_PORT}），当前为 ${iperfPort}`);
+    }
+    if (activeMockPort !== CONTRACT_MOCK_PORT) {
+      problems.push(`Mock 端口应为 ${CONTRACT_MOCK_PORT}（RBAC 仅放行 ${CONTRACT_IPERF_PORT}/${CONTRACT_MOCK_PORT}），当前为 ${activeMockPort}`);
+    }
+  }
   return {
     iperfPort,
     mockPort: activeMockPort,
-    conflict: iperfPort > 0 && iperfPort === activeMockPort
+    conflict: iperfPort > 0 && iperfPort === activeMockPort,
+    // 端口未填时不判定为合规，由调用方决定是"待填"还是"拒绝"。
+    contractCompliant: problems.length === 0 && iperfPort > 0 && activeMockPort > 0,
+    problems
   };
+}
+
+/**
+ * 严格契约闸门：验收执行/CI/MCP 使用。
+ * 与 acceptanceServicePorts 的区别是"必须给出明确答案"，端口未填也算不通过。
+ */
+export function assertAcceptanceServicePorts(tunnelPort: number, mockPort: number): AcceptanceServicePorts {
+  const ports = acceptanceServicePorts(tunnelPort, mockPort);
+  if (ports.iperfPort <= 0 || ports.mockPort <= 0) {
+    return {
+      ...ports,
+      contractCompliant: false,
+      problems: [...ports.problems, "iperf3 与 Mock 端口都必须填写后才能执行验收"]
+    };
+  }
+  if (ports.conflict) {
+    return {
+      ...ports,
+      contractCompliant: false,
+      problems: [...ports.problems, `iperf3 与 Mock 不能使用同一端口 ${ports.iperfPort}`]
+    };
+  }
+  return ports;
 }
 
 export type DialRateEvidence = {

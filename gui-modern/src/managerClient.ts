@@ -31,7 +31,7 @@ export interface Agent {
   uptime_sec?: number;
   mem_alloc_mb?: number;
   mem_sys_mb?: number;
-  host_metrics?: { cpu_count?: number; cpu_model?: string; os_name?: string; os_version?: string; os_pretty_name?: string; kernel_release?: string; load_1?: number; memory_total_bytes?: number; memory_available_bytes?: number; memory_type?: string; memory_speed_mhz?: number; disk_total_bytes?: number; disk_devices?: Array<{ name?: string; size_bytes?: number; rotational?: boolean; model?: string }>; fd_limit?: number; fd_used?: number; namespace_supported?: boolean };
+  host_metrics?: { cpu_count?: number; cpu_model?: string; os_name?: string; os_version?: string; os_pretty_name?: string; kernel_release?: string; load_1?: number; memory_total_bytes?: number; memory_available_bytes?: number; memory_type?: string; memory_speed_mhz?: number; disk_total_bytes?: number; disk_devices?: Array<{ name?: string; size_bytes?: number; rotational?: boolean; model?: string; media_type?: string }>; fd_limit?: number; fd_used?: number; namespace_supported?: boolean };
   capacity?: { status?: "valid" | "degraded" | "invalid"; suggested_max_online_users?: number; headroom_users?: number; reasons?: string[] };
   agent_validity?: { status?: "valid" | "degraded" | "invalid"; suggested_max_online_users?: number; headroom_users?: number; reasons?: string[] };
   jobs_total?: number;

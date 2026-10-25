@@ -80,8 +80,8 @@ describe("serializePersistedModel", () => {
       const model = loadModel();
       restore();
 
-      expect(model.tunnel.port).toBe(10020);
-      expect(model.business.mockServerPort).toBe(10021);
+      expect(model.tunnel.port).toBe(10021);
+      expect(model.business.mockServerPort).toBe(10022);
       expect(model.tunnel.port).not.toBe(model.business.mockServerPort);
     });
 
@@ -91,7 +91,47 @@ describe("serializePersistedModel", () => {
       restore();
 
       expect(model.tunnel.port).toBe(5301);
-      expect(model.business.mockServerPort).toBe(10021);
+      expect(model.business.mockServerPort).toBe(10022);
+    });
+
+    it("migrates the reversed 10022/10027 generation back onto the 10021/10022 contract", () => {
+      const restore = withStored({ port: 10022 }, { mockServerPort: 10027 });
+      const model = loadModel();
+      restore();
+
+      expect(model.tunnel.port).toBe(10021);
+      expect(model.business.mockServerPort).toBe(10022);
+    });
+
+    it("migrates the 10020/10021 generation and its seed app ports", () => {
+      const originalStorage = globalThis.localStorage;
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: () => JSON.stringify({
+            ...DEFAULT_MODEL,
+            tunnel: { ...DEFAULT_MODEL.tunnel, port: 10020 },
+            business: { ...DEFAULT_MODEL.business, mockServerPort: 10021 },
+            seedData: { ...DEFAULT_MODEL.seedData, iperfAppPort: 10020, mockAppPort: 10021 }
+          })
+        }
+      });
+      const model = loadModel();
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
+
+      expect(model.tunnel.port).toBe(10021);
+      expect(model.business.mockServerPort).toBe(10022);
+      expect(model.seedData.iperfAppPort).toBe(10021);
+      expect(model.seedData.mockAppPort).toBe(10022);
+    });
+
+    it("leaves a custom port pair untouched so operators keep control", () => {
+      const restore = withStored({ port: 10023 }, { mockServerPort: 10024 });
+      const model = loadModel();
+      restore();
+
+      expect(model.tunnel.port).toBe(10023);
+      expect(model.business.mockServerPort).toBe(10024);
     });
 
     it("stops rewriting once the config already carries a dedicated mock port", () => {

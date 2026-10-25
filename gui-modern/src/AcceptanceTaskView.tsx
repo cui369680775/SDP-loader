@@ -32,7 +32,7 @@ import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { SPECIFICATION_PROFILES, specificationProfile, getSpecificationProfileLabel, type SpecificationProfileId } from "./specification";
 import { updateRunHistory } from "./runHistory";
 import { upsertManagerHistory } from "./managerClient";
-import { acceptanceServicePorts, agentResourceGate, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, hasUdpReceiverProof, isReusableWireGuardPool, isStaleWireGuardPool, nextCapacityPeakProbe, nextTunnelPeakProbe, readyWireGuardNamespace, resolvePeakProbeBounds, runningTunnelServerJobIds, tunnelServerStatusMatchesPort, udpOfferMbps, wireGuardNamespaceFromStatus, type CapacityAcceptanceMetric } from "./acceptanceTask";
+import { acceptanceServicePorts, agentResourceGate, assertAcceptanceServicePorts, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, hasUdpReceiverProof, isReusableWireGuardPool, isStaleWireGuardPool, nextCapacityPeakProbe, nextTunnelPeakProbe, readyWireGuardNamespace, resolvePeakProbeBounds, runningTunnelServerJobIds, tunnelServerStatusMatchesPort, udpOfferMbps, wireGuardNamespaceFromStatus, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { allocateTunnelServerPorts, isWireGuardContextUsable, planWireGuardPoolAllocation, resolvePoolTargetClients, resolvePoolTopUpPlan, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, wireGuardPoolUsableClients, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
@@ -308,10 +308,13 @@ export function AcceptanceTaskView() {
 	const [tablePageSize, setTablePageSize] = useState<number>(10);
 	const [capacityTargetMode, setCapacityTargetMode] = useState<"mock" | "business">("mock");
 	const [mockServerAgentId, setMockServerAgentId] = useState<string>(() => model.business.mockServerAgentId || model.tunnel.serverAgentId || "");
-	const [mockServerPort, setMockServerPort] = useState<number>(() => model.business?.mockServerPort ?? 10021);
+	const [mockServerPort, setMockServerPort] = useState<number>(() => model.business?.mockServerPort ?? 10022);
 	const servicePorts = acceptanceServicePorts(model.tunnel.port || 0, mockServerPort);
 	// 两端口相同且落在同一台 Agent 上时，iperf3 与 Mock 服务会互相抢监听。
 	const servicePortsConflict = servicePorts.conflict && (!mockServerAgentId || mockServerAgentId === (model.tunnel.serverAgentId || ""));
+	// RBAC 只放行 10021/10022。端口"不冲突但不对"（如 10022/10027）历史上被放行过，
+	// iperf3 报 cookie 失败时看起来像隧道故障，实际是端口被 DROP。这里提前给出提示。
+	const servicePortsContractProblems = servicePorts.problems;
 	const [contextGenElapsedSec, setContextGenElapsedSec] = useState<number>(0);
   const [peakCeilingMbps, setPeakCeilingMbps] = useState(() => Math.max(profile.encryptedTrafficPressureMbps || 0, targetMbps * 2));
   const [peakResolutionMbps, setPeakResolutionMbps] = useState(50);
@@ -1374,7 +1377,7 @@ export function AcceptanceTaskView() {
   }>({
     open: false,
     serverIp: "",
-    serverPort: 10020,
+    serverPort: 10021,
     username: "",
     allowedIps: [],
     targetType: "业务服务"
@@ -1389,7 +1392,7 @@ export function AcceptanceTaskView() {
     };
   }, []);
 
-  const serverPort = model.tunnel.port || 10020;
+  const serverPort = model.tunnel.port || 10021;
 
   const previewCommand = useMemo(() => {
     // In auto mode the target is the selected Server Agent's address, not
@@ -1400,7 +1403,7 @@ export function AcceptanceTaskView() {
         ? availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server
         : model.tunnel.server
       )?.trim() || "10.255.255.10";
-    const p = model.tunnel.port || 10020;
+    const p = model.tunnel.port || 10021;
     const d = durationSec;
     const par = parallel;
     const proto = protocol;
@@ -1416,7 +1419,7 @@ export function AcceptanceTaskView() {
     const effectiveServer = (model.tunnel.autoServerEnabled
       ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
       : model.tunnel.server).trim();
-    const effectivePort = model.tunnel.port || 10020;
+    const effectivePort = model.tunnel.port || 10021;
     const allowedIps = contextStats?.allowedIps || [];
 
     // 若当前尚未登录建立虚拟隧道生成 AllowedIPs 路由表，不在此处静态阻断，交由建链阶段动态下发核验
@@ -1458,7 +1461,7 @@ export function AcceptanceTaskView() {
     const effectiveServer = (model.tunnel.autoServerEnabled
       ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
       : model.tunnel.server).trim();
-    const effectivePort = model.tunnel.port || 10020;
+    const effectivePort = model.tunnel.port || 10021;
     const allowedIps = contextStats?.allowedIps || [];
 
     // 1. 基础配置校验
@@ -1746,7 +1749,7 @@ export function AcceptanceTaskView() {
   const handleStartIperfServer = useCallback(async () => {
     setStartingServer(true);
     try {
-      const port = model.tunnel.port || 10020;
+      const port = model.tunnel.port || 10021;
       const isAuto = model.tunnel.autoServerEnabled;
       const effectiveServer = (isAuto
         ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
@@ -1843,7 +1846,7 @@ export function AcceptanceTaskView() {
       autoServerEnabled: isAuto,
       serverAgentId: isAuto ? model.tunnel.serverAgentId : "",
       server: isAuto ? model.tunnel.server : customServer,
-      port: model.tunnel.port || 10020,
+      port: model.tunnel.port || 10021,
       protocol,
       durationSec,
       parallel: protocol === "udp" ? 1 : parallel,
@@ -1861,10 +1864,10 @@ export function AcceptanceTaskView() {
     try {
       const isCustom = !model.tunnel.autoServerEnabled;
       const effectiveServer = (isCustom ? model.tunnel.server : (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)).trim();
-      const effectivePort = model.tunnel.port || 10020;
+      const effectivePort = model.tunnel.port || 10021;
 
       // 阶段一：给 Agent 下发指令启动 iperf server 服务（容错 409 already leased / already running）
-      // 自定义 Server 模式下 iperf3 server 是外部已存在的服务（如被测端 192.168.91.243:10022），
+      // 自定义 Server 模式下 iperf3 server 是外部已存在的服务（如被测端 192.168.91.243:10021），
       // 不是平台纳管的 Agent。此时绝不能再去“找 Agent 启动 server”，否则必然因匹配不到
       // 注册 Agent 而报“未找到与 <ip> 匹配的在线 Agent”。可达性已由 probeServerConnectivity 预检负责。
       const shouldManageServer = model.tunnel.autoServerEnabled;
@@ -2155,7 +2158,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           return;
         }
         } catch (error: any) {
-          const preflight = diagnoseTunnelConnectivity({ serverIp: effectiveServer, serverPort: model.tunnel.port || 10020, allowedIps: contextStats?.allowedIps || [], username: effectiveUsername, rawError: error?.message || "连通性预检异常" });
+          const preflight = diagnoseTunnelConnectivity({ serverIp: effectiveServer, serverPort: model.tunnel.port || 10021, allowedIps: contextStats?.allowedIps || [], username: effectiveUsername, rawError: error?.message || "连通性预检异常" });
           setDiagnosticResult(preflight);
           setDiagnosticModalOpen(true);
           message.error("连通性预检异常，已阻止启动正式验收");
@@ -2208,7 +2211,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           return;
         }
         } catch (error: any) {
-          const preflight = diagnoseTunnelConnectivity({ serverIp: effectiveServer, serverPort: model.tunnel.port || 10020, allowedIps: contextStats?.allowedIps || [], username: effectiveUsername, rawError: error?.message || "连通性预检异常" });
+          const preflight = diagnoseTunnelConnectivity({ serverIp: effectiveServer, serverPort: model.tunnel.port || 10021, allowedIps: contextStats?.allowedIps || [], username: effectiveUsername, rawError: error?.message || "连通性预检异常" });
           setDiagnosticResult(preflight);
           setDiagnosticModalOpen(true);
           message.error("连通性预检异常，已阻止启动正式验收");
@@ -2285,9 +2288,16 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 					return;
 				}
 				const mockHost = targetMockAgent.host || "127.0.0.1";
-				const mockPort = mockServerPort || 10021;
+				const mockPort = mockServerPort || 10022;
 				if (servicePortsConflict) {
 					message.error(`Mock 监听端口与 iperf 吞吐端口同为 ${servicePorts.iperfPort}，同一台 Agent 上两个服务会互相抢端口，请先把两端拆开再执行。`);
+					return;
+				}
+				// 只判"不冲突"不够：10022/10027 既不冲突也都错，RBAC 会把回程包 DROP 掉，
+				// iperf3 表现为 cookie 失败，看起来像隧道故障。这里硬性拦在起压之前。
+				const strictPorts = assertAcceptanceServicePorts(model.tunnel.port || 0, mockPort);
+				if (!strictPorts.contractCompliant) {
+					message.error(`端口不符合验收契约：${strictPorts.problems.join("；")}`);
 					return;
 				}
 				try {
@@ -2799,7 +2809,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
         {/* 左侧：目标配置与前置就绪面 (40% 宽，包含主操作 CTA) */}
         <div className="acceptance-pane-left">
           {/* 1. 目标指标与规格标准 */}
-          <Section title="1. 目标指标与规格标准" description="参考规格用于快速填入推荐值；实际验收与结论始终以本次填写的目标值为准。">
+          <Section
+            collapsible
+            storageKey="acc-target" title="1. 目标指标与规格标准" description="参考规格用于快速填入推荐值；实际验收与结论始终以本次填写的目标值为准。">
             <FieldGrid columns={2} minColumnWidth={200}>
               <Field label="参考规格" span={2}>
                 <Select
@@ -3148,15 +3160,15 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     </div>
                   }
                   required
-                  help={<HelpTip text={`当前端口 ${model.tunnel.port || 10020}；可点击右上角「探测连通性」预先校验`} />}
+                  help={<HelpTip text={`当前端口 ${model.tunnel.port || 10021}；可点击右上角「探测连通性」预先校验`} />}
                 >
                   <InputNumber
                     style={{ width: "100%" }}
                     min={1}
                     max={65535}
-                    placeholder="10020"
-                    value={model.tunnel.port || 10020}
-                    onChange={(value) => patchTunnel({ port: Number(value) || 10020 })}
+                    placeholder="10021"
+                    value={model.tunnel.port || 10021}
+                    onChange={(value) => patchTunnel({ port: Number(value) || 10021 })}
                   />
                 </Field>
                 {remote && clientIds.length > 1 ? (
@@ -3448,16 +3460,21 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                             disabled={capacityTaskBusy}
                             onChange={(value) => {
                               resetCapacityTask();
-                              setMockServerPort(Math.max(1, Number(value) || 10021));
-                              patchModel({ ...model, business: { ...model.business, mockServerPort: Math.max(1, Number(value) || 10021) } });
+                              setMockServerPort(Math.max(1, Number(value) || 10022));
+                              patchModel({ ...model, business: { ...model.business, mockServerPort: Math.max(1, Number(value) || 10022) } });
                             }}
                           />
-                          {servicePortsConflict ? (
-                            <Typography.Text type="danger" style={{ fontSize: 12 }}>
-                              与 iperf 吞吐端口 {servicePorts.iperfPort} 相同且在同一台 Agent 上，后启动的一方会绑定失败，请拆分为两个端口。
-                            </Typography.Text>
-                          ) : null}
-                        </Field>
+							{servicePortsConflict ? (
+								<Typography.Text type="danger" style={{ fontSize: 12 }}>
+									与 iperf 吞吐端口 {servicePorts.iperfPort} 相同且在同一台 Agent 上，后启动的一方会绑定失败，请拆分为两个端口。
+								</Typography.Text>
+							) : null}
+							{servicePortsContractProblems.map((problem) => (
+								<Typography.Text key={problem} type="warning" style={{ fontSize: 12, display: "block" }}>
+									{problem}
+								</Typography.Text>
+							))}
+						</Field>
                       </>
                     ) : (
                       <Field label="业务场景" required help={<HelpTip text="连接目标取自该场景第一个已启用接口。" />}>
@@ -3614,7 +3631,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                 const step = sc?.steps?.[0];
                 const iface = model.business.interfaces.find((i) => i.id === step?.interface_id);
                 const targetUrl = capacityTargetMode === "mock"
-                  ? `http://${targetMockAgent?.host || "127.0.0.1"}:${mockServerPort || 10021}/test`
+                  ? `http://${targetMockAgent?.host || "127.0.0.1"}:${mockServerPort || 10022}/test`
                   : (iface?.url || "");
                 const allowedIps = contextStats?.allowedIps || [];
                 let rbacOk = true;
@@ -3649,7 +3666,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                           const stepSelected = scSelected?.steps?.[0];
                           const ifaceSelected = model.business.interfaces.find((i) => i.id === stepSelected?.interface_id);
                           const targetUrlSelected = capacityTargetMode === "mock"
-                            ? `http://${targetMockAgent?.host || "127.0.0.1"}:${mockServerPort || 10021}/test`
+                            ? `http://${targetMockAgent?.host || "127.0.0.1"}:${mockServerPort || 10022}/test`
                             : (ifaceSelected?.url || "");
                           const allowedIpsCurrent = contextStats?.allowedIps || [];
                           const rbacCurrent = checkTargetRbac({ target: targetUrlSelected, allowedIps: allowedIpsCurrent, username: effectiveUsername, targetName: "目标业务服务" });
@@ -3685,7 +3702,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           )}
 
           {/* 3. 前置就绪核验与操作底栏 (Action Card) */}
-          <Section title="3. 前置就绪核验与执行控制" description="前置条件满足后即可直接在下方启动验收，操作动线顺畅闭环。">
+          <Section
+            collapsible
+            storageKey="acc-ready" title="3. 前置就绪核验与执行控制" description="前置条件满足后即可直接在下方启动验收，操作动线顺畅闭环。">
             <div className="acceptance-readiness-list">
               {(acceptanceMetric === "tunnel" ? readiness : capacityReadiness).map((item) => (
                 <div key={item.label} className="acceptance-readiness-row">
@@ -4315,7 +4334,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     // 并发/新建连接两项如果跑的是内置 Mock，报告里的目标必须是真正
                     // 被压的那个 Mock 端点，而不是环境里排第一的业务接口。
                     : capacityTargetMode === "mock"
-                      ? `http://${targetMockAgent?.host || "127.0.0.1"}:${mockServerPort || 10021}/test`
+                      ? `http://${targetMockAgent?.host || "127.0.0.1"}:${mockServerPort || 10022}/test`
                       : (() => {
                           const scenario = model.business.scenarios.find((item) => item.id === selectedBusinessScenarioIds[0]);
                           const iface = model.business.interfaces.find((item) => item.id === scenario?.steps?.[0]?.interface_id);
@@ -4373,7 +4392,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           })()}
 
           {/* 2. 统一收敛的核心 KPI 矩阵 (5 个核心 Tile，杜绝任何重复) */}
-          <Section title="核心指标与结论" description="所有结论均基于服务端接收侧汇总或实际连接峰值核验。">
+          <Section
+            collapsible
+            storageKey="acc-summary" title="核心指标与结论" description="所有结论均基于服务端接收侧汇总或实际连接峰值核验。">
             {acceptanceMetric === "tunnel" ? (
               <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
                 <MetricTile label={acceptanceMode === "peak" ? "当前探测档" : "任务目标"} value={activeTargetMbps} suffix="Mbps" />
@@ -4500,7 +4521,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
           {/* 3. 宽幅时序图表 (每幅 100% 宽度，上下垂直排布，消除水平挤压) */}
           {acceptanceMetric === "concurrent_connections" ? (
-            <Section title="专项监控与双端对齐分析" description="实时监控客户端发起的跨隧道并发连接维持、双端对齐、新建速率 (CPS) 与连接稳定性。">
+            <Section
+              collapsible
+              storageKey="acc-monitor" title="专项监控与双端对齐分析" description="实时监控客户端发起的跨隧道并发连接维持、双端对齐、新建速率 (CPS) 与连接稳定性。">
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
@@ -4544,7 +4567,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
               </div>
             </Section>
           ) : acceptanceMetric === "new_connections" ? (
-            <Section title="新建连接速率 (CPS) 专项监控与分析" description="实时监控客户端发起的跨隧道瞬时新建连接速率 (CPS)、目标基准线、建连质量与握手时延。">
+            <Section
+              collapsible
+              storageKey="acc-cps" title="新建连接速率 (CPS) 专项监控与分析" description="实时监控客户端发起的跨隧道瞬时新建连接速率 (CPS)、目标基准线、建连质量与握手时延。">
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
@@ -4588,7 +4613,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
               </div>
             </Section>
           ) : acceptanceMetric === "tunnel" ? (
-            <Section title="隧道吞吐量与质量时序监控" description="蓝线是发送侧每秒瞬时速率，TCP 会随拥塞窗口波动；验收结论用接收侧全程平均，不按单秒尖峰判定。">
+            <Section
+              collapsible
+              storageKey="acc-tunnel" title="隧道吞吐量与质量时序监控" description="蓝线是发送侧每秒瞬时速率，TCP 会随拥塞窗口波动；验收结论用接收侧全程平均，不按单秒尖峰判定。">
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
@@ -4612,7 +4639,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       icon={tunnelRunning ? <SyncOutlined spin /> : undefined}
                       message={
                         tunnelRunning
-                          ? `正在与目标 Server (${model.tunnel.server || "目标服务器"}:${model.tunnel.port || 10020}) 建立连接并等待首个采样周期...`
+                          ? `正在与目标 Server (${model.tunnel.server || "目标服务器"}:${model.tunnel.port || 10021}) 建立连接并等待首个采样周期...`
                           : "暂无隧道采样数据，启动隧道吞吐验收后实时展示。"
                       }
                       description={
@@ -4652,7 +4679,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
               </div>
             </Section>
           ) : (
-            <Section title="客户端在线爬升与稳态保持监控" description="实时监控 WireGuard 虚拟隧道客户端从初始化、就绪到 20s 周期 refreshToken 稳态保持的全周期状态。">
+            <Section
+              collapsible
+              storageKey="acc-online" title="客户端在线爬升与稳态保持监控" description="实时监控 WireGuard 虚拟隧道客户端从初始化、就绪到 20s 周期 refreshToken 稳态保持的全周期状态。">
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div className="acceptance-chart-card">
                   <div className="acceptance-chart-header">
@@ -4825,7 +4854,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
             const effectiveServer = (model.tunnel.autoServerEnabled
               ? (availableServerAgents.find((a) => a.id === model.tunnel.serverAgentId)?.host || model.tunnel.server)
               : model.tunnel.server).trim();
-            const effectivePort = model.tunnel.port || 10020;
+            const effectivePort = model.tunnel.port || 10021;
             const allowedIps = contextStats?.allowedIps || [];
 
             const diag = diagnoseTunnelConnectivity({
@@ -4885,7 +4914,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           })()}
 
           {acceptanceMetric === "tunnel" && acceptanceMode === "peak" && peakProbe ? (
-            <Section title="峰值探测记录" description="结论取最高通过档的接收侧汇总。">
+            <Section
+              collapsible
+              storageKey="acc-peaks" title="峰值探测记录" description="结论取最高通过档的接收侧汇总。">
               <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
                 <MetricTile label="最高通过档" value={peakVerifiedTargetMbps || "-"} suffix="Mbps" />
                 <MetricTile label="最高接收实测" value={peakMeasuredMbps ? peakMeasuredMbps.toFixed(1) : "-"} suffix="Mbps" />
@@ -4961,7 +4992,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           ) : null}
 
           {acceptanceMetric === "tunnel" && tunnelJobs.length ? (
-            <Section title="任务执行节点与日志" description="当前任务的执行端节点状态与输出日志。">
+            <Section
+              collapsible
+              storageKey="acc-nodes" title="任务执行节点与日志" description="当前任务的执行端节点状态与输出日志。">
               <Table
                 size="small"
                 pagination={false}

@@ -16,6 +16,7 @@ import type { WorkloadPlan } from "./workloadPlan";
 import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, MonitoringSource } from "./monitoringTypes";
 import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyReportDomain, RunDomain, ControlWorkStep, BusinessWorkStep, ClientWorkStep, TunnelWorkStep, CompositeWorkStep, AssetMode, BuildInfo, RemoteStartResponse, RemoteStatusResponse, RemoteJobFileResponse, DebugResult, BusinessDebugResult, BusinessLoadPhase, ReadinessRow, TunnelSampleRow, WireGuardClientHealthRow, DebugStepView, SSHAgentForm, RealBusinessAssetKind, RealBusinessFlowAssetOption, WireGuardContextStats, HistoryCompareRow, CsvShardInfo } from "./AppShellJmxV5Controller";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
+import { ControlResultView } from "./ControlResultView";
 
 export function AppShellJmxV5ContentC() {
   const {
@@ -96,7 +97,6 @@ export function AppShellJmxV5ContentC() {
     ReactECharts,
     ReloadOutlined,
     Resizable,
-    ResizableHeaderCell,
     ResourceCorrelationPanel,
     RocketOutlined,
     RunDomainLabel,
@@ -320,18 +320,15 @@ export function AppShellJmxV5ContentC() {
     contextPathFromControlJobs,
     controlCsvRequiredFields,
     controlDebugTarget,
-    controlErrorRanking,
     controlFailureSamples,
     controlFailureTotal,
     controlInterfacePageSize,
-    controlLatencyChartOption,
     controlLibraryVariableFlowRows,
     controlLiveObservation,
     controlLoadPlan,
     controlLoadTotalDuration,
     controlResultColumnWidths,
     controlResultMatchesSubView,
-    controlResultSuggestions,
     controlScenarioOptions,
     controlScenarioOutputVars,
     controlSelectedScenarioIds,
@@ -340,7 +337,6 @@ export function AppShellJmxV5ContentC() {
     controlStopRequestedRef,
     controlThreeStageInvalid,
     controlThreeStageMaxConcurrency,
-    controlThroughputChartOption,
     controlTrendPoints,
     controlVariableFlowRowsFor,
     controlVariableFlowScenarioId,
@@ -539,7 +535,6 @@ export function AppShellJmxV5ContentC() {
     latencyPercentileText,
     latencyText,
     latestControlContextPath,
-    layeredResultColumns,
     layeredRows,
     listAgents,
     listManagerHistory,
@@ -780,7 +775,6 @@ export function AppShellJmxV5ContentC() {
     reportWireGuardClientRows,
     requestUrlFromFailureSample,
     resetReverseAgentCredential,
-    resizableLayeredResultColumns,
     resolveBusinessDebugContext,
     resolveExecutionTargets,
     resolveReportMonitoringSnapshot,
@@ -1042,7 +1036,6 @@ export function AppShellJmxV5ContentC() {
     testSSHManagedAgent,
     tokenKeepaliveRepresentativeError,
     trendDisplayRows,
-    trendOverview,
     trendPoints,
     trendPointsRef,
     triggerWireGuardReconnectStorm,
@@ -1174,10 +1167,9 @@ export function AppShellJmxV5ContentC() {
 {view === "result" && (
             <Card
               bordered={false}
-              title={
+              title={resultSubView === "control" ? undefined : (
                 <SectionTitle
                   title={
-                    resultSubView === "control" ? "控制层结果" :
                     resultSubView === "business" ? "业务层结果" :
                     resultSubView === "wireguard" ? "客户端业务结果" :
                     resultSubView === "tunnel" ? "隧道链路结果" :
@@ -1185,7 +1177,7 @@ export function AppShellJmxV5ContentC() {
                   }
                   help="结果页已拆分为左侧子菜单。真实业务场景用于业务容量结论；控制层、业务层和网络链路用于专项诊断。"
                 />
-              }
+              )}
               extra={
                 <Space size={8}>
                   <Button type="primary" onClick={() => summaryInputRef.current?.click()}>导入 summary.json</Button>
@@ -1634,152 +1626,27 @@ export function AppShellJmxV5ContentC() {
 
               {resultSubView === "control" ? (
                 controlResultMatchesSubView ? (
-                <Stack gap="md">
-                  <ResourceCorrelationPanel title="控制层" snapshot={monitoringForDomain("control")} />
-                  <Section
-                    title="控制层总览"
-                    extra={<Text type="secondary">来源: {resultSource || (remoteJobId ? `执行任务 ${remoteJobId}` : "导入/暂无")}</Text>}
-                  >
-                    <Stack gap="sm">
-                      <MetricGrid minTileWidth={140}>
-                        <MetricTile label="总样本数" value={overallRow?.samples ?? "-"} footnote="全压测周期累积" />
-                        <MetricTile label="成功" value={overallRow?.success ?? "-"} tone="success" />
-                        <MetricTile label="失败" value={overallRow?.fail ?? "-"} tone={(overallRow?.fail || 0) > 0 ? "error" : "default"} />
-                        <MetricTile label="全局 TPS" value={overallRow?.tps ?? "-"} tone="brand" footnote="总请求 / 总时长" />
-                        <MetricTile label="全局平均" value={overallRow?.avgMs ?? "-"} suffix="ms" footnote="全周期样本均值" />
-                        <MetricTile label="全局 P95" value={latencyPercentileText(overallRow, overallRow?.p95)} suffix="ms" footnote="全周期 95 分位" />
-                        <MetricTile label="全局 P99" value={latencyPercentileText(overallRow, overallRow?.p99)} suffix="ms" footnote="全周期 99 分位" />
-                      </MetricGrid>
-                      {(overallRow?.fail || 0) > 0 ? (
-                        <Alert type="warning" showIcon message="当前结果包含失败请求。P95/P99 按成功样本口径展示；全计时口径和失败原因请查看明细。" />
-                      ) : null}
-                    </Stack>
-                  </Section>
-
-                  <AutoGrid minWidth={420}>
-                    <Section title="吞吐量与响应时间趋势">
-                      {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlLatencyChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
-                    </Section>
-                    <Section title="吞吐量与并发量趋势">
-                      {controlTrendPoints.length ? <ReactECharts style={{ height: 300 }} option={controlThroughputChartOption(controlTrendPoints)} /> : <Alert type="info" showIcon message="暂无趋势数据，运行压测或导入 summary 后显示。" />}
-                    </Section>
-                  </AutoGrid>
-
-                  {controlStageRows.length ? (
-                    <Section title="阶段统计" description="「计划并发/阶段时长」为配置值，阶段 TPS 按阶段窗口折算；「实测并发(峰值)」取运行时快照的在线峰值。整体结论以总览与趋势为准。">
-                      <Table
-                        {...dataTable({ scrollX: 1150 })}
-                        rowKey="key"
-                        dataSource={controlStageRows}
-                        columns={[
-                          { title: "阶段", dataIndex: "name", width: 180 },
-                          { title: "计划并发", align: "right" as const, dataIndex: "concurrency", width: 90 },
-                          { title: "实测并发(峰值)", align: "right" as const, dataIndex: "actualConcurrency", width: 130, render: (value: number) => value > 0 ? value : "-" },
-                          { title: "时长(s)", align: "right" as const, dataIndex: "durationSec", width: 100 },
-                          { title: "样本数", align: "right" as const, dataIndex: "samples", width: 100 },
-                          { title: "成功", align: "right" as const, dataIndex: "success", width: 100 },
-                          { title: "失败", align: "right" as const, dataIndex: "fail", width: 100, render: (value: number) => <Text type={value > 0 ? "danger" : undefined}>{value}</Text> },
-                          { title: "TPS", align: "right" as const, dataIndex: "rps", width: 110, render: (value: number) => fixedNumber(value) },
-                          { title: "平均(ms)", align: "right" as const, dataIndex: "avgMs", width: 110 },
-                          { title: "P95(ms)", align: "right" as const, dataIndex: "p95", width: 110 },
-                          { title: "P99(ms)", align: "right" as const, dataIndex: "p99", width: 110 }
-                        ]}
-                      />
-                    </Section>
-                  ) : null}
-
-                  <Section title="场景 / 接口统计">
-                    <Table {...dataTable({ scrollX: 1100 })} rowKey="key" defaultExpandAllRows dataSource={layeredRows} columns={resizableLayeredResultColumns} components={{ header: { cell: ResizableHeaderCell } }} />
-                  </Section>
-
-                  {controlFailureTotal > 0 || controlFailureSamples.length ? (
-                    <Section
-                      title="控制层失败统计与样本"
-                      extra={<Text type="secondary">全量失败 {controlFailureTotal} · 不同错误 {controlFailureSamples.length} / 采样 {Number(summaryRaw?.failure_samples?.length || 0)}</Text>}
-                    >
-                      {failureDetails.length ? (
-                        <Table
-                          {...dataTable()}
-                          rowKey="key"
-                          dataSource={failureDetails}
-                          style={{ marginBottom: 12 }}
-                          columns={[
-                            { title: "接口", dataIndex: "label", width: 220 },
-                            { title: "错误类型", dataIndex: "errorType", width: 180 },
-                            { title: "错误信息（代表）", dataIndex: "errorMsg" },
-                            { title: "失败次数", align: "right" as const, dataIndex: "count", width: 100, render: (value: number) => <Text type="danger">{value}</Text> }
-                          ]}
-                        />
-                      ) : null}
-                      {controlFailureSamples.length ? (
-                        <>
-                          <Text type="secondary">失败请求样本（相同 HTTP 状态、错误类型和错误信息已去重；仅展示采样记录，不代表失败总数）</Text>
-                          <Table
-                            {...dataTable()}
-                            rowKey="key"
-                            pagination={{ pageSize: 5 }}
-                            dataSource={controlFailureSamples}
-                            expandable={{
-                              expandedRowRender: (row: (typeof controlFailureSamples)[number]) => (
-                                <Stack gap="md">
-                                  <Text strong>请求报文</Text>
-                                  <Input.TextArea rows={5} value={row.request || "无"} readOnly />
-                                  <Text strong>响应报文</Text>
-                                  <Input.TextArea rows={5} value={row.response || "无响应体"} readOnly />
-                                </Stack>
-                              )
-                            }}
-                            columns={[
-                              { title: "时间", dataIndex: "at", width: 180, render: (v: string) => v ? new Date(v).toLocaleString() : "-" },
-                              { title: "用户", dataIndex: "user", width: 130 },
-                              { title: "接口", dataIndex: "step", width: 150 },
-                              { title: "HTTP", dataIndex: "statusCode", width: 90 },
-                              { title: "错误类型", dataIndex: "errorType", width: 180 },
-                              { title: "样本命中", align: "right" as const, dataIndex: "sampleCount", width: 100 },
-                              { title: "错误信息", dataIndex: "errorMsg" }
-                            ]}
-                          />
-                        </>
-                      ) : null}
-                    </Section>
-                  ) : null}
-
-                  {controlTrendPoints.length ? (
-                    <Section title="趋势采样明细" extra={<Text type="secondary">按采样窗口动态切片（捕获波动与峰值）</Text>}>
-                      <Stack gap="sm">
-                      {trendOverview ? (
-                        <MetricGrid minTileWidth={150}>
-                          <MetricTile label="采样窗口数" value={trendOverview.count} footnote="聚合时间切片点数" />
-                          <MetricTile label="时间范围" value={`${new Date(trendOverview.first.at).toLocaleTimeString()} - ${new Date(trendOverview.last.at).toLocaleTimeString()}`} />
-                          <MetricTile label="末尾瞬时 TPS" value={trendOverview.last.tps} tone="brand" footnote="最近采样窗口吞吐" />
-                          <MetricTile label="峰值 TPS" value={trendOverview.maxTps} tone="brand" footnote="各窗口最高瞬时吞吐" />
-                          <MetricTile label="末尾平均耗时" value={trendOverview.last.avgMs} suffix="ms" footnote="最近采样窗口均值" />
-                          <MetricTile label="峰值 P95" value={trendOverview.maxP95} suffix="ms" footnote="各窗口中最高瞬时 P95" />
-                        </MetricGrid>
-                      ) : null}
-                      {controlTrendPoints.length > trendDisplayRows.length ? (
-                        <Alert type="info" showIcon message={`长时间压测已压缩展示，仅显示最近 ${trendDisplayRows.length} 个趋势点；完整趋势仍保留在历史任务/导出数据中。`} />
-                      ) : null}
-                      <Table
-                        {...dataTable()}
-                        rowKey="at"
-                        pagination={{ pageSize: 10 }}
-                        dataSource={trendDisplayRows}
-                        columns={[
-                          { title: "时间", dataIndex: "at", width: 190, render: (value: string) => new Date(value).toLocaleString() },
-                          { title: "样本数", align: "right" as const, dataIndex: "samples", width: 100 },
-                          { title: "成功", align: "right" as const, dataIndex: "success", width: 100 },
-                          { title: "失败", align: "right" as const, dataIndex: "fail", width: 100 },
-                          { title: "TPS", align: "right" as const, dataIndex: "tps", width: 100 },
-                          { title: "平均(ms)", align: "right" as const, dataIndex: "avgMs", width: 100 },
-                          { title: "P95", align: "right" as const, dataIndex: "p95", width: 120, render: (value: number, row: TrendPoint) => latencyPercentileText(row, value) },
-                          { title: "P99", align: "right" as const, dataIndex: "p99", width: 120, render: (value: number, row: TrendPoint) => latencyPercentileText(row, value) }
-                        ]}
-                      />
-                      </Stack>
-                    </Section>
-                  ) : null}
-                </Stack>
+                <ControlResultView
+                  overallRow={overallRow}
+                  summaryRaw={summaryRaw}
+                  layeredRows={layeredRows}
+                  stageRows={controlStageRows}
+                  trendPoints={controlTrendPoints}
+                  trendDisplayRows={trendDisplayRows}
+                  failureDetails={failureDetails}
+                  failureSamples={controlFailureSamples}
+                  failureTotal={controlFailureTotal}
+                  scenarioLabel={
+                    // 只有一个场景被真正执行时才敢把它当成本次链路名；
+                    // 多场景时页面已改为按「接口明细」展示，标签交给分组自己说明。
+                    executedControlScenarioIds.length === 1
+                      ? model.scenarios.find((item) => item.id === executedControlScenarioIds[0])?.name
+                      : undefined
+                  }
+                  resultSource={resultSource}
+                  remoteJobId={remoteJobId}
+                  resourcePanel={<ResourceCorrelationPanel title="控制层" snapshot={monitoringForDomain("control")} />}
+                />
                 ) : (
                   <Alert
                     type="info"
@@ -1843,7 +1710,9 @@ export function AppShellJmxV5ContentC() {
                   </Section>
 
                   {resultSubView === "business" && normalizedBusinessNodes.length ? (
-                    <Section title="统一结果树">
+                    <Section
+                      collapsible
+                      storageKey="result-tree" title="统一结果树">
                       <Table
                         {...dataTable({ scrollX: 1100 })}
                         rowKey="id"
@@ -1863,7 +1732,9 @@ export function AppShellJmxV5ContentC() {
                     </Section>
                   ) : null}
 
-                  {resultSubView === "business" ? <Section title="业务链路容量指标" description="连接模式与峰值/速率口径是验收采信的证据字段：并发峰值需 hold_open + overlapping_hold_open_windows，新建速率需 request + successful_dials_one_second_bucket。">
+                  {resultSubView === "business" ? <Section
+                    collapsible
+                    storageKey="result-biz-capacity" title="业务链路容量指标" description="连接模式与峰值/速率口径是验收采信的证据字段：并发峰值需 hold_open + overlapping_hold_open_windows，新建速率需 request + successful_dials_one_second_bucket。">
                     <MetricGrid minTileWidth={170}>
                       <MetricTile label="最大虚拟用户数" value={businessOverviewData.capacity.max_virtual_users ?? "-"} />
                       <MetricTile label="最大业务并发用户数" value={businessOverviewData.capacity.max_business_users ?? "-"} />
@@ -1878,6 +1749,8 @@ export function AppShellJmxV5ContentC() {
 
                   {resultSubView === "business" && businessPhaseRows.length ? (
                     <Section
+                      collapsible
+                      storageKey="result-biz-stages"
                       title={<SectionTitle title="业务阶段明细" help="预热、稳态、冷却等阶段是串行执行的，这里单独展示每个阶段的请求量、TPS 和吞吐；业务层总览会按总请求数 / 总阶段时长重新计算整体 TPS。" />}
                     >
                       <Table
@@ -1903,7 +1776,9 @@ export function AppShellJmxV5ContentC() {
                   ) : null}
 
                   {resultSubView === "business" && businessOverviewData.total ? (
-                    <Section title="业务异常判断与错误排行榜">
+                    <Section
+                      collapsible
+                      storageKey="result-biz-errors" title="业务异常判断与错误排行榜">
                       <Stack gap="sm">
                         {businessResultSuggestions.map((item, index) => (
                           <Alert key={index} type={item.includes("暂未发现") ? "success" : "warning"} showIcon message={item} />
@@ -1926,7 +1801,9 @@ export function AppShellJmxV5ContentC() {
                     </Section>
                   ) : null}
 
-                  {resultSubView === "business" ? <Section title="Agent 维度统计">
+                  {resultSubView === "business" ? <Section
+                    collapsible
+                    storageKey="result-agents" title="Agent 维度统计">
                     <Table
                       {...dataTable({ scrollX: 1300 })}
                       rowKey="key"
@@ -1949,7 +1826,9 @@ export function AppShellJmxV5ContentC() {
                       ]}
                     />
                   </Section> : <>
-                    <Section title="客户端业务执行分片">
+                    <Section
+                      collapsible
+                      storageKey="result-client-shards" title="客户端业务执行分片">
                       <Table
                         {...dataTable({ scrollX: 1200 })}
                         rowKey="key"
@@ -2143,7 +2022,9 @@ export function AppShellJmxV5ContentC() {
                     <Switch checked={showTunnelResourceTrends} checkedChildren="显示" unCheckedChildren="隐藏" onChange={setShowTunnelResourceTrends} />
                   </Toolbar>
                   {showTunnelResourceTrends ? <ResourceCorrelationPanel title="隧道链路" snapshot={monitoringForDomain("tunnel")} /> : null}
-                  <Section title={<SectionTitle title="隧道链路总览" help="发送/接收速率、丢包率与 Jitter 取自 iperf3 的最终汇总（end 块）；测试结束前只有客户端发送侧的 interval 采样，接收侧尚未由服务端回报，会显示「-」。" />}>
+                  <Section
+                    collapsible
+                    storageKey="result-tunnel-overview" title={<SectionTitle title="隧道链路总览" help="发送/接收速率、丢包率与 Jitter 取自 iperf3 的最终汇总（end 块）；测试结束前只有客户端发送侧的 interval 采样，接收侧尚未由服务端回报，会显示「-」。" />}>
                     <MetricGrid minTileWidth={150}>
                       <MetricTile label="平均发送" value={tunnelOverview?.sent === undefined ? "-" : formatTunnelRate(tunnelOverview.sent)} tone="brand" footnote={tunnelOverview?.finalized ? "iperf3 最终汇总" : tunnelOverview && ["done", "failed", "stopped"].includes(tunnelOverview.status) ? "任务已结束（部分数据）：interval 发送侧均值" : "运行中 interval 均值"} />
                       <MetricTile label="平均接收" value={tunnelOverview?.received === undefined ? "-" : formatTunnelRate(tunnelOverview.received)} tone="brand" footnote={tunnelOverview?.received === undefined ? "等待服务端回报接收速率" : "iperf3 最终汇总"} />
@@ -2179,7 +2060,9 @@ export function AppShellJmxV5ContentC() {
                   ) : null}
 
                   <AutoGrid minWidth={420}>
-                    <Section title="隧道吞吐趋势">
+                    <Section
+                      collapsible
+                      storageKey="result-tunnel-trend" title="隧道吞吐趋势">
                       {tunnelChartRows.length ? <ReactECharts style={{ height: 300 }} option={tunnelThroughputChartOption(tunnelChartRows)} /> : <Alert type="info" showIcon message="暂无隧道采样数据，启动隧道链路测试后显示。" />}
                     </Section>
                     <Section title={tunnelChartProtocol === "tcp" ? "TCP 重传 / 发送接收差趋势" : "丢包率 / Jitter 趋势"}>
@@ -2187,7 +2070,9 @@ export function AppShellJmxV5ContentC() {
                     </Section>
                   </AutoGrid>
 
-                  <Section title="隧道采样明细">
+                  <Section
+                    collapsible
+                    storageKey="result-tunnel-samples" title="隧道采样明细">
                     {tunnelDisplayRows.length > tunnelTableRows.length ? (
                       <Alert type="info" showIcon style={{ marginBottom: 12 }} message={`长时间隧道测试已压缩展示，仅显示最近 ${tunnelTableRows.length} 个采样点；完整数据保留在任务结果和导出数据中。`} />
                     ) : null}
@@ -2216,7 +2101,9 @@ export function AppShellJmxV5ContentC() {
                     items={[{ key: "tunnel-client-log", label: <SectionTitle title="iperf3 Client 原始日志" help="原始 JSON 日志仅用于与 Agent 文件对账。结果图表和采样明细已展示压测结论，因此默认收敛；需要排障时再展开查看或复制。" />, children: (
                     <Stack gap="md">
                       {tunnelClientLogJobs.length ? tunnelClientLogJobs.map((job) => (
-                        <Section key={job.jobId || job.label} title={`${job.label} ${job.jobId || ""}`}>
+                        <Section
+                          collapsible
+                          storageKey="result-compare" key={job.jobId || job.label} title={`${job.label} ${job.jobId || ""}`}>
                           <Stack gap="sm">
                             <Toolbar
                               dense
@@ -2495,6 +2382,8 @@ export function AppShellJmxV5ContentC() {
             <Card bordered={false} title="专项报告">
               <Stack gap="md">
                 <Section
+                  collapsible
+                  storageKey="report-scope"
                   title="报告范围"
                   description="专项报告只分析选中的测试专项；综合评估用于汇总全部专项证据。专项没有结果时仍可进入查看缺口，或先从历史对比恢复同专项任务。"
                 >
@@ -2581,7 +2470,9 @@ export function AppShellJmxV5ContentC() {
                   />
                 </Section>
 
-                <Section title="格式选择建议" description="同一次执行的数据，按用途选择格式即可，不需要全部导出">
+                <Section
+                  collapsible
+                  storageKey="report-format" title="格式选择建议" description="同一次执行的数据，按用途选择格式即可，不需要全部导出">
                   <KeyValueList
                     columns={2}
                     items={[

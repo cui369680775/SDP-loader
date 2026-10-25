@@ -2340,10 +2340,10 @@ sudo yum install -y iperf3
 sudo apt-get update && sudo apt-get install -y iperf3
 
 # 启动 iperf3 服务端示例
-iperf3 -s -p 10020
+iperf3 -s -p 10021
 
 # 手工验证 UDP 打流示例
-iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 10020 -t 30
+iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 10021 -t 30
 
 # 卸载
 sudo systemctl disable --now sdp-perf-agent

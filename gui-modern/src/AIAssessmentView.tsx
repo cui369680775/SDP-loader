@@ -45,12 +45,41 @@ import {
   type SectionState
 } from "./reportBlocks";
 import { buildReportFigures, type ReportFigure } from "./reportExport";
+import { AcceptanceVerdictSection } from "./AcceptanceVerdictSection";
 import { buildDiagramSvg } from "./reportDiagram";
 import { diagramBlockSpecs, figureBlockSpecs, parsePictureBlockId, rasterizeSvgToPng } from "./reportFigures";
 import { clearReportDraft, loadReportDraft, reportDraftSignature, saveReportDraft } from "./reportDraft";
 import { loadReportConcurrency, saveReportConcurrency } from "./reportPrefs";
 
 const { Text, Paragraph } = Typography;
+
+/**
+ * normalizeBaseUrl 与后端 NormalizeBaseURL 保持同一套规则：去掉尾斜杠、
+ * query/fragment，以及误粘贴进来的 /chat/completions、/completions、/models。
+ * 只做展示层归一，不猜 /v1——补 /v1 交给服务端重试，改了用户填的值反而让
+ * "我填的地址最后变成了什么"不可预期。
+ */
+export function normalizeBaseUrl(raw: string): string {
+  let value = String(raw || "").trim();
+  if (!value) return "";
+  const cut = value.search(/[?#]/);
+  if (cut >= 0) value = value.slice(0, cut).trim();
+  for (;;) {
+    const trimmed = value.replace(/\/+$/, "");
+    const lower = trimmed.toLowerCase();
+    const suffixes = ["/chat/completions", "/completions", "/models"];
+    const hit = suffixes.find((suffix) => lower.endsWith(suffix));
+    if (!hit) return trimmed.replace(/\/+$/, "");
+    value = trimmed.slice(0, trimmed.length - hit.length);
+  }
+}
+
+/** 明显填错时给黄色边框，而不是等「测试连接」报 404 */
+export function baseUrlLooksWrong(raw: string): boolean {
+  const value = String(raw || "").trim();
+  if (!value) return false;
+  return /[?#]/.test(value) || /\/(chat\/completions|completions|models)\/?$/i.test(value);
+}
 const { TextArea } = Input;
 
 const DOMAIN_LABEL: Record<string, string> = {
@@ -86,7 +115,7 @@ export function AIAssessmentView() {
   const [testing, setTesting] = useState(false);
   const [selectedId, setSelectedId] = useState("");
   // 勾选的记录同时服务两处：AI 评估对象（最后勾选的那一条）与模板化报告的
-  // 数据源，因此第 5 步不再放第二个记录选择器。
+  // 数据源，因此报告步骤不再放第二个记录选择器。
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [extraNotes, setExtraNotes] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
@@ -947,7 +976,11 @@ export function AIAssessmentView() {
         </Text>
       </div>
 
-      <Section title="1. LLM 接入配置" extra={
+      <Section
+        title="1. LLM 接入配置"
+        collapsible
+        storageKey="ai-assessment-section-1"
+        extra={
         <Space>
           <Tag color={configured ? "green" : "red"}>{configured ? "已配置" : "未配置"}</Tag>
           <Button size="small" onClick={handleTestConnection} loading={testing} disabled={!config.base_url.trim() || configLoading}>测试连接</Button>
@@ -958,11 +991,21 @@ export function AIAssessmentView() {
           <Spin size="small" />
         ) : (
           <FieldGrid columns={3}>
-            <Field label="Base URL（OpenAI 兼容，含 /v1）">
+            <Field
+              label="Base URL（OpenAI 兼容）"
+              hint="填到 /v1 即可，也可直接粘贴完整的 /chat/completions 地址；留空 /v1 时会自动补试"
+            >
               <Input
                 value={config.base_url}
-                placeholder="http://127.0.0.1:11434/v1 或 https://api.deepseek.com/v1"
+                placeholder="https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1"
                 onChange={(event) => setConfig({ ...config, base_url: event.target.value })}
+                onBlur={() => {
+                  // 失焦时做一次本地归一：粘贴完整 endpoint 后立刻看到干净的
+                  // 前缀，不用等保存或测试才发现多了一段路径。
+                  const cleaned = normalizeBaseUrl(config.base_url);
+                  if (cleaned !== config.base_url) setConfig({ ...config, base_url: cleaned });
+                }}
+                status={baseUrlLooksWrong(config.base_url) ? "warning" : undefined}
               />
             </Field>
             {modelOptions.length > 0 ? (
@@ -1055,13 +1098,13 @@ export function AIAssessmentView() {
         />
       </Section>
 
-      <Section title="2. 选择压测记录">
+      <Section title="2. 选择压测记录" collapsible storageKey="ai-assessment-section-2">
         <Alert
           style={{ marginBottom: 12 }}
           type="info"
           showIcon
           message="勾选要分析的记录（每项分析针对单条记录）"
-          description="勾选框与行点击等效：勾选的记录同时作为第 3 步评估对象（最后勾选的那条）与第 5 步模板化报告的数据源，无需再选一次。证据列标出该记录可用的结果/监控/规则评估/日志与自动检出的可疑点数量。"
+          description="勾选框与行点击等效：勾选的记录同时作为第 4 步评估对象（最后勾选的那条）与第 6 步模板化报告的数据源，无需再选一次。第 3 步会展示该记录保存的验收目标结论。证据列标出该记录可用的结果/监控/规则评估/日志与自动检出的可疑点数量。"
         />
         <Table
           rowKey="id"
@@ -1141,7 +1184,9 @@ export function AIAssessmentView() {
         ) : null}
       </Section>
 
-      <Section title="3. 执行智能评估">
+      <AcceptanceVerdictSection record={selected || null} />
+
+      <Section title="4. 执行智能评估" collapsible storageKey="ai-assessment-section-3">
         <FieldGrid columns={1}>
           <Field label="补充说明（可选）：传给模型的额外关注点">
             <TextArea
@@ -1230,7 +1275,10 @@ export function AIAssessmentView() {
 
       {display ? (
       <Section
-        title="4. 分析结论"        extra={
+        title="5. 分析结论"
+        collapsible
+        storageKey="ai-assessment-section-4"
+        extra={
           <Space>
             {display.meta.model ? <Tag>模型 {display.meta.model}</Tag> : null}
             {display.meta.knowledge_docs?.length ? <Tag color="purple">知识库 {display.meta.knowledge_docs.length} 篇</Tag> : null}
@@ -1319,7 +1367,9 @@ export function AIAssessmentView() {
       ) : null}
 
       <Section
-        title="5. 模板化报告生成"
+        title="6. 模板化报告生成"
+        collapsible
+        storageKey="ai-assessment-section-5"
         extra={
           <Space wrap>
             {template ? <Tag color="green">模板 {template.sections.length} 个章节</Tag> : <Tag>未上传模板</Tag>}

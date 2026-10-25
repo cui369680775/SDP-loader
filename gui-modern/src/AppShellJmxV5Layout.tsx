@@ -22,11 +22,13 @@ import { AppShellJmxV5ContentC } from "./AppShellJmxV5ContentC";
 import { AppShellJmxV5Overlays } from "./AppShellJmxV5Overlays";
 import { AcceptanceTaskView } from "./AcceptanceTaskView";
 import { AIAssessmentView } from "./AIAssessmentView";
+import { AIDiagnosticsView } from "./AIDiagnosticsView";
 import { LicenseView } from "./LicenseView";
 import { LicenseGate } from "./LicenseGate";
 import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
 import { formatDispatchBytes, useDispatchProgress } from "./dispatchProgress";
 import { collectPendingStopTargets, summarizePendingTargets } from "./pendingTasks";
+import { BuildFreshnessBanner } from "./BuildFreshnessBanner";
 
 export function AppShellJmxV5Layout() {
   const dispatchProgress = useDispatchProgress();
@@ -1401,6 +1403,7 @@ export function AppShellJmxV5Layout() {
           </Space>
         </div>
       </header>
+      <BuildFreshnessBanner buildInfo={buildInfo} />
       <Layout className="tree-layout">
         <Sider width={232} breakpoint="md" collapsedWidth={0} className="tree-sider">
           <Menu
@@ -1470,7 +1473,15 @@ export function AppShellJmxV5Layout() {
               },
               { key: "history", label: "历史对比", icon: <HistoryOutlined /> },
               { key: "report", label: "专项报告", icon: <FileTextOutlined /> },
-              { key: "aiAssessment", label: "AI智能评估", icon: <RobotOutlined /> }
+              {
+                key: "aiAssist",
+                label: "AI智辅",
+                icon: <RobotOutlined />,
+                children: [
+                  { key: "aiAssessment", label: "AI智能评估", icon: <BarChartOutlined /> },
+                  { key: "aiDiagnostics", label: "AI智能诊断", icon: <ApiOutlined /> }
+                ]
+              }
             ]}
             onClick={(e) => {
               const key = e.key as NavKey;
@@ -1590,6 +1601,12 @@ export function AppShellJmxV5Layout() {
                     if (subView === "tunnel") setRunDomain("tunnel");
                     return;
                   }
+                  if (key === "aiAssist") {
+                    // 分组标题只负责展开/收起；不把它当视图，否则点一下会
+                    // setView("aiAssist") 落到未知视图，页面空白。
+                    setView("aiAssessment");
+                    return;
+                  }
                   if (key === "run" && runDomain === "env") {
                     setRunDomain("control");
                   }
@@ -1603,6 +1620,7 @@ export function AppShellJmxV5Layout() {
         <Content className="tree-content">
           {view === "acceptance" && <AcceptanceTaskView />}
           {view === "aiAssessment" && <AIAssessmentView />}
+          {view === "aiDiagnostics" && <AIDiagnosticsView />}
           {view === "license" && <LicenseView />}
           <AppShellJmxV5ContentA />
           <AppShellJmxV5ContentB />

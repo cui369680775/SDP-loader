@@ -64,7 +64,10 @@ export const METRIC_META: Record<string, MetricMeta> = {
   network_tx_bps: { label: "网络发送带宽", unit: "bps", judgment: "接近链路上限时会导致排队与重传；需与业务并发、隧道吞吐同步判断" },
   cpu_softirq_pct: { label: "单核软中断占比", unit: "%", judgment: "单核软中断偏高而总 CPU 不高时，网卡收包可能集中在一个核，UDP/WireGuard 更易丢包" },
   nf_conntrack_count: { label: "连接跟踪表项数", unit: "", judgment: "接近表容量上限时内核会直接丢弃新建连接，需对照并发连接与新建速率验收" },
-  memory_available_bytes: { label: "可用内存", unit: "B", judgment: "持续下降并伴随 Swap 上升时需警惕 OOM 与 GC 停顿" }
+  memory_available_bytes: { label: "可用内存", unit: "B", judgment: "持续下降并伴随 Swap 上升时需警惕 OOM 与 GC 停顿" },
+  control_error_rate: { label: "控制层请求错误率", unit: "%", judgment: "控制层错误率是容量结论的硬门禁：>1% 即说明该并发档位已不可用，>5% 应直接停止加压；需按步骤定位是登录、策略还是刷新接口先崩" },
+  control_p95_ms: { label: "控制层 P95 响应时长", unit: "ms", judgment: "P95 超过 3s 说明长尾已不可接受，继续加压只会放大排队；需结合 TPS 是否停止增长判断是否已到容量拐点" },
+  control_avg_ms: { label: "控制层平均响应时长", unit: "ms", judgment: "平均响应超过 3s 时用户侧已明显卡顿；与 P95、错误率同段恶化即可判定该并发档位越过红线" }
 };
 
 export function metricMeta(metric: string): MetricMeta {
@@ -133,6 +136,8 @@ export function extractSuspiciousPoints(record: RunHistoryRecord | undefined, op
   for (const series of snapshot?.series || []) {
     points.push(...detectSeriesSpikes(series));
   }
+  // 控制层异常不依赖监控快照：没有 Categraf 数据时也必须能报出错误率与延迟。
+  points.push(...detectControlIssues(record));
 
   const merged = mergePoints(points);
   const logs = collectLogLines(record);
@@ -234,6 +239,156 @@ function detectSeriesSpikes(series: MonitoringSeries): SuspiciousPoint[] {
       related_log_lines: [] as string[]
     };
   });
+}
+
+/** 控制层错误率红线：>1% 即该档位不可用（用户口径），达到配置上限记 critical。 */
+const CONTROL_ERROR_WARN_PCT = 1;
+
+/** 控制层延迟红线默认值；配置了 maxP95Ms 时以配置为准。 */
+const CONTROL_LATENCY_WARN_MS = 3000;
+
+type ControlIssue = {
+  metric: "control_error_rate" | "control_p95_ms" | "control_avg_ms";
+  peak: number;
+  threshold: number;
+  severity: SuspiciousPoint["severity"];
+  reason: string;
+};
+
+/**
+ * 从控制层结果里找异常：错误率与延迟。
+ *
+ * 这里刻意只用「最差的一行」出一到两个点，而不是每个步骤各出一个——步骤
+ * 动辄几十个，全列出来会把真正的资源异常挤出 maxPoints 名额，模型反而看不
+ * 到重点。理由文案里带上最差步骤名，定位信息不丢。
+ */
+function detectControlIssues(record: RunHistoryRecord): SuspiciousPoint[] {
+  const rows = (record.rows || []).filter((row) => Number(row.samples || 0) > 0);
+  const trend = (record.trend || []).filter((point) => Number(point.samples || 0) > 0);
+  if (!rows.length && !trend.length) return [];
+
+  const configuredError = Number(record.run?.maxErrorRatePercent || 0);
+  const errorCritical = configuredError > CONTROL_ERROR_WARN_PCT ? configuredError : 5;
+  const latencyThreshold = Number(record.run?.maxP95Ms || 0) > 0 ? Number(record.run?.maxP95Ms) : CONTROL_LATENCY_WARN_MS;
+
+  const issues: ControlIssue[] = [];
+
+  const worstError = rows.reduce<ResultRowLike | null>((worst, row) => {
+    const rate = Number(row.errorRate || 0);
+    if (!(rate > 0)) return worst;
+    if (!worst || rate > Number(worst.errorRate || 0)) return row as ResultRowLike;
+    return worst;
+  }, null);
+  const trendError = trend.reduce((max, point) => Math.max(max, errorRateOf(point)), 0);
+  const peakError = Math.max(Number(worstError?.errorRate || 0), trendError);
+  if (peakError >= CONTROL_ERROR_WARN_PCT) {
+    const step = worstError?.label || worstError?.key || "控制层请求";
+    const fail = Number(worstError?.fail || 0);
+    const samples = Number(worstError?.samples || 0);
+    const severity: SuspiciousPoint["severity"] = peakError >= errorCritical ? "critical" : "warning";
+    const evidence = samples > 0 ? `失败 ${fail}/${samples} 样本` : "由趋势采样检出";
+    issues.push({
+      metric: "control_error_rate",
+      peak: round(peakError),
+      threshold: CONTROL_ERROR_WARN_PCT,
+      severity,
+      reason: `控制层「${step}」错误率 ${round(peakError)}%（${evidence}），超过 ${CONTROL_ERROR_WARN_PCT}% 可用性红线${severity === "critical" ? `，且已达到停止加压阈值 ${errorCritical}%` : ""}。判读：${metricMeta("control_error_rate").judgment}`
+    });
+  }
+
+  const worstP95 = rows.reduce<ResultRowLike | null>((worst, row) => {
+    const value = Number(row.p95 || 0);
+    if (!(value > 0)) return worst;
+    if (!worst || value > Number(worst.p95 || 0)) return row as ResultRowLike;
+    return worst;
+  }, null);
+  const worstAvg = rows.reduce<ResultRowLike | null>((worst, row) => {
+    const value = Number(row.avgMs || 0);
+    if (!(value > 0)) return worst;
+    if (!worst || value > Number(worst.avgMs || 0)) return row as ResultRowLike;
+    return worst;
+  }, null);
+  const trendP95 = trend.reduce((max, point) => Math.max(max, Number(point.p95 || 0)), 0);
+  const trendAvg = trend.reduce((max, point) => Math.max(max, Number(point.avgMs || 0)), 0);
+  const peakP95 = Math.max(Number(worstP95?.p95 || 0), trendP95);
+  const peakAvg = Math.max(Number(worstAvg?.avgMs || 0), trendAvg);
+
+  if (peakP95 >= latencyThreshold || peakAvg >= latencyThreshold) {
+    const useP95 = peakP95 >= latencyThreshold;
+    const step = (useP95 ? worstP95?.label : worstAvg?.label) || (useP95 ? worstP95?.key : worstAvg?.key) || "控制层请求";
+    const peak = round(useP95 ? peakP95 : peakAvg);
+    const metric = useP95 ? "control_p95_ms" : "control_avg_ms";
+    const severity: SuspiciousPoint["severity"] = peak >= latencyThreshold * 2 ? "critical" : "warning";
+    const other = useP95
+      ? `平均 ${round(peakAvg)}ms`
+      : `P95 ${round(peakP95)}ms`;
+    issues.push({
+      metric,
+      peak,
+      threshold: latencyThreshold,
+      severity,
+      reason: `控制层「${step}」${useP95 ? "P95" : "平均"}响应 ${peak}ms（${other}），超过 ${latencyThreshold}ms 延迟红线${severity === "critical" ? "（已达红线 2 倍）" : ""}。判读：${metricMeta(metric).judgment}`
+    });
+  }
+
+  if (!issues.length) return [];
+
+  const window = controlWindow(record, trend, issues);
+  return issues.map((issue) => ({
+    metric: issue.metric,
+    start_at: window.start,
+    end_at: window.end,
+    peak_value: issue.peak,
+    severity: issue.severity,
+    reason: issue.reason,
+    related_log_lines: [] as string[]
+  }));
+}
+
+type ResultRowLike = {
+  key?: string;
+  label?: string;
+  samples?: number;
+  success?: number;
+  fail?: number;
+  avgMs?: number;
+  errorRate?: number;
+  p95?: number;
+};
+
+function errorRateOf(point: { samples?: number; fail?: number }): number {
+  const samples = Number(point.samples || 0);
+  if (samples <= 0) return 0;
+  return (Number(point.fail || 0) / samples) * 100;
+}
+
+/**
+ * 控制层异常的时间窗：优先用趋势里真正越线的采样点，其次退回整段压测。
+ * 没有窗口就没法对齐日志，所以宁可给一个偏宽的窗口也不给空串。
+ */
+function controlWindow(
+  record: RunHistoryRecord,
+  trend: Array<{ at: string; samples?: number; fail?: number; p95?: number; avgMs?: number }>,
+  issues: ControlIssue[]
+): { start: string; end: string } {
+  const needError = issues.some((issue) => issue.metric === "control_error_rate");
+  const needLatency = issues.some((issue) => issue.metric !== "control_error_rate");
+  const latencyThreshold = issues.find((issue) => issue.metric !== "control_error_rate")?.threshold || CONTROL_LATENCY_WARN_MS;
+  const hits = trend
+    .filter((point) => {
+      const errorHit = needError && errorRateOf(point) >= CONTROL_ERROR_WARN_PCT;
+      const latencyHit = needLatency && (Number(point.p95 || 0) >= latencyThreshold || Number(point.avgMs || 0) >= latencyThreshold);
+      return errorHit || latencyHit;
+    })
+    .map((point) => point.at)
+    .filter(Boolean)
+    .sort();
+  if (hits.length) {
+    return { start: hits[0], end: hits[hits.length - 1] };
+  }
+  const start = record.startedAt || record.updatedAt || "";
+  const end = record.finishedAt || record.updatedAt || start;
+  return { start, end };
 }
 
 /** Merge overlapping windows per node+metric (alert vs series spike). */

@@ -8,6 +8,7 @@ import type { LayeredResultRow } from "./resultGrouper";
 import type { SummaryFile } from "./resultParser";
 import type { RunHistoryRecord, TrendPoint } from "./runHistory";
 import type { BusinessExecutionJob, ExecutionJob, RunPhase, TunnelExecutionJob, WireGuardClientsExecutionJob } from "./runJob";
+import { controlScenarioFreshProduces } from "./scenarioBuilder";
 import type { ControlLoadPhase } from "./scenarioBuilder";
 import type { TunnelSampleRecord, TunnelSummary } from "./tunnelResult";
 import type { ScenarioAssignment, UnifiedLoadPlan, UnifiedLoadStage } from "./loadModel";
@@ -1272,6 +1273,8 @@ export function AppShellJmxV5ContentB() {
                         <MetricTile label="iperf3 可用" value={`${agents.filter((agent) => agent.iperf3_available).length}/${agents.length}`} />
                       </MetricGrid>
                       <Section
+                        collapsible
+                        storageKey="terminal-manual"
                         title="手动接入 Agent"
                         description="填写远端 Agent 的访问地址后保存并探测；Token 需与安全安装命令保持一致。"
                         extra={<Button size="small" type="primary" onClick={saveManualAgent}>保存并探测</Button>}
@@ -1289,6 +1292,8 @@ export function AppShellJmxV5ContentB() {
                         </FieldGrid>
                       </Section>
                       <Section
+                        collapsible
+                        storageKey="terminal-pool-assets"
                         title="客户端池资产"
                         description="客户端池归属各 Agent，跨验收项复用（在线用户数建池 → 并发/新建连接复用）。到期后 Agent 后台自动回收；每次复用自动续期。"
                       >
@@ -1575,7 +1580,10 @@ export function AppShellJmxV5ContentB() {
                               </Field>
                             </FieldGrid>
                           </Section>
-                          <Section title="流程树编排" description="真实业务场景只在这里定义用户动作顺序、嵌套关系和变量流；控制层场景、业务接口和客户端动作作为可复用资产插入。">
+                          <Section
+                      collapsible
+                      storageKey="composite-tree"
+                      title="流程树编排" description="真实业务场景只在这里定义用户动作顺序、嵌套关系和变量流；控制层场景、业务接口和客户端动作作为可复用资产插入。">
                             {activeRealBusinessScenario ? (
                               <RealBusinessFlowEditor
                                 scenario={activeRealBusinessScenario}
@@ -1678,7 +1686,10 @@ export function AppShellJmxV5ContentB() {
                             }}
                           />
                           ) }]} />
-                          <Section title="执行 Agent 分配">
+                          <Section
+                      collapsible
+                      storageKey="composite-agents"
+                      title="执行 Agent 分配">
                             <Toolbar dense>
                               <Text strong>执行模式</Text>
                               <Switch
@@ -1737,7 +1748,10 @@ export function AppShellJmxV5ContentB() {
                             message={realBusinessLoadIssues.length || realBusinessDependencyIssues.length ? "执行计划需要调整" : "本轮执行计划"}
                             description={realBusinessLoadIssues.length ? realBusinessLoadIssues.join("；") : realBusinessDependencyIssues.length ? `存在 ${realBusinessDependencyIssues.length} 个变量依赖问题，请回到业务场景页处理。` : `模型=${realBusinessPlanSummary.modelText}；场景=${realBusinessPlanSummary.scenarioText}；Agent=${realBusinessPlanSummary.agentText}；计划时长=${formatDurationSec(realBusinessPlanSummary.durationSec)}`}
                           />
-                          <Section title="执行计划预览">
+                          <Section
+                      collapsible
+                      storageKey="composite-plan"
+                      title="执行计划预览">
                             <Stack gap="sm">
                               <Table
                                 {...dataTable()}
@@ -1786,6 +1800,8 @@ export function AppShellJmxV5ContentB() {
                       {compositeWorkStep === "acceptance" && (
                         <Stack gap="sm">
                           <Section
+                      collapsible
+                      storageKey="composite-accept"
                             title="验收阈值"
                             description="任一阈值被突破即判定本轮不达标；留 0 表示不检查该项。"
                             extra={
@@ -1819,7 +1835,10 @@ export function AppShellJmxV5ContentB() {
                               </Field>
                             </FieldGrid>
                           </Section>
-                          <Section title="执行与观测策略" description="控制收尾清理、失败样本留存与运行时观测的详细程度。">
+                          <Section
+                      collapsible
+                      storageKey="composite-policy"
+                      title="执行与观测策略" description="控制收尾清理、失败样本留存与运行时观测的详细程度。">
                             <FieldGrid columns={4}>
                               <Field label="清理策略">
                                 <Select
@@ -2128,7 +2147,10 @@ export function AppShellJmxV5ContentB() {
                         </Section>
                       </> : null}
                       {clientWorkStep === "pool" ? (
-                        <Section title="客户端池基础配置" description="客户端数量、Token 刷新周期与 namespace / WireGuard 命名前缀。">
+                        <Section
+                      collapsible
+                      storageKey="client-pool-base"
+                      title="客户端池基础配置" description="客户端数量、Token 刷新周期与 namespace / WireGuard 命名前缀。">
                           <Stack gap="sm">
                             <FieldGrid columns={4}>
                               <Field label="客户端数" required>
@@ -2279,6 +2301,8 @@ export function AppShellJmxV5ContentB() {
                       ) : null}
                       {clientWorkStep === "pool" ? (
                         <Section
+                    collapsible
+                    storageKey="client-shard"
                           title={<SectionTitle title="客户端池执行明细与 Agent 分配" help="按权重把客户端数量和 user_contexts.jsonl 行分片分配给不同 Agent，同时展示 namespace、ip、wg、wg-loader 能力、创建任务明细及客户端池操作。" />}
                         >
                         <Stack gap="sm">
@@ -2450,6 +2474,8 @@ export function AppShellJmxV5ContentB() {
                       ) : null}
                       {clientWorkStep === "context" ? (
                         <Section
+                    collapsible
+                    storageKey="client-context"
                           title={<SectionTitle title="当前 WireGuard 上下文" help="应用授权变更后，需要重新执行控制层登录/策略链路刷新 getUserAccessPolicy 返回值；客户端池会使用最新缓存的 user_contexts.jsonl 创建。" />}
                         >
                         <Stack gap="sm">
@@ -2539,6 +2565,8 @@ export function AppShellJmxV5ContentB() {
                       ) : null}
                       {clientWorkStep === "pool" ? (
                         <Section
+                    collapsible
+                    storageKey="client-health"
                           title={<SectionTitle title="客户端池状态与健康明细" help="展示客户端在线观测、客户端状态、容量阶梯和日志；Agent 任务、分片和操作已合并到上方 Agent 分配卡片。" />}
                         >
                         <Stack gap="sm">
@@ -2580,11 +2608,16 @@ export function AppShellJmxV5ContentB() {
                             ) : <Text type="secondary">创建客户端池后，已就绪客户端会立即开始 refreshToken，并在这里显示在线观测。</Text>}
                           </Section>
                           <Section
+                    collapsible
+                    storageKey="client-list"
                             title={<SectionTitle title="客户端列表" help="Ready 表示 namespace、wg interface、隧道地址、路由和客户端侧 peer 均已配置；握手时间、RX/TX 用于判断隧道是否真实存活。当前没有服务端网关 peer 反查接口时，不会把服务端 peer 存活伪装成已验证。" />}
                             extra={<Space wrap size={4}><Text type="secondary">总数 {wireGuardClientHealthRows.length} · {wireGuardClientAgentCounts || "按 Agent 汇总中"} · Ready {wireGuardClientReadyCount}/{wireGuardClientHealthRows.length || 0}</Text>{wireGuardTokenKeepaliveTotals.attempts > 0 ? <Tag color={wireGuardTokenKeepaliveTotals.failed > 0 ? "red" : "green"}>Token续存 {wireGuardTokenKeepaliveTotals.succeeded}/{wireGuardTokenKeepaliveTotals.attempts} 成功，失败 {wireGuardTokenKeepaliveTotals.failed}</Tag> : null}</Space>}
                           >
                             <Stack gap="sm">
-                              {wireGuardCapacityLadderRows.length ? <Section title={<SectionTitle title="客户端阶梯容量看板" help="容量阶梯是离散验证点：先看集群总容量结论，再按创建节点展开定位。创建/Ready 使用进度条表达完成情况，不展示与容量结论无直接关系的 FD、RSS。" />}>
+                              {wireGuardCapacityLadderRows.length ? <Section
+                    collapsible
+                    storageKey="client-ladder"
+                    title={<SectionTitle title="客户端阶梯容量看板" help="容量阶梯是离散验证点：先看集群总容量结论，再按创建节点展开定位。创建/Ready 使用进度条表达完成情况，不展示与容量结论无直接关系的 FD、RSS。" />}>
                                 <Stack gap="md">
                                   <MetricGrid minTileWidth={150}>
                                     <MetricTile label="已验证最大容量" value={wireGuardCapacityLadderOverview.verifiedCapacity} tone="brand" />
@@ -2795,7 +2828,7 @@ export function AppShellJmxV5ContentB() {
                                   : [];
                                 return [...(step.variableBindings || []).map((item) => item.to), ...refs];
                               }));
-                              const produces = uniqueStrings(steps.flatMap((step) => model.templates.find((item) => item.id === step.templateId)?.extractors.map((extractor) => extractor.key) || []));
+                              const produces = controlScenarioFreshProduces(steps, model.templates);
                               return (
                                 <Space size={4} wrap>
                                   <Tag color="orange">消费 {consumes.length}</Tag>
@@ -3003,7 +3036,10 @@ export function AppShellJmxV5ContentB() {
                       )}
                       {businessWorkMode === "interfaces" && (
                         <>
-                      <Section title="业务接口库" extra={<Button size="small" type="primary" onClick={addBusinessInterface}>新增业务接口</Button>}>
+                      <Section
+                      collapsible
+                      storageKey="biz-interfaces"
+                      title="业务接口库" extra={<Button size="small" type="primary" onClick={addBusinessInterface}>新增业务接口</Button>}>
                         <Table
                           {...dataTable({ scrollX: 1050 })}
                           rowKey="id"
@@ -3113,7 +3149,10 @@ export function AppShellJmxV5ContentB() {
                       )}
                       {businessWorkMode === "scenarios" && (
                         <>
-                      <Section title="业务场景编排" extra={<Button size="small" type="primary" onClick={addBusinessScenario}>新增业务场景</Button>}>
+                      <Section
+                      collapsible
+                      storageKey="biz-scenarios"
+                      title="业务场景编排" extra={<Button size="small" type="primary" onClick={addBusinessScenario}>新增业务场景</Button>}>
                         <Table<BusinessScenario>
                           {...dataTable<BusinessScenario>({ scrollX: 1050 })}
                           rowKey="id"
@@ -3311,7 +3350,10 @@ export function AppShellJmxV5ContentB() {
                       />
                       {tunnelWorkStep === "topology" && (
                         <>
-                      <Section title="iperf3 拓扑" description="选择 Server 与 Client 执行端；未选择 Client 时沿用终端管理里已勾选的 Agent。">
+                      <Section
+                      collapsible
+                      storageKey="iperf-topo"
+                      title="iperf3 拓扑" description="选择 Server 与 Client 执行端；未选择 Client 时沿用终端管理里已勾选的 Agent。">
                         <Stack gap="sm">
                           <FieldGrid columns={3}>
                             <Field label="Server 来源">
@@ -3356,7 +3398,7 @@ export function AppShellJmxV5ContentB() {
                               )}
                             </Field>
                             <Field label="端口">
-                              <InputNumber value={model.tunnel.port} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, port: Number(v) || 10020 } })} />
+                              <InputNumber value={model.tunnel.port} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, tunnel: { ...model.tunnel, port: Number(v) || 10021 } })} />
                             </Field>
                             <Field label="Client Agent" span={2} hint="未选择时使用终端管理中已选择的 Agent。">
                               <Select
@@ -3379,7 +3421,10 @@ export function AppShellJmxV5ContentB() {
                           ) : null}
                         </Stack>
                       </Section>
-                      <Section title="链路参数" description="协议、压测时长、并行流与带宽上限；UDP 才需要指定带宽。">
+                      <Section
+                      collapsible
+                      storageKey="iperf-params"
+                      title="链路参数" description="协议、压测时长、并行流与带宽上限；UDP 才需要指定带宽。">
                         <Stack gap="sm">
                           <FieldGrid columns={4}>
                             <Field label="协议">
@@ -3541,7 +3586,10 @@ export function AppShellJmxV5ContentB() {
                     </Stack>
                   </Section>
                 ) : null}
-                <Section title="压测操作">
+                <Section
+                      collapsible
+                      storageKey="control-actions"
+                      title="压测操作">
                   <ActionBar
                     primary={
                       <Space size={8}>

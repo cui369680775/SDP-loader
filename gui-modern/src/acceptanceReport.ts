@@ -92,6 +92,18 @@ const RESOURCE_POLICIES = [
 
 const NETWORK_RESOURCE_THRESHOLD = 90;
 
+/**
+ * 监控侧上报的 unit 可能是 "percent"/"pct"（Categraf 不同采集器的写法），
+ * 直接拼进报告会变成 "30.5percent"。展示层统一收敛成 "%"。
+ */
+export function normalizeResourceUnit(unit: string | undefined, fallback: string): string {
+  const raw = String(unit || "").trim();
+  if (!raw) return fallback;
+  const lower = raw.toLowerCase();
+  if (lower === "percent" || lower === "pct" || lower === "percentage") return "%";
+  return raw;
+}
+
 /** 将监控序列统一换算为 Mbps，避免 bps/MBps 单位差异污染带宽利用率。 */
 function toMbps(value: number, unit: string): number {
   const normalized = unit.toLowerCase().replace(/\s+/g, "");
@@ -112,7 +124,7 @@ export function evaluateAcceptanceResources(snapshot: MonitoringSnapshot | null 
     const values = (series.points || []).filter((point) => Number.isFinite(Number(point.value)));
     if (!values.length) continue;
     const peak = Math.max(...values.map((point) => Number(point.value)));
-    checks.push({ node: series.node_id, metric: series.metric, label: policy.label, threshold: policy.threshold, peak, unit: series.unit || policy.unit,
+    checks.push({ node: series.node_id, metric: series.metric, label: policy.label, threshold: policy.threshold, peak, unit: normalizeResourceUnit(series.unit, policy.unit),
       state: peak >= policy.threshold ? "fail" : "pass", sampleCount: values.length, firstViolationAt: values.find((point) => Number(point.value) >= policy.threshold)?.at });
   }
   // 网络只有在节点显式配置单向容量后才进入门禁；未配置时保留提示但不猜测链路速率。

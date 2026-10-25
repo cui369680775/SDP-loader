@@ -1276,7 +1276,9 @@ export function AppShellJmxV5ContentA() {
                     )}
                   </FieldGrid>
                 </Section>
-                <Section title="用户铺底" description="用户组与用户按前缀批量创建，压测 CSV 由本次创建的用户生成。">
+                <Section
+                  collapsible
+                  storageKey="seed-users" title="用户铺底" description="用户组与用户按前缀批量创建，压测 CSV 由本次创建的用户生成。">
                   <Stack gap="sm">
                     <Toolbar dense>
                       <Checkbox checked={model.seedData.cleanupBeforeCreate} onChange={(e) => patchSeedData({ cleanupBeforeCreate: e.target.checked })}>执行前清理同前缀资产</Checkbox>
@@ -1311,7 +1313,9 @@ export function AppShellJmxV5ContentA() {
                     </FieldGrid>
                   </Stack>
                 </Section>
-                <Section title="应用铺底" description="7 层与 4+7 层应用的目标域名需要管理平台可解析；测试环境没有 DNS 时先填目标 IP。">
+                <Section
+                  collapsible
+                  storageKey="seed-apps" title="应用铺底" description="7 层与 4+7 层应用的目标域名需要管理平台可解析；测试环境没有 DNS 时先填目标 IP。">
                   <FieldGrid columns={3}>
                     <Field label="应用类型" hint="可多选，按类型分别创建">
                       <Select
@@ -1356,17 +1360,17 @@ export function AppShellJmxV5ContentA() {
                 </Section>
                 <Section
                   title="工具应用铺底"
-                  description="为目标验收预建两个专用应用：iperf 吞吐压测走 10020，Mock 新建连接走 10021，端口分开后两类指标可连续执行互不占用。"
+                  description="为目标验收预建两个专用应用：iperf 吞吐压测走 10021，Mock 新建连接走 10022，端口分开后两类指标可连续执行互不占用。"
                 >
                   <FieldGrid columns={3}>
                     <Field label="创建工具应用" hint="默认开启；创建后自动完成账号绑定与性能组授权">
                       <Switch checked={model.seedData.createToolApps} onChange={(v) => patchSeedData({ createToolApps: v })} />
                     </Field>
                     <Field label="iperf 应用端口" hint="协议 http/udp/tcp，与吞吐测试端口一致">
-                      <InputNumber min={1} max={65535} value={model.seedData.iperfAppPort} onChange={(v) => patchSeedData({ iperfAppPort: Number(v) || 10020 })} />
+                      <InputNumber min={1} max={65535} value={model.seedData.iperfAppPort} onChange={(v) => patchSeedData({ iperfAppPort: Number(v) || 10021 })} />
                     </Field>
                     <Field label="Mock 应用端口" hint="协议 http，与新建连接测试端口一致">
-                      <InputNumber min={1} max={65535} value={model.seedData.mockAppPort} onChange={(v) => patchSeedData({ mockAppPort: Number(v) || 10021 })} />
+                      <InputNumber min={1} max={65535} value={model.seedData.mockAppPort} onChange={(v) => patchSeedData({ mockAppPort: Number(v) || 10022 })} />
                     </Field>
                     <Field label="iperf 应用目标 IP" hint="工具应用回源地址，留空沿用应用目标起始 IP">
                       <Input value={model.seedData.toolTargetIp} onChange={(e) => patchSeedData({ toolTargetIp: e.target.value })} />
@@ -1376,7 +1380,9 @@ export function AppShellJmxV5ContentA() {
                     </Field>
                   </FieldGrid>
                 </Section>
-                <Section title="应用账号与授权" description="铺底阶段只负责创建测试资产并完成可压测授权；失败原因会在执行结果中直接显示，详细资产写入输出文件。">
+                <Section
+                  collapsible
+                  storageKey="seed-grants" title="应用账号与授权" description="铺底阶段只负责创建测试资产并完成可压测授权；失败原因会在执行结果中直接显示，详细资产写入输出文件。">
                   <Stack gap="sm">
                     <Toolbar dense>
                       <Checkbox checked={model.seedData.bindAppAccount} onChange={(e) => patchSeedData({ bindAppAccount: e.target.checked })}>创建应用账号绑定</Checkbox>
@@ -1414,7 +1420,9 @@ export function AppShellJmxV5ContentA() {
                     </FieldGrid>
                   </Stack>
                 </Section>
-                <Section title="执行控制" description="铺底任务通过本地托管 Agent 调用 seed-loader 执行。">
+                <Section
+                  collapsible
+                  storageKey="seed-run" title="执行控制" description="铺底任务通过本地托管 Agent 调用 seed-loader 执行。">
                   <Stack gap="sm">
                     <Alert
                       type="info"
@@ -1434,7 +1442,9 @@ export function AppShellJmxV5ContentA() {
                   </Stack>
                 </Section>
                 {(seedJobId || seedLog.length > 0 || seedSummaryRaw) && (
-                  <Section title="执行结果">
+                  <Section
+                    collapsible
+                    storageKey="seed-result" title="执行结果">
                     <Stack gap="sm">
                       <Toolbar
                         dense
@@ -1538,7 +1548,9 @@ export function AppShellJmxV5ContentA() {
                   showIcon
                   message="接口调试、场景调试、控制层压测、业务访问测试都会引用这里的环境信息。切换项目或服务地址时，先在此修改并「应用到执行配置」，再执行调试或压测。"
                 />
-                <Section title="环境切换与生效">
+                <Section
+                  collapsible
+                  storageKey="env-switch" title="环境切换与生效">
                   <Stack gap="sm">
                     <Space wrap>
                       <Select
@@ -1566,7 +1578,9 @@ export function AppShellJmxV5ContentA() {
                     </Space>
                   </Stack>
                 </Section>
-                <Section title="基础信息">
+                <Section
+                  collapsible
+                  storageKey="env-basic" title="基础信息">
                   <FieldGrid columns={3}>
                     <Field label="环境名称" required>
                       <Input value={selectedEnvironment.name} onChange={(e) => patchEnvironment({ name: e.target.value })} />
@@ -1617,6 +1631,8 @@ export function AppShellJmxV5ContentA() {
                   </FieldGrid>
                 </Section>
                 <Section
+                  collapsible
+                  storageKey="env-csv"
                   title="账号与数据（CSV）"
                   description="上传的 CSV 会同时用于接口调试和压测；只填路径时，页面无法预览，压测启动才由 Agent 读取。"
                   extra={
@@ -1687,6 +1703,8 @@ export function AppShellJmxV5ContentA() {
             <Card className="monitoring-page" bordered={false} title="资源监控">
               <Stack gap="md">
                 <Section
+                  collapsible
+                  storageKey="monitoring-runtime"
                   title={<SectionTitle title="监控运行参数" help="启用后，各专项可选择本次要观察的被测服务节点。系统自动选择合格的在线 Agent 负责 Prometheus 查询和 Categraf 数据接收，并随压测自动开始、停止和归档监控数据。" />}
                   extra={<Switch checked={model.monitoring.enabled} onChange={(enabled) => patchModel({ ...model, monitoring: { ...model.monitoring, enabled } })} />}
                 >
@@ -1707,6 +1725,12 @@ export function AppShellJmxV5ContentA() {
                       <Field label="开始延迟" hint="压测开始后延迟多久启动采集">
                         <InputNumber addonAfter="秒" min={0} max={3600} value={model.monitoring.startDelaySec} onChange={(value) => patchModel({ ...model, monitoring: { ...model.monitoring, startDelaySec: Math.max(0, Number(value) || 0) } })} />
                       </Field>
+                      <Field label="采集端参与发压" hint="默认关闭：承担 Categraf 采集的 Agent 不进入发压候选池。开启后可用被测端机器一起分压，但它同时采集+发压会互相抢 CPU/网卡，产出的资源曲线属于混合负载，不能与纯发压数据直接横比。">
+                        <Space>
+                          <Switch checked={Boolean(model.monitoring.allowCollectorAsLoadAgent)} onChange={(allowCollectorAsLoadAgent) => patchModel({ ...model, monitoring: { ...model.monitoring, allowCollectorAsLoadAgent } })} />
+                          <Text type={model.monitoring.allowCollectorAsLoadAgent ? "warning" : "secondary"}>{model.monitoring.allowCollectorAsLoadAgent ? "已允许（混合负载）" : "已隔离（推荐）"}</Text>
+                        </Space>
+                      </Field>
                       <Field label="失败策略" hint="勾选后监控异常不会中断压测任务">
                         <Checkbox checked={model.monitoring.continueOnFailure} onChange={(event) => patchModel({ ...model, monitoring: { ...model.monitoring, continueOnFailure: event.target.checked } })}>监控失败仍继续压测</Checkbox>
                       </Field>
@@ -1718,6 +1742,8 @@ export function AppShellJmxV5ContentA() {
                 {model.monitoring.enabled ? (
                 <>
                 <Section
+                  collapsible
+                  storageKey="monitoring-nodes"
                   title={<SectionTitle title="被测服务节点" help="Prometheus 节点填写查询地址和标签，可由同一个系统自动选择的 Agent 查询多个集群；Categraf 节点只需选择部署在目标机器上的 Agent，回传地址、安装目录和清理由系统管理。" />}
                   extra={
                     <>
@@ -1746,7 +1772,9 @@ export function AppShellJmxV5ContentA() {
                     actionCol({ title: "操作", width: 80, render: (_: unknown, __: unknown, index: number) => <Button danger size="small" onClick={() => patchModel({ ...model, monitoring: { ...model.monitoring, nodes: model.monitoring.nodes.filter((_, itemIndex) => itemIndex !== index) } })}>删除</Button> })
                   ]} />
                 </Section>
-                <Section title={<SectionTitle title="网络容量基线" help="配置被测节点单向网卡容量后，验收报告会分别计算 RX/TX 利用率；达到 90% 才触发资源红线。未配置容量时只展示带宽曲线，不猜测是否打满。" />}>
+                <Section
+                  collapsible
+                  storageKey="monitoring-network" title={<SectionTitle title="网络容量基线" help="配置被测节点单向网卡容量后，验收报告会分别计算 RX/TX 利用率；达到 90% 才触发资源红线。未配置容量时只展示带宽曲线，不猜测是否打满。" />}>
                   <Table
                     size="small"
                     pagination={false}
@@ -1768,6 +1796,8 @@ export function AppShellJmxV5ContentA() {
                   <Alert showIcon type={monitoringVerification.status === "success" ? "success" : monitoringVerification.status === "failed" ? "error" : "info"} message={monitoringVerification.status === "checking" ? "正在验证资源监控" : "资源监控验证结果"} description={monitoringVerification.detail + (monitoringVerification.checkedAt ? `（${new Date(monitoringVerification.checkedAt).toLocaleString()}）` : "")} />
                 </Section>
                 <Section
+                  collapsible
+                  storageKey="monitoring-tasks"
                   title={<SectionTitle title="监控任务" help="这里读取在线 Agent 上实际存在的监控运行，用于发现压测中断、GUI 刷新或归档失败后遗留的任务。" />}
                   extra={
                     <Space>
@@ -1913,7 +1943,9 @@ export function AppShellJmxV5ContentA() {
                     </Field>
                   </FieldGrid>
                 </Section>
-                <Section title="场景步骤" description="从接口库挑选接口追加为步骤，再逐条配置参数、变量绑定与执行顺序。">
+                <Section
+                  collapsible
+                  storageKey="scenario-steps" title="场景步骤" description="从接口库挑选接口追加为步骤，再逐条配置参数、变量绑定与执行顺序。">
                   <Stack gap="sm">
                     <Toolbar extra={<Button type="primary" disabled={!newStepTemplateId} onClick={addStepToScenario}>添加到当前场景</Button>}>
                       <Select style={{ width: 460 }} showSearch optionFilterProp="label" placeholder="从接口库选择接口" value={newStepTemplateId || undefined} options={model.templates.map((t) => ({ label: `${t.name} ${t.method} ${t.path}`, value: t.id }))} onChange={setNewStepTemplateId} />
@@ -1967,7 +1999,9 @@ export function AppShellJmxV5ContentA() {
                     />
                   </Stack>
                 </Section>
-                <Section title="变量流视图" description="按执行顺序展示每一步消费与产出的变量，用于定位缺失或未绑定的上下游依赖。">
+                <Section
+                  collapsible
+                  storageKey="scenario-vars" title="变量流视图" description="按执行顺序展示每一步消费与产出的变量，用于定位缺失或未绑定的上下游依赖。">
                   <Stack gap="sm">
                     {variableFlowRows.some((row: any) => row.analysis.missingRefs?.length) ? (
                       <Alert type="error" showIcon message={`当前场景存在缺失变量: ${uniqueStrings(variableFlowRows.flatMap((row: any) => row.analysis.missingRefs || [])).join(", ")}`} />

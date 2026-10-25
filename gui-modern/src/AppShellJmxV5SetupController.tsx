@@ -11,6 +11,7 @@ import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import type { CsvDispatch } from "./csvDispatch";
 import { pickWireGuardContextAgent, sliceContextCsvContent } from "./wireGuardContextTarget";
+import { categrafCollectorAgentIds, resolvePressureTestAgents } from "./pressureTestAgents";
 import { resolveWireGuardContextCsvInput } from "./appShellDataHelpers";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
@@ -30,7 +31,7 @@ import { compileRealBusinessJourneySteps, defaultRealBusinessJourney, journeyMod
 import { aggregateTunnelTransfer, buildTunnelSampleRows, normalizeTunnelSummary, type TunnelSampleRecord, type TunnelSummary } from "./tunnelResult";
 import { LoadPlanEditor } from "./loadPlanEditor";
 import { validateBusinessConfiguration, validateBusinessInterfaceUrl } from "./businessValidation";
-import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadPlan, type UnifiedLoadStage } from "./loadModel";
+import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, resolveStaircaseCursor, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadPlan, type UnifiedLoadStage } from "./loadModel";
 import { buildProjectTemplate } from "./projectTemplate";
 import { parseControlTimelineCsv, mergeControlTrendSeries } from "./timelineParser";
 import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, businessFailureRows, businessGroupRows, businessOverview, mergeBusinessSummaries, type BusinessTrendPoint } from "./businessResult";
@@ -481,14 +482,17 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
   };
 
   const activeScenario = model.scenarios.find((s) => s.id === model.activeScenarioId);
-  const configuredCategrafAgentIds = new Set([
-    ...model.monitoring.nodes
-      .filter((node) => monitoringNodeSource(node, model.monitoring.source) === "categraf")
-      .map((node) => node.categraf_agent_id)
-      .filter((agentId): agentId is string => Boolean(agentId))
-  ]);
-  // A node carrying Categraf is reserved for monitoring. Keep it out of every load-test target list.
-  const pressureTestAgents = agents.filter((agent) => !configuredCategrafAgentIds.has(agent.id));
+  const configuredCategrafAgentIds = categrafCollectorAgentIds(
+    model.monitoring.nodes,
+    model.monitoring.source,
+    monitoringNodeSource
+  );
+  // A node carrying Categraf is reserved for monitoring by default. Keep it out of every
+  // load-test target list unless the operator explicitly opts in: a node that both collects
+  // and generates load competes with itself for CPU/NIC, so the resource curves it produces
+  // describe a mixed workload and must never be compared against a pure load run.
+  const allowCollectorAsLoadAgent = Boolean(model.monitoring.allowCollectorAsLoadAgent);
+  const pressureTestAgents = resolvePressureTestAgents(agents, configuredCategrafAgentIds, allowCollectorAsLoadAgent);
   // The iperf3 server is an independent endpoint and may intentionally share
   // a host with the Categraf monitoring collector.
   const tunnelServerAgents = agents.filter((agent) => agent.status === "online");
@@ -673,22 +677,14 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       : [{ id: "fixed", name: "固定并发", durationSec: Math.max(1, controlLoadTotalDuration || Number(model.run.durationSec || 0)), concurrency: Math.max(1, Number(model.run.concurrency || 0)) }];
     const continuousStaircase = controlLoadPlan.model === "staircase" && jobs.length > 0 && jobs.every((job) => !job.phaseId);
     const totalElapsedSec = Math.max(...jobs.map((job) => secondsBetween(job.startedAt, job.finishedAt)), 0) || elapsedSec;
-    let phaseElapsedSec = totalElapsedSec;
-    let scheduledStage = configuredStages[0];
-    const staircaseCompleted = continuousStaircase && jobs.every((job) => job.status === "done");
-    if (staircaseCompleted) {
-      scheduledStage = configuredStages[configuredStages.length - 1] || configuredStages[0];
-      phaseElapsedSec = scheduledStage?.durationSec || 0;
-    } else if (continuousStaircase) {
-      for (const stage of configuredStages) {
-        if (phaseElapsedSec < stage.durationSec) {
-          scheduledStage = stage;
-          break;
-        }
-        phaseElapsedSec -= stage.durationSec;
-        scheduledStage = stage;
-      }
-    }
+    // 阶段推进必须用终态判定 + 不回卷，否则页面会在跑完后回到阶段 1 再跑一轮，
+    // 把样本数与 TPS 放大。判定逻辑见 resolveStaircaseCursor 及其单测。
+    const staircaseCompleted = continuousStaircase && jobs.every((job) => isTerminalJobStatus(job.status));
+    const staircaseCursor = continuousStaircase
+      ? resolveStaircaseCursor(configuredStages, totalElapsedSec, staircaseCompleted)
+      : null;
+    const phaseElapsedSec = staircaseCursor ? staircaseCursor.elapsedSec : totalElapsedSec;
+    const scheduledStage = staircaseCursor ? staircaseCursor.stage : configuredStages[0];
     const currentStage = continuousStaircase
       ? scheduledStage
       : configuredStages.find((stage) => jobs.some((job) => job.phaseId === stage.id && !isTerminalJobStatus(job.status)))
@@ -768,7 +764,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       const latestAgents = [...await listAgents(managerBase)].sort((a, b) => agentDisplayName(a).localeCompare(agentDisplayName(b), "zh-Hans-CN"));
       setAgents(latestAgents);
       const targets = latestAgents
-        .filter((agent) => selectedAgentIds.includes(agent.id) && !configuredCategrafAgentIds.has(agent.id) && agent.base_url)
+        .filter((agent) => selectedAgentIds.includes(agent.id) && (allowCollectorAsLoadAgent || !configuredCategrafAgentIds.has(agent.id)) && agent.base_url)
         .map((agent) => ({
           id: agent.id,
           label: agentDisplayName(agent),
@@ -779,7 +775,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
           mixed_journey: agent.mixed_journey,
           real_business: agent.real_business
         }));
-      if (!targets.length) throw new Error("远程模式已开启，请选择至少一个未用作资源采集端的在线 Agent");
+      if (!targets.length) throw new Error("远程模式已开启，请选择至少一个在线 Agent（若选中的都是资源采集端，请在资源监控页开启“允许采集端同时发压”）");
       const onlineTargets = targets.filter((target) => {
         const agent = latestAgents.find((item) => item.id === target.id);
         return agent?.status === "online";
@@ -1474,7 +1470,16 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
                   />
                 )
               },
-              { title: "Agent", width: 180, render: (_, agent: Agent) => agentDisplayName(agent) },
+              {
+                title: "Agent",
+                width: 260,
+                render: (_, agent: Agent) => (
+                  <Space size={4} wrap>
+                    <Text>{agentDisplayName(agent)}</Text>
+                    {configuredCategrafAgentIds.has(agent.id) ? <Tag color="gold">采集端</Tag> : null}
+                  </Space>
+                )
+              },
               { title: "地址", dataIndex: "base_url" },
               { title: "状态", width: 100, render: (_, agent: Agent) => agent.status === "online" ? <Tag color="green">在线</Tag> : <Tag color="orange">{agent.status || "未知"}</Tag> },
               {

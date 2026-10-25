@@ -129,6 +129,22 @@ function connectionRateBuckets(capacity: any): Record<string, number> {
   return Object.fromEntries(Object.entries(raw).map(([second, count]) => [second, numberValue(count)]));
 }
 
+// Drop ramp-up/drain buckets and use the median, matching the backend's
+// sustainedDialRate. Sparse buckets are inconclusive, not a steady rate.
+function sustainedDialRate(buckets: Record<string, number>): number {
+  const points = Object.entries(buckets || {})
+    .map(([second, value]) => ({ second: Number(second), value: Number(value) }))
+    .filter((point) => Number.isFinite(point.second) && Number.isFinite(point.value) && point.value >= 0)
+    .sort((left, right) => left.second - right.second);
+  if (!points.length) return 0;
+  const steady = points.length > 4 ? points.slice(1, -1) : points;
+  if (steady.length < 5) return 0;
+  const span = steady[steady.length - 1].second - steady[0].second + 1;
+  if (span <= 0 || steady.length / span < 0.5) return 0;
+  const values = steady.map((point) => point.value).sort((left, right) => left - right);
+  return values[Math.floor((values.length - 1) / 2)];
+}
+
 function holdOpenConnectionWindows(capacity: any): any[] {
   return Array.isArray(capacity?.hold_open_connection_windows)
     ? capacity.hold_open_connection_windows.filter((item: any) => item && typeof item === "object")
@@ -343,6 +359,7 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
 		hold_open_connection_windows: [],
       new_business_connections: 0,
 		new_business_connections_per_sec: 0,
+		new_business_connections_per_sec_avg: 0,
 		new_business_connections_per_sec_peak: 0,
 		new_business_connections_per_sec_buckets: {},
 		connection_mode: "request",
@@ -418,7 +435,9 @@ export function mergeBusinessSummaries(summaries: any[], mode: "parallel" | "seq
     merged.success_rate = merged.successful_count / merged.total_requests;
   }
   if (merged.elapsed_sec > 0) {
-    merged.capacity.new_business_connections_per_sec = merged.capacity.new_business_connections / merged.elapsed_sec;
+    const steadyDialRate = sustainedDialRate(merged.capacity.new_business_connections_per_sec_buckets);
+    merged.capacity.new_business_connections_per_sec_avg = merged.capacity.new_business_connections / merged.elapsed_sec;
+    merged.capacity.new_business_connections_per_sec = steadyDialRate > 0 ? steadyDialRate : merged.capacity.new_business_connections_per_sec_avg;
     if (mode === "sequential") {
       merged.business_rps = merged.total_requests / merged.elapsed_sec;
       merged.business_upload_mbps = bytesToMbps(groupBytes(merged, "sent_bytes"), merged.elapsed_sec);

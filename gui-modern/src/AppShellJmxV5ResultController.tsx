@@ -2788,15 +2788,22 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     view === "scenario" ? "assetControlScenarios" :
     view === "result" ? resultNavKeyBySubView[resultSubView] :
     view;
-  const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, acceptance: 4, run: runDomain === "env" ? 2 : 4, result: 5, history: 6, report: 7, aiAssessment: 8, license: 9 }[view] ?? 0);
-  const workflowItems = ["测试环境", "铺底数据", "终端管理", "配置资产", "性能测试", "测试结果", "历史对比", "专项报告", "AI智能评估", "License授权"].map((title) => ({ title }));
+  const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, acceptance: 4, run: runDomain === "env" ? 2 : 4, result: 5, history: 6, report: 7, aiAssessment: 8, aiDiagnostics: 8, license: 9 }[view] ?? 0);
+  const workflowItems = ["测试环境", "铺底数据", "终端管理", "配置资产", "性能测试", "测试结果", "历史对比", "专项报告", "AI智辅", "License授权"].map((title) => ({ title }));
   const acceptanceSubMetricTitle = ({
     tunnel: "最大隧道吞吐量",
     online_users: "最大在线用户数",
     concurrent_connections: "最大并发连接",
     new_connections: "新建连接数/秒"
   } as const)[acceptanceSubMetric] || "最大隧道吞吐量";
-  const workflowTitle = view === "acceptance" ? `目标验收 › ${acceptanceSubMetricTitle}` : workflowItems[workflowStepIndex]?.title || "测试环境";
+  // The breadcrumb must name the page the operator is on. Deriving it from
+  // workflowStepIndex made AI智能诊断 inherit the AI智能分析 title, because
+  // both sit at step 8 — the header contradicted the page right below it.
+  const workflowTitle =
+    view === "acceptance" ? `目标验收 › ${acceptanceSubMetricTitle}` :
+    view === "aiAssessment" ? "AI智辅 › AI智能评估" :
+    view === "aiDiagnostics" ? "AI智辅 › AI智能诊断" :
+    workflowItems[workflowStepIndex]?.title || "测试环境";
 
 
   return {
