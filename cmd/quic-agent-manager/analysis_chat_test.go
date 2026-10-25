@@ -1,0 +1,200 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"quic-loader/internal/llmclient"
+)
+
+// chatToolArgs must never panic on the malformed JSON models do produce;
+// treating it as "no arguments" lets the MCP layer return its own precise
+// validation error instead of the chat box dying with a 500.
+func TestChatToolArgsToleratesBadJSON(t *testing.T) {
+	cases := []string{"", "{", "null", `{"action":"service_status"}`}
+	for _, raw := range cases {
+		call := llmclient.ToolCall{Function: llmclient.ToolCallFunction{Name: "diag_action", Arguments: raw}}
+		args := chatToolArgs(call)
+		if args == nil {
+			t.Fatalf("args for %q must not be nil", raw)
+		}
+	}
+}
+
+// The approval boundary is the whole safety story of the built-in agent. A
+// read action must run without a human, while every write action must not —
+// and diag.action is decided per action name, not per tool name.
+func TestChatNeedsApproval(t *testing.T) {
+	call := func(name, args string) llmclient.ToolCall {
+		return llmclient.ToolCall{Function: llmclient.ToolCallFunction{Name: name, Arguments: args}}
+	}
+	reads := []llmclient.ToolCall{
+		call("run_status", `{"environment":"103"}`),
+		call("env_list", `{}`),
+		call("diag_action", `{"action":"service_status"}`),
+		call("diag_action", `{"action":"container_read"}`),
+	}
+	for _, item := range reads {
+		if chatNeedsApproval(item) {
+			t.Fatalf("%s must run without approval", chatToolLabel(item))
+		}
+	}
+	writes := []llmclient.ToolCall{
+		call("run_apply", `{"environment":"103"}`),
+		call("run_stop", `{"run_id":"r1"}`),
+		call("diag_action", `{"action":"service_restart","reason":"x"}`),
+		call("diag_action", `{"action":"etcd_compact"}`),
+	}
+	for _, item := range writes {
+		if !chatNeedsApproval(item) {
+			t.Fatalf("%s must require approval", chatToolLabel(item))
+		}
+	}
+}
+
+// An unknown tool is not implicitly trusted. Anything absent from the read
+// list must be treated as a write, otherwise a future tool added to the MCP
+// surface would be auto-executed simply because nobody updated this table.
+func TestChatNeedsApprovalDefaultsToWrite(t *testing.T) {
+	call := llmclient.ToolCall{Function: llmclient.ToolCallFunction{Name: "brand_new_tool", Arguments: "{}"}}
+	if !chatNeedsApproval(call) {
+		t.Fatal("unknown tool must require approval")
+	}
+}
+
+func TestChatToolLabelIncludesDiagAction(t *testing.T) {
+	call := llmclient.ToolCall{Function: llmclient.ToolCallFunction{
+		Name: "diag_action", Arguments: `{"action":"service_restart"}`,
+	}}
+	if got := chatToolLabel(call); got != "diag_action:service_restart" {
+		t.Fatalf("label = %q", got)
+	}
+}
+
+func TestAssistantRejectsNonLoopback(t *testing.T) {
+	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "llm-config.json")}
+	req := httptest.NewRequest(http.MethodPost, "/api/analysis/chat", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	req.RemoteAddr = "203.0.113.7:40000"
+	rec := httptest.NewRecorder()
+	s.handleAssistantChat(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for a public peer, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAssistantRequiresLLMConfig(t *testing.T) {
+	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "llm-config.json")}
+	req := analysisRequest(http.MethodPost, "/api/analysis/chat",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	s.handleAssistantChat(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 without an LLM config, got %d %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if !strings.Contains(body["error"], "LLM 未配置") {
+		t.Fatalf("error must name the missing config: %s", body["error"])
+	}
+}
+
+// Running out of steps must not throw away the work already done. A looping
+// model used to get a canned "limit reached" line; the operator lost every
+// number the tool calls had produced. The wrap-up call now turns the tool log
+// into a partial answer and names what is still missing.
+func TestChatStepLimitReturnsPartialAnswer(t *testing.T) {
+	var toolTurns, wrapTurns int
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tools []any `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Tools) > 0 {
+			toolTurns++
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_status","arguments":"{}"}}]}}]}`))
+			return
+		}
+		wrapTurns++
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"已确认：当前环境吞吐 780 Mbps。未取到：CPS。"}}]}`))
+	}))
+	defer llm.Close()
+
+	cfg := llmclient.Config{BaseURL: llm.URL, Model: "m"}
+	server := &Server{}
+	session := &chatSession{
+		id:         "chat-step-limit",
+		autonomous: true,
+		tools:      []llmclient.Tool{{Type: "function"}},
+		messages:   []llmclient.Message{{Role: "user", Content: "对比三套环境"}},
+	}
+
+	result, err := server.runChatLoop(context.Background(), session, cfg)
+	if err != nil {
+		t.Fatalf("runChatLoop: %v", err)
+	}
+	if result.Status != "step_limit" {
+		t.Fatalf("status = %q, want step_limit", result.Status)
+	}
+	if result.Limit != chatAutonomousSteps || result.Steps != chatAutonomousSteps {
+		t.Fatalf("steps/limit = %d/%d, want %d", result.Steps, result.Limit, chatAutonomousSteps)
+	}
+	if toolTurns != chatAutonomousSteps {
+		t.Fatalf("tool turns = %d, want %d", toolTurns, chatAutonomousSteps)
+	}
+	if wrapTurns != 1 {
+		t.Fatalf("wrap-up calls = %d, want 1", wrapTurns)
+	}
+	if !strings.Contains(result.Reply, "780 Mbps") {
+		t.Fatalf("reply must keep the confirmed number: %q", result.Reply)
+	}
+	if !strings.Contains(result.Reply, "继续执行") {
+		t.Fatalf("reply must tell the operator how to continue: %q", result.Reply)
+	}
+	found := false
+	for _, message := range session.messages {
+		if message.Role == "assistant" && strings.Contains(message.Content, "780 Mbps") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the partial answer must be persisted into the session")
+	}
+}
+
+// The synthetic wrap-up instruction must not be stored: the next turn would
+// otherwise look like the operator asked for a summary out of nowhere.
+func TestChatStepLimitKeepsInstructionOutOfTranscript(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tools []any `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Tools) > 0 {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_status","arguments":"{}"}}]}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"partial"}}]}`))
+	}))
+	defer llm.Close()
+
+	server := &Server{}
+	session := &chatSession{
+		id: "chat-limit-clean", autonomous: true,
+		tools:    []llmclient.Tool{{Type: "function"}},
+		messages: []llmclient.Message{{Role: "user", Content: "go"}},
+	}
+	if _, err := server.runChatLoop(context.Background(), session, llmclient.Config{BaseURL: llm.URL, Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range session.messages {
+		if strings.Contains(message.Content, "本轮工具调用次数已达上限") {
+			t.Fatal("wrap-up instruction leaked into the stored transcript")
+		}
+	}
+}

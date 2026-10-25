@@ -43,7 +43,8 @@ TMP_DIR="$(mktemp -d)"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
 cd "$TMP_DIR"
-curl -fL "$MANAGER_URL/api/bundle/SHA256SUMS" -o SHA256SUMS
+CURL_FLAGS=(-fL --retry 6 --retry-delay 2 --connect-timeout 20 --speed-time 60 --speed-limit 1024)
+curl "${CURL_FLAGS[@]}" -C - "$MANAGER_URL/api/bundle/SHA256SUMS" -o SHA256SUMS
 bundle_checksum() {
   awk -v target="$1" '$2 == target || $2 == "*" target { print tolower($1); exit }' SHA256SUMS
 }
@@ -57,7 +58,7 @@ verify_file() {
   printf '%s  %s\n' "$checksum" "$file" | sha256sum -c -
 }
 for file in manifest.json install-agent.sh; do
-  curl -fL "$MANAGER_URL/api/bundle/$file" -o "$file"
+  curl "${CURL_FLAGS[@]}" -C - "$MANAGER_URL/api/bundle/$file" -o "$file"
   verify_file "$file"
 done
 DOWNLOADED_FILES=0
@@ -81,7 +82,7 @@ stage_component() {
     REUSED_FILES=$((REUSED_FILES + 1))
     echo ">> reuse unchanged component: $file"
   else
-    curl -fL "$MANAGER_URL/api/bundle/$file" -o "$file"
+    curl "${CURL_FLAGS[@]}" -C - "$MANAGER_URL/api/bundle/$file" -o "$file"
     DOWNLOADED_FILES=$((DOWNLOADED_FILES + 1))
     DOWNLOADED_BYTES=$((DOWNLOADED_BYTES + $(wc -c < "$file")))
     echo ">> downloaded changed or missing component: $file"

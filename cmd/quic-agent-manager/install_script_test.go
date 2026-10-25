@@ -146,8 +146,15 @@ func TestAgentInstallerUserModeSkipsSudoSteps(t *testing.T) {
 		`CONFIG_PATH="$INSTALL_DIR/agent.yaml"`,
 		"User mode: skipping system package install (no sudo)",
 		"User mode: skipping kernel tuning (requires sudo)",
-		`nohup "$INSTALL_DIR/quic-remote-agent" -config "$CONFIG_PATH"`,
+		// The supervisor replaced a bare nohup: a crashed Agent used to stay
+		// offline until someone logged in. Assert the supervisor contract
+		// instead of the old single-shot launch line.
+		`"\$DIR/quic-remote-agent" -config "$CONFIG_PATH"`,
+		"while true; do",
+		"sleep 5",
+		`nohup "$INSTALL_DIR/run-agent.sh"`,
 		`echo "$!" > "$INSTALL_DIR/agent.pid"`,
+		"pkill -P",
 		"restart-agent.sh",
 		"@reboot $INSTALL_DIR/restart-agent.sh",
 		"WireGuard namespace clients and kernel tuning require a sudo install",
@@ -402,7 +409,7 @@ func TestLearnAgentManagerURLSkipsBlankEntries(t *testing.T) {
 }
 
 func TestAgentUpdateRejectsMissingRequiredBundleFiles(t *testing.T) {
-	t.Chdir(t.TempDir())
+	chdirTemp(t)
 	server := &Server{
 		agents: map[string]Agent{
 			"agent-1": {
@@ -527,7 +534,7 @@ func TestBundledCategrafArchiveNeverFallsBackToNetwork(t *testing.T) {
 	// findBundleFile also probes dist/quic-remote-bundle-linux-amd64 relative to
 	// the working directory, so without an isolated cwd this test finds the real
 	// repository asset and the "missing asset" case never triggers.
-	t.Chdir(t.TempDir())
+	chdirTemp(t)
 	bundleDir := t.TempDir()
 	server := &Server{bundleDir: bundleDir}
 	if _, _, err := server.ensureBundledCategrafArchive("amd64"); err == nil || !strings.Contains(err.Error(), "missing assets/") {
@@ -694,7 +701,7 @@ func TestRemoteCategrafAssetFileMatchesRemoteArchitecture(t *testing.T) {
 	// findBundleFile also probes dist/ relative to the working directory; an
 	// isolated cwd keeps the missing-asset cases from resolving the real
 	// repository asset.
-	t.Chdir(t.TempDir())
+	chdirTemp(t)
 	bundleDir := t.TempDir()
 	assetDir := filepath.Join(bundleDir, "assets")
 	if err := os.MkdirAll(assetDir, 0o755); err != nil {
@@ -722,4 +729,24 @@ func TestRemoteCategrafAssetFileMatchesRemoteArchitecture(t *testing.T) {
 	if _, ok := server.remoteCategrafAssetFile("mips"); ok {
 		t.Fatal("unsupported architecture should not resolve an asset")
 	}
+}
+
+// chdirTemp mirrors t.Chdir for a go1.22 module. t.Chdir is go1.24+, and these
+// tests read bundle files via relative paths, so the working directory has to
+// be restored or later tests in the package break.
+func chdirTemp(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("chdir %s: %v", dir, err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(previous); err != nil {
+			t.Fatalf("restore cwd %s: %v", previous, err)
+		}
+	})
 }

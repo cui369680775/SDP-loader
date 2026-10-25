@@ -1,0 +1,845 @@
+package main
+
+// Built-in agent for the "AI 智能分析" page.
+//
+// It deliberately reuses the MCP tool surface instead of defining its own:
+// an operator who can drive 18 tools from an external agent sees exactly the
+// same 18 here, with the same schemas, the same allowlists and the same
+// Manager-side validation. Two tool layers would drift, and the layer the
+// human tests would not be the layer the external agent gets.
+//
+// Authority is not the same for every tool. Read-only calls run immediately;
+// anything that changes state (a stress run, a matrix, a service restart) is
+// held as "pending_approval" and only executed after the operator clicks
+// approve in the GUI. The model cannot approve its own action.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"quic-loader/internal/agentkb"
+	"quic-loader/internal/diagaction"
+	"quic-loader/internal/llmclient"
+	"quic-loader/knowledge"
+)
+
+const (
+	chatMaxSteps = 8
+	// chatAutonomousSteps is the ceiling in ReAct mode. 18 covers a full
+	// compare-three-environments sweep; beyond that the model is looping.
+	chatAutonomousSteps = 18
+	chatStepTimeout     = 90 * time.Second
+	chatSessionTTL      = 30 * time.Minute
+	chatResultMaxRune   = 12000
+)
+
+const assistantSystemPrompt = `你是 SDP 性能测试平台的内置助手，服务于正在做摸底测试的性能测试工程师。
+
+规则：
+1. 需要数据时调用工具去取，不要凭印象回答。没有取到就直说"当前没有这项数据"，绝不编造数值。
+2. 涉及容量结论时，区分"实测值"与"推断值"，并说明推断依据（哪个 run、哪个环境、哪个指标）。
+3. 环境关系：被测端（控制器）与施压 Agent 是两类不同角色，地址随部署变化，不要凭记忆写死。
+   需要清单就调用 env_list，需要某次结论就调用 run_status / evidence_get；两者都拿不到时回答"当前没有这项数据"。
+   用户用编号或简称指代环境时，以 env_list 返回的为准，不要把被测端说成 Agent。
+4. 阈值约定：CPU>90%、平均响应>3s、TPS 不再随并发增长，任一条命中即应停止加阶梯。
+5. 回答简洁，先给结论再给依据。需要复测时明确指出要补哪个指标。
+6. 会改变环境状态的工具（发起压测、销毁、重启服务）在界面里需要人工审批，你的请求会被挂起等待确认，这是正常流程。`
+
+// chatStepLimitPrompt is used for one final, tool-less model call when the step
+// budget runs out. Returning a canned sentence would discard everything the run
+// just learned; a wrap-up turns the tool log into a partial answer the operator
+// can actually use, and names what still needs to be fetched.
+const chatStepLimitPrompt = `本轮工具调用次数已达上限，需要先收尾。
+
+请只根据已经拿到的工具结果回答，不要再调用任何工具：
+1. 已经确认的结论，必须带数值和来源（哪个 run / 哪个工具）。
+2. 还没有取到的数据，以及没取到的原因。
+3. 如果还需要继续，列出下一步要做的最多 3 件事，按优先级排序。
+
+没有数据支撑的部分直接写"未取到"，不要推断。`
+
+type assistantMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	// Attachments are only read on the turn that introduces the message; the
+	// stored message keeps text markers plus attach:// refs.
+	Attachments []attachmentInput `json:"attachments,omitempty"`
+	// Images lets a restored session render past screenshots. It is filled on
+	// read (never accepted on write) so the browser does not have to know the
+	// disk layout.
+	Images []string `json:"images,omitempty"`
+}
+
+type chatActionView struct {
+	Tool    string         `json:"tool"`
+	Summary string         `json:"summary"`
+	Args    map[string]any `json:"args,omitempty"`
+	Reason  string         `json:"reason,omitempty"`
+	Write   bool           `json:"write"`
+}
+
+type chatSession struct {
+	id       string
+	messages []llmclient.Message
+	tools    []llmclient.Tool
+	// skill is the behaviour selected for this conversation. Changing it
+	// re-filters the tool list; keeping the old list would let a "report"
+	// session silently start a stress run.
+	skill string
+	// toolsFor records which skill the cached tools were filtered for.
+	toolsFor string
+	// pending holds tool calls awaiting approval; consumed by the next request.
+	pending  []llmclient.ToolCall
+	lastUsed time.Time
+	// autonomous turns ReAct mode on: the model keeps calling read tools
+	// without asking between steps. Write tools still stop for approval, so
+	// autonomy never turns into "it restarted the service on its own".
+	autonomous bool
+	// budget caps tool steps in one turn. Autonomy without a budget is how an
+	// agent burns an afternoon re-reading the same evidence.
+	budget int
+	// summary mirrors the compaction note on disk, so a reopened session knows
+	// its context was shortened.
+	summary     string
+	summaryUpto int
+	mu          sync.Mutex
+}
+
+type assistantChatResponse struct {
+	Status    string           `json:"status"`
+	SessionID string           `json:"session_id,omitempty"`
+	Reply     string           `json:"reply,omitempty"`
+	Actions   []chatActionView `json:"actions,omitempty"`
+	Steps     int              `json:"steps,omitempty"`
+	// Limit echoes the step ceiling that was hit, so the GUI can explain the
+	// stop without hard-coding 8/18.
+	Limit int             `json:"limit,omitempty"`
+	Model string          `json:"model,omitempty"`
+	Skill string          `json:"skill,omitempty"`
+	Usage llmclient.Usage `json:"usage,omitempty"`
+	Trace []string        `json:"trace,omitempty"`
+}
+
+// readTools is the ONLY set that runs without a human. It is an allowlist on
+// purpose: a write-denylist would auto-execute any tool added to the MCP
+// surface later, which is exactly the failure nobody notices in review.
+// Anything not listed here — including a typo or a future tool — needs approval.
+var readTools = map[string]bool{
+	"env_list":      true,
+	"env_validate":  true,
+	"agent_list":    true,
+	"run_status":    true,
+	"run_watch":     true,
+	"evidence_get":  true,
+	"diag_collect":  true,
+	"matrix_status": true,
+}
+
+func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
+	applyCORS(w)
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.rejectRemoteAnalysis(w, r) {
+		return
+	}
+
+	var req struct {
+		SessionID string             `json:"session_id"`
+		Messages  []assistantMessage `json:"messages"`
+		Approve   bool               `json:"approve"`
+		Reject    bool               `json:"reject"`
+		// Skill selects the behaviour for this turn; empty keeps the current
+		// one so a client that does not send it is not reset every message.
+		Skill string `json:"skill"`
+		// Autonomous enables ReAct mode: keep chaining read tools without
+		// asking between steps. Write tools still require approval.
+		Autonomous bool `json:"autonomous"`
+		// Compact asks for one explicit summarization of the current thread.
+		Compact bool `json:"compact"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+
+	cfg := s.loadLLMConfig()
+	if !cfg.Usable() {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": "LLM 未配置：请先在「1. LLM 接入配置」里填写 base_url 与 model"})
+		return
+	}
+
+	session := s.chatSession(req.SessionID)
+	if session == nil {
+		session = s.newChatSession(req.Messages, req.Skill)
+		if session == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]string{"error": "messages 不能为空"})
+			return
+		}
+	} else if !req.Approve && !req.Reject && len(req.Messages) > 0 {
+		// Append the new turn instead of rebuilding from the browser's copy.
+		// Rebuilding used to drop tool results, image parts and the compaction
+		// note every message, which is why long threads degraded: the model
+		// kept losing the evidence it had just fetched.
+		session.mu.Lock()
+		session.skill = strings.TrimSpace(req.Skill)
+		if err := s.appendUserTurn(session, req.Messages); err != nil {
+			session.mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		session.pending = nil
+		session.mu.Unlock()
+	} else if !req.Approve && !req.Reject && strings.TrimSpace(req.Skill) != "" {
+		session.mu.Lock()
+		session.skill = strings.TrimSpace(req.Skill)
+		session.mu.Unlock()
+	}
+
+	if req.Autonomous {
+		session.mu.Lock()
+		session.autonomous = true
+		session.mu.Unlock()
+	}
+
+	if len(session.tools) == 0 || session.toolsFor != session.skill {
+		tools, err := s.mcpToolDefs(r.Context())
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			writeJSON(w, map[string]string{"error": "无法读取 MCP 工具列表：" + err.Error()})
+			return
+		}
+		skill := s.skills.Get(session.skill)
+		session.tools = filterTools(tools, skill.Tools)
+		session.toolsFor = session.skill
+	}
+
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.lastUsed = time.Now()
+
+	if req.Compact {
+		summary, err := s.compactSession(r.Context(), session, cfg)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			writeJSON(w, map[string]string{"error": "压缩失败：" + err.Error()})
+			return
+		}
+		s.persistSessionLocked(session)
+		if s.memory != nil {
+			if err := s.memory.SaveSummary(session.id, summary, session.summaryUpto); err != nil {
+				log.Printf("[chat] save summary %s: %v", session.id, err)
+			}
+		}
+		writeJSON(w, assistantChatResponse{
+			Status:    "compacted",
+			SessionID: session.id,
+			Reply:     "已压缩此前的对话，保留最近 " + strconv.Itoa(compactKeepTail) + " 条原始消息。\n\n" + summary,
+			Skill:     session.skill,
+		})
+		return
+	}
+
+	switch {
+	case req.Reject && len(session.pending) > 0:
+		for _, call := range session.pending {
+			session.messages = append(session.messages, llmclient.Message{
+				Role: "tool", ToolCallID: call.ID, Name: call.Function.Name,
+				Content: "操作者已拒绝该操作。不要重试同一操作，改为说明为什么需要它，或换一个只读方案。",
+			})
+		}
+		session.pending = nil
+	case req.Approve && len(session.pending) > 0:
+		session.messages, _ = s.runChatTools(r.Context(), session.pending, session.messages)
+		session.pending = nil
+	}
+
+	// Compact automatically before the loop when the transcript has outgrown
+	// the budget. Doing it here (not mid-loop) keeps a tool sequence atomic:
+	// summarizing between a tool call and its result would orphan the call.
+	if needsCompaction(session.messages) {
+		if _, err := s.compactSession(r.Context(), session, cfg); err != nil {
+			log.Printf("[chat] auto compact %s: %v", session.id, err)
+		} else if s.memory != nil {
+			if err := s.memory.SaveSummary(session.id, session.summary, session.summaryUpto); err != nil {
+				log.Printf("[chat] save summary %s: %v", session.id, err)
+			}
+		}
+	}
+
+	result, err := s.runChatLoop(r.Context(), session, cfg)
+	s.persistSessionLocked(session)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	result.SessionID = session.id
+	result.Model = cfg.Model
+	result.Skill = session.skill
+	writeJSON(w, result)
+}
+
+func (s *Server) newChatSession(history []assistantMessage, skill string) *chatSession {
+	skill = strings.TrimSpace(skill)
+	messages := s.buildChatMessages(history, skill)
+	if len(messages) <= 1 {
+		return nil
+	}
+	session := &chatSession{
+		id:       fmt.Sprintf("chat-%d", time.Now().UnixNano()),
+		messages: messages,
+		skill:    skill,
+		lastUsed: time.Now(),
+	}
+	s.chatMu.Lock()
+	if s.chatSessions == nil {
+		s.chatSessions = map[string]*chatSession{}
+	}
+	for id, item := range s.chatSessions {
+		if time.Since(item.lastUsed) > chatSessionTTL {
+			delete(s.chatSessions, id)
+		}
+	}
+	s.chatSessions[session.id] = session
+	s.chatMu.Unlock()
+	s.persistSession(session)
+	return session
+}
+
+// chatSession looks up a live session and, failing that, restores one from
+// disk. The disk path is what makes a Manager restart survivable: the operator
+// was mid-investigation, and an in-memory-only store would silently start a
+// new thread that has forgotten the run it was discussing.
+func (s *Server) chatSession(id string) *chatSession {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	s.chatMu.Lock()
+	session := s.chatSessions[id]
+	s.chatMu.Unlock()
+	if session != nil && time.Since(session.lastUsed) <= chatSessionTTL {
+		return session
+	}
+	if session != nil {
+		s.chatMu.Lock()
+		delete(s.chatSessions, id)
+		s.chatMu.Unlock()
+	}
+	if s.memory == nil {
+		return nil
+	}
+	messages, updated, ok := s.memory.LoadSession(id)
+	if !ok {
+		return nil
+	}
+	summary, upto := s.memory.SessionSummaryNote(id)
+	session = &chatSession{
+		id: id, messages: messages, skill: s.memory.SessionSkill(id),
+		lastUsed: updated, summary: summary, summaryUpto: upto,
+	}
+	s.chatMu.Lock()
+	if s.chatSessions == nil {
+		s.chatSessions = map[string]*chatSession{}
+	}
+	s.chatSessions[id] = session
+	s.chatMu.Unlock()
+	return session
+}
+
+// persistSession snapshots the conversation. It is called after a turn rather
+// than on every message so a long tool loop writes once, not eight times.
+func (s *Server) persistSession(session *chatSession) {
+	if s.memory == nil || session == nil {
+		return
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	s.persistSessionLocked(session)
+}
+
+// persistSessionLocked is the variant for callers that already hold the
+// session lock. The handler holds it for the whole turn, so calling the
+// locking version from there deadlocks — the request hangs with no log line,
+// which is why this split exists rather than a plain recursive lock.
+func (s *Server) persistSessionLocked(session *chatSession) {
+	if s.memory == nil || session == nil {
+		return
+	}
+	messages := append([]llmclient.Message(nil), session.messages...)
+	if err := s.memory.SaveSessionWithSkill(session.id, session.skill, messages); err != nil {
+		log.Printf("[chat] persist session %s: %v", session.id, err)
+	}
+}
+
+// buildChatMessages assembles the system prompt: rules, then the selected
+// skill, then the knowledge and memory that this specific question retrieves.
+// Retrieval is per-turn on purpose — the operator's next question is usually
+// about a different environment.
+func (s *Server) buildChatMessages(history []assistantMessage, skill string) []llmclient.Message {
+	query := lastUserMessage(history)
+	system := assistantSystemPrompt
+	if s.skills != nil {
+		system += "\n\n" + s.skills.Get(skill).prompt()
+	}
+	if grounding := s.retrieveGrounding(query); grounding != "" {
+		system += "\n\n" + grounding
+	}
+	messages := []llmclient.Message{{Role: "system", Content: system}}
+	for _, item := range history {
+		role := strings.TrimSpace(item.Role)
+		if role != "user" && role != "assistant" {
+			continue
+		}
+		content := strings.TrimSpace(item.Content)
+		// A user message may carry attachments with no text at all (a
+		// screenshot plus nothing else). Dropping it here is how the first
+		// turn of a session used to lose every attachment.
+		if role == "user" && len(item.Attachments) > 0 {
+			built, err := s.buildUserMessage(content, item.Attachments)
+			if err != nil || (strings.TrimSpace(built.Content) == "" && len(built.Parts) == 0) {
+				continue
+			}
+			messages = append(messages, built)
+			continue
+		}
+		if content == "" {
+			continue
+		}
+		messages = append(messages, llmclient.Message{Role: role, Content: content})
+	}
+	return messages
+}
+
+func lastUserMessage(history []assistantMessage) string {
+	for index := len(history) - 1; index >= 0; index-- {
+		if strings.TrimSpace(history[index].Role) == "user" {
+			return strings.TrimSpace(history[index].Content)
+		}
+	}
+	return ""
+}
+
+// retrieveGrounding gathers the two things the model cannot derive on its own:
+// product rules (knowledge base) and earlier measurements (memory facts). Both
+// are retrieved rather than injected wholesale so the prompt stays small.
+func (s *Server) retrieveGrounding(query string) string {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return ""
+	}
+	var sections []string
+	if s.memory != nil {
+		if facts := s.memory.SearchFacts(query, 8); len(facts) > 0 {
+			sections = append(sections, RenderFacts(facts))
+		}
+	}
+	docs := s.knowledgeDocsForChat()
+	if len(docs) > 0 {
+		if chunks := agentkb.Search(docs, query, agentkb.DefaultBudget); len(chunks) > 0 {
+			sections = append(sections, agentkb.Render(chunks))
+		}
+	}
+	return strings.Join(sections, "\n\n")
+}
+
+// knowledgeDocsForChat resolves the same corpus the assessment path uses, so
+// there is one place to add a document and both features see it.
+func (s *Server) knowledgeDocsForChat() []agentkb.Doc {
+	loaded := s.loadKnowledgeDocs()
+	out := make([]agentkb.Doc, 0, len(loaded))
+	for _, doc := range loaded {
+		out = append(out, agentkb.Doc{Name: doc.Name, Content: doc.Content})
+	}
+	if len(out) == 0 {
+		for _, doc := range knowledge.Docs() {
+			out = append(out, agentkb.Doc{Name: doc.Name, Content: doc.Content})
+		}
+	}
+	return out
+}
+
+// runChatLoop alternates model and tools. It stops at the first turn that asks
+// for a write, because a human decision is now on the critical path.
+func (s *Server) runChatLoop(ctx context.Context, session *chatSession, cfg llmclient.Config) (assistantChatResponse, error) {
+	client := llmclient.New(cfg)
+	var trace []string
+	var usage llmclient.Usage
+
+	// ReAct mode raises the step ceiling: the point of autonomy is to let the
+	// model chain "check the environment -> pull evidence -> compare" without a
+	// human click between each. The budget stays finite so a looping model
+	// costs one turn, not the whole afternoon.
+	// An operator sweeping three environments needs more steps than one asking
+	// a single question, and only they know which case this is. The budget is a
+	// setting now; the constants remain the defaults (see agent_settings.go).
+	settings := s.loadAssistantSettings()
+	maxSteps := settings.StepBudgetConfirm
+	if session.autonomous {
+		maxSteps = settings.StepBudgetAutonomous
+	}
+	for step := 0; step < maxSteps; step++ {
+		// Expand attach:// refs for the provider only, once per step: tool
+		// results appended by the previous step must be visible, while the
+		// stored copy keeps the small reference form (a base64 screenshot per
+		// persist would bloat the session file).
+		outbound := s.expandAttachments(session.messages)
+		stepCtx, cancel := context.WithTimeout(ctx, chatStepTimeout)
+		reply, calls, used, err := client.CompleteWithTools(stepCtx, outbound, session.tools)
+		cancel()
+		if err != nil {
+			return assistantChatResponse{}, err
+		}
+		usage.PromptTokens += used.PromptTokens
+		usage.CompletionTokens += used.CompletionTokens
+
+		if len(calls) == 0 {
+			session.messages = append(session.messages, llmclient.Message{Role: "assistant", Content: reply})
+			return assistantChatResponse{
+				Status: "done",
+				Reply:  reply,
+				Steps:  step + 1,
+				Usage:  usage,
+				Trace:  trace,
+			}, nil
+		}
+
+		session.messages = append(session.messages, llmclient.Message{
+			Role: "assistant", Content: reply, ToolCalls: calls,
+		})
+
+		var holds, runs []llmclient.ToolCall
+		for _, call := range calls {
+			if chatNeedsApproval(call) {
+				holds = append(holds, call)
+			} else {
+				runs = append(runs, call)
+			}
+		}
+
+		if len(runs) > 0 {
+			session.messages, trace = s.runChatTools(ctx, runs, session.messages)
+		}
+		if len(holds) > 0 {
+			session.pending = holds
+			views := make([]chatActionView, 0, len(holds))
+			for _, call := range holds {
+				views = append(views, chatActionView{
+					Tool:    chatToolLabel(call),
+					Summary: chatToolSummary(call),
+					Args:    chatToolArgs(call),
+					Reason:  chatToolReason(call),
+					Write:   true,
+				})
+			}
+			return assistantChatResponse{
+				Status:  "pending_approval",
+				Reply:   reply,
+				Actions: views,
+				Steps:   step + 1,
+				Usage:   usage,
+				Trace:   trace,
+			}, nil
+		}
+	}
+	// Budget exhausted while the model still wanted tools. One tool-less call
+	// turns the accumulated results into a partial answer plus a next-step list.
+	// The synthetic instruction is kept out of the session: persisting it would
+	// make the next turn look like the operator asked for a summary.
+	wrapup := append(append([]llmclient.Message(nil), session.messages...),
+		llmclient.Message{Role: "user", Content: chatStepLimitPrompt})
+	wrapCtx, wrapCancel := context.WithTimeout(ctx, chatStepTimeout)
+	partial, _, wrapUsage, wrapErr := client.CompleteWithTools(wrapCtx, s.expandAttachments(wrapup), nil)
+	wrapCancel()
+	usage.PromptTokens += wrapUsage.PromptTokens
+	usage.CompletionTokens += wrapUsage.CompletionTokens
+	if wrapErr != nil {
+		// A failed wrap-up must not lose the tool log: report the limit plainly
+		// and let the operator ask again.
+		partial = ""
+	} else if strings.TrimSpace(partial) != "" {
+		session.messages = append(session.messages, llmclient.Message{Role: "assistant", Content: partial})
+	}
+	reply := strings.TrimSpace(partial)
+	if reply == "" {
+		reply = "已达到本轮工具调用上限（" + strconv.Itoa(maxSteps) + " 步），先停在这里。"
+	}
+	reply += "\n\n---\n本轮已用满 " + strconv.Itoa(maxSteps) + " 步工具调用上限" +
+		"（" + modeLabel(session.autonomous) + "）。需要接着做，点「继续执行」，" +
+		"或在输入框里说明下一步；也可以切到逐步确认模式，一步一步看。"
+	return assistantChatResponse{
+		Status: "step_limit",
+		Reply:  reply,
+		// Steps is what the GUI shows as "used N steps", so it must be the
+		// budget that was actually consumed, not the wrap-up call.
+		Steps: maxSteps,
+		Limit: maxSteps,
+		Usage: usage,
+		Trace: trace,
+	}, nil
+}
+
+// modeLabel names the execution mode in operator language, for messages that
+// explain why the run stopped.
+func modeLabel(autonomous bool) string {
+	if autonomous {
+		return "自主执行"
+	}
+	return "逐步确认"
+}
+
+// runChatTools executes calls through the local MCP endpoint so the built-in
+// agent and an external agent go down one code path, not two.
+func (s *Server) runChatTools(ctx context.Context, calls []llmclient.ToolCall, messages []llmclient.Message) ([]llmclient.Message, []string) {
+	var trace []string
+	for _, call := range calls {
+		text, err := s.callMCPTool(ctx, call.Function.Name, chatToolArgs(call))
+		if err != nil {
+			text = text + "工具调用失败：" + err.Error()
+		}
+		trace = append(trace, chatToolLabel(call))
+		messages = append(messages, llmclient.Message{
+			Role:       "tool",
+			ToolCallID: call.ID,
+			Name:       call.Function.Name,
+			Content:    clipRunes(text, chatResultMaxRune),
+		})
+	}
+	return messages, trace
+}
+
+func chatNeedsApproval(call llmclient.ToolCall) bool {
+	name := strings.ReplaceAll(strings.TrimSpace(call.Function.Name), ".", "_")
+	if name == "diag_action" {
+		args := chatToolArgs(call)
+		action, _ := args["action"].(string)
+		return diagaction.IsWrite(action)
+	}
+	return !readTools[name]
+}
+
+func chatToolLabel(call llmclient.ToolCall) string {
+	name := strings.TrimSpace(call.Function.Name)
+	if name == "diag_action" {
+		if action, ok := chatToolArgs(call)["action"].(string); ok && action != "" {
+			return name + ":" + action
+		}
+	}
+	return name
+}
+
+func chatToolSummary(call llmclient.ToolCall) string {
+	name := strings.ReplaceAll(strings.TrimSpace(call.Function.Name), ".", "_")
+	switch name {
+	case "diag_action":
+		return "在 Agent 上执行白名单动作（可能改变主机状态）"
+	case "run_apply":
+		return "创建并启动一次压测任务"
+	case "run_stop":
+		return "停止正在运行的压测任务"
+	case "run_finalize":
+		return "结束并归档压测任务"
+	case "matrix_create", "matrix_apply":
+		return "创建/启动矩阵对比任务"
+	case "matrix_stop":
+		return "停止矩阵对比任务"
+	case "evidence_upsert":
+		return "写入测试证据"
+	case "report_build":
+		return "生成测试报告"
+	}
+	return "改变环境状态的操作"
+}
+
+func chatToolArgs(call llmclient.ToolCall) map[string]any {
+	args := map[string]any{}
+	raw := strings.TrimSpace(call.Function.Arguments)
+	if raw == "" {
+		return args
+	}
+	// A model can emit "null" or a non-object, both of which leave args nil
+	// and would make every later args[key] lookup a nil-map panic.
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil && parsed != nil {
+		return parsed
+	}
+	return args
+}
+
+func chatToolReason(call llmclient.ToolCall) string {
+	args := chatToolArgs(call)
+	if reason, ok := args["reason"].(string); ok {
+		return clipRunes(reason, 400)
+	}
+	return ""
+}
+
+func clipRunes(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit]) + "\n...[truncated]"
+}
+
+// mcpToolDefs reads tools/list from the local MCP child. The manager starts it
+// on loopback if needed: the built-in agent must work whether or not the
+// operator flipped the "expose to other agents" switch.
+func (s *Server) mcpToolDefs(ctx context.Context) ([]llmclient.Tool, error) {
+	svc := s.mcp()
+	if _, healthy := svc.probe(); !healthy {
+		if err := svc.start(false); err != nil {
+			return nil, err
+		}
+	}
+	var out struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			Description string         `json:"description"`
+			InputSchema map[string]any `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := s.mcpRPC(ctx, "tools/list", map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	tools := make([]llmclient.Tool, 0, len(out.Tools))
+	for _, item := range out.Tools {
+		schema := item.InputSchema
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		tools = append(tools, llmclient.Tool{
+			Type: "function",
+			Function: llmclient.ToolSpec{
+				Name:        item.Name,
+				Description: clipRunes(item.Description, 900),
+				Parameters:  schema,
+			},
+		})
+	}
+	if len(tools) == 0 {
+		return nil, fmt.Errorf("MCP 未返回任何工具")
+	}
+	return tools, nil
+}
+
+type mcpToolResult struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	IsError bool `json:"isError"`
+}
+
+func (s *Server) callMCPTool(ctx context.Context, name string, args map[string]any) (string, error) {
+	var out mcpToolResult
+	err := s.mcpRPC(ctx, "tools/call", map[string]any{"name": name, "arguments": args}, &out)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(out.Content))
+	for _, item := range out.Content {
+		parts = append(parts, item.Text)
+	}
+	text := strings.Join(parts, "\n")
+	if out.IsError {
+		return text, fmt.Errorf("工具返回错误")
+	}
+	return text, nil
+}
+
+func (s *Server) mcpRPC(ctx context.Context, method string, params map[string]any, out any) error {
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d/mcp", mcpDefaultPort)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: chatStepTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("MCP 不可达：%w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	var envelope struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return fmt.Errorf("MCP 响应无法解析：%w", err)
+	}
+	if envelope.Error != nil && envelope.Error.Message != "" {
+		return fmt.Errorf("%s", envelope.Error.Message)
+	}
+	if len(envelope.Result) == 0 {
+		return fmt.Errorf("MCP 返回空结果")
+	}
+	return json.Unmarshal(envelope.Result, out)
+}
+
+// appendUserTurn adds only the messages the browser has not sent before.
+//
+// The client sends the whole visible transcript for statelessness, but the
+// server already holds tool results, image refs and a compaction note that the
+// browser never sees. Comparing against what is stored and appending the tail
+// keeps both views consistent without the browser having to model the server's
+// internal messages.
+func (s *Server) appendUserTurn(session *chatSession, incoming []assistantMessage) error {
+	if len(incoming) == 0 {
+		return nil
+	}
+	last := incoming[len(incoming)-1]
+	if strings.TrimSpace(last.Role) != "user" {
+		return nil
+	}
+	// Refuse an exact duplicate: a double-click on Send must not produce two
+	// identical user turns that the model then answers twice.
+	if n := len(session.messages); n > 0 {
+		prev := session.messages[n-1]
+		if prev.Role == "user" && strings.TrimSpace(prev.Content) == strings.TrimSpace(last.Content) && len(last.Attachments) == 0 {
+			return nil
+		}
+	}
+	message, err := s.buildUserMessage(last.Content, last.Attachments)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(message.Content) == "" && len(message.Parts) == 0 {
+		return nil
+	}
+	session.messages = append(session.messages, message)
+	return nil
+}

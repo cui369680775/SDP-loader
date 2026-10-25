@@ -178,6 +178,33 @@ type Server struct {
 	enrollmentToken     string
 	iperfLeases         map[string]iperfLease
 	licensePath         string
+	// leases enforces one load run per environment (see lease.go).
+	leases *LeaseStore
+	// mcpService hosts the MCP endpoint used by external agents (see mcp_service.go).
+	// Guarded by mcpMu so a status read never races a start/stop.
+	mcpMu      sync.Mutex
+	mcpService *mcpService
+	mcpBinPath string
+	listenAddr string
+	// chatSessions holds the built-in agent's conversations (see analysis_chat.go).
+	// Guarded by chatMu; each session has its own lock for the duration of a turn.
+	chatMu       sync.Mutex
+	chatSessions map[string]*chatSession
+	// memory persists conversations and measured facts (see agent_memory.go).
+	memory *AgentMemory
+	// skills resolves the built-in assistant's behaviours (see agent_skills.go).
+	skills *SkillLibrary
+	// assistantSettings holds the tunables (step budget, attachment retention).
+	// Loaded lazily and cached; see agent_settings.go.
+	assistantSettings *AssistantSettings
+	// runs is the run state machine store (see run_store.go / run_lifecycle.go).
+	runs *RunStore
+	// events is the append-only per-run event stream (see run_events.go).
+	events *EventLog
+	// matrices is the serial comparison walk store (see matrix.go).
+	matrices   *MatrixStore
+	matrixOnce sync.Once
+	matrixCtl  *matrixRunner
 }
 
 // resolveLicensePath falls back to the machine-wide license location when the
@@ -220,8 +247,9 @@ func main() {
 	localRunWorkDir := flag.String("local-work-dir", "./remote-jobs", "work dir for local quic-remote-agent")
 	bundleDir := flag.String("bundle-dir", "./dist/sdp-agent-v"+expectedLocalAgentVersion+"-"+runtime.GOARCH, "directory containing linux remote agent bundle binaries")
 	historyPath := flag.String("history-store", "./manager-data/run-history.json", "persistence store for run history records")
-	llmConfigFile := flag.String("llm-config", "./manager-data/llm-config.json", "persistence file for AI智能评估 LLM endpoint configuration (api key, 0600)")
+	llmConfigFile := flag.String("llm-config", "", "persistence file for AI智能评估 LLM endpoint configuration (api key, 0600); empty = <work-dir>/llm-config.json")
 	knowledgeDirectory := flag.String("knowledge-dir", "", "directory of *.md knowledge documents for AI智能评估 (empty = built-in embedded knowledge)")
+	mcpBin := flag.String("mcp-bin", "./sdp-perf-mcp.exe", "path to the sdp-perf-mcp binary exposed on the AI 智能诊断 page")
 	analysisRemote := flag.Bool("analysis-remote", false, "allow non-loopback callers to reach /api/analysis/* (default: loopback only, so an exposed Manager port cannot repoint the LLM endpoint or spend API credit)")
 	publicURL := flag.String("public-url", "", "stable public Manager URL advertised to Agents and install bundles")
 	enrollmentToken := flag.String("agent-enrollment-token", "", "shared enrollment token for first Agent registration; if empty, one is auto-generated and persisted next to -store")
@@ -260,9 +288,11 @@ func main() {
 		localRunWorkDir:        *localRunWorkDir,
 		bundleDir:              *bundleDir,
 		historyPath:            *historyPath,
-		llmConfigPath:          *llmConfigFile,
+		llmConfigPath:          resolveLLMConfigPath(*llmConfigFile, *workDir),
 		knowledgeDir:           strings.TrimSpace(*knowledgeDirectory),
 		analysisRemote:         *analysisRemote,
+		mcpBinPath:             *mcpBin,
+		listenAddr:             addrForPort(*port),
 		diagSessions:           map[string]*diagSession{},
 		sshTunnels:             make(map[string]*SSHTunnel),
 		categrafDeployments:    make(map[string]categrafDeployment),
@@ -272,6 +302,11 @@ func main() {
 		enrollmentToken:        resolvedEnrollmentToken,
 		iperfLeases:            make(map[string]iperfLease),
 		licensePath:            resolveLicensePath(*licenseFile),
+		leases:                 NewLeaseStore(filepath.Join(*workDir, "env-leases.json")),
+		runs:                   NewRunStore(*workDir),
+		matrices:               NewMatrixStore(*workDir),
+		memory:                 NewAgentMemory(*workDir),
+		skills:                 NewSkillLibrary(*workDir),
 	}
 	if abs, err := filepath.Abs(s.localAgentBin); err == nil {
 		s.localAgentBin = abs
@@ -288,6 +323,10 @@ func main() {
 	if abs, err := filepath.Abs(s.localRunWorkDir); err == nil {
 		s.localRunWorkDir = abs
 	}
+	// The event stream lives beside the run records so one directory holds
+	// everything needed to explain a run.
+	s.events = NewEventLog(s.runs.dir)
+	s.runs.UseEventLog(s.events)
 	if abs, err := filepath.Abs(s.bundleDir); err == nil {
 		s.bundleDir = abs
 	}
@@ -307,66 +346,18 @@ func main() {
 
 	go s.startHealthCheckLoop()
 	go s.startCategrafDeploymentSweeper()
+	// Attachment housekeeping: pasted screenshots are content-addressed and
+	// would otherwise accumulate for the life of the install (see
+	// agent_attach_sweep.go).
+	go s.startAttachmentSweeper()
 
-	http.HandleFunc("/api/agent/register", s.handleRegister)
-	http.HandleFunc("/api/agent/session/poll", s.handleReversePoll)
-	http.HandleFunc("/api/agent/session/result", s.handleReverseResult)
-	http.HandleFunc("/api/agent/list", s.handleList)
-	http.HandleFunc("/api/agent/delete", s.handleDelete)
-	http.HandleFunc("/api/agent/uninstall", s.handleAgentUninstall)
-	http.HandleFunc("/api/agent/refresh", s.handleRefresh)
-	http.HandleFunc("/api/agent/deploy", s.handleDeploy)
-	http.HandleFunc("/api/agent/ssh/test", s.handleSSHTest)
-	http.HandleFunc("/api/agent/ssh/connect", s.handleSSHConnect)
-	http.HandleFunc("/api/agent/ssh/disconnect", s.handleSSHDisconnect)
-	http.HandleFunc("/api/agent/update", s.handleAgentUpdate)
-	http.HandleFunc("/api/agent/auth-token", s.handleAgentAuthTokenUpdate)
-	http.HandleFunc("/api/agent/reverse-credential/reset", s.handleReverseCredentialReset)
-	http.HandleFunc("/api/agent/rename", s.handleAgentRename)
-	http.HandleFunc("/api/agent/policy", s.handleAgentPolicy)
-	http.HandleFunc("/api/agent/proxy", s.handleAgentProxy)
-	http.HandleFunc("/api/agent/proxy/", s.handleAgentProxy)
-	http.HandleFunc("/api/monitor/categraf/deploy", s.handleCategrafDeploy)
-	http.HandleFunc("/api/monitor/categraf/stop", s.handleCategrafStop)
-	http.HandleFunc("/api/monitor/categraf/stop-by-run", s.handleCategrafStopByRun)
-	http.HandleFunc("/api/monitor/categraf/status", s.handleCategrafStatus)
-	http.HandleFunc("/api/monitor/categraf/archive", s.handleCategrafArchive)
-	http.HandleFunc("/api/bundle/install.sh", s.handleBundleOneClickInstaller)
-	http.HandleFunc("/api/bundle/bootstrap.sh", s.handleInstallScript)
-	http.HandleFunc("/api/bundle/info", s.handleBundleInfo)
-	http.HandleFunc("/api/bundle/manifest", s.handleBundleManifest)
-	http.HandleFunc("/api/bundle/manifest.json", s.handleBundleManifest)
-	http.HandleFunc("/api/bundle/quic-remote-agent", s.handleBundleAgentBinary)
-	http.HandleFunc("/api/bundle/agentctl", s.handleBundleAgentctlBinary)
-	http.HandleFunc("/api/bundle/install-agent.sh", s.handleBundleOfflineInstaller)
-	http.HandleFunc("/api/bundle/archive", s.handleBundleArchive)
-	http.HandleFunc("/api/bundle/open-folder", s.handleOpenBundleFolder)
-	http.HandleFunc("/api/bundle/SHA256SUMS", s.handleBundleSHA256Sums)
-	http.HandleFunc("/api/bundle/quic-loader", s.handleBundleLoaderBinary)
-	http.HandleFunc("/api/bundle/business-loader", s.handleBundleBusinessLoaderBinary)
-	http.HandleFunc("/api/bundle/seed-loader", s.handleBundleSeedLoaderBinary)
-	http.HandleFunc("/api/bundle/wg-loader", s.handleBundleWGLoaderBinary)
-	http.HandleFunc("/api/bundle/wireguard-go", s.handleBundleWireGuardGoBinary)
-	http.HandleFunc("/api/bundle/iperf3", s.handleBundleIperf3Binary)
-	http.HandleFunc("/api/bundle/linux-rpms/", s.handleBundleLinuxRPM)
-	http.HandleFunc("/api/bundle/samples/", s.handleBundleSample)
-	http.HandleFunc("/api/bundle/assets/", s.handleBundleAsset)
-	http.HandleFunc("/api/health", s.handleHealth)
-	http.HandleFunc("/api/assessment/evaluate", s.handleAssessmentEvaluate)
-	http.HandleFunc("/api/analysis/llm", s.handleAnalysisLLM)
-	http.HandleFunc("/api/analysis/config", s.handleAnalysisConfig)
-	http.HandleFunc("/api/analysis/test", s.handleAnalysisTest)
-	http.HandleFunc("/api/analysis/report/section", s.handleAnalysisReportSection)
-	http.HandleFunc("/api/analysis/report/export", s.handleAnalysisReportExport)
-	http.HandleFunc("/api/analysis/diag/start", s.handleAnalysisDiagStart)
-	http.HandleFunc("/api/analysis/diag/authorize", s.handleAnalysisDiagAuthorize)
-	http.HandleFunc("/api/local-agent/ensure", s.handleEnsureLocalAgent)
-	http.HandleFunc("/api/local-agent/stop", s.handleStopLocalAgent)
-	http.HandleFunc("/api/local-runtime/stop", s.handleStopLocalRuntime)
-	http.HandleFunc("/api/local-agent/version", s.handleLocalAgentVersion)
-	http.HandleFunc("/api/history/list", s.handleHistoryList)
-	http.HandleFunc("/api/history/upsert", s.handleHistoryUpsert)
-	http.HandleFunc("/api/history/delete", s.handleHistoryDelete)
+	// Routes are grouped by domain so that adding an endpoint means editing a
+	// focused file rather than this one (see routes_agent.go / routes_run.go /
+	// routes_analysis.go). Registered in one place so the full surface stays
+	// greppable.
+	s.registerAgentRoutes()
+	s.registerRunRoutes()
+	s.registerAnalysisRoutes()
 
 	addr := fmt.Sprintf(":%d", *port)
 	log.Printf("Manager listening on %s", addr)
@@ -381,6 +372,10 @@ func main() {
 	// handleAgentProxy, handleReversePoll, handleReverseResult).
 	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second, Handler: managerHandler()}
 	if err := server.ListenAndServe(); err != nil {
+		// log.Fatal skips defers, so release the MCP child explicitly here.
+		// The job object (process_windows.go) already covers hard kills, but a
+		// clean stop also frees 18089 immediately for an instant relaunch.
+		s.stopMCPOnShutdown()
 		log.Fatal(err)
 	}
 }
@@ -2029,7 +2024,7 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	dispatched, err := s.dispatchAgentRequest(agent, req.Method, requestPath, req.Headers, requestBody, 90*time.Second)
+	dispatched, err := s.dispatchAgentRequest(agent, req.Method, requestPath, req.Headers, requestBody, agentProxyTimeout(requestPath, len(requestBody)))
 	if err != nil {
 		if lease != nil {
 			s.releaseIperfLease(*lease)

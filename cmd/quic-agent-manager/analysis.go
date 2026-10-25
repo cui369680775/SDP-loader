@@ -331,11 +331,16 @@ func (s *Server) handleAnalysisTest(w http.ResponseWriter, r *http.Request) {
 		}
 		note = connected
 	default:
-		// 既没有模型列表也没有默认模型名：把列表接口的错误原样带回，
-		// 让用户知道是端点不支持还是密钥/地址有问题。
-		w.WriteHeader(http.StatusBadGateway)
-		writeJSON(w, map[string]string{"error": listErr.Error()})
-		return
+		// 没有模型列表、也没有默认模型名。先分辨是"端点不支持 /models"还是
+		// "地址/密钥不对"：前者能连上（哪怕只是 401），说明 base_url 本身没错，
+		// 应该提示"可连通但需要填模型"，而不是把 404 当成配置错误甩给用户。
+		reachable, probeErr := llmclient.New(cfg).ProbeReachable(r.Context())
+		if probeErr != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			writeJSON(w, map[string]string{"error": probeErr.Error()})
+			return
+		}
+		note = reachable
 	}
 	writeJSON(w, map[string]any{"ok": true, "message": note, "model": cfg.Model, "models": models})
 }
@@ -371,6 +376,23 @@ func (s *Server) loadKnowledgeDocs() []analysis.KnowledgeDoc {
 		docs = append(docs, analysis.KnowledgeDoc{Name: doc.Name, Content: doc.Content})
 	}
 	return docs
+}
+
+// resolveLLMConfigPath keeps the API key next to the rest of the Manager's
+// state. The flag used to default to "./manager-data/llm-config.json", which
+// only agrees with -work-dir when nobody passes -work-dir. The packaged desktop
+// does pass it (to %LOCALAPPDATA%\SDPPerfLoad\manager-data), so the GUI saved
+// the key to one directory while the reader looked in another — the page kept
+// saying "LLM 未配置" right after a successful save.
+func resolveLLMConfigPath(configured, workDir string) string {
+	if value := strings.TrimSpace(configured); value != "" {
+		return value
+	}
+	base := strings.TrimSpace(workDir)
+	if base == "" {
+		base = "./manager-data"
+	}
+	return filepath.Join(base, "llm-config.json")
 }
 
 func (s *Server) loadLLMConfig() llmclient.Config {

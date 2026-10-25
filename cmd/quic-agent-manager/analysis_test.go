@@ -577,3 +577,18 @@ func TestAnalysisLLMRepairsInvalidOutputOnce(t *testing.T) {
 		t.Fatalf("expected attempts=2, got %d", resp.Attempts)
 	}
 }
+
+// The packaged desktop passes -work-dir, so a hard-coded ./manager-data
+// default splits "where the key is saved" from "where it is read".
+func TestResolveLLMConfigPathFollowsWorkDir(t *testing.T) {
+	if got := resolveLLMConfigPath("", `C:\data`); got != filepath.Join(`C:\data`, "llm-config.json") {
+		t.Fatalf("work dir default = %q", got)
+	}
+	if got := resolveLLMConfigPath("", ""); got != filepath.Join("./manager-data", "llm-config.json") {
+		t.Fatalf("empty default = %q", got)
+	}
+	explicit := filepath.Join(t.TempDir(), "custom.json")
+	if got := resolveLLMConfigPath(explicit, `C:\data`); got != explicit {
+		t.Fatalf("explicit path must win, got %q", got)
+	}
+}
