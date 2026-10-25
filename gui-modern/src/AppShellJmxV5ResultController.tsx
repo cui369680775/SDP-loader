@@ -18,6 +18,7 @@ import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOf
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, buildWireGuardAuditIssueRows, normalizeWireGuardClientAuditRecord, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
 import { constrainMonitoringSnapshot, mergeMonitoringSnapshot } from "./monitoringClient";
 import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resultGrouper";
+import { mergeControlFailureSamples } from "./controlFailureSamples";
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
@@ -2626,47 +2627,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     return [...byType, ...byMsg];
   }, [summaryRaw]);
   const controlFailureSamples = useMemo(() => {
-    const samples = Array.isArray(summaryRaw?.failure_samples) ? summaryRaw.failure_samples : [];
-    const grouped = new Map<string, {
-      key: string;
-      at: string;
-      user: string;
-      steps: Set<string>;
-      statusCode: number;
-      errorType: string;
-      errorMsg: string;
-      request: string;
-      response: string;
-      sampleCount: number;
-    }>();
-    samples.forEach((item: any, index: number) => {
-      const statusCode = Number(item.status_code || 0);
-      const errorType = String(item.error_type || "-");
-      const errorMsg = String(item.error_msg || "-");
-      const key = `${statusCode}\u0000${errorType}\u0000${errorMsg}`;
-      const step = String(item.step || "-");
-      const existing = grouped.get(key);
-      if (existing) {
-        existing.steps.add(step);
-        existing.sampleCount += 1;
-        return;
-      }
-      grouped.set(key, {
-        key: `control-failure-${index}`,
-        at: item.at || "",
-        user: item.user || "",
-        steps: new Set([step]),
-        statusCode,
-        errorType,
-        errorMsg,
-        request: item.request || "",
-        response: item.response || "",
-        sampleCount: 1
-      });
-    });
-    return [...grouped.values()]
-      .map((item) => ({ ...item, step: [...item.steps].sort().join("、") }))
-      .sort((a, b) => b.sampleCount - a.sampleCount || a.errorType.localeCompare(b.errorType));
+    return mergeControlFailureSamples(summaryRaw?.failure_samples);
   }, [summaryRaw]);
   const controlFailureTotal = useMemo(() => (
     failureDetails.reduce((total, item) => total + Number(item.count || 0), 0)
