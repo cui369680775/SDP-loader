@@ -142,7 +142,7 @@ done
 # 内核调优回滚
 #
 # install-agent.sh / the Agent itself persist two files:
-#   /etc/sysctl.d/99-sdp-perf-agent.conf
+#   /etc/sysctl.d/zz-sdp-perf-agent.conf   (older installs: 99-sdp-perf-agent.conf)
 #   /etc/security/limits.d/99-sdp-agent.conf
 # Both are applied at boot and both outlive an uninstall, so a recycled host
 # keeps a lowered fs.nr_open and can fail to mount /boot and /home on its next
@@ -150,7 +150,7 @@ done
 #
 # The removal is deliberately conservative, because the same knobs may have
 # been tuned by the software under test:
-#   * only the two well-known paths are touched
+#   * only the well-known paths above are touched
 #   * the file must carry our marker, otherwise it is somebody else's and is
 #     left alone
 #   * no attempt is made to "restore" old values. We never recorded them, and a
