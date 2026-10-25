@@ -274,3 +274,147 @@ func TestWithDefaults(t *testing.T) {
 		t.Fatal("json_mode must default to off for provider compatibility")
 	}
 }
+
+// Operators paste whatever the provider console shows. Every one of these used
+// to produce a doubled path (…/v1/chat/completions/chat/completions) and a 404
+// that read like a bad key.
+func TestNormalizeBaseURLAcceptsCommonPastes(t *testing.T) {
+	cases := map[string]string{
+		"https://api.deepseek.com":                     "https://api.deepseek.com",
+		"https://api.deepseek.com/":                    "https://api.deepseek.com",
+		"https://api.deepseek.com/v1":                  "https://api.deepseek.com/v1",
+		"https://api.deepseek.com/v1/":                 "https://api.deepseek.com/v1",
+		"  https://api.deepseek.com/v1  ":              "https://api.deepseek.com/v1",
+		"https://api.deepseek.com/v1/chat/completions": "https://api.deepseek.com/v1",
+		"https://api.deepseek.com/v1/models":           "https://api.deepseek.com/v1",
+		"https://gw.example.com/v1?tenant=a":           "https://gw.example.com/v1",
+		"https://gw.example.com/v1#top":                "https://gw.example.com/v1",
+		"":                                             "",
+	}
+	for in, want := range cases {
+		if got := NormalizeBaseURL(in); got != want {
+			t.Errorf("NormalizeBaseURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A bare host must still work: try it, then fall back to /v1 on a 404.
+func TestCompleteFallsBackToV1Prefix(t *testing.T) {
+	var hits []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.URL.Path)
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, Model: "m"})
+	content, _, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatalf("Complete should have fallen back to /v1: %v (hits=%v)", err, hits)
+	}
+	if content != "ok" {
+		t.Fatalf("content = %q", content)
+	}
+	if len(hits) < 2 || hits[1] != "/v1/chat/completions" {
+		t.Fatalf("expected a /v1 retry, got %v", hits)
+	}
+}
+
+// A pasted full endpoint must not be doubled.
+func TestCompleteAcceptsFullEndpointPaste(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL + "/v1/chat/completions", Model: "m"})
+	if _, _, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "hi"}}); err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if len(paths) != 1 || paths[0] != "/v1/chat/completions" {
+		t.Fatalf("expected exactly /v1/chat/completions, got %v", paths)
+	}
+}
+
+// 401 must stay final: retrying /v1 on an auth error only doubles the wait and
+// hides the real cause behind the last attempt's message.
+func TestCompleteDoesNotFallBackOnAuthError(t *testing.T) {
+	var hits int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	client := New(Config{BaseURL: server.URL, Model: "m"})
+	_, _, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if err == nil {
+		t.Fatal("expected an auth error")
+	}
+	if hits != 1 {
+		t.Fatalf("auth failure must not be retried across prefixes, hits=%d", hits)
+	}
+	if !strings.Contains(err.Error(), "401") {
+		t.Fatalf("error should name the status: %v", err)
+	}
+}
+
+func TestListModelsFallsBackToV1Prefix(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"a"},{"id":"b"}]}`))
+	}))
+	defer server.Close()
+
+	models, err := New(Config{BaseURL: server.URL}).ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels should have fallen back: %v", err)
+	}
+	if len(models) != 2 {
+		t.Fatalf("models = %v", models)
+	}
+}
+
+// "没有模型列表"和"地址不对"是两件事，前者能救（手填模型名），后者不能。
+func TestProbeReachableDistinguishesStates(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{"no models route", http.StatusNotFound, "未提供模型列表"},
+		{"bad key", http.StatusUnauthorized, "鉴权未通过"},
+		{"server error", http.StatusInternalServerError, ""},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "nope", test.status)
+			}))
+			defer server.Close()
+
+			note, err := New(Config{BaseURL: server.URL}).ProbeReachable(context.Background())
+			if test.want == "" {
+				if err == nil {
+					t.Fatalf("expected an error, got note %q", note)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected a note, got error: %v", err)
+			}
+			if !strings.Contains(note, test.want) {
+				t.Fatalf("note = %q, want it to mention %q", note, test.want)
+			}
+		})
+	}
+}

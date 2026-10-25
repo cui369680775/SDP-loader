@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,10 +44,67 @@ func (c Config) WithDefaults() Config {
 	if c.Temperature < 0 {
 		c.Temperature = 0.2
 	}
-	c.BaseURL = strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	c.BaseURL = NormalizeBaseURL(c.BaseURL)
 	c.APIKey = strings.TrimSpace(c.APIKey)
 	c.Model = strings.TrimSpace(c.Model)
 	return c
+}
+
+// NormalizeBaseURL turns whatever an operator pastes into the prefix that
+// /chat/completions and /models hang off.
+//
+// The old code only trimmed a trailing slash, so three common pastes silently
+// 404'd and looked like "baseurl 配置有问题":
+//   - the full endpoint  https://api.deepseek.com/v1/chat/completions
+//     became .../v1/chat/completions/chat/completions
+//   - the models URL    https://api.deepseek.com/v1/models
+//   - a URL with query  https://gw.example.com/v1?tenant=a
+//
+// Dropping the query/fragment is deliberate: it is almost always copied from a
+// browser or a gateway console, and it is not part of the API prefix.
+func NormalizeBaseURL(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return ""
+	}
+	if idx := strings.IndexAny(value, "?#"); idx >= 0 {
+		value = value[:idx]
+	}
+	value = strings.TrimSpace(value)
+	for {
+		trimmed := strings.TrimRight(value, "/")
+		lower := strings.ToLower(trimmed)
+		switch {
+		case strings.HasSuffix(lower, "/chat/completions"):
+			value = trimmed[:len(trimmed)-len("/chat/completions")]
+		case strings.HasSuffix(lower, "/completions"):
+			value = trimmed[:len(trimmed)-len("/completions")]
+		case strings.HasSuffix(lower, "/models"):
+			value = trimmed[:len(trimmed)-len("/models")]
+		default:
+			return strings.TrimRight(trimmed, "/")
+		}
+	}
+}
+
+// candidateBaseURLs lists the prefixes worth trying, in order. A bare host
+// (https://api.deepseek.com) is the single most common paste, and every
+// OpenAI-compatible gateway serves it under /v1 — but not all of them do
+// (Ollama, some in-house gateways mount the API at the root). Rather than
+// guessing at save time and rewriting the operator's value, callers try the
+// entered prefix first and only fall back when it answers 404.
+func candidateBaseURLs(base string) []string {
+	base = NormalizeBaseURL(base)
+	if base == "" {
+		return nil
+	}
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, "/v1") || strings.Contains(lower, "/v1/") {
+		return []string{base}
+	}
+	// Keep the parsed path, not the raw string: "http://host/api" must become
+	// "http://host/api/v1", never "http://host/api/v1/" or a doubled slash.
+	return []string{base, base + "/v1"}
 }
 
 func (c Config) Usable() bool {
@@ -73,6 +131,42 @@ func MaskKey(key string) string {
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// Parts carries images alongside Content. Content stays the concatenated
+	// text so persistence, titles and search keep working; Parts only exists
+	// to hand images to the provider. See content.go for the wire encoding.
+	Parts []ContentPart `json:"-"`
+	// ToolCalls is set on an assistant message that asks for functions.
+	// ToolCallID is set on the "tool" message that answers one of them.
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Name       string     `json:"name,omitempty"`
+}
+
+// ToolCall is one model-requested function invocation. Arguments stays a raw
+// JSON string: providers emit it as a string, and models do occasionally
+// produce invalid JSON. Parsing is the caller's job so it can report the
+// failure back to the model instead of silently dropping the turn.
+type ToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function ToolCallFunction `json:"function"`
+}
+
+type ToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// Tool is an OpenAI-compatible function definition.
+type Tool struct {
+	Type     string   `json:"type"`
+	Function ToolSpec `json:"function"`
+}
+
+type ToolSpec struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
 }
 
 type Client struct {
@@ -97,6 +191,8 @@ type chatRequest struct {
 	Temperature float64         `json:"temperature"`
 	Stream      bool            `json:"stream"`
 	JSONFormat  *responseFormat `json:"response_format,omitempty"`
+	Tools       []Tool          `json:"tools,omitempty"`
+	ToolChoice  string          `json:"tool_choice,omitempty"`
 }
 
 type responseFormat struct {
@@ -106,7 +202,8 @@ type responseFormat struct {
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content string `json:"content"`
+			Content   string     `json:"content"`
+			ToolCalls []ToolCall `json:"tool_calls"`
 		} `json:"message"`
 	} `json:"choices"`
 	Error *struct {
@@ -126,8 +223,16 @@ type Usage struct {
 // Complete performs one chat completion and retries once on transient
 // failures (429/5xx/network). The API key is never included in errors.
 func (c *Client) Complete(ctx context.Context, messages []Message) (string, Usage, error) {
+	reply, _, usage, err := c.CompleteWithTools(ctx, messages, nil)
+	return reply, usage, err
+}
+
+// CompleteWithTools performs one chat completion that may ask for tools.
+// Returned tool calls are NOT executed here: the caller owns the allowlist and
+// the approval step, so this package cannot become a way to run anything.
+func (c *Client) CompleteWithTools(ctx context.Context, messages []Message, tools []Tool) (string, []ToolCall, Usage, error) {
 	if !c.cfg.Usable() {
-		return "", Usage{}, fmt.Errorf("LLM 未配置：请先在 AI 智能评估页设置 base_url 与 model")
+		return "", nil, Usage{}, fmt.Errorf("LLM 未配置：请先在 AI 智能评估页设置 base_url 与 model")
 	}
 	body, err := json.Marshal(chatRequest{
 		Model:       c.cfg.Model,
@@ -136,37 +241,45 @@ func (c *Client) Complete(ctx context.Context, messages []Message) (string, Usag
 		Temperature: c.cfg.Temperature,
 		Stream:      false,
 		JSONFormat:  jsonFormat(c.cfg.JSONMode),
+		Tools:       tools,
 	})
 	if err != nil {
-		return "", Usage{}, err
+		return "", nil, Usage{}, err
 	}
-	url := joinURL(c.cfg.BaseURL, "/chat/completions")
-
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return "", Usage{}, ctx.Err()
-			case <-time.After(time.Second):
+	for _, base := range candidateBaseURLs(c.cfg.BaseURL) {
+		url := joinURL(base, "/chat/completions")
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-ctx.Done():
+					return "", nil, Usage{}, ctx.Err()
+				case <-time.After(time.Second):
+				}
+			}
+			content, calls, usage, retryable, wrongPath, err := c.doOnce(ctx, url, body)
+			if err == nil {
+				return content, calls, usage, nil
+			}
+			lastErr = err
+			if wrongPath {
+				// The endpoint is reachable but does not serve this prefix
+				// (typically "/v1" omitted). Try the next candidate instead of
+				// failing with a bare 404 the operator cannot act on.
+				break
+			}
+			if !retryable {
+				return "", nil, Usage{}, err
 			}
 		}
-		content, usage, retryable, err := c.doOnce(ctx, url, body)
-		if err == nil {
-			return content, usage, nil
-		}
-		lastErr = err
-		if !retryable {
-			return "", Usage{}, err
-		}
 	}
-	return "", Usage{}, lastErr
+	return "", nil, Usage{}, lastErr
 }
 
-func (c *Client) doOnce(ctx context.Context, url string, body []byte) (string, Usage, bool, error) {
+func (c *Client) doOnce(ctx context.Context, url string, body []byte) (string, []ToolCall, Usage, bool, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return "", Usage{}, false, err
+		return "", nil, Usage{}, false, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.cfg.APIKey != "" {
@@ -174,30 +287,37 @@ func (c *Client) doOnce(ctx context.Context, url string, body []byte) (string, U
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", Usage{}, true, fmt.Errorf("LLM 请求失败: %w", err)
+		return "", nil, Usage{}, true, false, fmt.Errorf("LLM 请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return "", Usage{}, true, fmt.Errorf("LLM 响应读取失败: %w", err)
+		return "", nil, Usage{}, true, false, fmt.Errorf("LLM 响应读取失败: %w", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return "", Usage{}, true, fmt.Errorf("LLM 服务暂不可用: HTTP %d %s", resp.StatusCode, snippet(raw))
+		return "", nil, Usage{}, true, false, fmt.Errorf("LLM 服务暂不可用: HTTP %d %s", resp.StatusCode, snippet(raw))
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		// Path-level rejection: the host answered but does not serve this
+		// route. Reported separately so the caller can retry another prefix
+		// instead of surfacing a 404 the operator cannot interpret.
+		return "", nil, Usage{}, false, true, fmt.Errorf("LLM 请求被拒绝: HTTP %d %s", resp.StatusCode, snippet(raw))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", Usage{}, false, fmt.Errorf("LLM 请求被拒绝: HTTP %d %s", resp.StatusCode, snippet(raw))
+		return "", nil, Usage{}, false, false, fmt.Errorf("LLM 请求被拒绝: HTTP %d %s", resp.StatusCode, snippet(raw))
 	}
 	var parsed chatResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return "", Usage{}, false, fmt.Errorf("LLM 响应不是合法 JSON: %w", err)
+		return "", nil, Usage{}, false, false, fmt.Errorf("LLM 响应不是合法 JSON: %w", err)
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return "", Usage{}, false, fmt.Errorf("LLM 返回错误: %s", parsed.Error.Message)
+		return "", nil, Usage{}, false, false, fmt.Errorf("LLM 返回错误: %s", parsed.Error.Message)
 	}
 	if len(parsed.Choices) == 0 {
-		return "", Usage{}, false, fmt.Errorf("LLM 返回空结果")
+		return "", nil, Usage{}, false, false, fmt.Errorf("LLM 返回空结果")
 	}
-	return parsed.Choices[0].Message.Content, Usage{PromptTokens: parsed.Usage.PromptTokens, CompletionTokens: parsed.Usage.CompletionTokens}, false, nil
+	msg := parsed.Choices[0].Message
+	return msg.Content, msg.ToolCalls, Usage{PromptTokens: parsed.Usage.PromptTokens, CompletionTokens: parsed.Usage.CompletionTokens}, false, false, nil
 }
 
 // TestConnection verifies credentials/endpoint. GET /models first; endpoints
@@ -209,18 +329,23 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	if strings.TrimSpace(c.cfg.BaseURL) == "" {
 		return "", fmt.Errorf("LLM 未配置：base_url 为必填")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(c.cfg.BaseURL, "/models"), nil)
-	if err != nil {
-		return "", err
-	}
-	if c.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-	}
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err == nil {
-		defer resp.Body.Close()
+	// Try every prefix candidate here too: a bare host that serves /v1/models
+	// must not be reported as "endpoint does not list models".
+	for _, base := range candidateBaseURLs(c.cfg.BaseURL) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(base, "/models"), nil)
+		if err != nil {
+			return "", err
+		}
+		if c.cfg.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+		}
+		client := &http.Client{Timeout: 20 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
 		switch {
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
 			var parsed struct {
@@ -234,7 +359,7 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 			}
 			return "连通正常", nil
 		case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
-			// fall through to chat probe
+			continue
 		default:
 			return "", fmt.Errorf("LLM 连接失败: HTTP %d %s", resp.StatusCode, snippet(raw))
 		}
@@ -261,9 +386,26 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	if strings.TrimSpace(c.cfg.BaseURL) == "" {
 		return nil, fmt.Errorf("LLM 未配置：base_url 为必填")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(c.cfg.BaseURL, "/models"), nil)
+	var lastErr error
+	for _, base := range candidateBaseURLs(c.cfg.BaseURL) {
+		models, wrongPath, err := c.listModelsAt(ctx, base)
+		if err == nil {
+			return models, nil
+		}
+		lastErr = err
+		if !wrongPath {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+// listModelsAt probes one prefix. wrongPath reports a 404/405 so the caller can
+// try the next candidate; every other failure is final.
+func (c *Client) listModelsAt(ctx context.Context, base string) ([]string, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(base, "/models"), nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if c.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
@@ -271,15 +413,18 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("模型列表获取失败: %w", err)
+		return nil, false, fmt.Errorf("模型列表获取失败: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, fmt.Errorf("模型列表读取失败: %w", err)
+		return nil, false, fmt.Errorf("模型列表读取失败: %w", err)
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return nil, true, fmt.Errorf("模型列表获取失败: HTTP %d %s", resp.StatusCode, snippet(raw))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("模型列表获取失败: HTTP %d %s", resp.StatusCode, snippet(raw))
+		return nil, false, fmt.Errorf("模型列表获取失败: HTTP %d %s", resp.StatusCode, snippet(raw))
 	}
 	var parsed struct {
 		Data []struct {
@@ -287,7 +432,7 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("模型列表解析失败: %w", err)
+		return nil, false, fmt.Errorf("模型列表解析失败: %w", err)
 	}
 	seen := map[string]bool{}
 	models := make([]string, 0, len(parsed.Data))
@@ -300,9 +445,9 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 		models = append(models, id)
 	}
 	if len(models) == 0 {
-		return nil, fmt.Errorf("模型列表为空")
+		return nil, false, fmt.Errorf("模型列表为空")
 	}
-	return models, nil
+	return models, false, nil
 }
 
 func jsonFormat(enabled bool) *responseFormat {
@@ -322,4 +467,49 @@ func snippet(raw []byte) string {
 		text = text[:300] + "…"
 	}
 	return text
+}
+
+// ProbeReachable answers one question: is the endpoint reachable at all?
+//
+// It exists for the "no model list, no model name yet" case. /models returning
+// 404 means the gateway does not implement it, not that the URL is wrong; a 401
+// means the URL is right and only the key is missing. Both are actionable
+// states the operator must be able to tell apart, so they are reported as
+// text rather than as a hard failure.
+func (c *Client) ProbeReachable(ctx context.Context) (string, error) {
+	if strings.TrimSpace(c.cfg.BaseURL) == "" {
+		return "", fmt.Errorf("LLM 未配置：base_url 为必填")
+	}
+	var lastErr error
+	for _, base := range candidateBaseURLs(c.cfg.BaseURL) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(base, "/models"), nil)
+		if err != nil {
+			return "", err
+		}
+		if c.cfg.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+		}
+		client := &http.Client{Timeout: 15 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		switch {
+		case resp.StatusCode >= 200 && resp.StatusCode < 300:
+			return "端点可访问，但未返回模型列表；请手动填写模型名称", nil
+		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+			return "端点可访问，但鉴权未通过（HTTP " + strconv.Itoa(resp.StatusCode) + "）；请检查 API Key", nil
+		case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
+			continue
+		default:
+			return "", fmt.Errorf("LLM 连接失败: HTTP %d %s", resp.StatusCode, snippet(raw))
+		}
+	}
+	if lastErr != nil {
+		return "", fmt.Errorf("LLM 连接失败: %w", lastErr)
+	}
+	return "端点可访问，但未提供模型列表（GET /models 不可用）；请手动填写模型名称", nil
 }
