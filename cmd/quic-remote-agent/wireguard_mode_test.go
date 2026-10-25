@@ -139,7 +139,7 @@ func TestCreateWireGuardClientInstanceFailsFastWhenNoBackendExists(t *testing.T)
 		PrivateKeyFile: confPath,
 	}
 
-	err := createWireGuardClientInstance(job, inst, false)
+	err := createWireGuardClientInstance(job, &inst, false)
 	if err == nil {
 		t.Fatal("expected an error when neither kernel nor wireguard-go can work")
 	}

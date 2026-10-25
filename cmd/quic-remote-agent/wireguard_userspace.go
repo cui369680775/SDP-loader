@@ -84,14 +84,41 @@ func waitWireGuardInterface(job *jobrunner.Job, namespace, iface string, timeout
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		_, err := jobrunner.CommandOutput("ip", "netns", "exec", namespace, "ip", "link", "show", iface)
+		// Probing `ip link show` is not enough: wireguard-go publishes the TUN
+		// device before its UAPI socket is listening, so a following `wg set`
+		// fails with "Connection reset by peer" or "Protocol not supported".
+		// That window is invisible with one client and reliably hit when many
+		// namespaces start at once. `wg show` goes through the same UAPI socket
+		// that `wg set` will use, so it only succeeds once the daemon is ready.
+		_, err := jobrunner.CommandOutput("ip", "netns", "exec", namespace, "wg", "show", iface)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("wireguard-go did not create interface %s in namespace %s within %s: %v", iface, namespace, timeout, lastErr)
+}
+
+// runWireGuardUserSpaceSet applies `wg set` with a short retry. Even after the
+// UAPI probe above, a heavily loaded host can still reset the very first
+// connection (the daemon accepts the socket slightly before it can serve a
+// request), and a single retry removes that flake from pool creation.
+func runWireGuardUserSpaceSet(job *jobrunner.Job, namespace string, args ...string) error {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		full := append([]string{"netns", "exec", namespace, "wg"}, args...)
+		lastErr = jobrunner.RunJobCommand(job, "ip", full...)
+		if lastErr == nil {
+			return nil
+		}
+		message := lastErr.Error()
+		if !strings.Contains(message, "Connection reset by peer") && !strings.Contains(message, "Protocol not supported") {
+			return lastErr
+		}
+		time.Sleep(time.Duration(100*(attempt+1)) * time.Millisecond)
+	}
+	return lastErr
 }
 
 func registerWireGuardGoDaemon(namespace string, cmd *exec.Cmd) {

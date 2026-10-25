@@ -970,7 +970,7 @@ func readCategrafLogTail(remoteDir string) string {
 // Left alone, such a collector keeps burning CPU and pushing samples to a run
 // that no longer accepts them.
 func (s *Server) startCategrafSweeper() {
-	go func() {
+	runGuarded("categraf-sweeper", func() {
 		s.sweepOrphanCategrafJobs()
 		ticker := time.NewTicker(categrafSweepInterval)
 		defer ticker.Stop()
@@ -978,7 +978,7 @@ func (s *Server) startCategrafSweeper() {
 			s.sweepOrphanCategrafJobs()
 			s.sweepCategrafJobsForRuns()
 		}
-	}()
+	})
 }
 
 // sweepCategrafJobsForRuns stops every running collector whose monitoring run

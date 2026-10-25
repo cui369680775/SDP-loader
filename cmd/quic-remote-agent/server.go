@@ -176,9 +176,14 @@ func main() {
 
 	log.Printf("quic-remote-agent id=%s transport=%s listening on %s config=%s", s.agentID, s.transport, cfg.Listen, options.ConfigPath)
 	if s.transport == agentconfig.TransportReverse {
-		go s.startReverseSession(cfg.Manager.InsecureSkipVerify)
+		// The reverse poll loop is the Agent's only control-plane lifeline on a
+		// cross-subnet install; a panic here must not take the process (and every
+		// running test) with it.
+		runGuarded("reverse-session", func() { s.startReverseSession(cfg.Manager.InsecureSkipVerify) })
 	} else {
-		go startManagerRegistrationLoop(managerURL, cfg.PublicURL, cfg.Listen, cfg.DisplayName, s.currentAuthToken, cfg.AgentID, cfg.AllowedRoles, cfg.Labels, options.ConfigPath)
+		runGuarded("manager-registration", func() {
+			startManagerRegistrationLoop(managerURL, cfg.PublicURL, cfg.Listen, cfg.DisplayName, s.currentAuthToken, cfg.AgentID, cfg.AllowedRoles, cfg.Labels, options.ConfigPath)
+		})
 	}
 	log.Fatal(http.ListenAndServe(cfg.Listen, mux))
 }

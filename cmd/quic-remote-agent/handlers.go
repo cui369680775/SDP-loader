@@ -32,17 +32,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	namespaceSupported := s.wireGuardClientModeAvailable(wireGuard)
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
-	s.mu.Lock()
-	totalJobs := len(s.jobs)
-	runningJobs := 0
-	for _, job := range s.jobs {
-		job.Mu.Lock()
-		if job.Status == "running" || job.Status == "starting" || job.Status == "stopping" {
-			runningJobs++
-		}
-		job.Mu.Unlock()
-	}
-	s.mu.Unlock()
+	// Snapshot the job set under s.mu, then take each job.Mu after releasing it.
+	// Holding s.mu while locking job.Mu inverts the lock order used by the job
+	// runners (job.Mu -> s.mu) and deadlocked every write endpoint on the Agent.
+	totalJobs, jobs := s.snapshotJobs()
+	runningJobs := countActiveJobs(jobs)
 	host := agentcapacity.CollectHost(namespaceSupported)
 	runtimeState := s.currentAgentRuntime(host.CPUCount, runningJobs)
 	capacity := agentcapacity.Evaluate(host, runtimeState, agentcapacity.Request{})
@@ -196,19 +190,41 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, assessment)
 }
 
-func (s *Server) assessAgentCapacity(req agentcapacity.Request) agentcapacity.Assessment {
-	wireGuard := s.wireGuardCapability(req.RequireNamespace, req.RequireNamespace)
-	namespaceSupported := s.wireGuardClientModeAvailable(wireGuard)
+// snapshotJobs copies the live job set while holding s.mu, then returns it so
+// callers can lock individual jobs after s.mu is released. Every caller that
+// inspects job status must use this instead of ranging over s.jobs directly:
+// job.Mu -> s.mu is the order the job runners use, so holding s.mu while
+// acquiring job.Mu is a lock-order inversion that wedges the whole Agent.
+func (s *Server) snapshotJobs() (int, []*jobrunner.Job) {
 	s.mu.Lock()
-	runningJobs := 0
+	defer s.mu.Unlock()
+	jobs := make([]*jobrunner.Job, 0, len(s.jobs))
 	for _, job := range s.jobs {
+		if job != nil {
+			jobs = append(jobs, job)
+		}
+	}
+	return len(s.jobs), jobs
+}
+
+// countActiveJobs locks each job in turn, never while holding s.mu.
+func countActiveJobs(jobs []*jobrunner.Job) int {
+	running := 0
+	for _, job := range jobs {
 		job.Mu.Lock()
 		if job.Status == "running" || job.Status == "starting" || job.Status == "stopping" {
-			runningJobs++
+			running++
 		}
 		job.Mu.Unlock()
 	}
-	s.mu.Unlock()
+	return running
+}
+
+func (s *Server) assessAgentCapacity(req agentcapacity.Request) agentcapacity.Assessment {
+	wireGuard := s.wireGuardCapability(req.RequireNamespace, req.RequireNamespace)
+	namespaceSupported := s.wireGuardClientModeAvailable(wireGuard)
+	_, jobs := s.snapshotJobs()
+	runningJobs := countActiveJobs(jobs)
 	host := agentcapacity.CollectHost(namespaceSupported)
 	runtimeState := s.currentAgentRuntime(host.CPUCount, runningJobs)
 	assessment := agentcapacity.Evaluate(host, runtimeState, req)
@@ -527,6 +543,13 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/run/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
+	// A bare /api/run/{id} is the shorthand every client reaches for first.
+	// Returning "not found" for it while /api/run/{id}/status works made
+	// callers believe the job had vanished, which then triggered pointless
+	// retries and re-runs. Treat it as an alias of the status action.
+	if len(parts) == 1 && parts[0] != "" {
+		parts = append(parts, "status")
+	}
 	if len(parts) != 2 {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
@@ -858,7 +881,7 @@ func (s *Server) handleMixedStart(w http.ResponseWriter, r *http.Request) {
 	delete(s.startReservations, jobID)
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
-	go s.runMixedJourneySkeleton(job, req)
+	runGuarded("mixed-journey", func() { s.runMixedJourneySkeleton(job, req) })
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: command})
 }
 

@@ -1307,7 +1307,7 @@ func TestCreateWireGuardClientInstanceAppliesTcNetemAndUnderlay(t *testing.T) {
 	}
 
 	job := &jobrunner.Job{ID: "test-job", OutputDir: dir}
-	err := createWireGuardClientInstance(job, inst, false)
+	err := createWireGuardClientInstance(job, &inst, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -2364,6 +2364,39 @@ func TestWireGuardClientsTopUpRejectsNonPositiveTotal(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected bad request for client_count<=0, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// topup 在持锁状态下不能再调用 AppendJobLog（它自己也要锁 job.Mu）。
+// 这里复现“池 meta 的 ContextEnd 大于请求游标”这一触发分支：handler 必须
+// 正常返回，而不是在 job.Mu 上永久自锁。
+func TestWireGuardClientsTopUpDoesNotSelfDeadlockOnCursorOverride(t *testing.T) {
+	dir := t.TempDir()
+	writeTestPoolClients(t, dir, []int{1, 2})
+	if err := os.WriteFile(filepath.Join(dir, "user_contexts.jsonl"), []byte("{\"username\":\"u1\"}\n{\"username\":\"u2\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeWireGuardClientPoolMeta(dir, "wg-clients-1", WireGuardClientsStartRequest{NamespacePrefix: "sdp-client", CSVStartRow: 0}, 2, 2, 2)
+	job := &jobrunner.Job{ID: "wg-clients-1", Kind: "wireguard_clients", OutputDir: dir, Status: "done", ExitCode: 0}
+	server := &Server{jobs: map[string]*jobrunner.Job{job.ID: job}, workDir: t.TempDir()}
+	// csv_start_row=0 while the pool already consumed 2 rows forces the
+	// "cursor overridden by pool meta" branch that used to deadlock.
+	body := `{"client_count":4,"csv_start_row":0,"csv_content":"user,password\nu3,p\nu4,p\n","scenario_content":"{}","namespace_prefix":"sdp-client","wireguard_interface_prefix":"wg-sdp","control_host":"127.0.0.1","control_port":60001,"control_public_key":"k","control_endpoint":"127.0.0.1:60002"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/wireguard/clients/wg-clients-1/topup", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		server.handleWireGuardClientsRun(rec, req)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("top-up handler did not return: job.Mu is self-deadlocked")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the top-up to start, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

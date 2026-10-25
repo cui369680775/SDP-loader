@@ -136,7 +136,7 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 }
 
 // tunnelServerPortFromCommand extracts the listening port from an iperf3 server
-// command line ("iperf3 -s -p 10022 --forceflush"). Returns -1 when the command
+// command line ("iperf3 -s -p 10021 --forceflush"). Returns -1 when the command
 // does not carry an explicit -p, so callers never confuse "unknown" with a real
 // port and stop an unrelated server.
 func tunnelServerPortFromCommand(command string) int {
@@ -170,13 +170,13 @@ const (
 // the next run with "Address in use" and leave the receive-side console (the
 // only source of throughput/loss/jitter during a run) unreadable.
 func (s *Server) startTunnelServerIdleSweeper() {
-	go func() {
+	runGuarded("tunnel-server-sweeper", func() {
 		ticker := time.NewTicker(tunnelServerIdleSweepInterval)
 		defer ticker.Stop()
 		for range ticker.C {
 			s.sweepOrphanTunnelServers()
 		}
-	}()
+	})
 }
 
 func (s *Server) sweepOrphanTunnelServers() {
@@ -221,10 +221,9 @@ func (s *Server) sweepOrphanTunnelServers() {
 // empty until the run finished and --get-server-output back-filled everything.
 // Reclaiming the port hands the GUI a live, readable server job instead.
 func (s *Server) reclaimTunnelServerPort(port int) {
-	s.mu.Lock()
 	var stale []*jobrunner.Job
-	for _, id := range s.order {
-		job := s.jobs[id]
+	_, jobs := s.snapshotJobs()
+	for _, job := range jobs {
 		if job == nil || job.Kind != "tunnel_iperf3_server" {
 			continue
 		}
@@ -239,7 +238,6 @@ func (s *Server) reclaimTunnelServerPort(port int) {
 		}
 		stale = append(stale, job)
 	}
-	s.mu.Unlock()
 
 	if len(stale) == 0 {
 		return
@@ -275,7 +273,7 @@ func (s *Server) handleTunnelIperfServerStart(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if req.Port <= 0 {
-		req.Port = 10020
+		req.Port = 10021
 	}
 	args, err := iperf3.BuildIperf3ServerArgs(req.Port, req.BindAddress)
 	if err != nil {

@@ -47,6 +47,37 @@ func TestWireGuardHealthRouteLinesUsesUserspaceTableWhenMainTableIsEmpty(t *test
 	}
 }
 
+// Kernel-mode clients keep their payload routes in the main table; the kernel
+// only creates a FIB table once something writes to it, so reading table 200
+// fails with "FIB table does not exist" on those hosts. That must not be read
+// as "no routes", or every healthy kernel-mode client is reported not-ready
+// and the online-user count silently under-reports on those environments.
+func TestWireGuardHealthRouteLinesKernelModeHasNoTable200(t *testing.T) {
+	mainRoutes := "10.11.0.0/16 dev wg-test\n10.255.255.1 dev wg-test"
+	routes := wireGuardHealthRouteLines(mainRoutes, "")
+	if len(routes) != 2 {
+		t.Fatalf("kernel-mode routes = %#v", routes)
+	}
+	if routes[0] != "10.11.0.0/16 dev wg-test" {
+		t.Fatalf("unexpected first route = %#v", routes[0])
+	}
+}
+
+func TestWireGuardHealthReadyWithKernelModeRoutesOnly(t *testing.T) {
+	health := WireGuardClientHealth{
+		NamespaceExists:      true,
+		InterfaceExists:      true,
+		AddressConfigured:    true,
+		RoutesConfigured:     2,
+		PeerConfigured:       true,
+		LatestHandshakeUnix:  1792597549,
+		LatestHandshakeAgeSec: 10,
+	}
+	if !finalizeWireGuardClientHealth(health).Ready {
+		t.Fatal("kernel-mode client with main-table routes and a fresh handshake must be ready")
+	}
+}
+
 func TestWireGuardClientConnectionBudgetExactTotal(t *testing.T) {
 	for _, total := range []int{0, 1, 301, 1000, 10001} {
 		for _, clients := range []int{1, 2, 3, 300, 480} {

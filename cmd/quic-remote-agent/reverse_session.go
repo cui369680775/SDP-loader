@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -39,7 +40,42 @@ type reverseCommandExecution struct {
 	completedAt time.Time
 }
 
+// startReverseSession supervises the poll loop. The loop itself is the Agent's
+// only control-plane lifeline: if it ever panics, the process stays up and the
+// local API keeps answering, so the Manager sees a healthy Agent that never
+// polls again and marks it offline forever (2026-10-22, 10.19.240.29).
+// Restarting the loop keeps that failure self-healing instead of requiring a
+// manual service restart.
 func (s *Server) startReverseSession(insecureSkipVerify bool) {
+	for {
+		if !s.runReverseSessionOnce(insecureSkipVerify) {
+			return
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// runReverseSessionOnce runs one poll loop and reports whether it must be
+// restarted after a panic.
+func (s *Server) runReverseSessionOnce(insecureSkipVerify bool) (restart bool) {
+	return s.runReverseSessionOnceWith(func() { s.reverseSessionLoop(insecureSkipVerify) })
+}
+
+// runReverseSessionOnceWith is the testable core: a panic in body means the
+// loop died, so the caller must rebuild it rather than leave the Agent
+// registered-but-silent.
+func (s *Server) runReverseSessionOnceWith(body func()) (restart bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Printf("[error] reverse Agent session panic: %v\n%s", recovered, debug.Stack())
+			restart = true
+		}
+	}()
+	body()
+	return false
+}
+
+func (s *Server) reverseSessionLoop(insecureSkipVerify bool) {
 	if len(s.managerURLs) == 0 {
 		log.Printf("reverse Agent session disabled: manager.urls is empty")
 		return

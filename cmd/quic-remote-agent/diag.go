@@ -55,6 +55,7 @@ var diagKinds = map[string]string{
 	"log_grep": "在白名单日志文件中按正则检索（grep -E）",
 	"network":  "主机转发、NAT、路由与 WireGuard 命名空间快照",
 	"gateway":  "只读采集四层网关 xd-sdp peer 状态",
+	"toolchain_host": "宿主机可用的剖析工具与 CPU 型号（只读）",
 }
 
 // buildDiagCommand validates a collect request and returns the argv plus a
@@ -64,6 +65,9 @@ func buildDiagCommand(req diagCollectRequest) ([]string, string, error) {
 	case "network":
 		script := "ip -brief addr; echo; ip route; echo; ip route show table 100 2>/dev/null || true; echo; ip route show table 200 2>/dev/null || true; echo; ip route get 10.11.32.7 2>/dev/null || true; echo; ip rule; echo; iptables -nvL INPUT 2>/dev/null || true; echo; iptables -nvL FORWARD 2>/dev/null || true; echo; iptables -t nat -nvL POSTROUTING 2>/dev/null || true; echo; ss -lntup 2>/dev/null || true; echo; ip netns list; echo; for ns in $(ip netns list | awk '{print $1}' | head -20); do echo === $ns ===; ip netns exec $ns ip -brief addr; ip netns exec $ns ip -s link; ip netns exec $ns ip route; ip netns exec $ns ip route show table 100 2>/dev/null || true; ip netns exec $ns ip route show table 200 2>/dev/null || true; ip netns exec $ns ip route get 10.19.174.103 2>/dev/null || true; ip netns exec $ns ip route get 10.19.174.103 mark 51820 2>/dev/null || true; ip netns exec $ns ip rule; ip netns exec $ns wg show all 2>/dev/null || true; done"
 		return []string{"sh", "-c", script}, "network snapshot (routes/rules/forward/NAT/namespaces)", nil
+	case "toolchain_host":
+		script := "uname -a; echo; for t in perf bpftrace gdb py-spy; do printf '%s: ' $t; command -v $t || echo MISSING; done; echo; grep -m1 'model name' /proc/cpuinfo"
+		return []string{"sh", "-c", script}, "host profiling toolchain + CPU model (read-only)", nil
 	case "gateway":
 		script := "docker exec zeg-mgw-go sh -c '/app/bin/zeg-mgw show xd-sdp 2>/dev/null || true'; echo; ip -s link show xd-sdp"
 		return []string{"sh", "-c", script}, "docker exec zeg-mgw-go zeg-mgw show xd-sdp (read-only)", nil
@@ -113,7 +117,7 @@ func kindList() string {
 		names = append(names, name)
 	}
 	// stable-ish order without importing sort for 5 items
-	order := []string{"system", "process", "sockets", "network", "gateway", "dmesg", "log_grep"}
+	order := []string{"system", "process", "sockets", "network", "gateway", "toolchain_host", "dmesg", "log_grep"}
 	out := make([]string, 0, len(order))
 	for _, name := range order {
 		for _, have := range names {
