@@ -19,6 +19,7 @@ usage() {
   --install-dir <dir>  清理指定安装目录（可重复传入）
   --all-users          root 专用：清理 /home 下所有用户的 quic-remote 安装
   --keep-config        保留 agent.yaml 配置目录
+  --keep-tuning        保留内核调优文件（/etc/sysctl.d、limits.d）
   -h, --help           显示本帮助
 
 不带参数时会自动识别：清掉本机能找到的 root 安装和当前用户的 user-mode 安装。
@@ -31,6 +32,7 @@ SERVICE_UNIT="/etc/systemd/system/sdp-perf-agent.service"
 USER_MODE=0
 ALL_USERS=0
 KEEP_CONFIG=0
+KEEP_TUNING=0
 declare -a TARGET_DIRS=()
 declare -a EXTRA_DIRS=()
 
@@ -40,6 +42,7 @@ while [ "$#" -gt 0 ]; do
     --install-dir) EXTRA_DIRS+=("${2:-}"); shift 2 ;;
     --all-users) ALL_USERS=1; shift ;;
     --keep-config) KEEP_CONFIG=1; shift ;;
+    --keep-tuning) KEEP_TUNING=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知选项: $1" >&2; usage >&2; exit 4 ;;
   esac
@@ -134,6 +137,68 @@ for dir in "${TARGET_DIRS[@]}"; do
   [ -n "$dir" ] && remove_install_dir "$dir"
 done
 
+
+# ---------------------------------------------------------------------------
+# 内核调优回滚
+#
+# install-agent.sh / the Agent itself persist two files:
+#   /etc/sysctl.d/99-sdp-perf-agent.conf
+#   /etc/security/limits.d/99-sdp-agent.conf
+# Both are applied at boot and both outlive an uninstall, so a recycled host
+# keeps a lowered fs.nr_open and can fail to mount /boot and /home on its next
+# reboot (SDP node 192.168.91.202, 2026-10-25).
+#
+# The removal is deliberately conservative, because the same knobs may have
+# been tuned by the software under test:
+#   * only the two well-known paths are touched
+#   * the file must carry our marker, otherwise it is somebody else's and is
+#     left alone
+#   * no attempt is made to "restore" old values. We never recorded them, and a
+#     guessed rollback is worse than leaving a raised limit in place. Dropping
+#     our file returns the knob to the kernel default, which is always >= our
+#     floor.
+#   * /etc/sysctl.conf, /etc/sysctl.d/* other than ours, /usr/lib/sysctl.d and
+#     the test program's own config are never read or modified
+# ---------------------------------------------------------------------------
+remove_kernel_tuning() {
+  local sysctl_file="/etc/sysctl.d/99-sdp-perf-agent.conf"
+  local limits_file="/etc/security/limits.d/99-sdp-agent.conf"
+  local removed=0
+
+  if [ "$KEEP_TUNING" = 1 ]; then
+    echo "   已按 --keep-tuning 保留内核调优文件"
+    return 0
+  fi
+
+  if [ -f "$sysctl_file" ]; then
+    # Marker check: a file at this path that we did not write is not ours.
+    if grep -q "SDP Performance.*Agent" "$sysctl_file" 2>/dev/null; then
+      rm -f "$sysctl_file" && echo "   已删除调优文件: $sysctl_file"
+      removed=1
+    else
+      echo "   [跳过] 文件无 SDP 标记，可能是其他程序写入: $sysctl_file"
+    fi
+  fi
+
+  if [ -f "$limits_file" ]; then
+    # limits.d entries carry no marker; recognise our exact body instead.
+    if grep -qx "\* soft nofile 1048576" "$limits_file" 2>/dev/null &&
+       grep -qx "root hard nproc 512000" "$limits_file" 2>/dev/null; then
+      rm -f "$limits_file" && echo "   已删除调优文件: $limits_file"
+      removed=1
+    else
+      echo "   [跳过] 文件内容不是 SDP Agent 写入的: $limits_file"
+    fi
+  fi
+
+  if [ "$removed" = 1 ]; then
+    # Re-read the remaining configuration so the running kernel drops our
+    # lowered ceilings immediately (fs.nr_open and friends).
+    sysctl --system >/dev/null 2>&1 || true
+    echo "   已重载 sysctl 配置，当前 fs.nr_open=$(cat /proc/sys/fs/nr_open 2>/dev/null)"
+  fi
+}
+
 if [ "$IS_ROOT" = 1 ]; then
   echo ">> 正在停止并禁用 sdp-perf-agent 服务..."
   systemctl stop sdp-perf-agent 2>/dev/null || true
@@ -146,6 +211,9 @@ if [ "$IS_ROOT" = 1 ]; then
     rm -rf "$ROOT_CONFIG_DIR"
   fi
 
+  echo ">> 正在回滚内核调优配置..."
+  remove_kernel_tuning
+
   echo ">> 正在检查并清理可能残留的虚拟网络命名空间..."
   if command -v ip >/dev/null 2>&1; then
     for ns in $(ip netns list 2>/dev/null | awk '$1 ~ /^sdp-client-/ {print $1}'); do
@@ -154,7 +222,7 @@ if [ "$IS_ROOT" = 1 ]; then
     done
   fi
 else
-  echo "[提示] 当前不是 root：系统级残留（systemd 服务、$ROOT_INSTALL_DIR、$ROOT_CONFIG_DIR、netns 命名空间）未清理。"
+  echo "[提示] 当前不是 root：系统级残留（systemd 服务、$ROOT_INSTALL_DIR、$ROOT_CONFIG_DIR、netns 命名空间、内核调优文件）未清理。"
   if [ -e "$ROOT_INSTALL_DIR" ] || [ -e "$SERVICE_UNIT" ] || [ -d "$ROOT_CONFIG_DIR" ]; then
     echo "       检测到系统级安装痕迹，请改用: sudo ./uninstall.sh"
   else

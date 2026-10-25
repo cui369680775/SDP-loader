@@ -71,9 +71,9 @@ func TestOfflineUninstallScriptRemovesUserModeInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, content := range map[string]string{
-		"agent.yaml":         "listen: \":18080\"\n",
-		"quic-remote-agent":  "binary",
-		"manifest.json":      "{}",
+		"agent.yaml":                            "listen: \":18080\"\n",
+		"quic-remote-agent":                     "binary",
+		"manifest.json":                         "{}",
 		filepath.Join("remote-jobs", "job.log"): "running\n",
 	} {
 		if err := os.WriteFile(filepath.Join(installDir, name), []byte(content), 0o644); err != nil {
@@ -95,5 +95,96 @@ func TestOfflineUninstallScriptRemovesUserModeInstall(t *testing.T) {
 	}
 	if strings.Contains(string(output), "[错误]") {
 		t.Fatalf("non-root uninstall must not error out\noutput:\n%s", output)
+	}
+}
+
+// Kernel tuning is persisted to /etc/sysctl.d and applied at the next boot, so
+// it outlives an uninstall. A host left with fs.nr_open pinned to 2097152 and
+// systemd DefaultLimitNOFILE above it fails to start udevd on reboot, which
+// takes /boot and /home down with it (SDP node 192.168.91.202, 2026-10-25).
+// The uninstall script therefore has to remove its own two files, while leaving
+// any similarly-named configuration written by the software under test intact.
+func TestOfflineUninstallScriptRevertsKernelTuning(t *testing.T) {
+	script := readOfflineUninstallScript(t)
+	for _, want := range []string{
+		"remove_kernel_tuning",
+		"--keep-tuning",
+		`/etc/sysctl.d/99-sdp-perf-agent.conf`,
+		`/etc/security/limits.d/99-sdp-agent.conf`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("offline uninstall.sh missing %q", want)
+		}
+	}
+
+	// The tuning rollback is system-wide and must sit inside the root gate.
+	rootGate := strings.Index(script, `if [ "$IS_ROOT" = 1 ]; then`)
+	revert := strings.Index(script, "\n  remove_kernel_tuning\n")
+	if rootGate < 0 || revert < 0 || revert < rootGate {
+		t.Fatalf("kernel tuning rollback must run inside the root gate (gate=%d revert=%d)", rootGate, revert)
+	}
+
+	// The same knobs may be owned by the product under test. Only a file that
+	// carries our marker may be deleted, and no "restore old value" guessing.
+	if !strings.Contains(script, "SDP Performance") {
+		t.Fatal("sysctl removal must verify the SDP marker before deleting")
+	}
+	// Only executable lines matter; the rationale above them may name paths.
+	var code []string
+	for _, line := range strings.Split(script, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		code = append(code, trimmed)
+	}
+	executable := strings.Join(code, "\n")
+	for _, forbidden := range []string{
+		"/usr/lib/sysctl.d",
+		"/etc/sysctl.conf",
+	} {
+		if strings.Contains(executable, forbidden) {
+			t.Fatalf("uninstall must never touch %q", forbidden)
+		}
+	}
+}
+
+// persistableSysctl is the online-deploy counterpart of the same fix: the
+// generated sysctl file must never lower a limit below what the kernel already
+// has, because it is applied at boot with nothing able to correct it.
+func TestSystemTuneUsesMaxOfCurrentAndTarget(t *testing.T) {
+	path := filepath.Join("..", "..", "cmd", "quic-remote-agent", "system_tune_linux.go")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	src := string(data)
+	if !strings.Contains(src, "persistableSysctl") {
+		t.Fatal("system_tune_linux.go must persist max(current, target), not a fixed floor")
+	}
+	// A bare literal assignment of fs.nr_open in the generated body would be the
+	// regression that broke node 202.
+	if strings.Contains(src, `"fs.nr_open = 2097152\n"`) {
+		t.Fatal("system_tune_linux.go still hardcodes fs.nr_open = 2097152")
+	}
+}
+
+// The offline installer writes the same file. It must compute the value rather
+// than emit a fixed literal.
+func TestInstallScriptComputesSysctlCeilings(t *testing.T) {
+	path := filepath.Join("..", "..", "scripts", "install-agent.sh")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	src := string(data)
+	if !strings.Contains(src, "max_sysctl()") {
+		t.Fatal("install-agent.sh must define max_sysctl to avoid lowering kernel limits")
+	}
+	if !strings.Contains(src, "fs.nr_open = $(max_sysctl fs/nr_open 2097152)") {
+		t.Fatal("install-agent.sh must persist max(current, target) for fs.nr_open")
+	}
+	if strings.Contains(src, "fs.nr_open = 2097152\n") {
+		t.Fatal("install-agent.sh still hardcodes fs.nr_open = 2097152")
 	}
 }
