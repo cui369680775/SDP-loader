@@ -161,7 +161,10 @@ done
 #     the test program's own config are never read or modified
 # ---------------------------------------------------------------------------
 remove_kernel_tuning() {
-  local sysctl_file="/etc/sysctl.d/99-sdp-perf-agent.conf"
+  # Both names are ours: "zz-" is current (it has to sort after the vendor's
+  # kylin.conf, see install-agent.sh) and "99-" is what older installs wrote.
+  local sysctl_file="/etc/sysctl.d/zz-sdp-perf-agent.conf"
+  local legacy_sysctl_file="/etc/sysctl.d/99-sdp-perf-agent.conf"
   local limits_file="/etc/security/limits.d/99-sdp-agent.conf"
   local removed=0
 
@@ -170,15 +173,16 @@ remove_kernel_tuning() {
     return 0
   fi
 
-  if [ -f "$sysctl_file" ]; then
+  for candidate in "$sysctl_file" "$legacy_sysctl_file"; do
+    [ -f "$candidate" ] || continue
     # Marker check: a file at this path that we did not write is not ours.
-    if grep -q "SDP Performance.*Agent" "$sysctl_file" 2>/dev/null; then
-      rm -f "$sysctl_file" && echo "   已删除调优文件: $sysctl_file"
+    if grep -q "SDP Performance.*Agent" "$candidate" 2>/dev/null; then
+      rm -f "$candidate" && echo "   已删除调优文件: $candidate"
       removed=1
     else
-      echo "   [跳过] 文件无 SDP 标记，可能是其他程序写入: $sysctl_file"
+      echo "   [跳过] 文件无 SDP 标记，可能是其他程序写入: $candidate"
     fi
-  fi
+  done
 
   if [ -f "$limits_file" ]; then
     # limits.d entries carry no marker; recognise our exact body instead.

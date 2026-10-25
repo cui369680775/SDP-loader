@@ -109,6 +109,7 @@ func TestOfflineUninstallScriptRevertsKernelTuning(t *testing.T) {
 	for _, want := range []string{
 		"remove_kernel_tuning",
 		"--keep-tuning",
+		`/etc/sysctl.d/zz-sdp-perf-agent.conf`,
 		`/etc/sysctl.d/99-sdp-perf-agent.conf`,
 		`/etc/security/limits.d/99-sdp-agent.conf`,
 	} {
@@ -186,5 +187,30 @@ func TestInstallScriptComputesSysctlCeilings(t *testing.T) {
 	}
 	if strings.Contains(src, "fs.nr_open = 2097152\n") {
 		t.Fatal("install-agent.sh still hardcodes fs.nr_open = 2097152")
+	}
+	// systemd-sysctl sorts merged sysctl.d basenames, and the Kylin V10 vendor
+	// file is "kylin.conf", which sorts after "99-". A 99- prefixed file is
+	// therefore applied first and its socket tuning is silently overwritten at
+	// boot. The prefix has to sort last.
+	if !strings.Contains(src, `sysctl_conf="/etc/sysctl.d/zz-sdp-perf-agent.conf"`) {
+		t.Fatal("install-agent.sh must write zz-sdp-perf-agent.conf so it applies after vendor kylin.conf")
+	}
+}
+
+// The persisted filename is load-bearing: a "99-" prefix loses to the Kylin
+// vendor file and the tuning is silently reverted on the next boot, so the Agent
+// has to use the same late-sorting name as the installer.
+func TestSystemTunePersistsUnderLateSortingName(t *testing.T) {
+	path := filepath.Join("..", "..", "cmd", "quic-remote-agent", "system_tune_linux.go")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	src := string(data)
+	if !strings.Contains(src, `"/etc/sysctl.d/zz-sdp-perf-agent.conf"`) {
+		t.Fatal("system_tune_linux.go must persist zz-sdp-perf-agent.conf, not the 99- name that vendor kylin.conf overrides")
+	}
+	if strings.Contains(src, `sysctlConf := "/etc/sysctl.d/99-sdp-perf-agent.conf"`) {
+		t.Fatal("system_tune_linux.go still writes the 99- name that loses to kylin.conf")
 	}
 }

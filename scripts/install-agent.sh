@@ -247,8 +247,22 @@ tune_kernel_parameters() {
     return 0
   fi
   echo "Applying Linux kernel network and high-concurrency tuning..."
-  local sysctl_conf="/etc/sysctl.d/99-sdp-perf-agent.conf"
+  # The filename decides when this file is applied. systemd-sysctl merges
+  # /usr/lib/sysctl.d, /run/sysctl.d and /etc/sysctl.d into a single list sorted
+  # by basename, so "99-" loses to the vendor file "kylin.conf" (k sorts after 9)
+  # and the vendor defaults silently win at boot: somaxconn 65535 -> 512,
+  # rmem_max 64M -> 2M, tcp_max_syn_backlog 65535 -> 2048. Verified on Kylin V10
+  # (systemd 243): a zz- prefixed name applies after kylin.conf and sticks.
+  local sysctl_conf="/etc/sysctl.d/zz-sdp-perf-agent.conf"
+  local legacy_sysctl_conf="/etc/sysctl.d/99-sdp-perf-agent.conf"
   mkdir -p /etc/sysctl.d /etc/security/limits.d
+
+  # Older installs wrote the 99- name. Leaving it behind would keep the stale
+  # ordering alive, so remove it once the replacement exists.
+  if [ -f "$legacy_sysctl_conf" ] && grep -q "SDP Performance" "$legacy_sysctl_conf" 2>/dev/null; then
+    rm -f "$legacy_sysctl_conf"
+    echo "  removed superseded tuning file: $legacy_sysctl_conf"
+  fi
 
   # Each value is max(current, target) so this file can only raise a limit.
   cat > "$sysctl_conf" <<EOF
