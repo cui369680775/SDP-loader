@@ -75,3 +75,11 @@ stdout.log
 # started from a subfolder; they are not source.
 src/node_modules/
 gui-modern/src/node_modules/
+
+# Vitest result caches. One of these was committed by accident and then
+# changed on every test run, so it polluted every diff.
+node_modules/
+
+# Stray build scratch and timestamped binary backups.
+.tmp_stage/
+*.exe.bak-*
