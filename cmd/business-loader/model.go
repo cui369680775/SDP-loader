@@ -183,11 +183,17 @@ type BusinessCapacitySummary struct {
 	HoldOpenConnectionWindows           []HoldOpenConnectionWindow `json:"hold_open_connection_windows,omitempty"`
 	NewBusinessConnections              int64                      `json:"new_business_connections"`
 	NewBusinessConnectionsPerSec        float64                    `json:"new_business_connections_per_sec"`
+	NewBusinessConnectionsPerSecAvg     float64                    `json:"new_business_connections_per_sec_avg"`
 	NewBusinessConnectionsPerSecPeak    float64                    `json:"new_business_connections_per_sec_peak"`
 	NewBusinessConnectionsPerSecBuckets map[string]int64           `json:"new_business_connections_per_sec_buckets,omitempty"`
 	ConnectionMode                      string                     `json:"connection_mode,omitempty"`
 	ConnectionPeakBasis                 string                     `json:"connection_peak_basis,omitempty"`
 	ConnectionRateBasis                 string                     `json:"connection_rate_basis,omitempty"`
+	// ConnectionRateSource states which statistic NewBusinessConnectionsPerSec
+	// actually holds. Without it a consumer cannot tell a steady one-second
+	// median from a cumulative average, and 27's fixed-window run reported
+	// 9727.8/s while only holding 4886 connections.
+	ConnectionRateSource                string                     `json:"connection_rate_source,omitempty"`
 }
 
 // HoldOpenConnectionWindow is the interval during which a namespace held the

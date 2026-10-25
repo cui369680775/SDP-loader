@@ -388,6 +388,10 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.UserContextOutput) != "" {
 		args = append(args, "-user-context-output", strings.TrimSpace(req.UserContextOutput))
 	}
+	// 只在明确配置时透传，保持老 Manager 的请求落在 loader 默认值上。
+	if req.FailureSampleLimit > 0 {
+		args = append(args, "-failure-sample-limit", fmt.Sprintf("%d", req.FailureSampleLimit))
+	}
 
 	cmd := exec.Command(s.loaderBin, args...)
 	cmd.Dir = jobDir

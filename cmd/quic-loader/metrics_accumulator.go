@@ -48,10 +48,19 @@ type loadMetricAccumulator struct {
 }
 
 func newLoadMetricAccumulator(cfg Config, started time.Time) *loadMetricAccumulator {
+	// Aggregator 已按 step 分桶，这里是每步上限。
+	// 0 表示调用方没指定（老 Agent/测试），用默认值；负数才是显式关闭。
+	failureLimit := cfg.FailureSampleLimit
+	if failureLimit == 0 {
+		failureLimit = clientruntime.DefaultFailureSampleLimit
+	}
+	if failureLimit < 0 {
+		failureLimit = 0
+	}
 	return &loadMetricAccumulator{
 		cfg:              cfg,
 		started:          started,
-		all:              clientruntime.NewAggregator(20),
+		all:              clientruntime.NewAggregator(failureLimit),
 		success:          clientruntime.NewAggregator(0),
 		stageAll:         clientruntime.NewAggregator(0),
 		stageSuccess:     clientruntime.NewAggregator(0),

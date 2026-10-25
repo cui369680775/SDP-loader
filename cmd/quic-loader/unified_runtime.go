@@ -50,6 +50,11 @@ type controlUnifiedWorker struct {
 	transport     *http3.Transport
 	metrics       chan<- StepMetric
 	contextWriter *userContextWriter
+	// session must live as long as the virtual user. Passing nil to runScenario
+	// rebuilds the once-set on every iteration, so a "login once then refresh"
+	// flow degraded into a full login chain per loop and reported 0% errors
+	// while measuring the wrong thing.
+	session       *userSession
 }
 
 func (w *controlUnifiedWorker) Initialize(context.Context) error {
@@ -72,7 +77,10 @@ func (w *controlUnifiedWorker) Iterate(context.Context) error {
 	if client == nil {
 		return fmt.Errorf("control HTTP client is not initialized")
 	}
-	ok, vars := runScenario(w.cfg, w.user, client, w.steps, "统一调度", w.keyManager, w.workerPair, nil, w.metrics, false)
+	if w.session == nil {
+		w.session = &userSession{}
+	}
+	ok, vars := runScenarioWithFlow(w.cfg, w.user, client, w.steps, "统一调度", w.keyManager, w.workerPair, nil, w.metrics, false, selectedControlFlow(w.cfg), w.session)
 	if w.contextWriter != nil && ok {
 		writeSuccessfulUserContext(w.contextWriter, w.user, vars, w.cfg)
 	}

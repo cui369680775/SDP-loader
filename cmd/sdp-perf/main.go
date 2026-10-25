@@ -24,7 +24,8 @@ Usage:
   sdp-perf <command> [options]
 
 Commands:
-  validate -t <plan>                  Validate a versioned TestSpec
+  validate -t <plan> [--strict-contract]
+                                      Validate a versioned TestSpec
   run -t <plan> [options]             Execute locally, on one Agent or a cluster
   status <run-id>                     Poll a saved run and print concise status
   stop <run-id>                       Controlled stop for all jobs in a run
@@ -41,6 +42,7 @@ Run options:
   -o, --report-dir <dir>              Report output directory
   --set key=value, -Jkey=value        Override a small automation field
   --detach                            Submit and return run ID without waiting
+  --strict-contract                   Reject off-contract ports/ladders (CI/acceptance)
   --timeout <duration>                CLI wait timeout; does not change request timeout
   -n                                  Compatibility alias for non-GUI mode
   -v, --verbose                       Include request details and polling diagnostics
@@ -126,6 +128,7 @@ func runValidate(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := newFlagSet("sdp-perf validate", stdout, stderr)
 	planPath := fs.String("test-plan", "", "TestSpec path")
 	fs.StringVar(planPath, "t", "", "TestSpec path")
+	strictContract := fs.Bool("strict-contract", false, "reject ports/ladders that deviate from the measurement contract")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			_, _ = fmt.Fprintln(stdout, cliUsage)
@@ -139,6 +142,12 @@ func runValidate(args []string, stdout, stderr io.Writer) (int, error) {
 	document, plan, err := loadPlan(*planPath)
 	if err != nil {
 		return 4, err
+	}
+	if *strictContract {
+		document.Spec.Execution.StrictContract = true
+		if err := document.Validate(); err != nil {
+			return 4, fmt.Errorf("strict contract: %w", err)
+		}
 	}
 	runtimePlan, err := workload.Compile(plan)
 	if err != nil {
@@ -167,6 +176,10 @@ func runTest(args []string, stdout, stderr io.Writer) (int, error) {
 	timeout := fs.Duration("timeout", 24*time.Hour, "CLI wait timeout")
 	verbose := fs.Bool("verbose", false, "verbose polling output")
 	fs.BoolVar(verbose, "v", false, "verbose polling output")
+	// CI and acceptance runs must refuse off-contract ports/ladders instead of
+	// silently producing a number that cannot be compared with the other
+	// environments. Interactive use leaves this off.
+	strictContract := fs.Bool("strict-contract", false, "reject ports/ladders that deviate from the measurement contract")
 	if err := fs.Parse(normalizeJMeterArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			_, _ = fmt.Fprintln(stdout, cliUsage)
@@ -180,6 +193,12 @@ func runTest(args []string, stdout, stderr io.Writer) (int, error) {
 	document, plan, err := loadPlan(*planPath)
 	if err != nil {
 		return 4, err
+	}
+	if *strictContract {
+		document.Spec.Execution.StrictContract = true
+		if err := document.Validate(); err != nil {
+			return 4, fmt.Errorf("strict contract: %w", err)
+		}
 	}
 	if err := applyCLIOverrides(&plan, setValues); err != nil {
 		return 4, err

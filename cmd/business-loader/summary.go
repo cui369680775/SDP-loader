@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"time"
 
@@ -52,7 +53,24 @@ func buildBusinessSummary(cfg BusinessConfig, result BusinessRunResult, start, e
 	summary.BusinessRPS = float64(summary.TotalRequests) / elapsed
 	summary.BusinessUploadMbps = bytesToMbps(overallAll.BytesSent, elapsed)
 	summary.BusinessDownloadMbps = bytesToMbps(overallAll.BytesRecv, elapsed)
-	summary.Capacity.NewBusinessConnectionsPerSec = float64(summary.Capacity.NewBusinessConnections) / elapsed
+	// Keep the old total/elapsed value only under an explicit average name.
+	// The per-second field must be a real one-second rate, otherwise a fixed
+	// CPS test reports a number that falls every second (27 reported 9727/s at
+	// 60s while only 9 new connections were opened in that second).
+	summary.Capacity.NewBusinessConnectionsPerSecAvg = float64(summary.Capacity.NewBusinessConnections) / elapsed
+	// NewBusinessConnectionsPerSec must only ever carry a steady one-second
+	// bucket median. The old code fell back to the cumulative average when the
+	// bucket evidence was too thin, which is how a fixed 5000-connection run
+	// with concurrency=1 reported 9727.8/s: 4886 successful dials spread over a
+	// 60s window can never be 9727 per second. A consumer that sees 0 here now
+	// knows the evidence was insufficient instead of reading a fabricated rate.
+	if steadyRate := sustainedDialRate(summary.Capacity.NewBusinessConnectionsPerSecBuckets); steadyRate > 0 {
+		summary.Capacity.NewBusinessConnectionsPerSec = steadyRate
+		summary.Capacity.ConnectionRateSource = "steady_one_second_bucket_median"
+	} else {
+		summary.Capacity.NewBusinessConnectionsPerSec = 0
+		summary.Capacity.ConnectionRateSource = "insufficient_one_second_buckets"
+	}
 	summary.Capacity.NewBusinessConnectionsPerSecPeak = result.Capacity.NewBusinessConnectionsPerSecPeak
 	summary.Capacity.ConnectionMode = cfg.ConnectionMode
 	if cfg.ConnectionMode == "request" {
@@ -155,4 +173,47 @@ func bytesToMbps(bytes int64, elapsed float64) float64 {
 		return 0
 	}
 	return float64(bytes) * 8 / elapsed / 1000 / 1000
+}
+
+// sustainedDialRate returns the median of successful-dial one-second buckets
+// after dropping the first and last bucket (ramp-up / drain). Sparse evidence
+// is rejected: {1:1295, 500:1295} has a 1295 median but covers only 2 of 500
+// seconds, so it must not be reported as a steady rate.
+func sustainedDialRate(raw map[string]int64) float64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	type bucket struct {
+		second int64
+		value  int64
+	}
+	points := make([]bucket, 0, len(raw))
+	for second, value := range raw {
+		parsed, err := strconv.ParseInt(second, 10, 64)
+		if err != nil || value < 0 {
+			continue
+		}
+		points = append(points, bucket{second: parsed, value: value})
+	}
+	if len(points) == 0 {
+		return 0
+	}
+	sort.Slice(points, func(i, j int) bool { return points[i].second < points[j].second })
+	steady := points
+	if len(points) > 4 {
+		steady = points[1 : len(points)-1]
+	}
+	if len(steady) < 5 {
+		return 0
+	}
+	span := steady[len(steady)-1].second - steady[0].second + 1
+	if span <= 0 || float64(len(steady))/float64(span) < 0.5 {
+		return 0
+	}
+	values := make([]int64, len(steady))
+	for i, point := range steady {
+		values[i] = point.value
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	return float64(values[(len(values)-1)/2])
 }

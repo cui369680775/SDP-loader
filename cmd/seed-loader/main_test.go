@@ -548,8 +548,8 @@ func TestCreateToolAppsUseSeparatePorts(t *testing.T) {
 		GatewayVIP:       "10.255.255.1",
 		ToolTargetIP:     "192.153.0.50",
 		ToolTargetIPMock: "192.153.0.51",
-		IperfAppPort:     10020,
-		MockAppPort:      10021,
+		IperfAppPort:     10021,
+		MockAppPort:      10022,
 	}
 	client := NewClient(Config{AdminBaseURL: server.URL})
 	iperfApp, err := client.CreateToolApp(cfg, "iperf", 0)
@@ -566,7 +566,7 @@ func TestCreateToolAppsUseSeparatePorts(t *testing.T) {
 	if !strings.HasPrefix(iperfApp.Name, "性能压测应用") || !strings.HasPrefix(mockApp.Name, "性能压测应用") {
 		t.Fatalf("tool apps must keep the seed app prefix for cleanup: iperf=%q mock=%q", iperfApp.Name, mockApp.Name)
 	}
-	if iperfApp.Port == mockApp.Port || iperfApp.Port != 10020 || mockApp.Port != 10021 {
+	if iperfApp.Port == mockApp.Port || iperfApp.Port != 10021 || mockApp.Port != 10022 {
 		t.Fatalf("tool apps must use separate ports, got iperf=%d mock=%d", iperfApp.Port, mockApp.Port)
 	}
 
@@ -577,8 +577,8 @@ func TestCreateToolAppsUseSeparatePorts(t *testing.T) {
 		protocols  []string
 		protocol   string
 	}{
-		{label: "iperf", targetIP: "192.153.0.50", portRange: "10020/10020", protocols: []string{"http", "udp", "tcp"}, protocol: "http/udp/tcp"},
-		{label: "mock", targetIP: "192.153.0.51", portRange: "10021/10021", protocols: []string{"http"}, protocol: "http"},
+		{label: "iperf", targetIP: "192.153.0.50", portRange: "10021/10021", protocols: []string{"http", "udp", "tcp"}, protocol: "http/udp/tcp"},
+		{label: "mock", targetIP: "192.153.0.51", portRange: "10022/10022", protocols: []string{"http"}, protocol: "http"},
 	}
 	for i, payload := range payloads {
 		displayType, _ := payload["displayType"].([]any)

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"quic-loader/internal/clientruntime"
 )
 
 func TestLoadMetricAccumulatorKeepsOnlyBoundedFailureEvidence(t *testing.T) {
@@ -21,8 +23,40 @@ func TestLoadMetricAccumulatorKeepsOnlyBoundedFailureEvidence(t *testing.T) {
 	if snapshot.all.Total != 1000 || snapshot.all.Groups["login"].Count != 1000 {
 		t.Fatalf("unexpected aggregate counts: %+v", snapshot.all)
 	}
-	if got := len(snapshot.all.FailureSamples); got != 20 {
-		t.Fatalf("failure samples = %d, want bounded limit 20", got)
+	if got := len(snapshot.all.FailureSamples); got != clientruntime.DefaultFailureSampleLimit {
+		t.Fatalf("failure samples = %d, want per-step limit %d", got, clientruntime.DefaultFailureSampleLimit)
+	}
+}
+
+// 回归：一个步骤快速失败不能吃掉其他步骤的采样配额。
+// 真实汇总里 accessPolicy 的业务错误在毫秒级落库，占满配额后
+// authInfo 的 2160 次超时一条报文都没留下。
+func TestLoadMetricAccumulatorKeepsSamplesForEveryStep(t *testing.T) {
+	started := time.Now()
+	metrics := newLoadMetricAccumulator(Config{FailureSampleLimit: 3}, started)
+	for i := 0; i < 500; i++ {
+		metrics.add(StepMetric{
+			At: started, Step: "accessPolicy", Success: false,
+			LatencyMs: 5, ErrorType: "biz_1112b0201", ErrorMsg: "business code",
+		})
+	}
+	for i := 0; i < 500; i++ {
+		metrics.add(StepMetric{
+			At: started, Step: "authInfo", Success: false,
+			LatencyMs: 10000, ErrorType: "timeout", ErrorMsg: "deadline exceeded",
+		})
+	}
+	snapshot := metrics.snapshot()
+	perStep := map[string]int{}
+	for _, sample := range snapshot.all.FailureSamples {
+		perStep[sample["step"].(string)]++
+	}
+	// limit=3 是总量，轮询后两步都有样本，不再是「一个步骤吃满」
+	if perStep["accessPolicy"] == 0 || perStep["authInfo"] == 0 {
+		t.Fatalf("per-step sampling starved a step: %+v", perStep)
+	}
+	if len(snapshot.all.FailureSamples) != 3 {
+		t.Fatalf("total failure samples = %d, want 3", len(snapshot.all.FailureSamples))
 	}
 }
 

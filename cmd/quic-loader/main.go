@@ -86,6 +86,40 @@ type Config struct {
 
 	LiveSummaryInterval time.Duration
 	UserContextOutput   string
+
+	// FailureSampleLimit caps how many failure samples are written to summary,
+	// per step (see clientruntime.Aggregator). A single flaky step used to eat
+	// the whole budget, leaving the step that actually failed 100% without any
+	// request/response evidence to inspect.
+	FailureSampleLimit int
+
+	// CLIOverrides records execution knobs pinned by the command line so
+	// mergeScenarioFile can keep them authoritative over the scenario file.
+	CLIOverrides map[string]bool
+}
+
+// cliOverridesOf snapshots which execution parameters were explicitly set.
+// Only parameters the Agent actually passes are considered, because the Agent
+// is the component that owns per-Agent concurrency/duration accounting.
+func cliOverridesOf(cfg Config) map[string]bool {
+	overrides := map[string]bool{}
+	set := flag.CommandLine
+	visit := func(name string) bool {
+		f := set.Lookup(name)
+		if f == nil {
+			return false
+		}
+		seen := false
+		set.Visit(func(v *flag.Flag) { if v.Name == name { seen = true } })
+		return seen
+	}
+	for _, name := range []string{"concurrency", "duration", "timeout", "iterations", "mode", "precheck", "precheck-target", "precheck-concurrency", "access-policy-rps"} {
+		if visit(name) {
+			overrides[name] = true
+		}
+	}
+	_ = cfg
+	return overrides
 }
 
 type LoadPhase struct {
@@ -438,6 +472,7 @@ func parseFlags() Config {
 	output := flag.String("output", filepath.Join("results", "quic-loader-"+time.Now().Format("20060102-150405")), "output directory")
 	liveSummaryInterval := flag.Duration("live-summary-interval", 0, "write live summary periodically, e.g. 5s; 0 disables")
 	userContextOutput := flag.String("user-context-output", "", "optional JSONL output of successful user contexts for business traffic")
+	failureSampleLimit := flag.Int("failure-sample-limit", 50, "max failure samples kept per step in summary")
 
 	flag.Parse()
 
@@ -465,12 +500,19 @@ func parseFlags() Config {
 		OutputDir:              *output,
 		LiveSummaryInterval:    *liveSummaryInterval,
 		UserContextOutput:      strings.TrimSpace(*userContextOutput),
+		FailureSampleLimit:     *failureSampleLimit,
 	}
 	if cfg.WireGuardPeerPublicKey == "" {
 		cfg.WireGuardPeerPublicKey = defaultWireGuardPeerPublicKey
 	}
 
 	if cfg.ScenarioFile != "" {
+		// Which execution knobs the caller pinned on the command line. The Agent
+		// always passes them (it splits one global target across N Agents), so a
+		// scenario file carrying the GUI's *global* concurrency must never win:
+		// three Agents each running the global number triples the real load and
+		// silently invalidates every capacity number.
+		cfg.CLIOverrides = cliOverridesOf(cfg)
 		merged, err := mergeScenarioFile(cfg, cfg.ScenarioFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "load scenario-file failed: %v\n", err)
@@ -518,27 +560,30 @@ func mergeScenarioFile(base Config, path string) (Config, error) {
 	if strings.TrimSpace(sf.Username) != "" {
 		cfg.Username = strings.TrimSpace(sf.Username)
 	}
-	if strings.TrimSpace(sf.Duration) != "" {
+	// Execution knobs: the command line wins when it set them, because the Agent
+	// has already apportioned this Agent's share of the global target.
+	pinned := func(name string) bool { return base.CLIOverrides[name] }
+	if strings.TrimSpace(sf.Duration) != "" && !pinned("duration") {
 		d, e := time.ParseDuration(strings.TrimSpace(sf.Duration))
 		if e != nil {
 			return base, fmt.Errorf("scenario duration invalid: %w", e)
 		}
 		cfg.Duration = d
 	}
-	if sf.Iterations > 0 {
+	if sf.Iterations > 0 && !pinned("iterations") {
 		cfg.Iterations = sf.Iterations
 	}
-	if sf.Concurrency > 0 {
+	if sf.Concurrency > 0 && !pinned("concurrency") {
 		cfg.Concurrency = sf.Concurrency
 	}
-	if strings.TrimSpace(sf.Timeout) != "" {
+	if strings.TrimSpace(sf.Timeout) != "" && !pinned("timeout") {
 		d, e := time.ParseDuration(strings.TrimSpace(sf.Timeout))
 		if e != nil {
 			return base, fmt.Errorf("scenario timeout invalid: %w", e)
 		}
 		cfg.Timeout = d
 	}
-	if strings.TrimSpace(sf.Mode) != "" {
+	if strings.TrimSpace(sf.Mode) != "" && !pinned("mode") {
 		cfg.Mode = Mode(strings.TrimSpace(sf.Mode))
 	}
 	if strings.TrimSpace(sf.Scenario) != "" {
@@ -547,16 +592,16 @@ func mergeScenarioFile(base Config, path string) (Config, error) {
 	if sf.Insecure != nil {
 		cfg.Insecure = *sf.Insecure
 	}
-	if sf.Precheck != nil {
+	if sf.Precheck != nil && !pinned("precheck") {
 		cfg.Precheck = *sf.Precheck
 	}
-	if sf.PrecheckTarget > 0 {
+	if sf.PrecheckTarget > 0 && !pinned("precheck-target") {
 		cfg.PrecheckTarget = sf.PrecheckTarget
 	}
-	if sf.PrecheckConcurrency > 0 {
+	if sf.PrecheckConcurrency > 0 && !pinned("precheck-concurrency") {
 		cfg.PrecheckConcurrency = sf.PrecheckConcurrency
 	}
-	if sf.AccessPolicyRPS >= 0 {
+	if sf.AccessPolicyRPS >= 0 && !pinned("access-policy-rps") {
 		cfg.AccessPolicyRPS = sf.AccessPolicyRPS
 	}
 	if strings.TrimSpace(sf.OutputDir) != "" {
@@ -1560,15 +1605,28 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 					}
 					workerPair = &pair
 				}
+				// One iteration == one virtual user. Pinning the worker to a single
+				// account and looping it re-emitted the same user context on every
+				// iteration, which made per_user WireGuard keys collide and capped
+				// client pools at exactly concurrency (context 17 duplicated
+				// context 6, 7, ...). Rotate the identity per iteration instead;
+				// sessions stay keyed by username so a returning user keeps its
+				// token and keys and never replays another identity's credentials.
+				sessions := map[string]*userSession{}
 				for i := start; i < cfg.Iterations; i += workers {
-					user := users[i%len(users)]
+					user := iterationUser(users, i)
+					session := sessions[user.Username]
+					if session == nil {
+						session = &userSession{}
+						sessions[user.Username] = session
+					}
 					client := sharedClient
 					var transportToClose *http3.Transport
 					if cfg.Mode == ModeNewConnection {
 						transportToClose = newHTTP3Transport(cfg)
 						client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 					}
-					success, ctx := runScenario(cfg, user, client, steps, "固定负载", keyManager, workerPair, nil, metricsCh, true)
+					success, ctx := runScenarioWithFlow(cfg, user, client, steps, "固定负载", keyManager, workerPair, nil, metricsCh, true, selectedControlFlow(cfg), session)
 					if success {
 						writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
 					}
@@ -1625,9 +1683,19 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 					}
 					workerPair = &pair
 				}
+				// A virtual user is a worker, not an iteration: it keeps the same
+				// identity for the whole stage. Sessions are keyed by user because a
+				// session carries that user's token and wireguard keys -- sharing one
+				// across rotating users would replay the first user's credentials.
+				workerIndex := atomic.AddUint64(&cursor, 1) - 1
+				user := users[workerIndex%uint64(len(users))]
+				sessions := map[string]*userSession{}
 				for time.Now().Before(deadline) {
-					n := atomic.AddUint64(&cursor, 1)
-					user := users[(n-1)%uint64(len(users))]
+					session := sessions[user.Username]
+					if session == nil {
+						session = &userSession{}
+						sessions[user.Username] = session
+					}
 
 					client := sharedClient
 					var transportToClose *http3.Transport
@@ -1636,7 +1704,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 						client = &http.Client{Transport: transportToClose, Timeout: cfg.Timeout}
 					}
 
-					success, ctx := runScenario(phaseCfg, user, client, phaseSteps, phase.Name, keyManager, workerPair, accessPolicyLimiter, metricsCh, false)
+					success, ctx := runScenarioWithFlow(phaseCfg, user, client, phaseSteps, phase.Name, keyManager, workerPair, accessPolicyLimiter, metricsCh, false, selectedControlFlow(phaseCfg), session)
 					if success {
 						writeSuccessfulUserContext(contextWriter, user, ctx, cfg)
 					}
@@ -1664,6 +1732,21 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 		_ = sharedTransport.Close()
 	}
 	return result
+}
+
+// iterationUser picks the account for one iteration of the fixed-iteration
+// (client-pool onboarding) path. Every iteration must consume a distinct row:
+// reusing one account per worker re-emitted the same user context, and the
+// Agent then rejected the pool with "duplicates private_key" once the pool
+// exceeded the worker count.
+func iterationUser(users []User, iteration int) User {
+	if len(users) == 0 {
+		return User{}
+	}
+	if iteration < 0 {
+		iteration = 0
+	}
+	return users[iteration%len(users)]
 }
 
 func precheckUsers(cfg Config, users []User) ([]User, error) {
@@ -1695,7 +1778,15 @@ func precheckUsers(cfg Config, users []User) ([]User, error) {
 				}
 				state := map[string]string{"sessionId": newJMeterSessionID()}
 				body := bodyAuthInfo(u, cfg, state)
-				_, status, respBody, err := doPOST(client, cfg, "/controller/authn/authInfo", nil, body)
+				resp, status, respBody, err := doPOST(client, cfg, "/controller/authn/authInfo", nil, body)
+				// doPOST returns a business error for code != 0/200, but a proxy or
+				// gateway can still answer 200 with an empty envelope. Treat only a
+				// real authInfo payload as "this account exists", otherwise a
+				// non-existent user is admitted and then retried forever inside the
+				// load loop (79500 failed authInfo calls in one 90s stage).
+				if err == nil && !authInfoPayloadUsable(resp) {
+					err = errors.New("authInfo returned no usable payload")
+				}
 				if err == nil {
 					n := atomic.AddUint64(&validCount, 1)
 					validCh <- u
@@ -1745,6 +1836,23 @@ func precheckUsers(cfg Config, users []User) ([]User, error) {
 	return out, nil
 }
 
+// authInfoPayloadUsable reports whether an authInfo response actually proves the
+// account exists. The controller answers 200/biz-OK for real users; anything
+// without a data object (or with an explicit "用户不存在" message) is invalid.
+func authInfoPayloadUsable(resp APIResponse) bool {
+	if resp.Data == nil {
+		return false
+	}
+	if m, ok := resp.Data.(map[string]any); ok && len(m) == 0 {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(resp.Msg))
+	if strings.Contains(msg, "用户不存在") || strings.Contains(msg, "user not exist") {
+		return false
+	}
+	return true
+}
+
 func compactJSONForLog(v any, max int) string {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -1763,7 +1871,20 @@ func newHTTP3Transport(cfg Config) *http3.Transport {
 }
 
 func runScenario(cfg Config, user User, client *http.Client, steps []scenarioStep, phaseName string, keyManager *wireGuardKeyManager, workerPair *wireGuardKeyPair, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool) (bool, map[string]string) {
-	return runScenarioWithFlow(cfg, user, client, steps, phaseName, keyManager, workerPair, accessPolicyLimiter, metricsCh, debugOnce, selectedControlFlow(cfg))
+	return runScenarioWithFlow(cfg, user, client, steps, phaseName, keyManager, workerPair, accessPolicyLimiter, metricsCh, debugOnce, selectedControlFlow(cfg), nil)
+}
+
+// userSession is the per-virtual-user state that must outlive a single
+// scenario iteration. A flow's "once" group means "once per user", not "once
+// per iteration": a login chain followed by a refreshToken loop models a user
+// who authenticates once and then keeps the session alive. Building a fresh
+// Executor for every iteration silently reset its once-set, so every loop pass
+// re-ran authInfo/mfa/login/accessPolicy and the run measured a login storm
+// instead of a steady-state online-user load.
+type userSession struct {
+	ctx   map[string]string
+	once  map[string]struct{}
+	ready bool
 }
 
 func selectedControlFlow(cfg Config) map[string]any {
@@ -1781,23 +1902,34 @@ func selectedControlFlow(cfg Config) map[string]any {
 	return nil
 }
 
-func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []scenarioStep, phaseName string, keyManager *wireGuardKeyManager, workerPair *wireGuardKeyPair, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool, rawFlow map[string]any) (bool, map[string]string) {
-	sessionID := newJMeterSessionID()
-	ctx := map[string]string{
-		"token":          user.Token,
-		"preTicket":      user.PreTicket,
-		"sessionId":      sessionID,
-		"IP":             cfg.Host,
-		"ControllerPort": strconv.Itoa(cfg.Port),
-		"ipController":   net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
+func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []scenarioStep, phaseName string, keyManager *wireGuardKeyManager, workerPair *wireGuardKeyPair, accessPolicyLimiter <-chan time.Time, metricsCh chan<- StepMetric, debugOnce bool, rawFlow map[string]any, session *userSession) (bool, map[string]string) {
+	if session == nil {
+		session = &userSession{}
 	}
-	if keyManager != nil {
-		pair, err := keyManager.Resolve(user, workerPair)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "wireguard key setup failed for user=%s devId=%s: %v\n", user.Username, user.DevID, err)
-			return false, ctx
+	var ctx map[string]string
+	if session.ready && session.ctx != nil {
+		// Same virtual user, next iteration: keep the variables the login chain
+		// produced (token, accessPolicy keys) so the loop body refreshes the
+		// existing session instead of authenticating again.
+		ctx = session.ctx
+	} else {
+		sessionID := newJMeterSessionID()
+		ctx = map[string]string{
+			"token":          user.Token,
+			"preTicket":      user.PreTicket,
+			"sessionId":      sessionID,
+			"IP":             cfg.Host,
+			"ControllerPort": strconv.Itoa(cfg.Port),
+			"ipController":   net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
 		}
-		injectWireGuardContext(ctx, pair, keyManager.PeerPublicKey())
+		if keyManager != nil {
+			pair, err := keyManager.Resolve(user, workerPair)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "wireguard key setup failed for user=%s devId=%s: %v\n", user.Username, user.DevID, err)
+				return false, ctx
+			}
+			injectWireGuardContext(ctx, pair, keyManager.PeerPublicKey())
+		}
 	}
 	if debugOnce {
 		fmt.Printf("[debug] start user=%s steps=%d\n", user.Username, len(steps))
@@ -1916,6 +2048,7 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 	if len(rawFlow) > 0 {
 		root, _, err := flow.FromScenario(map[string]any{"flow": rawFlow})
 		if err != nil {
+			reportFlowFailure(metricsCh, phaseName, "flow_parse", err)
 			return false, ctx
 		}
 		executor := &flow.Executor{Condition: func(expression string) (bool, error) {
@@ -1927,9 +2060,16 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 			}
 			return runStep(step)
 		}}
+		// Carry the once-set across iterations of the same virtual user so a
+		// "once" login group runs exactly once per user, not once per loop pass.
+		if session.once != nil {
+			executor.RestoreOnce(session.once)
+		}
 		if err := executor.Execute(context.Background(), root); err != nil {
+			reportFlowFailure(metricsCh, phaseName, "flow_execute", err)
 			return false, ctx
 		}
+		session.ctx, session.once, session.ready = ctx, executor.OnceSet(), true
 		return true, ctx
 	}
 	for _, step := range steps {
@@ -1938,6 +2078,24 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 		}
 	}
 	return true, ctx
+}
+
+// reportFlowFailure makes a flow-level parse/execute error visible in the run
+// metrics. Before this, both branches returned false without emitting a
+// StepMetric, so a mis-parsed flow produced a 0% error rate and the caller
+// could not tell "no flow" from "flow silently ignored".
+func reportFlowFailure(metricsCh chan<- StepMetric, phaseName, step string, err error) {
+	if metricsCh == nil {
+		return
+	}
+	metricsCh <- StepMetric{
+		Phase:     phaseName,
+		Step:      step,
+		Success:   false,
+		ErrorType: "flow_error",
+		ErrorMsg:  err.Error(),
+		At:        time.Now(),
+	}
 }
 
 func shouldRetryUserContextRequest(cfg Config, status int, err error) bool {

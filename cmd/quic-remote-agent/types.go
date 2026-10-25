@@ -27,6 +27,9 @@ type StartRequest struct {
 	PrecheckConcurrency    int            `json:"precheck_concurrency"`
 	AccessPolicyRPS        int            `json:"access_policy_rps"`
 	PullIntervalSec        int            `json:"pull_interval_sec"`
+	// FailureSampleLimit caps failure samples kept per step in summary;
+	// 0 falls back to the loader default so old Agents keep working.
+	FailureSampleLimit int `json:"failure_sample_limit"`
 
 	CSVContent string `json:"csv_content"`
 	CSVName    string `json:"csv_name"`

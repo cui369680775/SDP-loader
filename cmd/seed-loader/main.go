@@ -272,10 +272,10 @@ func validateConfig(cfg *Config) error {
 		cfg.ToolTargetIPMock = ""
 	}
 	if cfg.IperfAppPort <= 0 {
-		cfg.IperfAppPort = 10020
+		cfg.IperfAppPort = 10021
 	}
 	if cfg.MockAppPort <= 0 {
-		cfg.MockAppPort = 10021
+		cfg.MockAppPort = 10022
 	}
 	if strings.TrimSpace(cfg.AuthValidStart) == "" {
 		cfg.AuthValidStart = time.Now().Format("2006-01-02") + " 00:00:00"
