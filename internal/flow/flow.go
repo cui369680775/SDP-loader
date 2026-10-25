@@ -278,6 +278,35 @@ type Executor struct {
 	once      map[string]struct{}
 }
 
+// RestoreOnce seeds the executor with the once-keys already satisfied by a
+// previous execution. A virtual user runs one scenario per iteration, but a
+// "once" node means "once per user" (log in once, then keep refreshing the
+// session), so the caller must carry this set across iterations. Without it a
+// fresh Executor re-runs the login chain on every pass and the measured load
+// becomes a login storm instead of steady-state online users.
+func (e *Executor) RestoreOnce(seen map[string]struct{}) {
+	if len(seen) == 0 {
+		return
+	}
+	e.once = make(map[string]struct{}, len(seen))
+	for key := range seen {
+		e.once[key] = struct{}{}
+	}
+}
+
+// OnceSet exposes the satisfied once-keys so the caller can persist them for
+// the next iteration of the same virtual user.
+func (e *Executor) OnceSet() map[string]struct{} {
+	if len(e.once) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(e.once))
+	for key := range e.once {
+		seen[key] = struct{}{}
+	}
+	return seen
+}
+
 func (e *Executor) Execute(ctx context.Context, root Node) error {
 	if err := Validate(root); err != nil {
 		return err

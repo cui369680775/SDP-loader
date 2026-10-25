@@ -24,6 +24,12 @@ func LatencyBucketBounds() []int64 {
 	return append([]int64(nil), latencyBoundsMs[:]...)
 }
 
+// DefaultFailureSampleLimit is the total number of failure samples written to
+// summary when the caller does not ask for a specific number. The budget is
+// shared fairly across steps: a single fast-failing step must not be able to
+// starve every other step of request/response evidence.
+const DefaultFailureSampleLimit = 50
+
 type Metric struct {
 	Group     string
 	Success   bool
@@ -57,7 +63,13 @@ type Aggregator struct {
 	success      int64
 	fail         int64
 	groups       map[string]*GroupSnapshot
-	failures     []map[string]any
+	// 失败样本按 Group（步骤/接口）分桶保存，Snapshot 时再轮询混合。
+	// 原来的实现是一个全局先到先得的列表，配额被「先落库」的失败占满。
+	// 快失败会挤掉慢失败：accessPolicy 返回 HTTP 200 + 业务错误码，立即落库；
+	// authInfo 的超时要等满 timeout_ms 才落库。真实数据里 20 条配额全被
+	// accessPolicy 占掉，2160 次超时的 authInfo 一条报文都没留下。
+	failures     map[string][]map[string]any
+	failureOrder []string
 	failureLimit int
 }
 
@@ -65,7 +77,11 @@ func NewAggregator(failureLimit int) *Aggregator {
 	if failureLimit < 0 {
 		failureLimit = 0
 	}
-	return &Aggregator{groups: map[string]*GroupSnapshot{}, failureLimit: failureLimit}
+	return &Aggregator{
+		groups:       map[string]*GroupSnapshot{},
+		failures:     map[string][]map[string]any{},
+		failureLimit: failureLimit,
+	}
 }
 
 func (a *Aggregator) Add(metric Metric) {
@@ -76,8 +92,17 @@ func (a *Aggregator) Add(metric Metric) {
 		a.success++
 	} else {
 		a.fail++
-		if len(a.failures) < a.failureLimit && metric.Failure != nil {
-			a.failures = append(a.failures, cloneMap(metric.Failure))
+		// 每个 group 各自最多缓存 failureLimit 条，输出时再按 limit 总量轮询。
+		// 分桶缓存保证「步骤数 × limit」这个内存上界（步骤数来自场景定义，通常个位数），
+		// 也不会因为某个步骤刷得太快而把别人的样本挤掉。
+		if metric.Failure != nil && a.failureLimit > 0 {
+			bucket := a.failures[metric.Group]
+			if len(bucket) < a.failureLimit {
+				if _, seen := a.failures[metric.Group]; !seen {
+					a.failureOrder = append(a.failureOrder, metric.Group)
+				}
+				a.failures[metric.Group] = append(bucket, cloneMap(metric.Failure))
+			}
 		}
 	}
 	group := a.groups[metric.Group]
@@ -106,11 +131,44 @@ func (a *Aggregator) Snapshot() Snapshot {
 		copyValue.Histogram = cloneHistogram(value.Histogram)
 		groups[key] = copyValue
 	}
-	failures := make([]map[string]any, 0, len(a.failures))
-	for _, failure := range a.failures {
-		failures = append(failures, cloneMap(failure))
-	}
+	failures := a.interleaveFailures()
 	return Snapshot{Total: a.total, Success: a.success, Fail: a.fail, Groups: groups, FailureSamples: failures}
+}
+
+// interleaveFailures 按顺序在各 group 之间轮询取样本，直到用完 failureLimit。
+// 组内保持时间顺序，组间公平：只要有 N 个步骤失败过，前 N 条样本就覆盖 N 个步骤，
+// 不会出现「一个步骤吃掉全部配额」。
+func (a *Aggregator) interleaveFailures() []map[string]any {
+	if a.failureLimit <= 0 || len(a.failureOrder) == 0 {
+		return make([]map[string]any, 0)
+	}
+	limit := a.failureLimit
+	total := 0
+	for _, group := range a.failureOrder {
+		total += len(a.failures[group])
+	}
+	if total < limit {
+		limit = total
+	}
+	out := make([]map[string]any, 0, limit)
+	for cursor := 0; len(out) < limit; cursor++ {
+		progressed := false
+		for _, group := range a.failureOrder {
+			bucket := a.failures[group]
+			if cursor >= len(bucket) {
+				continue
+			}
+			progressed = true
+			out = append(out, cloneMap(bucket[cursor]))
+			if len(out) >= limit {
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return out
 }
 
 func PercentileMs(group GroupSnapshot, quantile float64) int64 {

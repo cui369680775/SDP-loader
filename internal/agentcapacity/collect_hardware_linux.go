@@ -137,7 +137,13 @@ func readDiskDevices() []DiskDevice {
 		if data, err := os.ReadFile(filepath.Join("/sys/block", name, "device/model")); err == nil {
 			model = strings.TrimSpace(string(data))
 		}
-		devices = append(devices, DiskDevice{Name: name, SizeBytes: sectors * 512, Rotational: rotational == 1, Model: model})
+		devices = append(devices, DiskDevice{
+			Name:       name,
+			SizeBytes:  sectors * 512,
+			Rotational: rotational == 1,
+			Model:      model,
+			MediaType:  classifyDiskMedia(model, rotational == 1),
+		})
 	}
 	return devices
 }

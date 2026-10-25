@@ -94,3 +94,35 @@ func TestExecutorReportsNestedRandomBranchPath(t *testing.T) {
 		t.Fatalf("event = %+v", event)
 	}
 }
+// A virtual user executes its scenario once per iteration, but a "once" node
+// means "once per user": log in once, then keep the session alive. Without
+// RestoreOnce/OnceSet the executor forgets its once-set between iterations and
+// re-runs the whole login chain every pass, turning an online-user test into a
+// login storm. This pins the carry-over contract.
+func TestExecutorOnceSetSurvivesAcrossIterations(t *testing.T) {
+	root := Node{ID: "root", Kind: KindSequence, Enabled: true, Children: []Node{
+		{ID: "login", Kind: KindOnce, Enabled: true, Scope: ScopeUser, Children: []Node{
+			{ID: "authInfo", Kind: KindAction, Enabled: true, Action: map[string]any{"action": "authInfo"}},
+		}},
+		{ID: "refresh", Kind: KindAction, Enabled: true, Action: map[string]any{"action": "refreshToken"}},
+	}}
+	calls := map[string]int{}
+	var seen map[string]struct{}
+	for iteration := 0; iteration < 5; iteration++ {
+		executor := &Executor{Action: func(_ context.Context, node Node, _ int) error {
+			calls[node.ID]++
+			return nil
+		}}
+		executor.RestoreOnce(seen)
+		if err := executor.Execute(context.Background(), root); err != nil {
+			t.Fatal(err)
+		}
+		seen = executor.OnceSet()
+	}
+	if calls["authInfo"] != 1 {
+		t.Fatalf("login chain ran %d times across 5 iterations, want 1", calls["authInfo"])
+	}
+	if calls["refresh"] != 5 {
+		t.Fatalf("refresh ran %d times, want 5", calls["refresh"])
+	}
+}

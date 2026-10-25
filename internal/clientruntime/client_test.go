@@ -43,6 +43,52 @@ func TestAggregatorKeepsBoundedEvidence(t *testing.T) {
 	}
 }
 
+// 回归：某个步骤先落库不能吃掉全部采样配额。
+// 真实数据里 accessPolicy 的快速业务错误在毫秒级落库，占满了 20 条配额；
+// authInfo 的超时要等满 timeout 才落库，2160 次失败一条报文都没留下。
+func TestAggregatorSamplesFailuresPerStep(t *testing.T) {
+	aggregator := NewAggregator(4)
+	for i := 0; i < 100; i++ {
+		aggregator.Add(Metric{Group: "authInfo", Success: false, Failure: map[string]any{"step": "authInfo", "index": i}})
+	}
+	for i := 0; i < 3; i++ {
+		aggregator.Add(Metric{Group: "accessPolicy", Success: false, Failure: map[string]any{"step": "accessPolicy", "index": i}})
+	}
+	snapshot := aggregator.Snapshot()
+	if len(snapshot.FailureSamples) != 4 {
+		t.Fatalf("failure samples=%d want 4", len(snapshot.FailureSamples))
+	}
+	byStep := map[string]int{}
+	for _, sample := range snapshot.FailureSamples {
+		byStep[sample["step"].(string)]++
+	}
+	// 轮询取样：a0 b0 a1 b1，配额 4 正好各占一半
+	if byStep["accessPolicy"] != 2 || byStep["authInfo"] != 2 {
+		t.Fatalf("per-step sampling not interleaved: %+v", byStep)
+	}
+}
+
+func TestAggregatorInterleavesGroupsBeforeFillingOne(t *testing.T) {
+	aggregator := NewAggregator(6)
+	for i := 0; i < 10; i++ {
+		aggregator.Add(Metric{Group: "a", Success: false, Failure: map[string]any{"step": "a", "index": i}})
+	}
+	for i := 0; i < 10; i++ {
+		aggregator.Add(Metric{Group: "b", Success: false, Failure: map[string]any{"step": "b", "index": i}})
+	}
+	snapshot := aggregator.Snapshot()
+	if len(snapshot.FailureSamples) != 6 {
+		t.Fatalf("failure samples=%d want 6", len(snapshot.FailureSamples))
+	}
+	// 交替输出：a0 b0 a1 b1 a2 b2
+	want := []string{"a", "b", "a", "b", "a", "b"}
+	for i, sample := range snapshot.FailureSamples {
+		if sample["step"].(string) != want[i] {
+			t.Fatalf("sample %d = %v, want %s", i, sample["step"], want[i])
+		}
+	}
+}
+
 func TestPercentileMsUsesNearestRank(t *testing.T) {
 	group := GroupSnapshot{Count: 3, Histogram: map[string]int64{"10": 1, "25": 1, "30000": 1}}
 	if got := PercentileMs(group, .95); got != 30000 {

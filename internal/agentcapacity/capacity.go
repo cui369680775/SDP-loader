@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -17,14 +18,60 @@ const (
 	StatusInvalid  Status = "invalid"
 )
 
-// DiskDevice 描述一块物理磁盘。终端管理的「资源」列要展示磁盘大小与 SSD/机械，
-// /sys/block/<dev>/queue/rotational 是唯一无需 root、跨发行版稳定的判定依据；型号
-// 取 device/model，仅作展示。
+// DiskDevice 描述一块磁盘。终端管理的「资源」列要展示磁盘大小与介质类型。
+//
+// Rotational 是 /sys/block/<dev>/queue/rotational 的原始值，只代表「块设备驱动
+// 怎么声明自己」，在虚拟机上并不等于底层介质：QEMU 把 scsi-hd 默认声明成
+// rotational=1，于是所有虚拟盘都上报「机械」（2026-10-23 实测 6 台 QEMU 虚拟机
+// 12 块盘全部 ROTA=1，而宿主机是 SSD）。所以这个字段只能作原始事实保留，
+// 不能直接拿来下结论。
+//
+// MediaType 是归一化后的结论："ssd" / "hdd" / "unknown"。虚拟/云盘型号一律记
+// unknown —— 宁可显示「未识别」，也不能把虚拟盘误标成机械误导选型。
 type DiskDevice struct {
 	Name       string `json:"name"`
 	SizeBytes  uint64 `json:"size_bytes"`
 	Rotational bool   `json:"rotational"`
 	Model      string `json:"model,omitempty"`
+	MediaType  string `json:"media_type"`
+}
+
+// DiskMediaType 归一化磁盘介质结论。
+const (
+	DiskMediaSSD     = "ssd"
+	DiskMediaHDD     = "hdd"
+	DiskMediaUnknown = "unknown"
+)
+
+// virtualDiskModels 命中即视为虚拟/云盘：这些设备的 rotational 由 hypervisor
+// 声明，与宿主机真实介质无关，不能据此判定 SSD/机械。
+var virtualDiskModels = []string{
+	"qemu harddisk",
+	"qemu virtual disk",
+	"vmware virtual disk",
+	"virtual disk",
+	"vbox harddisk",
+	"virtual hd",
+	"msft virtual disk",
+	"amazon elastic block store",
+	"nvme amazon",
+	"aliyun",
+	"google persistentdisk",
+}
+
+// classifyDiskMedia 根据型号与 rotational 给出介质结论。型号命中虚拟盘直接
+// unknown；否则才用 rotational 判断，这与物理机上的语义一致。
+func classifyDiskMedia(model string, rotational bool) string {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	for _, marker := range virtualDiskModels {
+		if strings.Contains(lower, marker) {
+			return DiskMediaUnknown
+		}
+	}
+	if rotational {
+		return DiskMediaHDD
+	}
+	return DiskMediaSSD
 }
 
 type HostSnapshot struct {

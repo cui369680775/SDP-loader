@@ -1,13 +1,18 @@
 package testspec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+	"quic-loader/internal/contract"
 	"quic-loader/internal/workload"
 )
 
@@ -42,6 +47,12 @@ type ExecutionSpec struct {
 	AgentLabel    map[string]string `json:"agentLabels,omitempty" yaml:"agentLabels,omitempty"`
 	AgentSelector Selector          `json:"agentSelector,omitempty" yaml:"agentSelector,omitempty"`
 	FailFast      *bool             `json:"failFast,omitempty" yaml:"failFast,omitempty"`
+	// StrictContract rejects any value that would make this run
+	// incomparable with the other environments: non-contract ports,
+	// hand-edited ladders, or a ladder that does not match the specialty.
+	// Acceptance runs, CI and MCP tools set this; interactive GUI edits do
+	// not, so exploratory work stays possible.
+	StrictContract bool `json:"strictContract,omitempty" yaml:"strictContract,omitempty"`
 }
 
 type Selector struct {
@@ -77,6 +88,24 @@ func Parse(data []byte, yamlInput bool) (Document, error) {
 	return document, nil
 }
 
+// Hash returns a stable identity for the document. Marshalling through
+// interface{} normalises key order, so a cosmetic edit does not change the
+// identity of a plan while any behavioural change does.
+func Hash(document Document) string {
+	canonical, err := json.Marshal(document)
+	if err != nil {
+		canonical = []byte(fmt.Sprintf("%+v", document))
+	}
+	var decoded any
+	if err := json.Unmarshal(canonical, &decoded); err == nil {
+		if compact, err := json.Marshal(decoded); err == nil {
+			canonical = compact
+		}
+	}
+	sum := sha256.Sum256(canonical)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 func (d Document) Validate() error {
 	if d.APIVersion != APIVersionV1 {
 		return fmt.Errorf("unsupported apiVersion %q", d.APIVersion)
@@ -90,7 +119,104 @@ func (d Document) Validate() error {
 	if len(d.Spec.Workload) == 0 {
 		return errors.New("spec.workload is required")
 	}
+	if d.Spec.Execution.StrictContract {
+		if err := d.validateContract(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// validateContract enforces the cross-environment measurement contract. It is
+// deliberately a separate, opt-in pass: exploratory GUI runs may still use a
+// custom port, but anything that feeds a comparison table must be strict.
+func (d Document) validateContract() error {
+	if environmentRef := strings.TrimSpace(d.Spec.EnvironmentRef); environmentRef != "" {
+		if _, ok := contract.FindEnvironment(environmentRef); !ok {
+			return fmt.Errorf("spec.environmentRef %q is not a known environment (want one of 103/104/27 or the host address)", environmentRef)
+		}
+	}
+
+	if specialty := strings.TrimSpace(d.Spec.Specialty); specialty != "" {
+		if !contract.IsKnownSpecialty(specialty) {
+			return fmt.Errorf("spec.specialty %q is not a known specialty (want one of %s)", specialty, strings.Join(knownSpecialties(), ", "))
+		}
+		if raw, ok := d.Spec.Workload["ladder"]; ok {
+			steps, err := intSlice(raw)
+			if err != nil {
+				return fmt.Errorf("spec.workload.ladder: %w", err)
+			}
+			if err := contract.ValidateLadder(specialty, steps); err != nil {
+				return err
+			}
+		}
+	}
+
+	iperfPort, hasIperf := intField(d.Spec.Workload, "iperfPort", "iperf_port")
+	mockPort, hasMock := intField(d.Spec.Workload, "mockPort", "mock_port")
+	if hasIperf || hasMock {
+		return contract.ValidateServicePorts(iperfPort, mockPort)
+	}
+	return nil
+}
+
+func knownSpecialties() []string {
+	specialties := append([]string(nil), contract.Specialties...)
+	sort.Strings(specialties)
+	return specialties
+}
+
+func intField(source map[string]any, keys ...string) (int, bool) {
+	for _, key := range keys {
+		raw, ok := source[key]
+		if !ok {
+			continue
+		}
+		switch value := raw.(type) {
+		case int:
+			return value, true
+		case int64:
+			return int(value), true
+		case float64:
+			return int(value), true
+		case string:
+			parsed, err := strconv.Atoi(strings.TrimSpace(value))
+			if err == nil {
+				return parsed, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func intSlice(raw any) ([]int, error) {
+	items, ok := raw.([]any)
+	if !ok {
+		if typed, typedOK := raw.([]int); typedOK {
+			return append([]int(nil), typed...), nil
+		}
+		return nil, fmt.Errorf("must be a list of integers, got %T", raw)
+	}
+	steps := make([]int, 0, len(items))
+	for _, item := range items {
+		switch value := item.(type) {
+		case int:
+			steps = append(steps, value)
+		case int64:
+			steps = append(steps, int(value))
+		case float64:
+			steps = append(steps, int(value))
+		case string:
+			parsed, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil {
+				return nil, fmt.Errorf("must contain integers, got %q", value)
+			}
+			steps = append(steps, parsed)
+		default:
+			return nil, fmt.Errorf("must contain integers, got %T", item)
+		}
+	}
+	return steps, nil
 }
 
 func (d Document) WorkloadPlan() (workload.Plan, error) {
