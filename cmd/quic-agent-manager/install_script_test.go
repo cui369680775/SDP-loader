@@ -438,7 +438,10 @@ func TestAgentUpdateRejectsMissingRequiredBundleFiles(t *testing.T) {
 
 func TestAgentUpdatePreflightMustConfirmReachableCurrentBundle(t *testing.T) {
 	bundleDir := t.TempDir()
-	for _, name := range []string{"quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader"} {
+	// Keep this list in sync with Server.requiredRemoteBundleFiles: the fixture
+	// has to contain every file the preflight demands, or the test asserts on
+	// the completeness error instead of the behaviour it is checking.
+	for _, name := range []string{"quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "wireguard-go"} {
 		if err := os.WriteFile(filepath.Join(bundleDir, name), []byte(name), 0o755); err != nil {
 			t.Fatal(err)
 		}
