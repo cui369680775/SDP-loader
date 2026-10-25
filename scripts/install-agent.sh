@@ -588,21 +588,39 @@ preinstall_managed_categraf() {
 preinstall_managed_categraf || echo ">> Categraf preinstall skipped" >&2
 
 if [ "$USER_MODE" = 1 ]; then
-  # User mode: no systemd. Run the Agent in the background with nohup and
-  # keep a pid file for upgrades. A user cron @reboot entry is printed below.
-  nohup "$INSTALL_DIR/quic-remote-agent" -config "$CONFIG_PATH" > "$INSTALL_DIR/agent.log" 2>&1 &
+  # User mode: no systemd. A bare nohup leaves the Agent permanently offline
+  # after any crash (observed 2026-10-22: two nodes sat dead for hours with the
+  # host still reachable), so the background process is a supervisor loop that
+  # restarts the Agent whenever it exits. The pid file holds the supervisor,
+  # which is what upgrades must kill to stop the whole tree.
+  cat > "$INSTALL_DIR/run-agent.sh" <<EOF
+#!/usr/bin/env bash
+# Supervisor: restart the Agent after a crash or a clean exit.
+DIR="\$(cd "\$(dirname "\$0")" && pwd)"
+while true; do
+  "\$DIR/quic-remote-agent" -config "$CONFIG_PATH" >> "\$DIR/agent.log" 2>&1
+  code=\$?
+  echo "[supervisor] agent exited code=\$code at \$(date -Is); restarting in 5s" >> "\$DIR/agent.log"
+  sleep 5
+done
+EOF
+  chmod +x "$INSTALL_DIR/run-agent.sh"
+  nohup "$INSTALL_DIR/run-agent.sh" > /dev/null 2>&1 &
   echo "$!" > "$INSTALL_DIR/agent.pid"
   cat > "$INSTALL_DIR/restart-agent.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="\$(cd "\$(dirname "\$0")" && pwd)"
 if [ -f "\$DIR/agent.pid" ]; then
-  kill "\$(cat "\$DIR/agent.pid")" 2>/dev/null || true
+  pid="\$(cat "\$DIR/agent.pid")"
+  kill "\$pid" 2>/dev/null || true
+  # The supervisor forwards nothing, so also stop the Agent it launched.
+  pkill -P "\$pid" 2>/dev/null || true
   sleep 1
 fi
-nohup "\$DIR/quic-remote-agent" -config "$CONFIG_PATH" > "\$DIR/agent.log" 2>&1 &
+nohup "\$DIR/run-agent.sh" > /dev/null 2>&1 &
 echo \$! > "\$DIR/agent.pid"
-echo "Agent restarted, pid \$(cat "\$DIR/agent.pid")"
+echo "Agent supervisor restarted, pid \$(cat "\$DIR/agent.pid")"
 EOF
   chmod +x "$INSTALL_DIR/restart-agent.sh"
 else
@@ -611,6 +629,10 @@ else
 Description=SDP Performance Test Agent
 After=network-online.target
 Wants=network-online.target
+# A crashing Agent must keep being restarted. The default StartLimitBurst=5/10s
+# turns a crash loop into a permanently failed unit, which is exactly how a node
+# stayed offline for hours on 2026-10-22 even though Restart=always was set.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

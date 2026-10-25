@@ -362,3 +362,29 @@ finally {
 }
 
 Write-Host "bundle ready: $bundle"
+
+# 桌面版 Manager 用 -bundle-dir 指向 dist\desktop-windows-amd64\dist\<bundleLeaf>，
+# 而不是这里刚生成的 dist\<bundleLeaf>。只跑本脚本时那份副本不会更新，页面就会
+# 把已经升级过的 Agent 判成"构建过旧/安装包不一致"（实际是 Manager 端包旧）。
+# 所以每次构建后同步一份过去，保证"谁在跑"和"谁在发"是同一个包。
+$portableDist = Join-Path $root "dist\desktop-windows-amd64\dist"
+if (Test-Path $portableDist) {
+  $portableBundle = Join-Path $portableDist $bundleLeaf
+  [void](New-Item -ItemType Directory -Path $portableBundle -Force)
+  $sourceNames = @{}
+  foreach ($file in (Get-ChildItem -LiteralPath $bundle -Recurse -File)) {
+    $relative = $file.FullName.Substring($bundle.Length).TrimStart("\")
+    $sourceNames[$relative] = $true
+    $target = Join-Path $portableBundle $relative
+    [void](New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force)
+    Copy-Item -LiteralPath $file.FullName -Destination $target -Force
+  }
+  foreach ($file in (Get-ChildItem -LiteralPath $portableBundle -Recurse -File)) {
+    $relative = $file.FullName.Substring($portableBundle.Length).TrimStart("\")
+    if (-not $sourceNames.ContainsKey($relative)) { Remove-Item -LiteralPath $file.FullName -Force }
+  }
+  if (Test-Path $outArchive) {
+    Copy-Item -LiteralPath $outArchive -Destination (Join-Path $portableDist "$bundleLeaf.tar.gz") -Force
+  }
+  Write-Host "[OK] Synced portable desktop bundle: $portableBundle"
+}

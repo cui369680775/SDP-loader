@@ -384,14 +384,32 @@ function Get-TauriInputHash {
   )
 }
 
+function Get-TauriReleaseDir {
+  param([string]$GuiDir)
+  # CARGO_TARGET_DIR redirects cargo output; ignoring it made the packager copy
+  # whatever stale exe happened to sit in src-tauri/target/release while the
+  # freshly built one landed elsewhere. That is a silent "I built it but the
+  # page still shows old code" failure — exactly the class of bug this script
+  # exists to prevent.
+  $override = $env:CARGO_TARGET_DIR
+  if (-not [string]::IsNullOrWhiteSpace($override)) {
+    if ([System.IO.Path]::IsPathRooted($override)) {
+      return (Join-Path $override "release")
+    }
+    return (Join-Path (Join-Path $GuiDir $override) "release")
+  }
+  return (Join-Path $GuiDir "src-tauri\target\release")
+}
+
 function Ensure-TauriBuild {
   param(
     [string]$GuiDir,
     [switch]$Force
   )
 
-  $releaseExe = Join-Path $GuiDir "src-tauri\target\release\quic-loader-gui-modern.exe"
-  $marker = Join-Path $GuiDir "src-tauri\target\release\.tauri-input.sha256"
+  $releaseDir = Get-TauriReleaseDir -GuiDir $GuiDir
+  $releaseExe = Join-Path $releaseDir "quic-loader-gui-modern.exe"
+  $marker = Join-Path $releaseDir ".tauri-input.sha256"
   $hash = Get-TauriInputHash -GuiDir $GuiDir
   $current = ""
   if (Test-Path $marker) {
@@ -447,7 +465,11 @@ function Build-GoRuntime {
     @{ Name = "quic-remote-agent.exe"; Package = ".\cmd\quic-remote-agent" },
     @{ Name = "quic-agent-manager.exe"; Package = ".\cmd\quic-agent-manager" },
     @{ Name = "agentctl.exe"; Package = ".\cmd\agentctl" },
-    @{ Name = "sdp-perf.exe"; Package = ".\cmd\sdp-perf" }
+    @{ Name = "sdp-perf.exe"; Package = ".\cmd\sdp-perf" },
+    # The AI 智能诊断 page starts this from the Manager, so it has to ship in
+    # the same directory. Missing it turns the page's start button into a 500
+    # that looks like a code bug rather than a packaging gap.
+    @{ Name = "sdp-perf-mcp.exe"; Package = ".\cmd\sdp-perf-mcp" }
   )
   Push-Location $RootDir
   try {
@@ -506,7 +528,7 @@ Invoke-BuildStep "Frontend build" { Ensure-FrontendBuild -GuiDir $guiDir -Force:
 
 Invoke-BuildStep "Tauri release build" { Ensure-TauriBuild -GuiDir $guiDir -Force:$CleanFrontend }
 
-$releaseExe = Join-Path $guiDir "src-tauri\target\release\quic-loader-gui-modern.exe"
+$releaseExe = Join-Path (Get-TauriReleaseDir -GuiDir $guiDir) "quic-loader-gui-modern.exe"
 $portableDir = Join-Path $rootDir "dist\desktop-windows-amd64"
 $toolsDir = Join-Path $portableDir "tools"
 $resultDir = Join-Path $portableDir "result"
@@ -520,6 +542,19 @@ $portableBundleDir = Join-Path $portableDir "dist\$portableBundleLeaf"
 if (-not (Test-Path $releaseExe)) {
   throw "Desktop EXE not found: $releaseExe"
 }
+# A packaged exe older than the frontend it should embed means the copy source
+# is wrong (e.g. CARGO_TARGET_DIR moved the real output). Refuse instead of
+# shipping a binary that silently lacks this build's UI changes.
+$guiIndex = Join-Path $guiDir "dist\index.html"
+if (Test-Path $guiIndex) {
+  $exeTime = (Get-Item -LiteralPath $releaseExe).LastWriteTimeUtc
+  $distTime = (Get-Item -LiteralPath $guiIndex).LastWriteTimeUtc
+  if ($exeTime -lt $distTime.AddMinutes(-2)) {
+    throw ("Desktop EXE is older than the frontend dist " +
+      "(exe=$($exeTime.ToString('u')) dist=$($distTime.ToString('u'))). " +
+      "Check CARGO_TARGET_DIR: expected output under $(Split-Path $releaseExe -Parent)")
+  }
+}
 if (-not (Test-Path $runtimeDir)) {
   throw "Runtime directory not found: $runtimeDir"
 }
@@ -530,13 +565,31 @@ foreach ($dir in @($portableDir, $toolsDir, $resultDir, $scriptsDir, $configDir,
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
 }
 Copy-Item -LiteralPath $releaseExe -Destination (Join-Path $portableDir "sdp_perfload.exe") -Force
-foreach ($name in @("quic-agent-manager.exe", "quic-remote-agent.exe", "agentctl.exe", "sdp-perf.exe", "quic-loader.exe", "business-loader.exe", "seed-loader.exe", "wg-loader.exe", "iperf3.exe", "msys-2.0.dll", "msys-crypto-3.dll")) {
+
+# Remove-PortableDirectory wipes the whole tree, so the license has to be put
+# back on every rebuild. It is not a build output (it is issued per customer),
+# so it lives in the repo root; if it is absent we keep whatever was already
+# in the portable dir instead of shipping an unlicensed package that shows the
+# "未找到许可证" dialog on launch.
+$licenseSrc = Join-Path $rootDir "license.dat"
+$licenseDst = Join-Path $portableDir "license.dat"
+$licenseFallback = Join-Path $env:LOCALAPPDATA "SDPPerfLoad\license.dat"
+if (Test-Path -LiteralPath $licenseSrc) {
+  Copy-Item -LiteralPath $licenseSrc -Destination $licenseDst -Force
+  Write-Host "[INFO] Bundled license.dat"
+} elseif (Test-Path -LiteralPath $licenseFallback) {
+  Copy-Item -LiteralPath $licenseFallback -Destination $licenseDst -Force
+  Write-Host "[INFO] Bundled license.dat (from LOCALAPPDATA)"
+} else {
+  Write-Host "[WARN] license.dat not found; the portable package will ask for one on launch."
+}
+foreach ($name in @("quic-agent-manager.exe", "quic-remote-agent.exe", "agentctl.exe", "sdp-perf.exe", "sdp-perf-mcp.exe", "quic-loader.exe", "business-loader.exe", "seed-loader.exe", "wg-loader.exe", "iperf3.exe", "msys-2.0.dll", "msys-crypto-3.dll")) {
   $src = Join-Path $runtimeDir $name
   if (Test-Path $src) {
     Copy-Item -LiteralPath $src -Destination (Join-Path $toolsDir $name) -Force
   }
 }
-foreach ($required in @("quic-agent-manager.exe", "quic-remote-agent.exe", "agentctl.exe", "sdp-perf.exe", "quic-loader.exe", "business-loader.exe", "seed-loader.exe", "wg-loader.exe")) {
+foreach ($required in @("quic-agent-manager.exe", "quic-remote-agent.exe", "agentctl.exe", "sdp-perf.exe", "sdp-perf-mcp.exe", "quic-loader.exe", "business-loader.exe", "seed-loader.exe", "wg-loader.exe")) {
   if (-not (Test-Path (Join-Path $toolsDir $required))) {
     throw "Portable directory missing required runtime: $required"
   }
