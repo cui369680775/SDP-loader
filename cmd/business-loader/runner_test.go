@@ -62,8 +62,13 @@ func TestRunBusinessLoadSequenceExtractsAndUsesBusinessVariables(t *testing.T) {
 			},
 		},
 	}
+	// Bound the run by iteration count, not by wall clock: with a 200ms
+	// deadline a loaded machine could expire before the first scenario ran,
+	// and the test then failed on an empty metrics set rather than on the
+	// extractor it is meant to check.
 	cfg := BusinessConfig{
-		Duration:           200 * time.Millisecond,
+		Duration:           time.Minute,
+		Iterations:         5,
 		Concurrency:        1,
 		Timeout:            2 * time.Second,
 		KeepAlive:          true,
