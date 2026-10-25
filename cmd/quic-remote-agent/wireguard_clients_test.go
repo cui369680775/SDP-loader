@@ -2398,6 +2398,28 @@ func TestWireGuardClientsTopUpDoesNotSelfDeadlockOnCursorOverride(t *testing.T) 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected the top-up to start, got %d: %s", rec.Code, rec.Body.String())
 	}
+	// The handler returns as soon as the pipeline is dispatched, so the
+	// background top-up is still writing into dir. Let it settle before
+	// t.TempDir cleanup runs, otherwise RemoveAll races the writer and the
+	// test fails on Windows with "directory is not empty".
+	waitForWireGuardJobSettled(t, job)
+}
+
+// waitForWireGuardJobSettled blocks until the job leaves the running state, so
+// a test that starts a background pipeline does not race TempDir cleanup.
+func waitForWireGuardJobSettled(t *testing.T, job *jobrunner.Job) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		job.Mu.Lock()
+		status := job.Status
+		job.Mu.Unlock()
+		if status != "running" && status != "starting" && status != "stopping" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Logf("job %s did not settle within 5s; TempDir cleanup may race the pipeline", job.ID)
 }
 
 func TestWireGuardClientsTopUpRejectsPoolWithoutClients(t *testing.T) {
