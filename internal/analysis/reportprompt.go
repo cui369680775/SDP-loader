@@ -25,6 +25,7 @@ const reportSectionSystemPrompt = `你是「性能测试报告撰写」引擎，
 8. 架构图约束：需要画架构图时，用 diagram 块给出分层的节点与连线（layers/nodes/edges），节点必须能对应真实存在的组件，禁止编造组件名。
 9. 输出格式：只输出一个 JSON 对象，不要 Markdown 代码块、不要任何解释性文字。
 10. 禁止复读：同一章节内不得出现内容重复的段落；同一 block_id 在同一章节内只允许引用一次；不同章节之间不要照抄相同的概述句或背景句（概述只在最相关的那一节写一次，其余章节直接进入本节内容）。
+11. 篇幅与主题约束：section.guidance 是该节的内容边界，只覆盖其中点名的事实与结果；模板没有要求的背景、系统介绍、方法论和后续章节内容一律不写。每段只保留一个重点，目标 80-160 个汉字；无新证据就不继续扩展。按模板层级控制总量：一级章节 3-6 段，二级章节 1-3 段，三级及以下章节 1 段；概述、准出、总结类章节另见「额外写作约束」。
 
 JSON Schema（严格遵守字段名与取值）：
 {
@@ -39,7 +40,7 @@ JSON Schema（严格遵守字段名与取值）：
   "digest": "本节一句话摘要，20-60 字，供全文总结引用"
 }
 
-写作要求：正文用中文书面语，3-8 个段落，先结论后依据；引用具体数值与时间点；不得使用"大概""可能"描述有数据支撑的事实。`
+写作要求：正文用中文书面语，先结论后依据；引用具体数值与时间点；不得使用"大概""可能"描述有数据支撑的事实。硬上限：所有 paragraph.text 的总字数不得超过「额外写作约束」的总正文上限；每个 paragraph.text 不得超过 200 个汉字。`
 
 // ReportSystemPrompt 暴露报告专用 system prompt（测试与深链路复用）。
 func ReportSystemPrompt() string { return reportSectionSystemPrompt }
@@ -60,12 +61,16 @@ func BuildReportSectionMessagesWithSystem(system string, built BuiltContext, sec
 		"id":       section.ID,
 		"title":    section.Title,
 		"level":    section.Level,
-		"guidance": clip(section.Guidance, 4000),
+		"guidance": clip(section.Guidance, 600),
 	})
 	if err == nil {
 		user.Write(sectionJSON)
 	}
 	user.WriteString("\n</section>\n")
+
+	user.WriteString("\n额外写作约束：\n")
+	user.WriteString(sectionWritingConstraint(section))
+	user.WriteString("\n")
 
 	if len(prior) > 0 {
 		user.WriteString("\n<prior_sections>（已写好的章节摘要，供总结类章节收敛全文；不得重复其内容细节）\n")
@@ -106,6 +111,36 @@ func BuildReportSectionMessagesWithSystem(system string, built BuiltContext, sec
 		{Role: "system", Content: system},
 		{Role: "user", Content: user.String()},
 	}
+}
+
+// sectionWritingConstraint turns the fixed heading into an explicit length and
+// topic budget. Guidance remains authoritative: if it asks for more detail the
+// model may use the upper bound, but it can never invent an unrelated chapter.
+func sectionWritingConstraint(section ReportSection) string {
+	var topic string
+	switch {
+	case strings.Contains(section.Title, "概述"), strings.Contains(section.Title, "总述"), strings.Contains(section.Title, "摘要"):
+		topic = "只写全文最核心的结论、数据质量和主要风险；不展开测试方法、系统架构或逐项结果。"
+	case strings.Contains(section.Title, "准出"), strings.Contains(section.Title, "验收"), strings.Contains(section.Title, "结论"), strings.Contains(section.Title, "评估"):
+		topic = "只引用规则引擎结果并说明主要限制；不得复述测试过程或逐项数据。"
+	case strings.Contains(section.Title, "总结"), strings.Contains(section.Title, "汇总"), strings.Contains(section.Title, "改进"):
+		topic = "只聚合已有章节摘要中的关键事实；不得新增未在摘要中出现的结论。"
+	default:
+		topic = "只写本节标题与 guidance 点名的内容；不需要开头交代背景。"
+	}
+	if section.Guidance != "" {
+		topic += " guidance 是内容边界：未要求的内容不写。"
+	}
+	var budget string
+	switch {
+	case section.Level <= 1:
+		budget = "正文 3-6 段；总正文不超过 900 汉字。"
+	case section.Level == 2:
+		budget = "正文 1-3 段；总正文不超过 450 汉字。"
+	default:
+		budget = "正文 1 段；总正文不超过 180 汉字。"
+	}
+	return topic + " " + budget + " 每段目标 80-160 个汉字；如证据不足，用更短、更聚焦的段落，不得用背景知识凑字数。"
 }
 
 // BuildReportSectionRepairMessages re-asks the model after a validation

@@ -29,6 +29,8 @@ func ParseSectionAnswer(content string) (SectionAnswer, error) {
 // SanitizeSectionAnswer enforces the report contract on one generated section:
 //   - the answer must target the section that was asked for,
 //   - paragraph evidence_refs are filtered to keys actually provided,
+//   - paragraph length is capped so one runaway answer cannot flood the
+//     template (prompt asks for 80-160 chars; 220 allows natural endings),
 //   - table/figure references must exist in the block catalog, and table data
 //     is filled in from the measured records (never from the model),
 //   - diagram edges must point at nodes the model declared,
@@ -76,7 +78,7 @@ func SanitizeSectionAnswer(answer *SectionAnswer, section ReportSection, built B
 		position := index + 1
 		switch block.Type {
 		case BlockKindParagraph:
-			block.Text = clip(strings.TrimSpace(block.Text), 6000)
+			block.Text = clip(strings.TrimSpace(block.Text), 220)
 			block.Caption = clip(strings.TrimSpace(block.Caption), 200)
 			if block.Text == "" {
 				warnf("第 %d 个块缺少 text，已丢弃", position)

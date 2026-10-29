@@ -1531,3 +1531,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Add reply style and custom instruction settings with explicit string patching, prompt composition, persistence and legacy fallback.
 - Cover streaming order, non-streaming providers, provider errors, approval actions and settings round trips.
 ---
+
+## 2026-10-29 :: bc694d2 :: feat(gui): add a streaming assistant workspace
+
+- Replace the assistant drawer with a persistent, searchable session sidebar grouped by day.
+- Render streamed deltas, live tool progress and step counts while preserving partial responses on transport failures.
+- Propagate approval actions and the step limit from final events, and treat a stream without a terminal event as an explicit error.
+- Add bounded reply rendering, reply-style controls, settings, attachments and session management tests.
+---

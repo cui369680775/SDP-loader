@@ -432,3 +432,37 @@ func TestBuildReportSectionRepairMessagesCarryIssues(t *testing.T) {
 		t.Error("修复轮未携带校验问题")
 	}
 }
+
+func TestBuildReportSectionMessagesAddSectionBudget(t *testing.T) {
+	built := BuiltContext{EvidenceKeys: []string{"runs[0].data.basic"}}
+	messages := BuildReportSectionMessages(built, testSection(), nil, "")
+	user := messages[1].Content
+	for _, want := range []string{
+		"额外写作约束",
+		"正文 1-3 段",
+		"不超过 450 汉字",
+		"每段目标 80-160 个汉字",
+		"guidance 是内容边界",
+	} {
+		if !strings.Contains(user, want) {
+			t.Errorf("用户消息缺少章节约束 %q", want)
+		}
+	}
+	if strings.Contains(messages[0].Content, "3-8 个段落") {
+		t.Error("系统提示仍包含统一长文要求")
+	}
+}
+
+func TestSanitizeSectionAnswerCapsRunawayParagraph(t *testing.T) {
+	built := BuiltContext{EvidenceKeys: []string{"runs[0].data.basic"}}
+	long := strings.Repeat("冗", 6000)
+	answer := &SectionAnswer{
+		SectionID: "5.1",
+		Blocks:    []ReportBlock{{Type: BlockKindParagraph, Text: long, EvidenceRefs: []string{"runs[0].data.basic"}}},
+	}
+	SanitizeSectionAnswer(answer, testSection(), built, nil, reportRuns())
+	// clip 会在达到上限后追加省略号，所以允许 220 字 + 1 个标记字符。
+	if got := len([]rune(answer.Blocks[0].Text)); got > 221 {
+		t.Fatalf("段落字数 = %d, 超过硬上限 221", got)
+	}
+}
