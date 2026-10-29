@@ -1562,3 +1562,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Use the recorded run start time for imported trend samples and expose the current page in workflow headings.
 - Add focused tests for debug outcomes, spaced aliases and imported trend timestamps.
 ---
+
+## 2026-10-29 :: ab32679 :: test(e2e): cover streaming assistant responses
+
+- Add an isolated Manager scenario with a timed SSE LLM stub that verifies event order, incremental delivery and final reply assembly.
+- Assert the legacy JSON path and reply-style prompt injection remain intact, including clearing a custom instruction.
+- Run the new streaming scenario from the aggregate e2e script and document its coverage and isolation constraints.
+---
