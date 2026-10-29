@@ -1523,3 +1523,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Fall back to plain JSON when a gateway ignores stream=true, and retain the existing retry behavior for transient upstream failures.
 - Cover split UTF-8-safe chunks, parallel tool calls, usage, provider errors, empty streams and the e2e stub shape.
 ---
+
+## 2026-10-29 :: b314208 :: feat(agent): stream assistant replies and customize response style
+
+- Add an SSE endpoint path that reports step, tool, delta, final and error events while preserving the JSON contract for older clients.
+- Carry approval actions, the effective step limit and trace through the final event so pending writes remain actionable in the GUI.
+- Add reply style and custom instruction settings with explicit string patching, prompt composition, persistence and legacy fallback.
+- Cover streaming order, non-streaming providers, provider errors, approval actions and settings round trips.
+---

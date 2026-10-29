@@ -110,7 +110,34 @@ export type AssistantSettings = {
   step_budget_autonomous: number;
   attachment_max_age_days: number;
   attachment_max_megabytes: number;
+  /** How much prose the model may produce. Server normalises unknown values. */
+  reply_style?: string;
+  /** Free-form addition to the system prompt; empty means "none". */
+  reply_instruction?: string;
   updated_at?: string;
+};
+
+export type ReplyStyleOption = { value: string; label: string };
+
+/**
+ * The styles the server accepts. The list is duplicated here only for the
+ * select's options; the server remains the authority and falls back to
+ * "concise" for anything it does not know.
+ */
+export const REPLY_STYLE_OPTIONS: ReplyStyleOption[] = [
+  { value: "concise", label: "简练准确（默认）" },
+  { value: "detailed", label: "详细论证" },
+  { value: "verbatim", label: "只给结论，不复述过程" }
+];
+
+/** Settings fields that the drawer can edit, as sent to the server. */
+export type AssistantSettingsPatch = {
+  step_budget_confirm?: number;
+  step_budget_autonomous?: number;
+  attachment_max_age_days?: number;
+  attachment_max_megabytes?: number;
+  reply_style?: string;
+  reply_instruction?: string;
 };
 
 export type AssistantSettingLimits = {
@@ -140,6 +167,15 @@ export type ChatMessage = {
   /** Server-reported tool steps for this reply, rendered as a checklist. */
   steps?: string[];
   compacted?: boolean;
+  /**
+   * True while tokens are still arriving. The bubble renders a caret and skips
+   * the "expanded" trimming so a growing answer does not jump around.
+   */
+  streaming?: boolean;
+  /** Tool labels seen during this reply, in order, while it is still running. */
+  liveTools?: string[];
+  /** Which step of the loop produced the current text ("2/18"). */
+  liveStep?: string;
 };
 
 export type SkillDraft = {
@@ -153,6 +189,7 @@ export type SkillDraft = {
 
 export const SKILL_STORAGE_KEY = "ai-diagnostics-skill";
 export const AUTONOMOUS_STORAGE_KEY = "ai-diagnostics-autonomous";
+export const SIDEBAR_STORAGE_KEY = "ai-diagnostics-sidebar";
 
 export const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 export const MAX_TEXT_RUNES = 60000;

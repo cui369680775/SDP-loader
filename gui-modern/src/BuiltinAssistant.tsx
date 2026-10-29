@@ -1,8 +1,9 @@
-import { Alert, Button, Drawer, Empty, Form, Input, InputNumber, List, Popconfirm, Select, Space, Spin, Table, Tag, Tooltip, Typography, Upload, message } from "antd";
+import { Alert, Button, Divider, Drawer, Dropdown, Empty, Form, Input, InputNumber, List, Popconfirm, Select, Space, Spin, Table, Tag, Tooltip, Typography, Upload, message } from "antd";
 import {
   DeleteOutlined,
   EditOutlined,
   FileTextOutlined,
+  MoreOutlined,
   PaperClipOutlined,
   PictureOutlined,
   PlusOutlined,
@@ -15,6 +16,7 @@ import { Section, Field, FieldGrid } from "./ui/Layout";
 import {
   AUTONOMOUS_STORAGE_KEY,
   MAX_IMAGE_BYTES,
+  SIDEBAR_STORAGE_KEY,
   SKILL_STORAGE_KEY,
   canSend,
   clipReply,
@@ -29,12 +31,17 @@ import {
   useRef,
   useState
 } from "./assistantChat";
+import { applyStreamEvent, emptyAccumulator, readAssistantStream, streamCompletionError } from "./assistantStream";
+import { AssistantSessionSidebar } from "./AssistantSessionSidebar";
+import { sessionHeading } from "./assistantSessionList";
+import { REPLY_STYLE_OPTIONS } from "./assistantChat";
 import type {
   Attachment,
   AttachmentStats,
   AssistantSettingLimits,
   AssistantSettings,
   AssistantSettingsHistoryEntry,
+  AssistantSettingsPatch,
   ChatMessage,
   FactInfo,
   SessionInfo,
@@ -104,7 +111,10 @@ export function AssistantBubble(props: { item: ChatMessage }) {
   const { item } = props;
   const [expanded, setExpanded] = useState(false);
   const { head, tail, clipped } = useMemo(() => clipReply(item.text, 700), [item.text]);
-  const shown = expanded ? item.text : head;
+  // A streaming reply is always shown in full: clipping it mid-answer makes the
+  // text jump as the threshold is crossed, and there is nothing to scroll back
+  // to yet.
+  const shown = expanded || item.streaming ? item.text : head;
 
   return (
     <div style={{ display: "flex", gap: 8, marginBottom: 12, alignItems: "flex-start" }}>
@@ -144,12 +154,29 @@ export function AssistantBubble(props: { item: ChatMessage }) {
               </div>
             )
           )}
-          {clipped && !expanded ? (
+          {item.streaming ? (
+            <span className="assistant-caret" aria-label="正在生成">
+              ▌
+            </span>
+          ) : null}
+          {clipped && !expanded && !item.streaming ? (
             <div style={{ color: "#bfbfbf", fontSize: 12, marginTop: 4 }}>…还有 {tail.length} 字</div>
           ) : null}
         </div>
         <Space size={12} style={{ marginTop: 4 }} wrap>
-          {clipped ? (
+          {item.streaming && item.liveStep ? (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              第 {item.liveStep} 步
+            </Text>
+          ) : null}
+          {item.streaming && item.liveTools && item.liveTools.length > 0 ? (
+            <Tooltip title={item.liveTools.join(" → ")}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                <ThunderboltOutlined /> 正在调用 {item.liveTools.length} 个工具
+              </Text>
+            </Tooltip>
+          ) : null}
+          {clipped && !item.streaming ? (
             <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setExpanded(!expanded)}>
               {expanded ? "收起" : "展开全文"}
             </Button>
@@ -238,6 +265,9 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pending, setPending] = useState<ChatAction[]>([]);
   const [sessionId, setSessionId] = useState("");
+  // Which thread is being fetched, so a row can show its own spinner instead of
+  // blocking the whole list.
+  const [restoringId, setRestoringId] = useState("");
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [busy, setBusy] = useState(false);
@@ -247,7 +277,9 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
   const [autonomous, setAutonomous] = useState(() => window.localStorage.getItem(AUTONOMOUS_STORAGE_KEY) === "1");
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [facts, setFacts] = useState<FactInfo[]>([]);
-  const [sessionsOpen, setSessionsOpen] = useState(false);
+  // Sidebar collapse is a view preference, not conversation state, so it
+  // survives restarts like the skill selection does.
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.localStorage.getItem(SIDEBAR_STORAGE_KEY) !== "0");
   const [factsOpen, setFactsOpen] = useState(false);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
@@ -298,6 +330,10 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
   useEffect(() => {
     window.localStorage.setItem(AUTONOMOUS_STORAGE_KEY, autonomous ? "1" : "0");
   }, [autonomous]);
+
+  useEffect(() => {
+    window.localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarOpen ? "1" : "0");
+  }, [sidebarOpen]);
 
   const loadSkills = useCallback(async () => {
     try {
@@ -385,10 +421,21 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
     setSettingsBusy(true);
     setSettingsNote("");
     try {
+      // Send every editable field explicitly: the server treats a missing
+      // string as "unchanged", so clearing a custom instruction has to be an
+      // explicit empty string rather than an omitted field.
+      const patch: AssistantSettingsPatch = {
+        step_budget_confirm: settings.step_budget_confirm,
+        step_budget_autonomous: settings.step_budget_autonomous,
+        attachment_max_age_days: settings.attachment_max_age_days,
+        attachment_max_megabytes: settings.attachment_max_megabytes,
+        reply_style: settings.reply_style || "concise",
+        reply_instruction: settings.reply_instruction || ""
+      };
       const resp = await fetch(`${base}/api/analysis/agent/settings`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(settings)
+        body: JSON.stringify(patch)
       });
       const data = await resp.json();
       if (!resp.ok || data?.error) throw new Error(data?.error || `HTTP ${resp.status}`);
@@ -459,37 +506,123 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
     if (settingsOpen) void loadAssistantSettings();
   }, [settingsOpen, loadAssistantSettings]);
 
+  // applyResult folds a non-streaming response into the transcript. Shared by
+  // the JSON path and by the compact call so both keep identical behaviour.
+  const applyResult = useCallback((data: any) => {
+    if (data?.session_id) setSessionId(String(data.session_id));
+    const reply = String(data?.reply || "").trim();
+    const steps = Array.isArray(data?.trace) ? data.trace.map(String) : [];
+    if (reply) {
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", text: reply, steps, compacted: data?.status === "compacted" }
+      ]);
+    }
+    if (data?.status === "compacted") setCompactNote(reply);
+    setStepLimit(data?.status === "step_limit" ? Number(data?.limit) || 0 : 0);
+    setPending(Array.isArray(data?.actions) ? (data.actions as ChatAction[]) : []);
+  }, []);
+
+  // post sends one turn.
+  //
+  // Streaming mode keeps a placeholder assistant message in the list and
+  // rewrites it as events arrive, so the operator sees the first sentence while
+  // the model is still working. The JSON mode stays as the fallback for
+  // non-streaming endpoints (and for the compact call, which has no tokens to
+  // stream).
   const post = useCallback(
-    async (payload: Record<string, unknown>) => {
+    async (payload: Record<string, unknown>, options?: { stream?: boolean }) => {
       setBusy(true);
       setError("");
+      const streaming = options?.stream !== false;
+      // Index of the placeholder we own; null means "not streaming yet".
+      let placeholderIndex: number | null = null;
+
+      const patchPlaceholder = (patch: Partial<ChatMessage>) => {
+        if (placeholderIndex === null) return;
+        const index = placeholderIndex;
+        setMessages((prev) => {
+          const next = prev.slice();
+          if (!next[index]) return prev;
+          next[index] = { ...next[index], ...patch };
+          return next;
+        });
+      };
+
+      const openPlaceholder = () => {
+        setMessages((prev) => {
+          placeholderIndex = prev.length;
+          return [...prev, { role: "assistant", text: "", streaming: true, liveTools: [] }];
+        });
+      };
+
       try {
         const resp = await fetch(`${base}/api/analysis/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(streaming ? { ...payload, stream: true } : payload)
         });
-        const data = await resp.json();
-        if (!resp.ok || data?.error) throw new Error(data?.error || `HTTP ${resp.status}`);
-        if (data?.session_id) setSessionId(String(data.session_id));
-        const reply = String(data?.reply || "").trim();
-        const steps = Array.isArray(data?.trace) ? data.trace.map(String) : [];
-        if (reply) {
-          setMessages((prev) => [
-            ...prev,
-            { role: "assistant", text: reply, steps, compacted: data?.status === "compacted" }
-          ]);
+        const contentType = String(resp.headers.get("Content-Type") || "");
+        if (!streaming || !resp.ok || !contentType.includes("event-stream") || !resp.body) {
+          // Plain JSON path: either the caller opted out, the request was
+          // rejected before streaming started (400/403), or the server cannot
+          // stream. All three end with one response body.
+          const data = await resp.json();
+          if (!resp.ok || data?.error) throw new Error(data?.error || `HTTP ${resp.status}`);
+          applyResult(data);
+          return;
         }
-        if (data?.status === "compacted") setCompactNote(reply);
-        setStepLimit(data?.status === "step_limit" ? Number(data?.limit) || 0 : 0);
-        setPending(Array.isArray(data?.actions) ? (data.actions as ChatAction[]) : []);
+
+        openPlaceholder();
+        let state = emptyAccumulator();
+        await readAssistantStream(resp.body, (event) => {
+          state = applyStreamEvent(state, event);
+          if (event.event === "delta") {
+            patchPlaceholder({ text: state.text, streaming: true, liveStep: state.step });
+          } else if (event.event === "step") {
+            patchPlaceholder({ liveStep: state.step });
+          } else if (event.event === "tool") {
+            patchPlaceholder({ liveTools: state.tools });
+          } else if (event.event === "session") {
+            const id = String(event.data?.session_id || "");
+            if (id) setSessionId(id);
+          }
+        });
+
+        const streamError = streamCompletionError(state);
+        if (streamError) throw new Error(streamError);
+        // The final event carries the authoritative reply, status and trace;
+        // fall back to what was streamed when the server sent none.
+        const finalReply = state.text.trim();
+        setStepLimit(state.status === "step_limit" ? state.limit : 0);
+        setPending(state.actions as ChatAction[]);
+        if (state.status === "compacted") setCompactNote(finalReply);
+        if (finalReply) {
+          patchPlaceholder({
+            text: finalReply,
+            steps: state.tools,
+            streaming: false,
+            liveStep: undefined,
+            liveTools: undefined
+          });
+        } else {
+          // Nothing to show: drop the empty placeholder rather than leaving a
+          // blank bubble behind.
+          const index = placeholderIndex;
+          setMessages((prev) => prev.filter((_, i) => i !== index));
+        }
       } catch (failure) {
+        // A failure mid-stream leaves a partial answer on screen; mark it
+        // finished so the caret stops blinking, then report the reason.
+        if (placeholderIndex !== null) {
+          patchPlaceholder({ streaming: false, liveStep: undefined });
+        }
         setError(failure instanceof Error ? failure.message : String(failure));
       } finally {
         setBusy(false);
       }
     },
-    [base]
+    [base, applyResult]
   );
 
   const send = useCallback(async () => {
@@ -557,7 +690,6 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
     setCompactNote("");
     setStepLimit(0);
     setAttachments([]);
-    setSessionsOpen(false);
   }, []);
 
   const compact = useCallback(async () => {
@@ -566,12 +698,24 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
       message.info("先进行一轮对话再压缩");
       return;
     }
-    await post({ session_id: sessionId, skill, compact: true });
+    // Compaction produces no tokens, so it takes the plain JSON path instead
+    // of opening an event stream that would carry exactly one event.
+    await post({ session_id: sessionId, skill, compact: true }, { stream: false });
   }, [busy, sessionId, skill, post]);
 
+  // restoreSession switches to a persisted thread.
+  //
+  // Two details used to make this feel broken:
+  //   - the transcript kept its previous scroll position, so a restored thread
+  //     opened in the middle (or at the very bottom) of an unrelated answer;
+  //   - the panel closed itself, so a failure left the operator with no list to
+  //     retry from.
+  // The sidebar stays open now, and `pinned` is reset so the next render lands
+  // at the end of the restored thread.
   const restoreSession = useCallback(
     async (id: string) => {
       setBusy(true);
+      setRestoringId(id);
       setError("");
       try {
         const resp = await fetch(`${base}/api/analysis/agent/sessions?session_id=${encodeURIComponent(id)}`);
@@ -588,11 +732,16 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
         if (typeof data?.skill === "string" && data.skill) setSkill(data.skill);
         setCompactNote(typeof data?.summary === "string" ? data.summary : "");
         setPending([]);
-        setSessionsOpen(false);
+        setStepLimit(0);
+        // A restored thread is a fresh view: follow the newest message.
+        pinned.current = true;
+        const node = listRef.current;
+        if (node) node.scrollTop = node.scrollHeight;
       } catch (failure) {
         setError(failure instanceof Error ? failure.message : String(failure));
       } finally {
         setBusy(false);
+        setRestoringId("");
       }
     },
     [base]
@@ -740,8 +889,7 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
       }
     >
       <Paragraph type="secondary" style={{ marginBottom: 12 }}>
-        它复用「AI智能评估 › LLM 接入配置」，API Key 不会离开 Manager。只读工具自动执行，
-        会改变环境的操作需要你点批准。会话落盘，Manager 重启后可恢复。
+        复用「AI智能评估 › LLM 接入配置」，API Key 不会离开 Manager。只读工具自动执行，会改变环境的操作需要你批准；会话落盘，重启后可恢复。
       </Paragraph>
 
       <Space wrap style={{ marginBottom: 10 }}>
@@ -770,28 +918,42 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
             {autonomous ? "自主执行" : "逐步确认"}
           </Button>
         </Tooltip>
-        <Button size="small" onClick={() => setSessionsOpen(true)}>
-          历史会话{sessions.length > 0 ? `（${sessions.length}）` : ""}
-        </Button>
-        <Button size="small" onClick={() => void compact()} disabled={!sessionId || busy}>
-          压缩上下文
-        </Button>
-        <Button size="small" onClick={() => setSkillsOpen(true)}>
-          技能管理
-        </Button>
-        <Button size="small" onClick={() => setFactsOpen(true)}>
-          实测结论
-        </Button>
-        <Button size="small" onClick={() => setAttachOpen(true)}>
-          附件存储
-        </Button>
-        <Button size="small" onClick={() => setSettingsOpen(true)}>
-          执行设置
-        </Button>
-        <Button size="small" onClick={startNew} disabled={messages.length === 0 && !sessionId}>
-          新会话
-        </Button>
+        <Dropdown
+          trigger={["click"]}
+          menu={{
+            items: [
+              { key: "compact", label: "压缩上下文", disabled: !sessionId || busy, onClick: () => void compact() },
+              { key: "skills", label: "技能管理", onClick: () => setSkillsOpen(true) },
+              { key: "facts", label: "实测结论", onClick: () => setFactsOpen(true) },
+              { key: "attach", label: "附件存储", onClick: () => setAttachOpen(true) },
+              { key: "settings", label: "执行设置", onClick: () => setSettingsOpen(true) }
+            ]
+          }}
+        >
+          <Button size="small" icon={<MoreOutlined />}>
+            更多
+          </Button>
+        </Dropdown>
       </Space>
+
+      <div className="assistant-shell">
+        <AssistantSessionSidebar
+          sessions={sessions}
+          activeId={sessionId}
+          busy={busy}
+          loadingId={restoringId}
+          collapsed={!sidebarOpen}
+          onToggleCollapse={() => setSidebarOpen((prev) => !prev)}
+          onNew={startNew}
+          onOpen={(id) => void restoreSession(id)}
+          onRename={(item) => {
+            setRenaming(item);
+            setRenameText(item.title);
+          }}
+          onDelete={(id) => void deleteSession(id)}
+          onRefresh={() => void loadSessions()}
+        />
+        <div className="assistant-main">
 
       {autonomous ? (
         <Alert
@@ -834,7 +996,9 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
           }}
         >
           <span>
-            {messages.length === 0 ? "新会话" : `${stats.users} 轮 · ${messages.length} 条消息`}
+            {messages.length === 0
+              ? sessionHeading(sessions, sessionId)
+              : `${stats.users} 轮 · ${messages.length} 条消息`}
             {currentSkill ? ` · ${currentSkill.title}` : ""}
           </span>
           <span>{autonomous ? "自主执行" : "逐步确认"}</span>
@@ -846,7 +1010,7 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
             // window, which is the common laptop viewport. Sizing against the
             // viewport keeps input and transcript visible together, with a
             // floor so the transcript never collapses to a sliver.
-            height: "clamp(300px, calc(100vh - 480px), 640px)",
+            height: "clamp(300px, calc(100vh - 400px), 640px)",
             overflowY: "auto",
             padding: 12
           }}
@@ -865,12 +1029,23 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
               )
             )
           )}
-          {busy && (
+          {busy ? (
             <div style={{ display: "flex", alignItems: "center", gap: 8, paddingLeft: 34 }}>
               <Spin size="small" />
-              <Text type="secondary">{autonomous ? "自主执行中，正在连续取数…" : "思考中…"}</Text>
+              <Text type="secondary">
+                {/* Once the stream has opened, the placeholder bubble carries
+                    the live text, so this row only explains what is happening. */}
+                {(() => {
+                  const live = messages[messages.length - 1];
+                  if (live?.role === "assistant" && live.streaming) {
+                    if (live.liveStep) return `正在生成（第 ${live.liveStep} 步）…`;
+                    return "正在生成…";
+                  }
+                  return autonomous ? "自主执行中，正在连续取数…" : "正在等待模型响应…";
+                })()}
+              </Text>
             </div>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -1013,68 +1188,10 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
         </Button>
       </div>
 
-      <Drawer
-        title="历史会话"
-        width={480}
-        open={sessionsOpen}
-        onClose={() => setSessionsOpen(false)}
-        extra={
-          <Button size="small" onClick={() => void loadSessions()}>
-            刷新
-          </Button>
-        }
-      >
-        <List
-          size="small"
-          locale={{ emptyText: "还没有历史会话" }}
-          dataSource={sessions}
-          renderItem={(item) => (
-            <List.Item
-              actions={[
-                <Button key="open" type="link" size="small" onClick={() => void restoreSession(item.id)}>
-                  打开
-                </Button>,
-                <Tooltip key="rename" title="重命名">
-                  <Button
-                    type="link"
-                    size="small"
-                    icon={<EditOutlined />}
-                    onClick={() => {
-                      setRenaming(item);
-                      setRenameText(item.title);
-                    }}
-                  />
-                </Tooltip>,
-                <Popconfirm
-                  key="del"
-                  title="删除该会话？"
-                  okText="删除"
-                  cancelText="取消"
-                  onConfirm={() => void deleteSession(item.id)}
-                >
-                  <Button type="link" size="small" danger icon={<DeleteOutlined />} />
-                </Popconfirm>
-              ]}
-            >
-              <List.Item.Meta
-                title={
-                  <Space size={6}>
-                    <span>{item.title}</span>
-                    {item.skill ? <Tag style={{ fontSize: 11 }}>{item.skill}</Tag> : null}
-                  </Space>
-                }
-                description={
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    {formatTime(item.updated)} · {item.messages} 条
-                  </Text>
-                }
-              />
-            </List.Item>
-          )}
-        />
-      </Drawer>
+        </div>
+      </div>
 
-      <Drawer title="重命名会话" width={420} open={Boolean(renaming)} onClose={() => setRenaming(null)}>
+<Drawer title="重命名会话" width={420} open={Boolean(renaming)} onClose={() => setRenaming(null)}>
         <Input
           value={renameText}
           onChange={(event) => setRenameText(event.target.value)}
@@ -1234,11 +1351,39 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
 
       <Drawer title="执行设置" width={560} open={settingsOpen} onClose={() => setSettingsOpen(false)}>
         <Paragraph type="secondary" style={{ fontSize: 12 }}>
-          这里控制单轮最多调用多少次工具，以及没有会话引用的截图保留多久。保存后下一轮对话生效，
-          不用重启 Manager。留空或填 0 表示沿用默认值。
+          这里控制回答风格与自定义要求、单轮最多调用多少次工具，以及没有会话引用的截图保留多久。
+          保存后下一轮对话生效，不用重启 Manager。留空或填 0 表示沿用默认值。
         </Paragraph>
         {settings ? (
           <Form layout="vertical" size="small">
+            <Field label="回复风格">
+              <Select
+                value={settings.reply_style || "concise"}
+                options={REPLY_STYLE_OPTIONS}
+                onChange={(value) => setSettings({ ...settings, reply_style: String(value) })}
+              />
+            </Field>
+            <Alert
+              style={{ marginTop: 8, marginBottom: 12 }}
+              type="info"
+              showIcon
+              message="默认风格要求先给结论、最多 5 条依据，不写铺垫"
+              description="如果回复仍然啰嗦，在下面的「自定义要求」里直接约束它，例如「每条结论不超过一行」「不要复述执行步骤」。"
+            />
+            <Field
+              label={`自定义要求（${(settings.reply_instruction || "").length}/2000）`}
+              help="追加到系统提示词末尾，优先级高于上面的风格说明。留空则不加任何额外要求。"
+            >
+              <Input.TextArea
+                rows={5}
+                maxLength={2000}
+                showCount
+                placeholder="例如：所有数值必须带单位；对比三套环境时用表格；不确定就说不确定。"
+                value={settings.reply_instruction || ""}
+                onChange={(event) => setSettings({ ...settings, reply_instruction: event.target.value })}
+              />
+            </Field>
+            <Divider style={{ margin: "12px 0" }}>执行与保留</Divider>
             <FieldGrid columns={2}>
               <Field label={`逐步确认步数上限（${settingLimits?.step_budget_min ?? 1}-${settingLimits?.step_budget_max ?? 60}）`}>
                 <InputNumber
