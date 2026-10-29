@@ -1,7 +1,7 @@
 import { useMemo } from "react";
-import { Alert, Card, Empty, Space, Table, Tag, Tooltip, Typography } from "antd";
+import { Alert, Card, Space, Table, Tag, Tooltip, Typography } from "antd";
 import { SafetyCertificateOutlined } from "@ant-design/icons";
-import { Section, Stack } from "./ui/Layout";
+import { EmptyGuide, Section, Stack } from "./ui/Layout";
 import {
   ACCEPTANCE_METRIC_ORDER,
   acceptanceMetricLabel,
@@ -67,7 +67,8 @@ export function AcceptanceVerdictSection(props: { record: RunHistoryRecord | nul
 
   return (
     <Section
-      title="3. 验收目标的测试任务"
+      id="ai-step-verdict"
+      title="验收目标的测试任务"
       collapsible
       storageKey="ai-assessment-section-acceptance"
       extra={
@@ -91,11 +92,25 @@ export function AcceptanceVerdictSection(props: { record: RunHistoryRecord | nul
       </Paragraph>
 
       {!record ? (
-        <Empty description="请先在上一步勾选一条压测记录" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+        <EmptyGuide
+          icon={<SafetyCertificateOutlined />}
+          title="还没有选中压测记录"
+          reason="验收结论跟着历史任务走：先在上一步勾选一条记录，这里才会显示它保存的四项验收判定与资源证据。"
+          preview={[
+            { label: "隧道吞吐量", hint: "目标值 / 实测值与达成率" },
+            { label: "最大在线 / 并发", hint: "规则引擎判定与首次失败点" },
+            { label: "资源证据", hint: "CPU、内存、网卡是否成为瓶颈" }
+          ]}
+        />
       ) : !ordered.length ? (
-        <Empty
-          description="该记录未执行验收任务（没有保存验收结论），无法给出目标对照"
-          image={Empty.PRESENTED_IMAGE_SIMPLE}
+        <EmptyGuide
+          icon={<SafetyCertificateOutlined />}
+          title="这条记录没有验收结论"
+          reason={`「${record.name || record.id}」不是从目标验收页跑出来的任务，因此没有保存四项验收判定，无法给出目标对照。`}
+          preview={[
+            { label: "可用的替代证据", hint: "结果页 TPS / P95 与资源监控" },
+            { label: "补齐方式", hint: "去目标验收页跑一次对应专项" }
+          ]}
         />
       ) : (
         <Stack gap="sm">

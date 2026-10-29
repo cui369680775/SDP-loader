@@ -42,7 +42,7 @@ import { tunnelThroughputChartOption, tunnelLossChartOption } from "./appShellCh
 import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
 import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
-import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
+import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack, StepNav, type StepState } from "./ui/Layout";
 import { effectiveControlScenarioSteps } from "./scenarioBuilder";
 import { jobsTimingTile, formatDurationSec, tunnelTcpReliabilityChartOption } from "./AppShellJmxV5Shared";
 import { isTerminalJobStatus, summarizeJobTiming, type TunnelExecutionJob } from "./runJob";
@@ -275,11 +275,6 @@ export function AcceptanceTaskView() {
   const businessSummaryRaw = acceptanceMetric === "concurrent_connections" || acceptanceMetric === "new_connections"
     ? (previousBusinessSummaryRaw?.capacity?.connection_mode === expectedConnectionMode ? previousBusinessSummaryRaw : null)
     : previousBusinessSummaryRaw;
-  const setAcceptanceMetric = useCallback((metric: AcceptanceMetric) => {
-    setAcceptanceSubMetric(metric as any);
-    setCapacityTask(null);
-    setPeakProbe(null);
-  }, [setAcceptanceSubMetric]);
   const profile = specificationProfile(profileId);
   const [targetMbps, setTargetMbps] = useState(() => Math.max(1, Number(model.specification.tunnelTargetMbps || profile.encryptedTrafficMinMbps)));
 	const [onlineUsersTarget, setOnlineUsersTarget] = useState(() => Math.max(1, Number(model.specification.onlineUsersTarget || profile.maxOnlineUsers)));
@@ -2768,14 +2763,14 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
   return (
     <div className="acceptance-task-page">
-      {/* 顶部标题与性能指标切换 */}
+      {/* 指标切换只在左侧「目标验收」分组里做，这里不再重复一遍 Segmented。 */}
       <div className="acceptance-task-heading">
         <div>
           <Space align="center" size={8}>
             <Typography.Title level={3} style={{ margin: 0 }}>
               {acceptanceMetric === "tunnel"
-                ? "目标验收 · 最大隧道吞吐量"
-                : `目标验收 · ${capacityMetricLabel(acceptanceMetric)}`}
+                ? "最大隧道吞吐量"
+                : capacityMetricLabel(acceptanceMetric)}
             </Typography.Title>
             <Tag color="blue">全链路闭环</Tag>
           </Space>
@@ -2791,19 +2786,50 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                   : "在 WireGuard 客户端隧道内关闭连接复用发起持续新建请求，评估网关跨隧道同一秒的瞬时新建（CPS）极限。"}
           </Typography.Paragraph>
         </div>
-        <Segmented
-          size="middle"
-          value={acceptanceMetric}
-          disabled={tunnelRunning || peakProbeActive || capacityTaskBusy}
-          options={[
-            { label: "最大隧道吞吐量", value: "tunnel", icon: <ThunderboltOutlined /> },
-            { label: "最大在线用户数", value: "online_users", icon: <TeamOutlined /> },
-            { label: "最大并发连接", value: "concurrent_connections", icon: <LinkOutlined /> },
-            { label: "新建连接数/秒", value: "new_connections", icon: <FieldTimeOutlined /> }
-          ]}
-          onChange={(value) => setAcceptanceMetric(value as AcceptanceMetric)}
-        />
       </div>
+
+      <StepNav
+        onSelect={(key) => {
+          const node = document.getElementById(key);
+          node?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }}
+        steps={(() => {
+          const readyList = acceptanceMetric === "tunnel" ? readiness : capacityReadiness;
+          const blocked = readyList.filter((item) => !item.ok).length;
+          const allReady = blocked === 0;
+          const finished = taskResult.state === "pass" || taskResult.state === "fail";
+          // 只允许一个 current：前面的条件满足即为 done，第一个未满足的为 current。
+          const currentIndex = finished ? 4 : allReady ? 3 : blocked ? 2 : 1;
+          const states: StepState[] = ["done", "done", "done", "done"];
+          if (currentIndex < 4) states[currentIndex] = "current";
+          return [
+            {
+              key: "acc-step-target",
+              label: "设定目标",
+              state: states[0],
+              hint: acceptanceMetric === "tunnel" ? `保证线 ${activeTargetMbps} Mbps` : capacityMetricLabel(acceptanceMetric)
+            },
+            {
+              key: "acc-step-path",
+              label: "测试路径",
+              state: states[1],
+              hint: acceptanceMetric === "tunnel" ? `${protocol.toUpperCase()} · ${serverPort}` : "WireGuard 客户端池"
+            },
+            {
+              key: "acc-step-ready",
+              label: "就绪核验",
+              state: states[2],
+              hint: blocked ? `${blocked} 项待处理` : "全部就绪"
+            },
+            {
+              key: "acc-step-run",
+              label: "执行验收",
+              state: states[3],
+              hint: taskResult.state === "pass" ? "已达标" : taskResult.state === "fail" ? "未达标" : "等待启动"
+            }
+          ];
+        })()}
+      />
 
       <div className="acceptance-dashboard-layout">
         {/* 左侧：目标配置与前置就绪面 (40% 宽，包含主操作 CTA) */}
@@ -2811,6 +2837,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           {/* 1. 目标指标与规格标准 */}
           <Section
             collapsible
+            id="acc-step-target"
             storageKey="acc-target" title="1. 目标指标与规格标准" description="参考规格用于快速填入推荐值；实际验收与结论始终以本次填写的目标值为准。">
             <FieldGrid columns={2} minColumnWidth={200}>
               <Field label="参考规格" span={2}>
@@ -3087,7 +3114,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
 
           {/* 2. 测试路径与发压环境 */}
           {acceptanceMetric === "tunnel" ? (
-            <Section title="2. 测试路径与发压环境" description="流量经 WireGuard 命名空间（sdp-ns）发送，启动后动态核验 AllowedIPs 授权。">
+            <Section id="acc-step-path" title="2. 测试路径与发压环境" description="流量经 WireGuard 命名空间（sdp-ns）发送，启动后动态核验 AllowedIPs 授权。">
               <FieldGrid columns={2} minColumnWidth={220}>
                 <Field label="iperf3 Server 来源">
                   <Segmented
@@ -3323,6 +3350,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
             </Section>
           ) : (
             <Section
+              id="acc-step-path"
               title="2. 容量测试路径与发压环境"
               description={acceptanceMetric === "online_users"
                 ? "任务建立独立的 WireGuard namespace 客户端池并进行稳态保持与 20s refreshToken 续存观测。"
@@ -3704,6 +3732,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           {/* 3. 前置就绪核验与操作底栏 (Action Card) */}
           <Section
             collapsible
+            id="acc-step-ready"
             storageKey="acc-ready" title="3. 前置就绪核验与执行控制" description="前置条件满足后即可直接在下方启动验收，操作动线顺畅闭环。">
             <div className="acceptance-readiness-list">
               {(acceptanceMetric === "tunnel" ? readiness : capacityReadiness).map((item) => (
@@ -3916,7 +3945,8 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
               ) : null}
 
               {/* 主操作按钮组 */}
-              <div style={{ display: "flex", gap: 10, width: "100%" }}>
+              {/* 主按钮 flex:1 + 固定宽度的「停止」在窄栏会撑破卡片，允许主按钮收缩并压低内边距 */}
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, width: "100%", minWidth: 0 }}>
                 {(() => {
                   const isTunnel = acceptanceMetric === "tunnel";
                   const isRunning = isTunnel
@@ -3930,7 +3960,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                       type="primary"
                       size="large"
                       className="acceptance-cta-btn"
-                      style={{ flex: 1 }}
+                      style={{ flex: "1 1 0", minWidth: 0, overflow: "hidden" }}
                       icon={<CheckCircleOutlined />}
                       loading={isTunnel
                         ? (tunnelPhase === "starting" || peakProbe?.status === "launching" || pipelineRunning)
@@ -4005,6 +4035,7 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
                     size="large"
                     className="acceptance-cta-btn"
                     icon={<StopOutlined />}
+                    style={{ flex: "0 0 auto" }}
                     disabled={acceptanceMetric === "tunnel" ? (!tunnelRunning && !pipelineRunning) : !capacityTaskBusy}
                   >
                     停止
@@ -4013,8 +4044,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
               </div>
 
               {/* 辅助操作链接 */}
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 4 }}>
-                <Space>
+              {/* 左栏在 1280 下只有 ~390px，三个按钮不换行会把「进入专项诊断」挤出卡片 */}
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, paddingTop: 4 }}>
+                <Space wrap>
                   {acceptanceMetric === "tunnel" ? (
                     <Button size="small" icon={<CloudServerOutlined />} onClick={openTunnelResult} disabled={!tunnelJobs.length && !tunnelDisplayRows.length}>
                       查看原始链路证据

@@ -18,6 +18,14 @@ import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyRepor
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { ControlResultView } from "./ControlResultView";
 
+/** 历史表的时间列：完整时间放 tooltip，单元格只留「月-日 时:分」，避免 170px 里塞年份和秒。 */
+function historyStamp(value: string): string {
+  const date = new Date(value);
+  if (!value || Number.isNaN(date.getTime())) return value || "-";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export function AppShellJmxV5ContentC() {
   const {
     APP_VERSION_LABEL,
@@ -43,6 +51,7 @@ export function AppShellJmxV5ContentC() {
     CloudServerOutlined,
     Collapse,
     Content,
+    EmptyGuide,
     DEFAULT_PUBLIC_KEY,
     DEFAULT_SEED_ADMIN_BASE_URL,
     DEFAULT_USERS_CSV_PATH,
@@ -1162,6 +1171,55 @@ export function AppShellJmxV5ContentC() {
     workflowStepIndex,
     workflowTitle,
   } = useAppShellJmxV5Context();
+
+  /**
+   * 空结果页最容易卡住的地方不是「没数据」，而是「知道该看哪条历史却翻不到」。
+   * 这里按当前结果子页的专项取最近 5 条可恢复任务，让空页本身就能一键打开同专项结果。
+   */
+  const recentHistoryForSubView = (subView: ResultSubView, limit = 5) => {
+    const domainOf = (record: RunHistoryRecord) =>
+      record.domain || ((record.businessJobs || []).length ? "business" : (record.wireGuardClientsJobs || []).length ? "wireguard" : (record.tunnelJobs || []).length ? "tunnel" : "control");
+    const target = subView === "scenario" ? "composite" : subView;
+    return filteredHistory.filter((record) => domainOf(record) === target).slice(0, limit);
+  };
+
+  const renderRecentHistory = (subView: ResultSubView) => {
+    const records = recentHistoryForSubView(subView);
+    if (!records.length) {
+      // 历史里确实没有同专项任务时也要说清楚，否则用户会以为这块没加载出来。
+      return (
+        <div className="ui-empty-guide-recent">
+          <span className="ui-empty-guide-preview-label">最近同专项任务</span>
+          <div className="ui-empty-guide-recent-empty">
+            历史里还没有这个专项的任务。完成一次上面的测试后，这里会列出可直接恢复的记录。
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="ui-empty-guide-recent">
+        <span className="ui-empty-guide-preview-label">最近同专项任务</span>
+        <div className="ui-empty-guide-recent-list">
+          {records.map((record) => (
+            <button
+              type="button"
+              className="ui-empty-guide-recent-item"
+              key={record.id}
+              onClick={() => restoreHistoryRecord(record)}
+              title="恢复这条任务，并直接在本页查看结果"
+            >
+              <span className="ui-empty-guide-recent-name">{record.name || record.id}</span>
+              <span className="ui-empty-guide-recent-meta">
+                {runtimeStatusTag(record.status)}
+                <span>{record.startedAt ? new Date(record.startedAt).toLocaleString() : "-"}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <>
 {view === "result" && (
@@ -1201,9 +1259,12 @@ export function AppShellJmxV5ContentC() {
               <Stack gap="md">
               <Toolbar dense>
                 <Text type="secondary">来源: {currentResultTaskLabel}</Text>
-                <Tag color={monitoringSnapshot?.state === "completed" ? "green" : monitoringSnapshot?.state === "partial" ? "gold" : monitoringSnapshot?.state === "failed" ? "red" : "default"} icon={<MonitorOutlined />}>
-                  {monitoringSnapshot ? `资源监控 ${monitoringSnapshot.state} · ${monitoringSnapshot.coverage.reporting}/${monitoringSnapshot.coverage.expected} 节点` : "资源监控未关联"}
-                </Tag>
+                {/* 未关联时不再重复一遍：页内 ResourceCorrelationPanel 已经说明了缺什么、怎么补。 */}
+                {monitoringSnapshot ? (
+                  <Tag color={monitoringSnapshot.state === "completed" ? "green" : monitoringSnapshot.state === "partial" ? "gold" : monitoringSnapshot.state === "failed" ? "red" : "default"} icon={<MonitorOutlined />}>
+                    {`资源监控 ${monitoringSnapshot.state} · ${monitoringSnapshot.coverage.reporting}/${monitoringSnapshot.coverage.expected} 节点`}
+                  </Tag>
+                ) : null}
                 <HelpTip title="当前来源表示页面正在展示的任务或导入数据。切换左侧结果子菜单不会改变数据来源，只改变分析视角。" />
               </Toolbar>
 
@@ -1619,7 +1680,27 @@ export function AppShellJmxV5ContentC() {
                       ) : null}
                     </>
                   ) : (
-                    <Alert type="info" showIcon message="暂无真实业务场景结果" />
+                    <EmptyGuide
+                      icon={<FundProjectionScreenOutlined />}
+                      title="还没有真实业务场景结果"
+                      reason="真实业务场景结果只由「专项诊断 › 真实业务场景」产生。当前展示的这条记录来自其它专项，因此这里没有业务容量结论、场景指标和验收判定。"
+                      actions={
+                        <>
+                          <Button type="primary" onClick={() => { setAssetMode("none"); setRunDomain("composite"); setView("run"); }}>
+                            去真实业务场景
+                          </Button>
+                          <Button onClick={() => setView("history")}>从历史对比恢复同专项任务</Button>
+                        </>
+                      }
+                      preview={[
+                        { label: "业务容量结论", hint: "计划并发 / 完成用户 / 在线峰值" },
+                        { label: "业务场景性能", hint: "每场景 TPS、成功率、P95" },
+                        { label: "场景可信度", hint: "Ready 客户端与执行口径" },
+                        { label: "验收标准", hint: "阈值、实测值与通过判定" }
+                      ]}
+                      extra={renderRecentHistory("scenario")}
+                      footnote="结果按专项隔离：导入的 summary.json 只属于控制层，不会填充这一页。"
+                    />
                   )}
                 </Stack>
               ) : null}
@@ -2006,11 +2087,47 @@ export function AppShellJmxV5ContentC() {
                   ) : null}
                 </Stack>
               ) : (
-                <Alert
-                  type="info"
-                  showIcon
-                  message={resultSubView === "business" ? "当前任务不是业务访问专项" : "当前任务不是客户端业务验证"}
-                  description="结果已按专项隔离。请从对应专项完成一次测试，或在历史对比中选择同专项任务后查看。"
+                <EmptyGuide
+                  icon={resultSubView === "business" ? <ApiOutlined /> : <DesktopOutlined />}
+                  title={resultSubView === "business" ? "当前记录不是业务访问专项" : "当前记录不是客户端业务验证"}
+                  reason={
+                    resultSubView === "business"
+                      ? "业务层结果只统计「专项诊断 › 业务访问专项」跑出的授权应用访问链路。当前展示的记录来自其它专项，所以这里没有 TPS、阶段明细和失败样本。"
+                      : "客户端业务结果只统计「专项诊断 › 客户端专项」在 WireGuard 客户端池里做的可达性验证。当前展示的记录来自其它专项。"
+                  }
+                  actions={
+                    <>
+                      <Button
+                        type="primary"
+                        onClick={() => {
+                          setAssetMode("none");
+                          setRunDomain(resultSubView === "business" ? "business" : "wireguard");
+                          setView("run");
+                        }}
+                      >
+                        {resultSubView === "business" ? "去业务访问专项" : "去客户端专项"}
+                      </Button>
+                      <Button onClick={() => setView("history")}>从历史对比恢复同专项任务</Button>
+                      <Button onClick={() => summaryInputRef.current?.click()}>导入 summary.json</Button>
+                    </>
+                  }
+                  preview={
+                    resultSubView === "business"
+                      ? [
+                          { label: "业务层总览", hint: "TPS、成功率、平均/P95" },
+                          { label: "业务阶段明细", hint: "预热 / 稳态 / 冷却" },
+                          { label: "业务场景统计", hint: "按场景拆分 TPS 与上下行" },
+                          { label: "业务失败样本", hint: "HTTP 状态与错误类型" }
+                        ]
+                      : [
+                          { label: "客户端验证总览", hint: "覆盖客户端、完成情况" },
+                          { label: "策略合规明细", hint: "放行 / 阻断逐条判定" },
+                          { label: "响应时间趋势", hint: "验证请求延迟分布" },
+                          { label: "验证失败样本", hint: "失败原因与报文" }
+                        ]
+                  }
+                  extra={renderRecentHistory(resultSubView)}
+                  footnote="结果按专项隔离：同一份记录不会同时出现在控制层、业务层和链路结果里。"
                 />
               ) : null}
 
@@ -2022,6 +2139,35 @@ export function AppShellJmxV5ContentC() {
                     <Switch checked={showTunnelResourceTrends} checkedChildren="显示" unCheckedChildren="隐藏" onChange={setShowTunnelResourceTrends} />
                   </Toolbar>
                   {showTunnelResourceTrends ? <ResourceCorrelationPanel title="隧道链路" snapshot={monitoringForDomain("tunnel")} /> : null}
+                  {/*
+                    没有采样时不要先画一张全「-」的总览卡再叠两条「暂无数据」提示：
+                    那三块说的是同一件事，还把首屏占满。改成一条引导，跑完再展开真实指标。
+                  */}
+                  {!tunnelDisplayRows.length && !tunnelOverview ? (
+                    <EmptyGuide
+                      icon={<CloudServerOutlined />}
+                      title="这条记录还没有隧道采样"
+                      reason="当前记录属于网络链路专项，但没有任何 iperf3 采样行：可能是任务刚启动、被停止，或只完成了连接握手。"
+                      actions={
+                        <>
+                          <Button type="primary" onClick={() => { setAssetMode("none"); setRunDomain("tunnel"); setView("run"); }}>
+                            去网络链路专项发起打流
+                          </Button>
+                          <Button onClick={() => setView("history")}>换一条已完成的历史任务</Button>
+                        </>
+                      }
+                      preview={[
+                        { label: "隧道链路总览", hint: "发送 / 接收 / 丢包 / Jitter" },
+                        { label: "吞吐量时序", hint: "逐秒发送与接收速率" },
+                        { label: "采样明细", hint: "按 Agent 与协议拆分" },
+                        { label: "iperf3 原始日志", hint: "与 Agent 文件对账" }
+                      ]}
+                      extra={renderRecentHistory("tunnel")}
+                      footnote="UDP 看丢包与抖动，TCP 看接收侧吞吐；两者口径不同，不能直接对比。"
+                    />
+                  ) : null}
+                  {tunnelDisplayRows.length || tunnelOverview ? (
+                  <>
                   <Section
                     collapsible
                     storageKey="result-tunnel-overview" title={<SectionTitle title="隧道链路总览" help="发送/接收速率、丢包率与 Jitter 取自 iperf3 的最终汇总（end 块）；测试结束前只有客户端发送侧的 interval 采样，接收侧尚未由服务端回报，会显示「-」。" />}>
@@ -2128,13 +2274,30 @@ export function AppShellJmxV5ContentC() {
                     </Stack>
                     ) }]}
                   />
+                  </>
+                  ) : null}
                 </Stack>
                 ) : (
-                  <Alert
-                    type="info"
-                    showIcon
-                    message="当前任务不是网络链路专项"
-                    description="结果已按专项隔离。请从对应专项完成一次测试，或在历史对比中选择同专项任务后查看。"
+                  <EmptyGuide
+                    icon={<CloudServerOutlined />}
+                    title="当前记录不是网络链路专项"
+                    reason="隧道链路结果只统计「专项诊断 › 网络链路专项」跑出的 iperf3 打流。当前展示的记录来自其它专项，所以这里没有发送/接收速率、丢包率和 Jitter。"
+                    actions={
+                      <>
+                        <Button type="primary" onClick={() => { setAssetMode("none"); setRunDomain("tunnel"); setView("run"); }}>
+                          去网络链路专项
+                        </Button>
+                        <Button onClick={() => setView("history")}>从历史对比恢复同专项任务</Button>
+                      </>
+                    }
+                    preview={[
+                      { label: "隧道链路总览", hint: "发送 / 接收 / 丢包 / Jitter" },
+                      { label: "吞吐量时序", hint: "逐秒发送与接收速率" },
+                      { label: "采样明细", hint: "按 Agent 与协议拆分" },
+                      { label: "iperf3 原始日志", hint: "与 Agent 文件对账" }
+                    ]}
+                    extra={renderRecentHistory("tunnel")}
+                    footnote="链路结果以 iperf3 服务端回报为准；只有客户端发送侧数据时，接收列会显示「—」而不是 0。"
                   />
                 )
               ) : null}
@@ -2166,12 +2329,14 @@ export function AppShellJmxV5ContentC() {
                   />
                 </MetricGrid>
 
-                <Alert
-                  type="info"
-                  showIcon
-                  message={`最近任务：${historyOverview.latestName}${historyOverview.latestAt ? `，开始于 ${new Date(historyOverview.latestAt).toLocaleString()}` : ""}`}
-                  description="历史对比建议选择同一测试环境、同一数据规模、同一执行模式的任务；跨专项无法对比。"
-                />
+                {history.length > 0 ? (
+                  <Alert
+                    type="info"
+                    showIcon
+                    message={`最近任务：${historyOverview.latestName}${historyOverview.latestAt ? `，开始于 ${new Date(historyOverview.latestAt).toLocaleString()}` : ""}`}
+                    description="历史对比建议选择同一测试环境、同一数据规模、同一执行模式的任务；跨专项无法对比。"
+                  />
+                ) : null}
 
                 <Toolbar
                   extra={
@@ -2304,9 +2469,33 @@ export function AppShellJmxV5ContentC() {
                   </Section>
                 )}
                 <Table
-                  {...dataTable<RunHistoryRecord>({ scrollX: 1240 })}
+                  {...dataTable<RunHistoryRecord>({ scrollX: 900 })}
                   pagination={{ pageSize: 10, showSizeChanger: false }}
                   rowKey="id"
+                  locale={{
+                    emptyText: history.length === 0 ? (
+                      <EmptyGuide
+                        icon={<HistoryOutlined />}
+                        title="还没有历史任务"
+                        reason="历史任务在压测开始、结束或中断时自动落盘，来源为 Manager 持久化或浏览器本地缓存。跑过一次任务后，这里可以按专项筛选、选基线并做横向对比。"
+                        actions={
+                          <Button type="primary" onClick={() => setView("run")}>去跑一次压测</Button>
+                        }
+                        preview={[
+                          { label: "任务列表", hint: "名称、专项、执行模式、时间、样本量" },
+                          { label: "对比基线", hint: "任选一条任务设为基线" },
+                          { label: "对比结论", hint: "同专项任务之间的指标差值与建议" }
+                        ]}
+                      />
+                    ) : (
+                      <EmptyGuide
+                        icon={<ClearOutlined />}
+                        title="没有符合筛选条件的任务"
+                        reason="当前关键字、状态、模式、专项或时间范围过滤后为空。放宽条件或清空筛选即可看到全部历史任务。"
+                        actions={<Button onClick={() => { setHistoryKeyword(""); setHistoryStatusFilter("all"); setHistoryModeFilter("all"); setHistoryDomainFilter("all"); setHistoryRangeFilter("all"); }}>清空筛选</Button>}
+                      />
+                    )
+                  }}
                   rowSelection={{
                     selectedRowKeys: historyCompareIds,
                     preserveSelectedRowKeys: true,
@@ -2321,15 +2510,48 @@ export function AppShellJmxV5ContentC() {
                   }}
                   dataSource={filteredHistory}
                   columns={[
-                    nameCol({ title: "任务 ID", dataIndex: "id", width: 170 }),
-                    nameCol({ title: "名称", dataIndex: "name", width: 200 }),
-                    tagCol({ title: "状态", dataIndex: "status", render: (value: string) => runtimeStatusTag(value) }),
-                    { title: "专项", width: 120, render: (_: unknown, record: RunHistoryRecord) => ({ control: "控制层", business: "业务访问", wireguard: "客户端", tunnel: "网络链路", composite: "真实业务" }[record.domain || ((record.businessJobs || []).length ? "business" : (record.wireGuardClientsJobs || []).length ? "wireguard" : (record.tunnelJobs || []).length ? "tunnel" : "control")] || "-") },
-                    { title: "模式", dataIndex: "mode", width: 80 },
-                    nameCol({ title: "场景", dataIndex: "scenarioNames", width: 200, render: (value: string[]) => value?.join(", ") || "-" }),
-                    { title: "开始时间", dataIndex: "startedAt", width: 170, render: (value: string) => new Date(value).toLocaleString() },
-                    { title: "更新时间", dataIndex: "updatedAt", width: 170, render: (value: string) => new Date(value).toLocaleString() },
-                    numCol({ title: "样本", width: 90, render: (_: unknown, record: RunHistoryRecord) => historySampleCount(record) }),
+                    {
+                      title: "任务",
+                      width: 280,
+                      render: (_: unknown, record: RunHistoryRecord) => {
+                        const scenarios = (record.scenarioNames || []).join(", ") || "-";
+                        return (
+                          <Stack gap="xs">
+                            <Tooltip title={record.name}><Text strong ellipsis>{record.name}</Text></Tooltip>
+                            <Text type="secondary" ellipsis style={{ fontSize: 12 }}>{record.id}</Text>
+                            <Tooltip title={scenarios}><Text type="secondary" ellipsis style={{ fontSize: 12 }}>{scenarios}</Text></Tooltip>
+                          </Stack>
+                        );
+                      }
+                    },
+                    tagCol({ title: "状态", dataIndex: "status", width: 92, render: (value: string) => runtimeStatusTag(value) }),
+                    {
+                      title: "专项",
+                      width: 132,
+                      render: (_: unknown, record: RunHistoryRecord) => {
+                        const domain = record.domain || ((record.businessJobs || []).length ? "business" : (record.wireGuardClientsJobs || []).length ? "wireguard" : (record.tunnelJobs || []).length ? "tunnel" : "control");
+                        const label = ({ control: "控制层", business: "业务访问", wireguard: "客户端", tunnel: "网络链路", composite: "真实业务" } as Record<string, string>)[domain] || "-";
+                        return (
+                          <Stack gap="xs">
+                            <Text>{label}</Text>
+                            <Text type="secondary" style={{ fontSize: 12 }}>{record.mode === "remote" ? "远程" : "本地"}</Text>
+                          </Stack>
+                        );
+                      }
+                    },
+                    {
+                      title: "时间",
+                      width: 132,
+                      render: (_: unknown, record: RunHistoryRecord) => (
+                        <Tooltip title={`开始 ${new Date(record.startedAt).toLocaleString()} / 更新 ${new Date(record.updatedAt).toLocaleString()}`}>
+                          <Stack gap="xs">
+                            <Text>{historyStamp(record.startedAt)}</Text>
+                            <Text type="secondary" style={{ fontSize: 12 }}>更新 {historyStamp(record.updatedAt)}</Text>
+                          </Stack>
+                        </Tooltip>
+                      )
+                    },
+                    numCol({ title: "样本", width: 76, render: (_: unknown, record: RunHistoryRecord) => historySampleCount(record) }),
                     actionCol({
                       title: "操作",
                       width: 150,

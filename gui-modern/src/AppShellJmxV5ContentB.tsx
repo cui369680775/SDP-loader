@@ -65,6 +65,7 @@ export function AppShellJmxV5ContentB() {
     DatabaseOutlined,
     DatePicker,
     DesktopOutlined,
+    EmptyGuide,
     Dropdown,
     EXPECTED_AGENT_VERSION,
     FLOW_BRANCH_KEY_PREFIX,
@@ -83,6 +84,7 @@ export function AppShellJmxV5ContentB() {
     HistoryOutlined,
     Input,
     InputNumber,
+    InlineText,
     KernelDiagnosticsCard,
     KeyValueList,
     Layout,
@@ -1319,24 +1321,45 @@ export function AppShellJmxV5ContentB() {
                       </Toolbar>
                       {!model.tunnel.reverse ? renderSSHManagedAgentPanel() : null}
                       <Table
-                        {...dataTable<Agent>({ scrollX: 1480 })}
+                        {...dataTable<Agent>({ scrollX: 888 })}
                         pagination={{ pageSize: 8, showSizeChanger: false }}
                         className="ui-table agent-table"
                         rowKey="id"
+                        locale={{
+                          emptyText: (
+                            <EmptyGuide
+                              icon={<DesktopOutlined />}
+                              title="还没有 Agent 连入"
+                              reason="Agent 通过反向心跳连到 Manager；Manager 启动后节点会在 1~3 秒内自动连入。若节点已装好但一直不出现，先确认它指向的 Manager 地址和 Token 与本页一致。"
+                              actions={
+                                <>
+                                  <Button onClick={() => fetchAgents()} loading={agentsRefreshing}>刷新 Agent</Button>
+                                  <Button onClick={showInstallCommand}>查看 Agent 手册</Button>
+                                  <Button type="primary" onClick={copyInstallCommand}>复制安装 / 更新命令</Button>
+                                </>
+                              }
+                              preview={[
+                                { label: "节点状态", hint: "在线 / 回连中 / 离线与最近心跳" },
+                                { label: "版本与安装包", hint: "是否与当前 Manager 一致" },
+                                { label: "资源与网络", hint: "CPU、内存、网卡与 iperf3 可用性" }
+                              ]}
+                            />
+                          )
+                        }}
                         dataSource={agents}
                         rowClassName={(agent: Agent) => agent.status === "online" ? "agent-row-online" : agent.status === "connecting" ? "agent-row-connecting" : "agent-row-offline"}
                         tableLayout="fixed"
                         columns={[
                           {
                             title: "节点",
-                            width: 330,
+                            width: 196,
                             fixed: "left",
                             render: (_, agent: Agent) => (
                               <Stack gap="xs">
                                 <Space size={6} wrap>
                                   <Input
                                     size="small"
-                                    style={{ width: 190 }}
+                                    style={{ width: 150 }}
                                     defaultValue={agentDisplayName(agent)}
                                     placeholder={agentHostName(agent) || "默认使用节点IP"}
                                     onPressEnter={(e) => saveAgentDisplayName(agent, e.currentTarget.value)}
@@ -1352,7 +1375,6 @@ export function AppShellJmxV5ContentB() {
                                   {agent.transport === "ssh_tunnel" ? <Tag color="geekblue">SSH托管</Tag> : null}
                                   {agent.auth_token ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
                                 </Space>
-                                <Text type="secondary" ellipsis>显示名: {agentDisplayName(agent)}</Text>
                                 <Text type="secondary" ellipsis>{agent.base_url || "-"}</Text>
                                 <Text type="secondary" ellipsis>ID: {agent.id || "-"}</Text>
                                 <Space size={4} wrap>
@@ -1365,13 +1387,15 @@ export function AppShellJmxV5ContentB() {
                           {
                             title: "版本",
                             dataIndex: "version",
-                            width: 210,
+                            width: 104,
                             render: (_: unknown, agent: Agent) => {
                               const state = agentUpdateState(agent);
                               return (
                                 <Stack gap="xs">
-                                  <Tag color={state.color}>{state.status === "latest" ? (agent.version || state.label) : `${agent.version || "版本未知"} (${state.label})`}</Tag>
-                                  <Tooltip title={agent.bundle_revision || "远端尚未上报构建清单"}><Text type="secondary" ellipsis style={{ maxWidth: 190 }}>{agentBuildRevisionLabel(agent)}</Text></Tooltip>
+                                  <Tooltip title={state.status === "latest" ? (agent.version || state.label) : `${agent.version || "版本未知"} (${state.label})`}>
+                                    <Tag color={state.color}>{state.status === "latest" ? (agent.version || state.label) : `${agent.version || "版本未知"} (${state.label})`}</Tag>
+                                  </Tooltip>
+                                  <Tooltip title={agent.bundle_revision || "远端尚未上报构建清单"}><Text type="secondary" ellipsis>{agentBuildRevisionLabel(agent)}</Text></Tooltip>
                                   {agent.bundle_mismatch ? <Tooltip title={agent.bundle_mismatch_reason || "安装包修订不一致"}><Tag color="warning">安装包不一致</Tag></Tooltip> : null}
                                 </Stack>
                               );
@@ -1379,37 +1403,22 @@ export function AppShellJmxV5ContentB() {
                           },
                           {
                             title: "资源",
-                            width: 300,
+                            width: 164,
                             render: (_, agent: Agent) => {
                               const rows = agentResourceRows(agent);
                               return (
                                 <Stack gap="xs">
-                                  <Tooltip title={`${rows.os}${agentKernelText(agent) ? ` · 内核 ${agentKernelText(agent)}` : ""}`}><Text strong ellipsis style={{ maxWidth: 280 }}>系统：{rows.os}</Text></Tooltip>
-                                  <Tooltip title={rows.cpu}><Text ellipsis style={{ maxWidth: 280 }}>CPU：{rows.cpu}</Text></Tooltip>
-                                  <Tooltip title={rows.memory}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>内存：{rows.memory}</Text></Tooltip>
-                                  <Tooltip title={rows.disk}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>磁盘：{rows.disk}</Text></Tooltip>
-                                </Stack>
-                              );
-                            }
-                          },
-                          {
-                            title: "任务",
-                            width: 150,
-                            render: (_, agent: Agent) => {
-                              const task = agentTaskSummary(agent);
-                              return (
-                                <Stack gap="xs">
-                                  <Text>执行中 {task.running}</Text>
-                                  <Tooltip title={`已下发任务总数 ${task.total}，其中执行中 ${task.running}，已执行完成 ${task.finished}`}>
-                                    <Text type="secondary">已下发完成 {task.finished}</Text>
-                                  </Tooltip>
+                                  <Tooltip title={`${rows.os}${agentKernelText(agent) ? ` · 内核 ${agentKernelText(agent)}` : ""}`}><Text strong ellipsis>系统：{rows.os}</Text></Tooltip>
+                                  <Tooltip title={rows.cpu}><Text ellipsis>CPU：{rows.cpu}</Text></Tooltip>
+                                  <Tooltip title={rows.memory}><Text type="secondary" ellipsis>内存：{rows.memory}</Text></Tooltip>
+                                  <Tooltip title={rows.disk}><Text type="secondary" ellipsis>磁盘：{rows.disk}</Text></Tooltip>
                                 </Stack>
                               );
                             }
                           },
                           {
                             title: "能力",
-                            width: 360,
+                            width: 176,
                             render: (_, agent: Agent) => (
                               <Stack gap="xs">
                                 <Space size={4} wrap>
@@ -1419,28 +1428,30 @@ export function AppShellJmxV5ContentB() {
                                   <Tooltip title={wireGuardCapabilityTooltip(agent)}>{capabilityTag(agent.namespace_mode, wireGuardCapabilityLabel(agent), "多WG未就绪", true)}</Tooltip>
                                   {capabilityTag(agent.iperf3_available, "iperf3", "iperf3不可用")}
                                 </Space>
-                                {wireGuardModeMessage(agent) ? <Text type="success" ellipsis style={{ maxWidth: 330 }}>{wireGuardModeMessage(agent)}</Text> : agent.capability_status?.wireguard_namespace?.error && <Tooltip title={agent.capability_status.wireguard_namespace.error}><Text type="danger" ellipsis style={{ maxWidth: 330 }}>{agent.capability_status.wireguard_namespace.error}</Text></Tooltip>}
-                                {agent.iperf3_available ? (
-                                  <Text type="secondary" ellipsis>{agent.iperf3_version || "iperf3 可用"} | {agent.iperf3_source || agent.iperf3_path || "-"}</Text>
-                                ) : (
-                                  <Text type="danger" ellipsis>{agent.iperf3_error || "iperf3 不可用"}</Text>
-                                )}
                               </Stack>
                             )
                           },
                           {
-                            title: "最近状态",
-                            width: 190,
-                            render: (_, agent: Agent) => (
-                              <Stack gap="xs">
-                                <Text type={agent.last_error ? "danger" : "secondary"} ellipsis style={{ maxWidth: 170 }}>{agent.last_error || "无错误"}</Text>
-                                <Text type="secondary">{agent.last_seen ? new Date(agent.last_seen).toLocaleString() : "-"}</Text>
-                              </Stack>
-                            )
+                            title: "状态",
+                            width: 136,
+                            render: (_, agent: Agent) => {
+                              const task = agentTaskSummary(agent);
+                              return (
+                                <Stack gap="xs">
+                                  <Tooltip title={`已下发任务总数 ${task.total}，其中执行中 ${task.running}，已执行完成 ${task.finished}`}>
+                                    <Text>任务 {task.running} / {task.finished}</Text>
+                                  </Tooltip>
+                                  <Tooltip title={agent.last_seen ? new Date(agent.last_seen).toLocaleString() : "尚未上报心跳"}>
+                                    <Text type="secondary" ellipsis style={{ fontSize: 12 }}>最近 {agent.last_seen ? new Date(agent.last_seen).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "-"}</Text>
+                                  </Tooltip>
+                                  {agent.last_error ? <Tooltip title={agent.last_error}><Tag color="red" style={{ marginInlineEnd: 0 }}>连接异常</Tag></Tooltip> : null}
+                                </Stack>
+                              );
+                            }
                           },
                           actionCol({
                             title: "操作",
-                            width: 150,
+                            width: 112,
                             render: (_: unknown, agent: Agent) => (
                               <Space size={4}>
                                 {agent.status === "connecting" ? (
@@ -2734,7 +2745,7 @@ export function AppShellJmxV5ContentB() {
                         <Tag color="blue">{model.templates.length} 个接口模板</Tag>
                       </Toolbar>
                       <Table
-                        {...dataTable({ scrollX: 1280 })}
+                        {...dataTable({ scrollX: 900 })}
                         rowKey="id"
                         pagination={{
                           pageSize: controlInterfacePageSize,
@@ -2745,38 +2756,24 @@ export function AppShellJmxV5ContentB() {
                         }}
                         dataSource={model.templates}
                         columns={[
-                          { title: "接口ID", dataIndex: "id", width: 170 },
                           {
-                            title: "名称",
-                            width: 220,
-                            render: (_, row: InterfaceTemplate) => <Input value={row.name} onChange={(e) => patchInterfaceTemplate(row.id, { name: e.target.value })} />
-                          },
-                          {
-                            title: "方法",
-                            width: 110,
+                            title: "接口",
+                            width: 260,
                             render: (_, row: InterfaceTemplate) => (
-                              <Select
-                                value={row.method}
-                                style={{ width: "100%" }}
-                                options={["GET", "POST", "PUT", "DELETE"].map((item) => ({ label: item, value: item }))}
-                                onChange={(v) => patchInterfaceTemplate(row.id, { method: v })}
-                              />
+                              <Stack gap="xs">
+                                <Tooltip title={row.name || "未命名接口"}><Text strong ellipsis>{row.name || "未命名接口"}</Text></Tooltip>
+                                {row.id && row.id !== row.name ? <Text type="secondary" ellipsis style={{ fontSize: 12 }}>{row.id}</Text> : null}
+                              </Stack>
                             )
                           },
+                          tagCol({ title: "方法", width: 88, render: (_, row: InterfaceTemplate) => <Tag color="blue">{row.method}</Tag> }),
                           {
                             title: "路径",
-                            width: 460,
                             render: (_, row: InterfaceTemplate) => (
-                              <Tooltip title={row.path || "未配置路径"}>
-                                <Input
-                                  value={row.path}
-                                  style={{ width: "100%" }}
-                                  onChange={(e) => patchInterfaceTemplate(row.id, { path: e.target.value })}
-                                />
-                              </Tooltip>
+                              <Tooltip title={row.path || "未配置路径"}><Text ellipsis>{row.path || "未配置路径"}</Text></Tooltip>
                             )
                           },
-                          { title: "提取变量", width: 220, ellipsis: true, render: (_, row) => row.extractors.map((x) => x.key).join(", ") || "-" },
+                          { title: "提取变量", width: 170, ellipsis: true, render: (_, row) => row.extractors.map((x) => x.key).join(", ") || "-" },
                           actionCol({
                             title: "操作",
                             width: 210,
@@ -2805,20 +2802,24 @@ export function AppShellJmxV5ContentB() {
                   <Section title={assetMode === "none" ? "控制层场景编排" : undefined} extra={<Button size="small" type="primary" onClick={() => createScenario()}>新增场景</Button>}>
                     <Stack gap="sm">
                       <Table
-                        {...dataTable({ scrollX: 740 })}
+                        {...dataTable({ scrollX: 720 })}
                         rowKey="id"
                         dataSource={model.scenarios}
                         columns={[
-                          { title: "场景ID", dataIndex: "id", width: 190 },
                           {
-                            title: "名称",
-                            width: 220,
-                            render: (_, row: ScenarioModel) => <Input value={row.name} onChange={(e) => patchScenario({ ...row, name: e.target.value })} />
+                            title: "场景",
+                            width: 300,
+                            render: (_, row: ScenarioModel) => (
+                              <Stack gap="xs">
+                                <InlineText value={row.name} onSave={(name) => patchScenario({ ...row, name })} />
+                                {row.id && row.id !== row.name ? <Text type="secondary" ellipsis style={{ fontSize: 12 }}>{row.id}</Text> : null}
+                              </Stack>
+                            )
                           },
-                          { title: "模式", width: 140, render: () => <Tag color="blue">顺序执行</Tag> },
+                          { title: "模式", width: 104, render: () => <Tag color="blue">顺序执行</Tag> },
                           {
                             title: "变量流",
-                            width: 230,
+                            width: 190,
                             render: (_, row: ScenarioModel) => {
                               const steps = effectiveControlScenarioSteps(row);
                               const consumes = uniqueStrings(steps.flatMap((step) => {
@@ -2840,7 +2841,7 @@ export function AppShellJmxV5ContentB() {
                           },
                           actionCol({
                             title: "操作",
-                            width: 310,
+                            width: 258,
                             render: (_: unknown, row: ScenarioModel) => (
                               <Space size={4}>
                                 <Button size="small" onClick={() => setEditingControlFlowScenarioId(row.id)}>流程树</Button>
@@ -3041,53 +3042,30 @@ export function AppShellJmxV5ContentB() {
                       storageKey="biz-interfaces"
                       title="业务接口库" extra={<Button size="small" type="primary" onClick={addBusinessInterface}>新增业务接口</Button>}>
                         <Table
-                          {...dataTable({ scrollX: 1050 })}
+                          {...dataTable({ scrollX: 900 })}
                           rowKey="id"
                           dataSource={model.business.interfaces}
                           columns={[
-                            { title: "接口ID", dataIndex: "id", width: 170 },
                             {
-                              title: "名称",
-                              width: 190,
-                              render: (_, row: BusinessInterface) => <Input value={row.name} onChange={(e) => patchBusinessInterface(row.id, { name: e.target.value })} />
-                            },
-                            {
-                              title: "类型",
-                              width: 120,
+                              title: "接口",
+                              width: 250,
                               render: (_, row: BusinessInterface) => (
-                                <Select
-                                  value={row.kind}
-                                  style={{ width: "100%" }}
-                                  options={[{ label: "HTTP", value: "http" }, { label: "下载", value: "download" }, { label: "上传", value: "upload" }]}
-                                  onChange={(v) => patchBusinessInterface(row.id, { kind: v })}
-                                />
+                                <Stack gap="xs">
+                                  <Tooltip title={row.name || "未命名接口"}><Text strong ellipsis>{row.name || "未命名接口"}</Text></Tooltip>
+                                  <Text type="secondary" ellipsis style={{ fontSize: 12 }}>{row.id}</Text>
+                                </Stack>
                               )
                             },
+                            tagCol({ title: "类型", width: 88, render: (_, row: BusinessInterface) => <Tag color="geekblue">{({ http: "HTTP", download: "下载", upload: "上传" } as Record<string, string>)[row.kind] || row.kind}</Tag> }),
+                            tagCol({ title: "方法", width: 88, render: (_, row: BusinessInterface) => <Tag color="blue">{row.method}</Tag> }),
                             {
-                              title: "方法",
+                              title: "业务 URL",
+                              render: (_, row: BusinessInterface) => <Tooltip title={row.url || "未配置 URL"}><Text ellipsis>{row.url || "未配置 URL"}</Text></Tooltip>
+                            },
+                            {
+                              title: "校验",
                               width: 110,
-                              render: (_, row: BusinessInterface) => (
-                                <Select
-                                  value={row.method}
-                                  style={{ width: "100%" }}
-                                  options={["GET", "POST", "PUT", "DELETE"].map((item) => ({ label: item, value: item }))}
-                                  onChange={(v) => patchBusinessInterface(row.id, { method: v })}
-                                />
-                              )
-                            },
-                            {
-                              title: "业务URL",
-                              render: (_, row: BusinessInterface) => <Input value={row.url} placeholder="https://10.0.0.10/api" onChange={(e) => patchBusinessInterface(row.id, { url: e.target.value })} />
-                            },
-                            {
-                              title: "校验HTTP",
-                              width: 140,
-                              render: (_, row: BusinessInterface) => (
-                                <Input
-                                  value={(row.validation?.status_codes || [200]).join(",")}
-                                  onChange={(e) => patchBusinessInterface(row.id, { validation: { ...(row.validation || {}), status_codes: e.target.value.split(",").map((item) => Number(item.trim())).filter(Boolean) } })}
-                                />
-                              )
+                              render: (_, row: BusinessInterface) => <Text type="secondary">{(row.validation?.status_codes || [200]).join(", ")}</Text>
                             },
                             actionCol({
                               title: "操作",
@@ -3154,19 +3132,23 @@ export function AppShellJmxV5ContentB() {
                       storageKey="biz-scenarios"
                       title="业务场景编排" extra={<Button size="small" type="primary" onClick={addBusinessScenario}>新增业务场景</Button>}>
                         <Table<BusinessScenario>
-                          {...dataTable<BusinessScenario>({ scrollX: 1050 })}
+                          {...dataTable<BusinessScenario>({ scrollX: 900 })}
                           rowKey="id"
                           dataSource={model.business.scenarios}
                           columns={[
-                            { title: "场景ID", dataIndex: "id", width: 190 },
                             {
-                              title: "名称",
+                              title: "场景",
                               width: 200,
-                              render: (_, row) => <Input value={row.name} onChange={(e) => patchBusinessScenario(row.id, { name: e.target.value })} />
+                              render: (_, row) => (
+                                <Stack gap="xs">
+                                  <InlineText value={row.name} onSave={(name) => patchBusinessScenario(row.id, { name })} />
+                                  {row.id && row.id !== row.name ? <Text type="secondary" ellipsis style={{ fontSize: 12 }}>{row.id}</Text> : null}
+                                </Stack>
+                              )
                             },
                             {
                               title: "模式",
-                              width: 150,
+                              width: 116,
                               render: (_, row) => (
                                 <Select
                                   value={row.mode}
@@ -3178,6 +3160,7 @@ export function AppShellJmxV5ContentB() {
                             },
                             {
                               title: "接口顺序",
+                              width: 260,
                               render: (_, row) => (
                                 <Select
                                   mode="multiple"
@@ -3190,7 +3173,7 @@ export function AppShellJmxV5ContentB() {
                             },
                             {
                               title: "接口权重",
-                              width: 260,
+                              width: 192,
                               render: (_, row) => {
                                 if (row.mode !== "weighted_random") return <Text type="secondary">顺序执行时按选择顺序调用</Text>;
                                 const total = businessStepWeightTotal(row.steps || []);
@@ -3199,17 +3182,17 @@ export function AppShellJmxV5ContentB() {
                                     {(row.steps || []).filter((step) => step.enabled !== false).map((step) => {
                                       const iface = model.business.interfaces.find((item) => item.id === step.interface_id);
                                       return (
-                                        <Space key={step.interface_id} size={6}>
-                                          <Text style={{ width: 100 }} ellipsis>{iface?.name || step.interface_id}</Text>
+                                        <div key={step.interface_id} style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", minWidth: 0 }}>
+                                          <Text style={{ flex: "1 1 0", minWidth: 0 }} ellipsis>{iface?.name || step.interface_id}</Text>
                                           <InputNumber
                                             min={0}
                                             max={100}
                                             addonAfter="%"
                                             value={Number(step.weight || 0)}
-                                            style={{ width: 120 }}
+                                            style={{ width: 88, flex: "0 0 auto" }}
                                             onChange={(v) => updateBusinessScenarioStepWeight(row.id, step.interface_id, Number(v) || 0)}
                                           />
-                                        </Space>
+                                        </div>
                                       );
                                     })}
                                     <Text type={total === 100 ? "secondary" : "danger"}>合计 {total}/100</Text>
@@ -3219,7 +3202,7 @@ export function AppShellJmxV5ContentB() {
                             },
                             actionCol({
                               title: "操作",
-                              width: 170,
+                              width: 132,
                               render: (_: unknown, row: BusinessScenario) => <Space size={4}><Button size="small" onClick={() => setEditingBusinessFlowScenarioId(row.id)}>流程树</Button><Button danger size="small" onClick={() => removeBusinessScenario(row.id)}>删除</Button></Space>
                             })
                           ]}
@@ -3323,7 +3306,23 @@ export function AppShellJmxV5ContentB() {
                       )}
                     </Stack>
                   ) : (
-                    <Text type="secondary">关闭。开启后可基于控制层登录上下文独立启动业务层访问测试。</Text>
+                    <EmptyGuide
+                      icon={<ApiOutlined />}
+                      title="业务层访问测试尚未开启"
+                      reason="这个专项默认关闭，避免每次跑控制层都顺带压业务接口。开启后它会复用控制层拿到的登录上下文，独立发起业务层访问压测。"
+                      actions={
+                        <Button type="primary" onClick={() => patchModel({ ...model, business: { ...model.business, enabled: true } })}>
+                          开启业务层访问测试
+                        </Button>
+                      }
+                      preview={[
+                        { label: "执行配置", hint: "负载、上下文与接口选择" },
+                        { label: "运行时观测", hint: "阶段、样本、成功率" },
+                        { label: "业务阶段明细", hint: "预热 / 稳态 / 冷却" },
+                        { label: "业务接口明细", hint: "TPS 与上下行带宽" }
+                      ]}
+                      footnote="需要先在「配置资产 › 业务接口库」里准备好接口；没有接口时开启也跑不出结果。"
+                    />
                   )}
                 </Section>
                 )}
@@ -3521,7 +3520,23 @@ export function AppShellJmxV5ContentB() {
                       )}
                     </Stack>
                   ) : (
-                    <Text type="secondary">关闭。开启后可单独启动 iperf3 网络链路专项，不依赖下方控制层压测按钮。</Text>
+                    <EmptyGuide
+                      icon={<CloudServerOutlined />}
+                      title="网络链路专项尚未开启"
+                      reason="这个专项默认关闭，避免误对生产链路打流。开启后可以单独启动 iperf3，测量 WireGuard 隧道的吞吐、丢包率与抖动，不依赖控制层压测按钮。"
+                      actions={
+                        <Button type="primary" onClick={() => patchModel({ ...model, tunnel: { ...model.tunnel, enabled: true } })}>
+                          开启网络链路专项
+                        </Button>
+                      }
+                      preview={[
+                        { label: "隧道吞吐", hint: "发送 / 接收 Mbps" },
+                        { label: "链路质量", hint: "丢包率与 Jitter" },
+                        { label: "采样明细", hint: "按 Agent 与协议拆分" },
+                        { label: "原始日志", hint: "iperf3 client JSON" }
+                      ]}
+                      footnote="UDP 与 TCP 的结论口径不同：UDP 看丢包与抖动，TCP 看接收侧吞吐；两者不能直接对比。"
+                    />
                   )}
                 </Section>
                 )}
@@ -3667,22 +3682,43 @@ export function AppShellJmxV5ContentB() {
                 </Toolbar>
                 {!model.tunnel.reverse ? renderSSHManagedAgentPanel() : null}
               <Table
-                {...dataTable<Agent>({ scrollX: 1480 })}
+                {...dataTable<Agent>({ scrollX: 888 })}
                 pagination={{ pageSize: 8, showSizeChanger: false }}
                 className="ui-table agent-table"
                 rowKey="id"
+                locale={{
+                  emptyText: (
+                    <EmptyGuide
+                      icon={<DesktopOutlined />}
+                      title="还没有 Agent 连入"
+                      reason="Agent 通过反向心跳连到 Manager；Manager 启动后节点会在 1~3 秒内自动连入。若节点已装好但一直不出现，先确认它指向的 Manager 地址和 Token 与本页一致。"
+                      actions={
+                        <>
+                          <Button onClick={() => fetchAgents()} loading={agentsRefreshing}>刷新 Agent</Button>
+                          <Button onClick={showInstallCommand}>查看 Agent 手册</Button>
+                          <Button type="primary" onClick={copyInstallCommand}>复制安装 / 更新命令</Button>
+                        </>
+                      }
+                      preview={[
+                        { label: "节点状态", hint: "在线 / 回连中 / 离线与最近心跳" },
+                        { label: "版本与安装包", hint: "是否与当前 Manager 一致" },
+                        { label: "资源与网络", hint: "CPU、内存、网卡与 iperf3 可用性" }
+                      ]}
+                    />
+                  )
+                }}
                 dataSource={agents}
                 rowClassName={(agent: Agent) => agent.status === "online" ? "agent-row-online" : agent.status === "connecting" ? "agent-row-connecting" : "agent-row-offline"}
                 tableLayout="fixed"
                 columns={[
                   {
                     title: "节点",
-                    width: 330,
+                    width: 196,
                     fixed: "left",
                     render: (_, agent: Agent) => (
                       <Space direction="vertical" size={2} style={{ width: "100%" }}>
                         <Space size={6} wrap>
-                          <Text strong ellipsis style={{ maxWidth: 190 }}>{agentDisplayName(agent)}</Text>
+                          <Tooltip title={agentDisplayName(agent)}><Text strong ellipsis style={{ maxWidth: 120 }}>{agentDisplayName(agent)}</Text></Tooltip>
                           {agent.status === "connecting" ? (
                             <Tooltip title={`Manager 启动后正在等待该 Agent 发起反向心跳（预计数秒内自动连入）。${agent.last_seen ? `上次在线：${new Date(agent.last_seen).toLocaleString()}` : ""}`}>
                               {agentStatusTag(agent.status, agentsRefreshing)}
@@ -3701,13 +3737,15 @@ export function AppShellJmxV5ContentB() {
                   {
                     title: "版本",
                     dataIndex: "version",
-                    width: 210,
+                    width: 104,
                     render: (_: unknown, agent: Agent) => {
                       const state = agentUpdateState(agent);
                       return (
                         <Space direction="vertical" size={1}>
-                          <Tag color={state.color}>{state.status === "latest" ? (agent.version || state.label) : `${agent.version || "版本未知"} (${state.label})`}</Tag>
-                          <Tooltip title={agent.bundle_revision || "远端尚未上报构建清单"}><Text type="secondary" ellipsis style={{ maxWidth: 190 }}>{agentBuildRevisionLabel(agent)}</Text></Tooltip>
+                          <Tooltip title={state.status === "latest" ? (agent.version || state.label) : `${agent.version || "版本未知"} (${state.label})`}>
+                            <Tag color={state.color}>{state.status === "latest" ? (agent.version || state.label) : `${agent.version || "版本未知"} (${state.label})`}</Tag>
+                          </Tooltip>
+                          <Tooltip title={agent.bundle_revision || "远端尚未上报构建清单"}><Text type="secondary" ellipsis>{agentBuildRevisionLabel(agent)}</Text></Tooltip>
                           {agent.bundle_mismatch ? <Tooltip title={agent.bundle_mismatch_reason || "安装包修订不一致"}><Tag color="warning">安装包不一致</Tag></Tooltip> : null}
                         </Space>
                       );
@@ -3715,67 +3753,55 @@ export function AppShellJmxV5ContentB() {
                   },
                   {
                     title: "资源",
-                    width: 300,
+                    width: 164,
                     render: (_, agent: Agent) => {
                       const rows = agentResourceRows(agent);
                       return (
                         <Space direction="vertical" size={2}>
-                          <Tooltip title={`${rows.os}${agentKernelText(agent) ? ` · 内核 ${agentKernelText(agent)}` : ""}`}><Text strong ellipsis style={{ maxWidth: 280 }}>系统：{rows.os}</Text></Tooltip>
-                          <Tooltip title={rows.cpu}><Text ellipsis style={{ maxWidth: 280 }}>CPU：{rows.cpu}</Text></Tooltip>
-                          <Tooltip title={rows.memory}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>内存：{rows.memory}</Text></Tooltip>
-                          <Tooltip title={rows.disk}><Text type="secondary" ellipsis style={{ maxWidth: 280 }}>磁盘：{rows.disk}</Text></Tooltip>
-                        </Space>
-                      );
-                    }
-                  },
-                  {
-                    title: "任务",
-                    width: 150,
-                    render: (_, agent: Agent) => {
-                      const task = agentTaskSummary(agent);
-                      return (
-                        <Space direction="vertical" size={2}>
-                          <Text>执行中 {task.running}</Text>
-                          <Tooltip title={`已下发任务总数 ${task.total}，其中执行中 ${task.running}，已执行完成 ${task.finished}`}>
-                            <Text type="secondary">已下发完成 {task.finished}</Text>
-                          </Tooltip>
+                          <Tooltip title={`${rows.os}${agentKernelText(agent) ? ` · 内核 ${agentKernelText(agent)}` : ""}`}><Text strong ellipsis>系统：{rows.os}</Text></Tooltip>
+                          <Tooltip title={rows.cpu}><Text ellipsis>CPU：{rows.cpu}</Text></Tooltip>
+                          <Tooltip title={rows.memory}><Text type="secondary" ellipsis>内存：{rows.memory}</Text></Tooltip>
+                          <Tooltip title={rows.disk}><Text type="secondary" ellipsis>磁盘：{rows.disk}</Text></Tooltip>
                         </Space>
                       );
                     }
                   },
                   {
                     title: "能力",
-                    width: 360,
+                    width: 176,
                     render: (_, agent: Agent) => (
                       <Space direction="vertical" size={4} style={{ width: "100%" }}>
                         <Space size={4} wrap>
+                          {(agent.capabilities || []).map((capability) => <Tag key={capability} color="green">{capability}</Tag>)}
                           {capabilityTag(agent.namespace_business_pool, "客户端池", "客户端池缺失")}
                           {capabilityTag(agent.wg_loader, "wg-loader", "wg-loader缺失", true)}
                           <Tooltip title={wireGuardCapabilityTooltip(agent)}>{capabilityTag(agent.namespace_mode, wireGuardCapabilityLabel(agent), "多WG未就绪", true)}</Tooltip>
                           {capabilityTag(agent.iperf3_available, "iperf3", "iperf3不可用")}
                         </Space>
-                        {wireGuardModeMessage(agent) ? <Text type="success" ellipsis style={{ maxWidth: 330 }}>{wireGuardModeMessage(agent)}</Text> : agent.capability_status?.wireguard_namespace?.error && <Tooltip title={agent.capability_status.wireguard_namespace.error}><Text type="danger" ellipsis style={{ maxWidth: 330 }}>{agent.capability_status.wireguard_namespace.error}</Text></Tooltip>}
-                        {agent.iperf3_available ? (
-                          <Text type="secondary" ellipsis>{agent.iperf3_version || "iperf3 可用"} | {agent.iperf3_source || agent.iperf3_path || "-"}</Text>
-                        ) : (
-                          <Text type="danger" ellipsis>{agent.iperf3_error || "iperf3 不可用"}</Text>
-                        )}
                       </Space>
                     )
                   },
                   {
-                    title: "最近状态",
-                    width: 190,
-                    render: (_, agent: Agent) => (
-                      <Space direction="vertical" size={2}>
-                        <Text type={agent.last_error ? "danger" : "secondary"} ellipsis style={{ maxWidth: 170 }}>{agent.last_error || "无错误"}</Text>
-                        <Text type="secondary">{agent.last_seen ? new Date(agent.last_seen).toLocaleString() : "-"}</Text>
-                      </Space>
-                    )
+                    title: "状态",
+                    width: 136,
+                    render: (_, agent: Agent) => {
+                      const task = agentTaskSummary(agent);
+                      return (
+                        <Space direction="vertical" size={2}>
+                          <Tooltip title={`已下发任务总数 ${task.total}，其中执行中 ${task.running}，已执行完成 ${task.finished}`}>
+                            <Text>任务 {task.running} / {task.finished}</Text>
+                          </Tooltip>
+                          <Tooltip title={agent.last_seen ? new Date(agent.last_seen).toLocaleString() : "尚未上报心跳"}>
+                            <Text type="secondary" ellipsis style={{ fontSize: 12 }}>最近 {agent.last_seen ? new Date(agent.last_seen).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "-"}</Text>
+                          </Tooltip>
+                          {agent.last_error ? <Tooltip title={agent.last_error}><Tag color="red" style={{ marginInlineEnd: 0 }}>连接异常</Tag></Tooltip> : null}
+                        </Space>
+                      );
+                    }
                   },
                   actionCol({
                     title: "操作",
-                    width: 140,
+                    width: 112,
                     render: (_: unknown, agent: Agent) => (
                       <Space size={4}>
                         {agent.status === "connecting" ? (

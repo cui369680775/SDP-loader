@@ -44,11 +44,12 @@ export function McpServiceCard(props: {
   managerBase: string;
   status: McpStatus | null;
   busy: boolean;
+  loadError?: string;
   onRefresh: () => void;
   onToggle: (enabled: boolean, expose: boolean) => void;
   onCopyGuide: () => void;
 }) {
-  const { managerBase, status, busy, onRefresh, onToggle, onCopyGuide } = props;
+  const { managerBase, status, busy, loadError, onRefresh, onToggle, onCopyGuide } = props;
   const exposed = Boolean(status?.exposed);
   const running = Boolean(status?.running);
 
@@ -56,6 +57,7 @@ export function McpServiceCard(props: {
     <Section
       title="MCP 服务（供外部 Agent 接入）"
       collapsible
+      defaultCollapsed
       storageKey="ai-diagnostics-mcp"
       extra={
         <Space>
@@ -69,17 +71,32 @@ export function McpServiceCard(props: {
         服务由 Manager 托管，关闭页面不影响已连接的 Agent。
       </Paragraph>
 
-      <FieldGrid columns={3}>
-        <Field label="服务地址">
-          <Input readOnly value={status?.endpoint || `http://127.0.0.1:${status?.port || 18089}/mcp`} />
-        </Field>
-        <Field label="工具数量">
-          <Input readOnly value={status?.running ? String(status.tools) : "—"} />
-        </Field>
-        <Field label="进程 PID">
-          <Input readOnly value={status?.pid ? String(status.pid) : "—"} />
-        </Field>
-      </FieldGrid>
+      {loadError ? (
+        <Alert
+          style={{ marginBottom: 12 }}
+          type="warning"
+          showIcon
+          message="读取 MCP 服务状态失败"
+          description={`${loadError}。请确认 Manager 已启动且地址为 ${managerBase}，修改后可点右上「刷新」重试。`}
+        />
+      ) : null}
+
+      <dl className="ui-kv ui-kv-compact" style={{ gridTemplateColumns: "minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr)" }}>
+        <div className="ui-kv-item">
+          <dt className="ui-kv-label">服务地址</dt>
+          <dd className="ui-kv-value">
+            <Text code ellipsis style={{ maxWidth: "100%" }}>{status?.endpoint || `http://127.0.0.1:${status?.port || 18089}/mcp`}</Text>
+          </dd>
+        </div>
+        <div className="ui-kv-item">
+          <dt className="ui-kv-label">工具数量</dt>
+          <dd className="ui-kv-value">{status?.running ? status.tools : "—"}</dd>
+        </div>
+        <div className="ui-kv-item">
+          <dt className="ui-kv-label">进程 PID</dt>
+          <dd className="ui-kv-value">{status?.pid ? status.pid : "—"}</dd>
+        </div>
+      </dl>
 
       <Space style={{ marginTop: 12 }} wrap>
         <Button

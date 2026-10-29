@@ -4,12 +4,31 @@ import { Button, Table, Tabs, Tag, Tooltip, Typography } from "antd";
 import type { ResultRow } from "./types";
 import type { LayeredResultRow } from "./resultGrouper";
 import type { TrendPoint } from "./runHistory";
-import { AutoGrid, MetricGrid, MetricTile, Section, Stack } from "./ui/Layout";
+import { AutoGrid, Section, Stack } from "./ui/Layout";
 import { dataTable, numCol } from "./ui/table";
 import { controlLatencyChartOption, controlThroughputChartOption } from "./appShellChartOptions";
 import { PersistentHoverChart as ReactECharts } from "./ui/PersistentHoverChart";
 
 const { Text } = Typography;
+
+/**
+ * 口径说明的入口：默认收起成标题栏上的一个「口径」按钮，悬停/聚焦才展开。
+ * 两栏底部的图注各占三行、合计约 100px，首屏高度是这一页最稀缺的资源，
+ * 而口径属于「第一次看需要、看熟之后不需要」的信息，不该常驻。
+ */
+function CaptionHint({ children }: { children: ReactNode }) {
+  return (
+    <Tooltip
+      placement="topRight"
+      overlayStyle={{ maxWidth: 380 }}
+      title={<div className="cr-caption-tip">{children}</div>}
+    >
+      <span className="cr-caption-hint" role="button" tabIndex={0}>
+        口径
+      </span>
+    </Tooltip>
+  );
+}
 
 /**
  * 控制层结果页（结论优先）。
@@ -346,6 +365,23 @@ export function ControlResultView(props: Props) {
   }, [hopRows, lastHop]);
 
   const topError = errorGroups[0];
+  /**
+   * 最差步骤里占主导的错误类型。
+   * 结论带原来把「失败最集中在取认证信息 2160/4092」和「最高频错误 timeout 1924」
+   * 并列陈述，读者得自己做除法才知道这两个数说的是同一批超时。这里直接算出来。
+   */
+  const worstHopTopError = useMemo(() => {
+    if (!worstHop) return null;
+    const byType = new Map<string, number>();
+    failureDetails
+      .filter((item) => item.label === worstHop.label || item.label === worstHop.stepId)
+      .forEach((item) => byType.set(item.errorType, (byType.get(item.errorType) || 0) + Number(item.count || 0)));
+    const ranked = [...byType.entries()].sort((left, right) => right[1] - left[1]);
+    if (!ranked.length) return null;
+    const [type, count] = ranked[0];
+    return { name: errorName(type), count, share: worstHop.fail > 0 ? (count / worstHop.fail) * 100 : 0 };
+  }, [failureDetails, worstHop]);
+
   const healthyHopCount = hopRows.filter((row) => row.fail === 0 && row.samples > 0).length;
 
   const runConfig = summaryRaw?.config || {};
@@ -390,11 +426,17 @@ export function ControlResultView(props: Props) {
           失败最集中在 <strong>{worstHop.displayName}</strong>
           {worstHop.displayName === worstHop.label ? "" : `（${worstHop.label}）`}：{allFailed ? "全部 " : ""}
           <strong>{int(worstHop.fail)}</strong> / {int(worstHop.samples)} 次失败
-          {allFailed ? "，该步骤没有成功样本，平均耗时与分位数不可计算" : ""}。
+          {allFailed ? "，该步骤没有成功样本，平均耗时与分位数不可计算" : ""}
+          {worstHopTopError
+            ? `，其中 ${dec(worstHopTopError.share, 0)}% 是 ${worstHopTopError.name}`
+            : ""}
+          。
         </span>
       );
     }
-    if (topError) {
+    // 最差步骤里已经有主导错误类型时，不再单独陈述「最高频错误」——
+    // 两者通常是同一个错误，重复一遍只会让结论带多出一行。
+    if (topError && !worstHopTopError) {
       parts.push(
         <span key="top">
           最高频错误为 <strong>{topError.name}</strong>（{int(topError.count)} 次，占失败{" "}
@@ -406,7 +448,7 @@ export function ControlResultView(props: Props) {
       parts.push(<span key="rest">其余 {healthyHopCount} 个步骤无失败，说明这些环节本身可用。</span>);
     }
     return parts;
-  }, [fail, healthyHopCount, hopRows.length, overallFailPercent, samples, topError, worstHop]);
+  }, [fail, healthyHopCount, hopRows.length, overallFailPercent, samples, topError, worstHop, worstHopTopError]);
 
   /** 口径说明：解释为什么 P95 是成功样本口径，以及全计时口径差多少 */
   const latencyNote = useMemo<ReactNode>(() => {
@@ -483,7 +525,7 @@ export function ControlResultView(props: Props) {
       {
         title: "步骤",
         dataIndex: "label",
-        width: 200,
+        width: 180,
         sorter: (left: HopRow, right: HopRow) => left.displayName.localeCompare(right.displayName),
         render: (value: string, row: HopRow) => (
           <span>
@@ -500,14 +542,14 @@ export function ControlResultView(props: Props) {
       numCol({
         title: "样本",
         dataIndex: "samples",
-        width: 92,
+        width: 84,
         sorter: (left: HopRow, right: HopRow) => left.samples - right.samples,
         render: (value: number) => int(value)
       }),
       numCol({
         title: "失败",
         dataIndex: "fail",
-        width: 88,
+        width: 76,
         sorter: (left: HopRow, right: HopRow) => left.fail - right.fail,
         render: (value: number) =>
           Number(value) > 0 ? <span style={{ color: "var(--ui-error-text)", fontWeight: 600 }}>{int(value)}</span> : int(value)
@@ -515,7 +557,7 @@ export function ControlResultView(props: Props) {
       numCol({
         title: "失败率",
         dataIndex: "failPercent",
-        width: 96,
+        width: 88,
         sorter: (left: HopRow, right: HopRow) => (left.failPercent || 0) - (right.failPercent || 0),
         render: (value: number | null) =>
           value === null ? "—" : <span className={toneClass(value)} style={{ fontWeight: 600 }}>{value.toFixed(1)}%</span>
@@ -523,28 +565,28 @@ export function ControlResultView(props: Props) {
       numCol({
         title: "TPS",
         dataIndex: "tps",
-        width: 92,
+        width: 84,
         sorter: (left: HopRow, right: HopRow) => left.tps - right.tps,
         render: (value: number) => dec(value)
       }),
       numCol({
         title: "平均",
         dataIndex: "avgMs",
-        width: 96,
+        width: 88,
         sorter: (left: HopRow, right: HopRow) => left.avgMs - right.avgMs,
         render: (value: number, row: HopRow) => (row.success > 0 ? int(value) : msCell(row.latencyPercentilesHidden, 0, "平均"))
       }),
       numCol({
         title: "P95",
         dataIndex: "p95",
-        width: 96,
+        width: 84,
         sorter: (left: HopRow, right: HopRow) => left.p95 - right.p95,
         render: (value: number, row: HopRow) => msCell(row.latencyPercentilesHidden, value, "P95")
       }),
       numCol({
         title: "P99",
         dataIndex: "p99",
-        width: 96,
+        width: 84,
         sorter: (left: HopRow, right: HopRow) => left.p99 - right.p99,
         render: (value: number, row: HopRow) => msCell(row.latencyPercentilesHidden, value, "P99")
       }),
@@ -657,23 +699,10 @@ export function ControlResultView(props: Props) {
           <p className="cr-verdict-summary">{narrative}</p>
         </div>
         <dl className="cr-verdict-facts">
-          <div className="cr-fact">
-            <dt>失败率</dt>
-            <dd
-              className={fail > 0 ? "is-bad" : "is-good"}
-              title={`${int(fail)} / ${int(samples)} 次调用失败`}
-            >
-              {overallFailPercent === null ? "—" : dec(overallFailPercent, 1)}
-              {overallFailPercent === null ? null : <small>%</small>}
-            </dd>
-          </div>
-          <div className="cr-fact">
-            <dt>成功率</dt>
-            <dd className="is-good" title={`${int(success)} / ${int(samples)} 次调用成功`}>
-              {samples > 0 ? dec((success / samples) * 100, 1) : "—"}
-              {samples > 0 ? <small>%</small> : null}
-            </dd>
-          </div>
+          {/*
+            失败率/成功率不再放这里：它们是结论句里的数字，下方指标带还会再列一次。
+            结论带只保留「目标 vs 实测」——这是指标带没有、且最需要对照的信息。
+          */}
           <div className="cr-fact">
             <dt>目标 / 实测 TPS</dt>
             <dd title={targetTps ? `目标 ${int(targetTps)}` : "本次执行未配置 TPS 目标"}>
@@ -693,54 +722,64 @@ export function ControlResultView(props: Props) {
         </dl>
       </section>
 
-      <Section title="核心指标" extra={<Text type="secondary">全部样本口径累计</Text>}>
-        <MetricGrid minTileWidth={150}>
-          <MetricTile
-            label="失败样本"
-            value={int(fail)}
-            suffix={overallFailPercent === null ? undefined : `${dec(overallFailPercent, 1)}%`}
-            tone={fail > 0 ? "error" : "default"}
-            footnote={topError ? `${topError.name} ${int(topError.count)} 次` : "无失败记录"}
-          />
-          <MetricTile
-            label="成功样本"
-            value={int(success)}
-            suffix={samples > 0 ? `${dec((success / samples) * 100, 1)}%` : undefined}
-            tone="success"
-            footnote={`总样本 ${int(samples)}`}
-          />
-          <MetricTile label="全局 TPS" value={dec(overallRow?.tps)} tone="brand" footnote="总请求 / 总时长" />
-          <MetricTile
-            label="全局平均"
-            value={success > 0 ? int(overallRow?.avgMs) : "—"}
-            suffix={success > 0 ? "ms" : undefined}
-            footnote="成功样本均值"
-          />
-          <MetricTile
-            label="全局 P95"
-            value={Number(overallRow?.p95 || 0) > 0 ? int(overallRow?.p95) : "—"}
-            suffix={Number(overallRow?.p95 || 0) > 0 ? "ms" : undefined}
-            footnote="成功样本 95 分位"
-          />
-          <MetricTile
-            label="全局 P99"
-            value={Number(overallRow?.p99 || 0) > 0 ? int(overallRow?.p99) : "—"}
-            suffix={Number(overallRow?.p99 || 0) > 0 ? "ms" : undefined}
-            footnote="成功样本 99 分位"
-          />
-        </MetricGrid>
-        {latencyNote ? (
-          <div className="cr-note">
-            <span className="cr-note-icon" aria-hidden="true">
-              i
-            </span>
-            <div>{latencyNote}</div>
-          </div>
-        ) : null}
-      </Section>
+      {/*
+        指标带：这 6 个数就是结论带那句话的展开。原来单独一张卡片占掉约 190px，
+        把「链路逐跳」挤到第二屏；压成一条读数带后，首屏能同时看到结论和链路。
+      */}
+      <div className="cr-strip" role="group" aria-label="核心指标">
+        <span className="cr-strip-item">
+          <em>失败样本</em>
+          <b className={fail > 0 ? "is-bad" : undefined}>{int(fail)}</b>
+          <i>{topError ? `${topError.name} ${int(topError.count)} 次` : "无失败记录"}</i>
+        </span>
+        <span className="cr-strip-item">
+          <em>成功样本</em>
+          <b className="is-good">{int(success)}</b>
+          <i>总样本 {int(samples)}</i>
+        </span>
+        <span className="cr-strip-item">
+          <em>全局 TPS</em>
+          <b>{dec(overallRow?.tps)}</b>
+          <i>总请求 / 总时长</i>
+        </span>
+        <span className="cr-strip-item">
+          <em>全局平均</em>
+          <b>{success > 0 ? int(overallRow?.avgMs) : "—"}</b>
+          <i>成功样本均值</i>
+        </span>
+        <span className="cr-strip-item">
+          <em>全局 P95</em>
+          <b>{Number(overallRow?.p95 || 0) > 0 ? int(overallRow?.p95) : "—"}</b>
+          <i>成功样本 95 分位</i>
+        </span>
+        <span className="cr-strip-item">
+          <em>全局 P99</em>
+          <b>{Number(overallRow?.p99 || 0) > 0 ? int(overallRow?.p99) : "—"}</b>
+          <i>成功样本 99 分位</i>
+        </span>
+      </div>
+      {latencyNote ? (
+        <div className="cr-note">
+          <span className="cr-note-icon" aria-hidden="true">
+            i
+          </span>
+          <div>{latencyNote}</div>
+        </div>
+      ) : null}
 
       <div className="cr-two-col">
-        <Section title="链路逐跳" extra={<Text type="secondary">点行筛选明细</Text>}>
+        <Section
+          title="链路逐跳"
+          extra={
+            <>
+              <Text type="secondary">点行筛选明细</Text>
+              <CaptionHint>
+                条长按进入该步的样本数等比绘制，<strong>绿＝成功、红＝失败</strong>。右侧是失败率；
+                全失败的步骤没有成功样本，平均耗时与分位数显示「—」而不是 0。
+              </CaptionHint>
+            </>
+          }
+        >
           {hopRows.length ? (
             <>
               <div className="cr-hops">
@@ -817,10 +856,6 @@ export function ControlResultView(props: Props) {
                   </span>
                 </div>
               ) : null}
-              <p className="cr-caption">
-                条长按进入该步的样本数等比绘制，<strong>绿＝成功、红＝失败</strong>。右侧是失败率；
-                全失败的步骤没有成功样本，平均耗时与分位数显示「—」而不是 0。
-              </p>
             </>
           ) : (
             <div className="cr-empty">没有可用的步骤级数据（summary 中缺少 steps）。</div>
@@ -829,7 +864,17 @@ export function ControlResultView(props: Props) {
 
         <Section
           title="失败归因"
-          extra={errorGroups.length >= 2 ? <Text type="secondary">前 2 类占 {dec(cumulativeTop2, 1)}%</Text> : null}
+          extra={
+            <>
+              {errorGroups.length >= 2 ? (
+                <Text type="secondary">前 2 类占 {dec(cumulativeTop2, 1)}%</Text>
+              ) : null}
+              <CaptionHint>
+                按错误类型合并统计，条长按次数等比，悬停可看占全部失败的比例与累计占比；
+                第二行是该类型最集中的步骤。未分类表示 Agent 没有返回可映射的业务错误码。
+              </CaptionHint>
+            </>
+          }
         >
           {errorGroups.length ? (
             <>
@@ -876,10 +921,6 @@ export function ControlResultView(props: Props) {
                   </div>
                 ))}
               </div>
-              <p className="cr-caption">
-                按错误类型合并统计，条长按次数等比，悬停可看占全部失败的比例与累计占比；
-                第二行是该类型最集中的步骤。未分类表示 Agent 没有返回可映射的业务错误码。
-              </p>
             </>
           ) : (
             <div className="cr-empty">本次没有失败记录，或 summary 未包含错误分类。</div>
@@ -932,7 +973,7 @@ export function ControlResultView(props: Props) {
                   </div>
                   <Table
                     {...dataTable({
-                      scrollX: 1080,
+                      scrollX: multipleScenarios ? 940 : 800,
                       emptyText: <span className="cr-empty">没有符合筛选的步骤</span>
                     })}
                     rowKey="key"

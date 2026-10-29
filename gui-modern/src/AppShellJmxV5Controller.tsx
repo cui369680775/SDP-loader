@@ -34,7 +34,7 @@ import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, b
 import { constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, type WorkloadPlan } from "./workloadPlan";
 import { WorkloadSceneEditor } from "./WorkloadSceneEditor";
 import { DEFAULT_WIREGUARD_TOKEN_REFRESH_SEC, wireGuardObserveIntervals } from "./clientRuntime";
-import { ActionBar, AutoGrid, Field, FieldGrid, KeyValueList, MetricGrid, MetricTile, Section, Stack, Toolbar } from "./ui/Layout";
+import { ActionBar, AutoGrid, EmptyGuide, Field, FieldGrid, InlineText, KeyValueList, MetricGrid, MetricTile, Section, Stack, StepNav, Toolbar } from "./ui/Layout";
 import { actionCol, dataTable, nameCol, numCol, tagCol } from "./ui/table";
 import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
 import { CapacityPlannerCard } from "./CapacityPlannerCard";
@@ -577,6 +577,7 @@ export function useAppShellJmxV5Controller() {
     DesktopOutlined,
     Dropdown,
     EXPECTED_AGENT_VERSION,
+    EmptyGuide,
     FLOW_BRANCH_KEY_PREFIX,
     FLOW_NODE_KIND_LABELS,
     FLOW_NODE_KIND_OPTIONS,
@@ -592,6 +593,7 @@ export function useAppShellJmxV5Controller() {
     HistoryOutlined,
     Input,
     InputNumber,
+    InlineText,
     KernelDiagnosticsCard,
     KeyValueList,
     Layout,
@@ -633,6 +635,7 @@ export function useAppShellJmxV5Controller() {
     Sider,
     Space,
     Stack,
+    StepNav,
     Steps,
     StopOutlined,
     Switch,

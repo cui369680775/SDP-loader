@@ -1471,8 +1471,6 @@ export function AppShellJmxV5Layout() {
                   { key: "acceptanceNewConnections", label: "新建连接数/秒", icon: <FieldTimeOutlined /> }
                 ]
               },
-              { key: "history", label: "历史对比", icon: <HistoryOutlined /> },
-              { key: "report", label: "专项报告", icon: <FileTextOutlined /> },
               {
                 key: "aiAssist",
                 label: "AI智辅",
@@ -1481,7 +1479,9 @@ export function AppShellJmxV5Layout() {
                   { key: "aiAssessment", label: "AI智能评估", icon: <BarChartOutlined /> },
                   { key: "aiDiagnostics", label: "AI智能诊断", icon: <ApiOutlined /> }
                 ]
-              }
+              },
+              { key: "history", label: "历史对比", icon: <HistoryOutlined /> },
+              { key: "report", label: "专项报告", icon: <FileTextOutlined /> }
             ]}
             onClick={(e) => {
               const key = e.key as NavKey;

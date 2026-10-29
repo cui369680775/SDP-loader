@@ -786,6 +786,147 @@ body,
   margin-bottom: var(--ui-space-md);
 }
 
+/* =============================================================
+   布局原语：步骤导航（长流程页面表达「现在到哪一步」）
+   ============================================================= */
+.ui-step-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-sm);
+  margin: 0 0 var(--ui-space-md);
+  padding: 0;
+  list-style: none;
+}
+
+.ui-step-nav-item {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.ui-step-nav-button {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ui-space-sm);
+  width: 100%;
+  margin: 0;
+  padding: var(--ui-space-sm) var(--ui-space-md);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-surface);
+  color: var(--ui-text-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.ui-step-nav-button:hover {
+  border-color: var(--ui-brand-border);
+  background: var(--ui-brand-surface);
+}
+
+.ui-step-nav-button:focus-visible {
+  outline: 2px solid var(--ui-brand);
+  outline-offset: 2px;
+}
+
+.ui-step-nav-index {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--ui-surface-sunken);
+  color: var(--ui-text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.ui-step-nav-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ui-step-nav-label {
+  color: var(--ui-text-1);
+  font-size: var(--ui-fs-body);
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.ui-step-nav-hint {
+  color: var(--ui-text-3);
+  font-size: var(--ui-fs-caption);
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-step-nav-done .ui-step-nav-index {
+  background: var(--ui-success-surface);
+  color: var(--ui-success-text);
+}
+
+.ui-step-nav-current .ui-step-nav-button {
+  border-color: var(--ui-brand-border);
+  background: var(--ui-brand-surface);
+}
+
+.ui-step-nav-current .ui-step-nav-index {
+  background: var(--ui-brand);
+  color: #fff;
+}
+
+.ui-step-nav-pending .ui-step-nav-label {
+  color: var(--ui-text-2);
+}
+
+/* 长段说明的折叠入口：默认只占一行，展开后才铺开正文 */
+.ui-inline-disclosure {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ui-text-3);
+  font: inherit;
+  font-size: var(--ui-fs-caption);
+  cursor: pointer;
+}
+
+.ui-inline-disclosure:hover {
+  color: var(--ui-brand-text);
+}
+
+.ui-inline-disclosure:focus-visible {
+  outline: 2px solid var(--ui-brand);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.ui-inline-disclosure-caret {
+  flex: 0 0 auto;
+  width: 0;
+  height: 0;
+  border-left: 4px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transform-origin: 40% 50%;
+  transition: transform 120ms ease;
+}
+
+.ui-inline-disclosure[aria-expanded="true"] .ui-inline-disclosure-caret {
+  transform: rotate(90deg);
+}
+
 .ui-section-collapsed > .ui-section-head {
   margin-bottom: 0;
 }
@@ -1121,6 +1262,242 @@ body,
   overflow-wrap: anywhere;
 }
 
+/* 紧凑键值行：标签在上、值在下，用于只读状态摘要 */
+.ui-kv-compact {
+  gap: var(--ui-space-md);
+}
+
+.ui-kv-compact .ui-kv-item {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.ui-kv-compact .ui-kv-label {
+  min-width: 0;
+}
+
+/* =============================================================
+   布局原语：行内可编辑文本
+   表格里的名称默认是文本，悬停才浮出笔形按钮。只读态必须留出与
+   编辑按钮等宽的右侧空隙，否则点击编辑时整行文字会横向跳动。
+   ============================================================= */
+.ui-inline-text {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ui-space-xs);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ui-inline-text-value {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ui-text-1);
+  font-size: var(--ui-fs-body);
+  line-height: 22px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-inline-text-empty {
+  color: var(--ui-text-3);
+}
+
+.ui-inline-text-edit {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-sm);
+  background: transparent;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease;
+}
+
+.ui-inline-text:hover .ui-inline-text-edit,
+.ui-inline-text-edit:focus-visible {
+  opacity: 1;
+}
+
+.ui-inline-text-edit:hover {
+  background: var(--ui-brand-surface);
+  color: var(--ui-brand);
+}
+
+/* =============================================================
+   布局原语：空状态引导
+   空页不再是「一条提示 + 一整屏空白」，而是原因 / 下一步 / 产出预览三段。
+   刻意不用 antd Empty 的大留白版本：那会把本来就稀缺的首屏全部吃掉。
+   ============================================================= */
+.ui-empty-guide {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-lg);
+  padding: var(--ui-space-lg) var(--ui-space-xl);
+  border: 1px dashed var(--ui-border);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-surface-muted);
+}
+
+.ui-empty-guide-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ui-space-md);
+  min-width: 0;
+}
+
+.ui-empty-guide-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--ui-brand-surface);
+  color: var(--ui-brand);
+  font-size: 17px;
+}
+
+.ui-empty-guide-copy {
+  min-width: 0;
+}
+
+.ui-empty-guide-title {
+  color: var(--ui-text-1);
+  font-size: var(--ui-fs-strong);
+  font-weight: 600;
+  line-height: 22px;
+}
+
+.ui-empty-guide-reason {
+  margin-top: 4px;
+  max-width: 78ch;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-body);
+  line-height: 1.75;
+}
+
+.ui-empty-guide-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-sm);
+}
+
+/* 产出预览：把「跑完能拿到什么」画成灰底占位格，而不是再写一段说明文字 */
+.ui-empty-guide-preview {
+  min-width: 0;
+}
+
+.ui-empty-guide-preview-label {
+  display: block;
+  margin-bottom: var(--ui-space-sm);
+  color: var(--ui-text-3);
+  font-size: var(--ui-fs-caption);
+}
+
+.ui-empty-guide-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--ui-space-sm);
+}
+
+.ui-empty-guide-preview-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--ui-space-sm) var(--ui-space-md);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+}
+
+.ui-empty-guide-preview-name {
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
+}
+
+.ui-empty-guide-preview-hint {
+  color: var(--ui-text-3);
+  font-size: var(--ui-fs-caption);
+  line-height: 1.5;
+}
+
+.ui-empty-guide-footnote {
+  color: var(--ui-text-3);
+  font-size: var(--ui-fs-caption);
+  line-height: 1.7;
+}
+
+/* 最近同专项任务：把空页剩余空间变成可直接恢复的入口 */
+.ui-empty-guide-recent {
+  min-width: 0;
+}
+
+.ui-empty-guide-recent-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--ui-space-sm);
+}
+
+.ui-empty-guide-recent-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  padding: var(--ui-space-sm) var(--ui-space-md);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ui-empty-guide-recent-item:hover,
+.ui-empty-guide-recent-item:focus-visible {
+  border-color: var(--ui-brand);
+  outline: none;
+}
+
+.ui-empty-guide-recent-name {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ui-text-1);
+  font-size: var(--ui-fs-body);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-empty-guide-recent-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-sm);
+  color: var(--ui-text-3);
+  font-size: var(--ui-fs-caption);
+}
+
+.ui-empty-guide-recent-empty {
+  padding: var(--ui-space-sm) var(--ui-space-md);
+  border: 1px dashed var(--ui-border-strong);
+  border-radius: var(--ui-radius-md);
+  color: var(--ui-text-3);
+  font-size: var(--ui-fs-caption);
+  line-height: 1.7;
+}
+
 /* =============================================================
    控制层结果：结论带 / 逐跳比例条 / 归因排行 / 明细页签
    只在本页使用 .cr- 前缀，避免影响其它七个专项结果页。
@@ -1145,21 +1522,49 @@ body,
   gap: var(--ui-space-md);
 }
 
-/* 等高时把说明文字压到底部，中间留白落在图与注之间，而不是卡片末尾一块空洞 */
+/*
+ * 等高靠 grid 的 stretch 本身完成；不再给 section 加纵向 flex——
+ * 图注收进标题栏的「口径」按钮后，body 里只剩内容，
+ * 若仍用 margin-top:auto 把最后一行压到底，两栏会在卡片底部留一块空洞。
+ */
 .cr-two-col > .ui-section {
   display: flex;
   flex-direction: column;
 }
 
 .cr-two-col > .ui-section > .ui-section-body {
-  display: flex;
   flex: 1 1 auto;
-  flex-direction: column;
 }
 
-.cr-two-col .cr-caption {
-  margin-top: auto;
-  padding-top: var(--ui-space-md);
+/* 口径入口：常驻只占一个小按钮，内容靠 Tooltip 展开 */
+.cr-caption-hint {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  color: var(--ui-text-3);
+  font-size: var(--ui-fs-caption);
+  line-height: 1;
+  cursor: help;
+  user-select: none;
+}
+
+.cr-caption-hint:hover,
+.cr-caption-hint:focus-visible {
+  border-color: var(--ui-brand);
+  color: var(--ui-brand);
+  outline: none;
+}
+
+.cr-caption-tip {
+  line-height: 1.7;
+}
+
+.cr-caption-tip strong {
+  color: #fff;
+  font-weight: 600;
 }
 
 .cr-verdict-main {
@@ -1195,10 +1600,10 @@ body,
   font-weight: 600;
 }
 
-/* 四宫格：右栏底色区分，指标名在上、值在下，值统一等宽 */
+/* 目标对照栏：右栏底色区分，指标名在上、值在下，值统一等宽 */
 .cr-verdict-facts {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr);
   background: var(--ui-surface-muted);
   border-left: 1px solid var(--ui-border);
 }
@@ -1209,11 +1614,7 @@ body,
   border-bottom: 1px solid var(--ui-border);
 }
 
-.cr-fact:nth-child(odd) {
-  border-right: 1px solid var(--ui-border);
-}
-
-.cr-fact:nth-last-child(-n + 2) {
+.cr-fact:last-child {
   border-bottom: 0;
 }
 
@@ -1470,6 +1871,59 @@ body,
   font-weight: 600;
 }
 
+/*
+ * 指标读数带：6 个数排成一行，替代原来 6 张卡片。
+ * 每项「标签 / 数值 / 口径」三层，靠竖直分隔线切分，不画卡片边框——
+ * 这些数字是结论句的展开，视觉层级应低于结论、高于图注。
+ */
+.cr-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+}
+
+.cr-strip-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--ui-space-md) var(--ui-space-lg);
+  border-left: 1px solid var(--ui-border);
+}
+
+.cr-strip-item:first-child {
+  border-left: 0;
+}
+
+.cr-strip-item em {
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+  font-style: normal;
+}
+
+.cr-strip-item b {
+  color: var(--ui-text-1);
+  font-family: var(--ui-font-mono);
+  font-size: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+.cr-strip-item b.is-bad { color: var(--ui-error-text); }
+.cr-strip-item b.is-good { color: var(--ui-success-text); }
+
+.cr-strip-item i {
+  overflow: hidden;
+  color: var(--ui-text-muted);
+  font-size: var(--ui-fs-caption);
+  font-style: normal;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 /* 口径提示条：解释分位数为什么这么取，不占告警级别 */
 .cr-note {
   display: flex;
@@ -1576,6 +2030,10 @@ body,
 @media (max-width: 1280px) {
   .cr-verdict { grid-template-columns: 1fr; }
   .cr-verdict-facts { border-top: 1px solid var(--ui-border); border-left: 0; }
+  /* 单列堆叠后目标对照横排两列，避免在窄屏上又占掉一行高度 */
+  .cr-verdict-facts { grid-template-columns: 1fr 1fr; }
+  .cr-fact:nth-child(odd) { border-right: 1px solid var(--ui-border); }
+  .cr-fact:nth-child(odd):last-child { border-right: 0; }
 }
 
 /*
@@ -1585,6 +2043,24 @@ body,
  */
 @media (max-width: 1150px) {
   .cr-two-col { grid-template-columns: minmax(0, 1fr); }
+}
+
+/*
+ * 指标带在中等宽度只收窄内边距和字号，不换行。
+ * 换行会让它从 95px 涨到 189px，比保持 6 列更占首屏——
+ * 首屏高度是这一页最稀缺的资源，宁可字小一点也不多占一行。
+ */
+@media (max-width: 1280px) {
+  .cr-strip-item { padding: var(--ui-space-sm) var(--ui-space-md); }
+  .cr-strip-item b { font-size: 19px; }
+}
+
+@media (max-width: 760px) {
+  .cr-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cr-strip-item:nth-child(3n + 1) { border-left: 0; }
+  .cr-strip-item:nth-child(n + 4) { border-top: 1px solid var(--ui-border); }
+  .cr-strip-item b { font-size: 17px; }
+  .cr-strip-item i { white-space: normal; }
 }
 
 @media (max-width: 760px) {
@@ -2122,4 +2598,151 @@ body,
 .ui-table ::-webkit-scrollbar-track:horizontal {
   background: var(--ui-surface-sunken);
   border-radius: 6px;
+}
+
+/* ---- assistant conversation sidebar -------------------------------------
+   A persistent thread list next to the transcript. Kept visually quiet: the
+   transcript is the content, the sidebar is navigation. */
+.assistant-shell {
+  display: flex;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.assistant-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.assistant-sidebar {
+  flex: 0 0 232px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ui-border, rgba(0, 0, 0, 0.08));
+  border-radius: var(--ui-radius-lg, 8px);
+  background: var(--ui-surface, #fafafa);
+  padding: 8px;
+  max-height: clamp(300px, calc(100vh - 400px), 640px);
+}
+
+.assistant-sidebar-rail {
+  flex: 0 0 40px;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 4px;
+  background: transparent;
+  border: none;
+}
+
+.assistant-sidebar-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 2px 6px;
+}
+
+.assistant-sidebar-group {
+  padding: 6px 4px 2px;
+  font-size: 11px;
+  color: #8c8c8c;
+  letter-spacing: 0.02em;
+}
+
+.assistant-sidebar-list {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.assistant-sidebar-foot {
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  padding-top: 4px;
+  margin-top: 4px;
+  text-align: center;
+}
+
+.assistant-session-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: var(--ui-radius-md, 6px);
+  cursor: pointer;
+  /* The row is fully clickable, so it must look interactive without shouting. */
+  transition: background 120ms ease;
+}
+
+.assistant-session-row:hover {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.assistant-session-row:focus-visible {
+  outline: 2px solid var(--ui-brand, #1677ff);
+  outline-offset: -2px;
+}
+
+.assistant-session-row.is-active {
+  background: var(--ui-brand-surface, #eff6ff);
+  box-shadow: inset 2px 0 0 var(--ui-brand, #1677ff);
+}
+
+.assistant-session-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.assistant-session-title {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #262626;
+  /* Two lines, then ellipsis: titles are the first user message and can be a
+     whole sentence. */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.assistant-session-meta {
+  font-size: 11px;
+  color: #8c8c8c;
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.assistant-session-actions {
+  display: none;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.assistant-session-row:hover .assistant-session-actions,
+.assistant-session-row:focus-within .assistant-session-actions {
+  display: flex;
+}
+
+.assistant-session-action {
+  border: none;
+  background: transparent;
+  padding: 2px;
+  color: #8c8c8c;
+  cursor: pointer;
+  border-radius: 4px;
+  line-height: 1;
+}
+
+.assistant-session-action:hover {
+  background: rgba(0, 0, 0, 0.08);
+  color: #262626;
+}
+
+/* The sidebar is the first thing to go when the window is narrow: the
+   transcript needs the width more than the list does. */
+@media (max-width: 900px) {
+  .assistant-sidebar {
+    display: none;
+  }
 }

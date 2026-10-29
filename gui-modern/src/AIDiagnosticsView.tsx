@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { message, Typography } from "antd";
+import { Alert, message, Typography } from "antd";
 import { ApiOutlined } from "@ant-design/icons";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { BuiltinAssistant, McpServiceCard, type McpStatus } from "./AIDiagnosticsSections";
@@ -23,14 +23,19 @@ export function AIDiagnosticsView() {
   // 内置助手的可用性由「AI智能评估」里那份 LLM 配置决定；这里只读，不提供
   // 第二份配置入口，否则同一个 key 会有两处来源、改一处另一处不生效。
   const [llmConfigured, setLlmConfigured] = useState(false);
+  // 读取失败只记状态，不弹全局 toast：这个组件在非当前视图时也会挂载，
+  // 一进「历史对比」「专项报告」就先弹两条「读取 MCP 状态失败」，
+  // 用户还没打开这一页就被报错拦住。失败原因改在页内提示条展示。
+  const [loadError, setLoadError] = useState("");
 
   const refresh = useCallback(async () => {
     try {
       const resp = await fetch(`${managerBase.replace(/\/+$/, "")}/api/analysis/mcp`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       setStatus(await resp.json());
+      setLoadError("");
     } catch (failure) {
-      message.error(`读取 MCP 状态失败：${failure instanceof Error ? failure.message : String(failure)}`);
+      setLoadError(failure instanceof Error ? failure.message : String(failure));
     }
   }, [managerBase]);
 
@@ -112,8 +117,7 @@ export function AIDiagnosticsView() {
           <Text strong style={{ fontSize: 18 }}>AI 智能诊断</Text>
         </Paragraph>
         <Text type="secondary">
-          两条独立的接入路径：把能力通过 MCP 协议开放给外部 AI，或直接在这里用内置助手对话。
-          两者复用「AI智能评估」里同一份 LLM 配置，本页不再重复配置 key。
+          直接用内置助手对话，或把能力通过 MCP 协议开放给外部 AI。两者复用「AI智能评估」里同一份 LLM 配置，本页不再重复配置 key。
         </Text>
       </div>
 
@@ -121,6 +125,7 @@ export function AIDiagnosticsView() {
         managerBase={managerBase}
         status={status}
         busy={busy}
+        loadError={loadError}
         onRefresh={refresh}
         onToggle={toggle}
         onCopyGuide={copyGuide}

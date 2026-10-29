@@ -1,5 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
+import { Input } from "antd";
+import { EditOutlined } from "@ant-design/icons";
 
 /**
  * 页面布局原语。目标是把「标签 + 控件」「筛选条」「指标卡」「操作按钮」
@@ -54,11 +56,15 @@ export function FieldGrid({
   children: ReactNode;
   style?: CSSProperties;
 }) {
+  // 列宽下限不能直接写 minmax(240px, 1fr)：容器比「列数 × 下限」还窄时
+  // （验收页左栏在 1366 下只有 ~400px，而 2 列要求 480px），栅格会撑破卡片，
+  // 输入框被挤到边界外。这里把下限再和「均分可用宽度」取小值，保证永远放得下。
+  const trackMin = `min(${minColumnWidth}px, calc((100% - ${columns - 1} * var(--ui-space-lg)) / ${columns}))`;
   return (
     <div
       className="ui-field-grid"
       style={{
-        gridTemplateColumns: `repeat(${columns}, minmax(${minColumnWidth}px, 1fr))`,
+        gridTemplateColumns: `repeat(${columns}, minmax(${trackMin}, 1fr))`,
         ...style,
       }}
     >
@@ -332,6 +338,61 @@ export function Stack({
   );
 }
 
+/**
+ * 空状态引导：一条提示条回答不了「为什么空、我该点哪里、点完能看到什么」。
+ * 这里把这三件事拆成固定三段——原因、可执行的下一步、该专项会产出的指标预览——
+ * 让空页仍然是一个可操作的工作面，而不是一块 60% 高度的白板。
+ */
+export function EmptyGuide({
+  icon,
+  title,
+  reason,
+  actions,
+  preview,
+  extra,
+  footnote,
+}: {
+  icon?: ReactNode;
+  title: ReactNode;
+  /** 为什么现在是空的：缺数据、没开启、任务类型不匹配，三者要区分开 */
+  reason: ReactNode;
+  /** 下一步入口，按推荐顺序排，第一个应当是主操作 */
+  actions?: ReactNode;
+  /** 这个专项跑完之后这里会出现什么 */
+  preview?: Array<{ label: string; hint?: ReactNode }>;
+  /** 补充工作面，例如最近同专项任务列表；用来把剩下的空白变成可点击的入口 */
+  extra?: ReactNode;
+  footnote?: ReactNode;
+}) {
+  return (
+    <div className="ui-empty-guide">
+      <div className="ui-empty-guide-head">
+        {icon ? <span className="ui-empty-guide-icon" aria-hidden="true">{icon}</span> : null}
+        <div className="ui-empty-guide-copy">
+          <div className="ui-empty-guide-title">{title}</div>
+          <div className="ui-empty-guide-reason">{reason}</div>
+        </div>
+      </div>
+      {actions ? <div className="ui-empty-guide-actions">{actions}</div> : null}
+      {preview && preview.length ? (
+        <div className="ui-empty-guide-preview">
+          <span className="ui-empty-guide-preview-label">跑完这里会出现</span>
+          <div className="ui-empty-guide-preview-grid">
+            {preview.map((item, index) => (
+              <div className="ui-empty-guide-preview-item" key={`${item.label}-${index}`}>
+                <span className="ui-empty-guide-preview-name">{item.label}</span>
+                {item.hint ? <span className="ui-empty-guide-preview-hint">{item.hint}</span> : null}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      {extra}
+      {footnote ? <div className="ui-empty-guide-footnote">{footnote}</div> : null}
+    </div>
+  );
+}
+
 /** 键值对说明列表，替代散落的 `<Text>xxx: {v}</Text>` */
 export function KeyValueList({
   items,
@@ -352,5 +413,137 @@ export function KeyValueList({
         </div>
       ))}
     </dl>
+  );
+}
+
+/**
+ * 行内可编辑文本：默认只读，点「编辑」才进入输入态。
+ *
+ * 表格里的名称原本是常驻 Input，一屏十几行全是输入框，读者无法判断
+ * 哪些是数据、哪些是可改字段。这里把「看」和「改」分开：只读态是普通
+ * 文本，悬停才浮出笔形按钮；进入编辑后回车/失焦提交，Esc 取消，空值
+ * 视为放弃修改，避免把名字改成空白导致后续引用找不到。
+ */
+export function InlineText({
+  value,
+  onSave,
+  placeholder = "未命名",
+  maxWidth,
+  disabled,
+}: {
+  value: string;
+  onSave: (next: string) => void;
+  placeholder?: string;
+  maxWidth?: number;
+  disabled?: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(value);
+  const inputRef = useRef<any>(null);
+  /** 失焦和回车可能连着触发两次提交，用这个标记保证只提交一次 */
+  const settledRef = useRef(false);
+
+  useEffect(() => {
+    if (!editing) setDraft(value);
+  }, [value, editing]);
+
+  useEffect(() => {
+    if (editing) inputRef.current?.focus?.({ cursor: "end" });
+  }, [editing]);
+
+  const start = () => {
+    if (disabled) return;
+    settledRef.current = false;
+    setDraft(value);
+    setEditing(true);
+  };
+
+  const commit = () => {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    setEditing(false);
+    const next = draft.trim();
+    if (next && next !== value) onSave(next);
+    else setDraft(value);
+  };
+
+  const cancel = () => {
+    settledRef.current = true;
+    setDraft(value);
+    setEditing(false);
+  };
+
+  if (editing) {
+    return (
+      <Input
+        ref={inputRef}
+        size="small"
+        value={draft}
+        style={maxWidth ? { maxWidth } : undefined}
+        onChange={(event) => setDraft(event.target.value)}
+        onPressEnter={commit}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            cancel();
+          }
+        }}
+      />
+    );
+  }
+
+  return (
+    <span className="ui-inline-text" style={maxWidth ? { maxWidth } : undefined}>
+      <span className={value ? "ui-inline-text-value" : "ui-inline-text-value ui-inline-text-empty"} title={value || placeholder}>
+        {value || placeholder}
+      </span>
+      {disabled ? null : (
+        <button type="button" className="ui-inline-text-edit" aria-label="编辑名称" title="编辑名称" onClick={start}>
+          <EditOutlined />
+        </button>
+      )}
+    </span>
+  );
+}
+
+export type StepState = "done" | "current" | "pending";
+
+/**
+ * 步骤导航：长流程页面的「现在到哪一步」。
+ *
+ * 六段式表单页原本靠标题里的「1. / 2. / 3.」告诉读者进度，但步骤会因
+ * 条件渲染跳号（没有结论时 5 整块消失），编号反而成了噪音。这里把进度
+ * 提到页面顶部单独表达：谁做完了、谁卡住、谁还没轮到，一眼可见，并且
+ * 每个步骤都可点击跳到对应分区。
+ */
+export function StepNav({
+  steps,
+  onSelect,
+}: {
+  steps: Array<{ key: string; label: string; state: StepState; hint?: ReactNode }>;
+  onSelect?: (key: string) => void;
+}) {
+  return (
+    <ol className="ui-step-nav">
+      {steps.map((step, index) => (
+        <li className={`ui-step-nav-item ui-step-nav-${step.state}`} key={step.key}>
+          <button
+            type="button"
+            className="ui-step-nav-button"
+            onClick={() => onSelect?.(step.key)}
+            title={typeof step.hint === "string" ? step.hint : undefined}
+          >
+            <span className="ui-step-nav-index" aria-hidden="true">
+              {step.state === "done" ? "✓" : index + 1}
+            </span>
+            <span className="ui-step-nav-copy">
+              <span className="ui-step-nav-label">{step.label}</span>
+              {step.hint ? <span className="ui-step-nav-hint">{step.hint}</span> : null}
+            </span>
+          </button>
+        </li>
+      ))}
+    </ol>
   );
 }

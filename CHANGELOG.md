@@ -1539,3 +1539,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Propagate approval actions and the step limit from final events, and treat a stream without a terminal event as an explicit error.
 - Add bounded reply rendering, reply-style controls, settings, attachments and session management tests.
 ---
+
+## 2026-10-29 :: 5d3a946 :: feat(analysis): bound generated report sections
+
+- Add per-heading topic and length constraints to section prompts so generated reports stay within their template scope.
+- Cap normalized paragraph text before it reaches export, preventing runaway model output from flooding a section.
+- Test section budgets and sanitization of oversized paragraphs.
+---

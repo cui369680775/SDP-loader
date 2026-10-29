@@ -43,6 +43,7 @@ export function AppShellJmxV5ContentA() {
     CloudServerOutlined,
     Collapse,
     Content,
+    EmptyGuide,
     DEFAULT_PUBLIC_KEY,
     DEFAULT_SEED_ADMIN_BASE_URL,
     DEFAULT_USERS_CSV_PATH,
@@ -109,6 +110,7 @@ export function AppShellJmxV5ContentA() {
     Sider,
     Space,
     Stack,
+    StepNav,
     Steps,
     StopOutlined,
     Switch,
@@ -1186,7 +1188,53 @@ export function AppShellJmxV5ContentA() {
                   message="铺底数据用于压测前创建管理端测试资产"
                   description="覆盖用户、4 层应用、7 层应用、4+7 层应用与应用账号绑定。默认参数按常见压测场景给出，通常只需要调整数量、目标地址和认证方式。"
                 />
+                <StepNav
+                  onSelect={(key) => {
+                    document.getElementById(key)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }}
+                  steps={(() => {
+                    const execReady = model.seedData.executionMode === "local" || model.seedData.agentId.trim() !== "";
+                    const authReady = model.seedData.adminBaseUrl.trim() !== "" && (model.seedData.authMode === "token"
+                      ? model.seedData.accessToken.trim() !== ""
+                      : model.seedData.adminUsername.trim() !== "" && model.seedData.adminPassword.trim() !== "");
+                    const assetsReady = model.seedData.userCount > 0 && model.seedData.appCount > 0;
+                    const done = seedPhase === "done";
+                    const currentIndex = done ? 4 : !execReady ? 0 : !authReady ? 1 : !assetsReady ? 2 : 3;
+                    const states: Array<"done" | "current" | "pending"> = ["done", "done", "done", "done"];
+                    if (currentIndex < 4) {
+                      for (let i = currentIndex; i < 4; i += 1) states[i] = "pending";
+                      states[currentIndex] = "current";
+                    }
+                    return [
+                      {
+                        key: "seed-step-exec",
+                        label: "执行端",
+                        state: states[0],
+                        hint: model.seedData.executionMode === "local" ? "本地托管" : model.seedData.agentId || "未选择 Agent"
+                      },
+                      {
+                        key: "seed-step-auth",
+                        label: "账号认证",
+                        state: states[1],
+                        hint: model.seedData.authMode === "token" ? "Bearer Token" : "账号密码"
+                      },
+                      {
+                        key: "seed-step-assets",
+                        label: "资产铺底",
+                        state: states[2],
+                        hint: `用户 ${model.seedData.userCount} · 应用 ${model.seedData.appCount}`
+                      },
+                      {
+                        key: "seed-step-grants",
+                        label: "授权与执行",
+                        state: states[3],
+                        hint: done ? "已完成" : seedRunning ? "执行中" : seedPhase === "failed" ? "执行失败" : "等待执行"
+                      }
+                    ];
+                  })()}
+                />
                 <Section
+                  id="seed-step-exec"
                   title="执行端"
                   description="铺底任务只访问管理平台接口，默认本地执行即可；只有本机无法访问管理平台时，再选择能访问该地址的 Agent。"
                   extra={model.seedData.executionMode === "agent" ? <Button size="small" onClick={() => fetchAgents()}>刷新 Agent</Button> : null}
@@ -1221,6 +1269,7 @@ export function AppShellJmxV5ContentA() {
                   </FieldGrid>
                 </Section>
                 <Section
+                  id="seed-step-auth"
                   title="管理端认证"
                   description="账密登录会按管理端前端 JS 加密；开启图形验证码时填 randomStr / code，开启二次验证建议改用 Bearer Token。"
                   extra={
@@ -1277,6 +1326,7 @@ export function AppShellJmxV5ContentA() {
                   </FieldGrid>
                 </Section>
                 <Section
+                  id="seed-step-assets"
                   collapsible
                   storageKey="seed-users" title="用户铺底" description="用户组与用户按前缀批量创建，压测 CSV 由本次创建的用户生成。">
                   <Stack gap="sm">
@@ -1381,6 +1431,7 @@ export function AppShellJmxV5ContentA() {
                   </FieldGrid>
                 </Section>
                 <Section
+                  id="seed-step-grants"
                   collapsible
                   storageKey="seed-grants" title="应用账号与授权" description="铺底阶段只负责创建测试资产并完成可压测授权；失败原因会在执行结果中直接显示，详细资产写入输出文件。">
                   <Stack gap="sm">
@@ -1759,17 +1810,42 @@ export function AppShellJmxV5ContentA() {
                     </>
                   }
                 >
-                  <Table {...dataTable({ scrollX: 1750, sticky: false, emptyText: "请添加被测服务节点，并为每行选择 Prometheus 或 Categraf。" })} rowKey="node_id" dataSource={model.monitoring.nodes} columns={[
-                    { title: "节点 ID", dataIndex: "node_id", render: (_, node: any, index: number) => <Input value={node.node_id} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, node_id: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
-                    { title: "展示名", dataIndex: "display_name", render: (_, node: any, index: number) => <Input allowClear placeholder={monitoringNodeSource(node, model.monitoring.source) === "categraf" ? "留空时跟随采集端名称" : "自定义服务名称"} value={node.display_name} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, display_name: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
-                    { title: "采集方式", width: 170, render: (_, node: MonitoringNodeConfig, index: number) => <Select style={{ width: "100%" }} value={monitoringNodeSource(node, model.monitoring.source)} options={[{ label: "Prometheus", value: "prometheus" }, { label: "Categraf", value: "categraf" }]} onChange={(source) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, source }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
-                    { title: "Categraf 采集端", width: 250, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "categraf" ? <Select allowClear showSearch optionFilterProp="label" style={{ width: "100%" }} placeholder="选择部署采集端" value={node.categraf_agent_id || undefined} options={[...(node.categraf_agent_id && !agents.some((item) => item.id === node.categraf_agent_id) ? [{ value: node.categraf_agent_id, label: `${node.categraf_agent_id}（Agent 已不存在，请重新选择）` }] : []), ...agents.filter(agentCanCollect).map((agent) => ({ value: agent.id, label: `${agentCategrafOptionLabel(agent)}（${agentHostName(agent)}）` }))]} onChange={(categraf_agent_id) => { const nodes = [...model.monitoring.nodes]; nodes[index] = bindCategrafNodeToAgent(node, categraf_agent_id, agents); patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> : <Text type="secondary">-</Text> },
-                    { title: "被测端地址", width: 220, render: (_, node: MonitoringNodeConfig) => monitoringNodeSource(node, model.monitoring.source) === "categraf" ? <Text type="secondary">{node.categraf_agent_id ? (() => { const agent = agents.find((item) => item.id === node.categraf_agent_id); return agent ? agentHostName(agent) : "所选采集端不可见"; })() : "选择采集端后自动显示"}</Text> : <Text type="secondary">-</Text> },
-                    { title: <SectionTitle title="Prometheus 地址" help="填写该服务或集群的 Prometheus 地址，例如 http://10.0.0.20:9090。" />, width: 260, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "prometheus" ? <Input placeholder="http://prometheus:9090" value={node.prometheus_url} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, prometheus_url: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> : <Text type="secondary">-</Text> },
-                    { title: "Prometheus 标签选择器", width: 260, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "prometheus" ? <Input placeholder={'instance="10.0.0.10:9100"'} value={node.selector} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, selector: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> : <Text type="secondary">-</Text> },
-                    { title: "标签键 / 值", width: 250, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "prometheus" ? <Space.Compact><Input placeholder="instance" value={node.label_name} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, label_name: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /><Input placeholder="节点值" value={node.label_value} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, label_value: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /></Space.Compact> : <Text type="secondary">-</Text> },
-                    { title: <SectionTitle title="连接配置" help="仅 Prometheus 需要认证或使用自签名证书时填写。Bearer Token 只保留在当前会话，不会保存到配置文件。" />, width: 330, render: (_, node: MonitoringNodeConfig, index: number) => monitoringNodeSource(node, model.monitoring.source) === "prometheus" ? <Space direction="vertical" size={4} style={{ width: "100%" }}><Input.Password placeholder="Bearer Token（可选）" value={node.prometheus_bearer_token} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, prometheus_bearer_token: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /><Checkbox checked={Boolean(node.prometheus_insecure_tls)} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, prometheus_insecure_tls: event.target.checked }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }}>跳过 TLS 校验</Checkbox></Space> : <Text type="secondary">-</Text> },
-                    actionCol({ title: "操作", width: 80, render: (_: unknown, __: unknown, index: number) => <Button danger size="small" onClick={() => patchModel({ ...model, monitoring: { ...model.monitoring, nodes: model.monitoring.nodes.filter((_, itemIndex) => itemIndex !== index) } })}>删除</Button> })
+                  <Table {...dataTable({ scrollX: 900, sticky: false, emptyText: "请添加被测服务节点，并为每行选择 Prometheus 或 Categraf。" })} rowKey="node_id" dataSource={model.monitoring.nodes} columns={[
+                    { title: "节点", width: 260, render: (_, node: MonitoringNodeConfig, index: number) => <Stack gap="xs"><Input size="small" value={node.node_id} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, node_id: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /><Input size="small" allowClear placeholder={monitoringNodeSource(node, model.monitoring.source) === "categraf" ? "展示名，留空跟随采集端" : "展示名（可选）"} value={node.display_name} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, display_name: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /></Stack> },
+                    { title: "采集方式", width: 132, render: (_, node: MonitoringNodeConfig, index: number) => <Select size="small" style={{ width: "100%" }} value={monitoringNodeSource(node, model.monitoring.source)} options={[{ label: "Prometheus", value: "prometheus" }, { label: "Categraf", value: "categraf" }]} onChange={(source) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, source }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
+                    {
+                      title: "采集配置",
+                      render: (_, node: MonitoringNodeConfig, index: number) => {
+                        const patchNode = (next: Partial<MonitoringNodeConfig>) => {
+                          const nodes = [...model.monitoring.nodes];
+                          nodes[index] = { ...node, ...next };
+                          patchModel({ ...model, monitoring: { ...model.monitoring, nodes } });
+                        };
+                        if (monitoringNodeSource(node, model.monitoring.source) === "categraf") {
+                          return (
+                            <Stack gap="xs">
+                              <Select size="small" allowClear showSearch optionFilterProp="label" style={{ width: "100%" }} placeholder="选择部署在被测机上的采集端" value={node.categraf_agent_id || undefined} options={[...(node.categraf_agent_id && !agents.some((item) => item.id === node.categraf_agent_id) ? [{ value: node.categraf_agent_id, label: node.categraf_agent_id + "（已不存在，请重选）" }] : []), ...agents.filter(agentCanCollect).map((agent) => ({ value: agent.id, label: agentCategrafOptionLabel(agent) + "（" + agentHostName(agent) + "）" }))]} onChange={(categraf_agent_id) => { const nodes = [...model.monitoring.nodes]; nodes[index] = bindCategrafNodeToAgent(node, categraf_agent_id, agents); patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} />
+                              <Text type="secondary" style={{ fontSize: 12 }}>被测端地址：{node.categraf_agent_id ? (() => { const agent = agents.find((item) => item.id === node.categraf_agent_id); return agent ? agentHostName(agent) : "所选采集端不可见"; })() : "选择采集端后自动带出"}</Text>
+                            </Stack>
+                          );
+                        }
+                        return (
+                          <div style={{ display: "grid", gridTemplateColumns: "minmax(200px, 1fr) minmax(200px, 1fr)", gap: 8 }}>
+                            <Input size="small" placeholder="Prometheus 地址 http://host:9090" value={node.prometheus_url} onChange={(event) => patchNode({ prometheus_url: event.target.value })} />
+                            <Input size="small" placeholder={'标签选择器 instance="10.0.0.10:9100"'} value={node.selector} onChange={(event) => patchNode({ selector: event.target.value })} />
+                            <Space.Compact style={{ width: "100%" }}>
+                              <Input size="small" placeholder="标签键 instance" value={node.label_name} onChange={(event) => patchNode({ label_name: event.target.value })} />
+                              <Input size="small" placeholder="标签值" value={node.label_value} onChange={(event) => patchNode({ label_value: event.target.value })} />
+                            </Space.Compact>
+                            <Space size={8} wrap>
+                              <Input.Password size="small" style={{ width: 170 }} placeholder="Bearer Token（可选）" value={node.prometheus_bearer_token} onChange={(event) => patchNode({ prometheus_bearer_token: event.target.value })} />
+                              <Checkbox checked={Boolean(node.prometheus_insecure_tls)} onChange={(event) => patchNode({ prometheus_insecure_tls: event.target.checked })}>跳过 TLS 校验</Checkbox>
+                            </Space>
+                          </div>
+                        );
+                      }
+                    },
+                    actionCol({ title: "操作", width: 84, render: (_: unknown, __: unknown, index: number) => <Button danger size="small" onClick={() => patchModel({ ...model, monitoring: { ...model.monitoring, nodes: model.monitoring.nodes.filter((_, itemIndex) => itemIndex !== index) } })}>删除</Button> })
                   ]} />
                 </Section>
                 <Section
@@ -1782,8 +1858,8 @@ export function AppShellJmxV5ContentA() {
                     dataSource={model.monitoring.nodes}
                     columns={[
                       { title: "节点", dataIndex: "display_name", render: (_: unknown, node: MonitoringNodeConfig) => monitoringNodeDisplayName(node, agents) },
-                      { title: "网卡名称", render: (_: unknown, node: MonitoringNodeConfig, index: number) => <Input placeholder="如 eth0" value={node.network_interface} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, network_interface: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
-                      { title: "单向容量（Mbps）", render: (_: unknown, node: MonitoringNodeConfig, index: number) => <InputNumber min={1} max={1000000} style={{ width: "100%" }} placeholder="如 1000" value={node.network_capacity_mbps} onChange={(value) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, network_capacity_mbps: value == null ? undefined : Number(value) }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> }
+                      { title: "网卡名称", width: 220, render: (_: unknown, node: MonitoringNodeConfig, index: number) => <Input size="small" placeholder="如 eth0" value={node.network_interface} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, network_interface: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
+                      { title: "单向容量（Mbps）", width: 220, render: (_: unknown, node: MonitoringNodeConfig, index: number) => <InputNumber size="small" min={1} max={1000000} style={{ width: "100%" }} placeholder="如 1000" value={node.network_capacity_mbps} onChange={(value) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, network_capacity_mbps: value == null ? undefined : Number(value) }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> }
                     ]}
                   />
                 </Section>
@@ -1808,28 +1884,42 @@ export function AppShellJmxV5ContentA() {
                 >
                   {monitoringRunsError ? <Alert type="warning" showIcon message="监控任务列表查询不完整" description={monitoringRunsError} style={{ marginBottom: 12 }} /> : null}
                   <Table
-                    {...dataTable({ scrollX: 1100, sticky: false, emptyText: "在线 Agent 上没有发现监控任务" })}
+                    {...dataTable({
+                      scrollX: 900,
+                      sticky: false,
+                      emptyText: (
+                        <EmptyGuide
+                          icon={<MonitorOutlined />}
+                          title="在线 Agent 上没有监控任务"
+                          reason="监控任务由压测启动时自动下发到协调 Agent。若刚跑完任务仍为空，先确认 Agent 在线，再点「刷新任务」；任务中断或归档失败时也会在这里残留记录。"
+                          actions={<Button onClick={() => refreshMonitoringRuns()} loading={monitoringRunsLoading}>刷新任务</Button>}
+                          preview={[
+                            { label: "监控任务", hint: "运行 ID、采集来源与所属专项" },
+                            { label: "覆盖度", hint: "已上报节点 / 预期节点" },
+                            { label: "异常", hint: "中断原因与最后样本时间" }
+                          ]}
+                        />
+                      )
+                    })}
                     rowKey={(record: MonitoringRunEntry) => `${record.coordinator_agent_id}:${record.monitor_run_id}`}
                     loading={monitoringRunsLoading}
                     dataSource={monitoringRuns}
                     columns={[
-                      { title: "监控任务", width: 245, render: (_: unknown, record: MonitoringRunEntry) => <Space direction="vertical" size={0}><Text code>{record.monitor_run_id}</Text><Text type="secondary">专项 {record.test_run_id || "-"}</Text></Space> },
-                      { title: "协调 Agent", dataIndex: "coordinator_agent_name", width: 170 },
-                      { title: "来源", dataIndex: "source", width: 100 },
-                      { title: "状态", dataIndex: "state", width: 110, render: (value: string) => monitoringStateTag(value) },
-                      { title: "覆盖节点", width: 110, render: (_: unknown, record: MonitoringRunEntry) => `${record.coverage?.reporting || 0}/${record.coverage?.expected || 0}` },
-                      { title: "开始时间", dataIndex: "started_at", width: 180, render: (value: string) => value ? new Date(value).toLocaleString() : "-" },
-                      { title: "最近样本", dataIndex: "last_sample_at", width: 180, render: (value: string) => value ? new Date(value).toLocaleString() : "-" },
-                      { title: "异常", dataIndex: "error", width: 240, render: (value: string) => value || "-" },
+                      { title: "监控任务", width: 240, render: (_: unknown, record: MonitoringRunEntry) => <Stack gap="xs"><Text code ellipsis>{record.monitor_run_id}</Text><Space size={6} wrap><Tag>{record.source}</Tag><Text type="secondary" style={{ fontSize: 12 }}>专项 {record.test_run_id || "-"}</Text></Space></Stack> },
+                      { title: "协调 Agent", dataIndex: "coordinator_agent_name", width: 124, ellipsis: true },
+                      { title: "状态", dataIndex: "state", width: 92, render: (value: string) => monitoringStateTag(value) },
+                      { title: "覆盖", width: 64, render: (_: unknown, record: MonitoringRunEntry) => `${record.coverage?.reporting || 0}/${record.coverage?.expected || 0}` },
+                      { title: "时间", width: 168, render: (_: unknown, record: MonitoringRunEntry) => <Stack gap="xs"><Text style={{ fontSize: 12 }}>开始 {record.started_at ? new Date(record.started_at).toLocaleString() : "-"}</Text><Text type="secondary" style={{ fontSize: 12 }}>样本 {record.last_sample_at ? new Date(record.last_sample_at).toLocaleString() : "-"}</Text></Stack> },
+                      { title: "异常", dataIndex: "error", width: 86, render: (value: string) => value ? <Tooltip title={value}><Text type="danger" ellipsis style={{ maxWidth: 76 }}>{value}</Text></Tooltip> : <Text type="secondary">-</Text> },
                       {
                         title: "操作",
                         fixed: "right" as const,
-                        width: 180,
+                        width: 126,
                         render: (_: unknown, record: MonitoringRunEntry) => {
                           const local = monitoringRuntimeRef.current.runs.some((run) => run.runId === record.monitor_run_id && run.agentBaseUrl === record.coordinator_base_url);
-                          return <Space>
-                            {!isMonitoringTerminalState(record.state) ? <Button danger size="small" icon={<StopOutlined />} loading={monitoringRunsLoading} onClick={() => stopMonitoringTask(record)}>停止并归档</Button> : null}
-                            {local && isMonitoringTerminalState(record.state) ? <Button size="small" icon={<ClearOutlined />} onClick={() => clearMonitoringLocalState(record)}>清理本地占用</Button> : null}
+                          return <Space size={4}>
+                            {!isMonitoringTerminalState(record.state) ? <Button danger size="small" icon={<StopOutlined />} loading={monitoringRunsLoading} onClick={() => stopMonitoringTask(record)}>停止</Button> : null}
+                            {local && isMonitoringTerminalState(record.state) ? <Button size="small" icon={<ClearOutlined />} onClick={() => clearMonitoringLocalState(record)}>清理</Button> : null}
                           </Space>;
                         }
                       }

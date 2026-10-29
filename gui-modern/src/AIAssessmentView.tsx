@@ -28,7 +28,7 @@ import {
 import { extractSuspiciousPoints, formatMetricValue, formatPointTime, metricMeta, type SuspiciousPoint } from "./suspiciousPoints";
 import { listRunHistory, updateRunHistory, type RunHistoryRecord } from "./runHistory";
 import { upsertManagerHistory } from "./managerClient";
-import { FieldGrid, Field, Section, Stack } from "./ui/Layout";
+import { ActionBar, EmptyGuide, FieldGrid, Field, Section, Stack, StepNav, type StepState } from "./ui/Layout";
 import { downloadBlob } from "./download";
 import { fillTemplate, parseTemplate, type ParsedTemplate, type TemplateFillSection } from "./docxTemplate";
 import {
@@ -106,11 +106,13 @@ function recordEvidence(record: RunHistoryRecord) {
 }
 
 export function AIAssessmentView() {
-  const { managerBase, history, setHistory, buildHistoryReportInput } = useAppShellJmxV5Context();
+  const { managerBase, history, setHistory, buildHistoryReportInput, setView } = useAppShellJmxV5Context();
   const [config, setConfig] = useState<LLMConfig>({ base_url: "", model: "" });
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [apiKeySet, setApiKeySet] = useState(false);
   const [configLoading, setConfigLoading] = useState(true);
+  const [configError, setConfigError] = useState("");
+  const [disclosureOpen, setDisclosureOpen] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [testing, setTesting] = useState(false);
   const [selectedId, setSelectedId] = useState("");
@@ -167,6 +169,7 @@ export function AIAssessmentView() {
   useEffect(() => {
     let cancelled = false;
     setConfigLoading(true);
+    setConfigError("");
     fetchLLMConfig(managerBase)
       .then((response) => {
         if (cancelled) return;
@@ -175,7 +178,7 @@ export function AIAssessmentView() {
         setApiKeyInput("");
       })
       .catch((error) => {
-        if (!cancelled) message.error(`LLM 配置加载失败：${error instanceof Error ? error.message : String(error)}`);
+        if (!cancelled) setConfigError(error instanceof Error ? error.message : String(error));
       })
       .finally(() => {
         if (!cancelled) setConfigLoading(false);
@@ -825,10 +828,10 @@ export function AIAssessmentView() {
 
   const columns = [
     {
-      title: "任务名称",
+      title: "任务",
       dataIndex: "name",
       key: "name",
-      width: 220,
+      width: 240,
       ellipsis: true,
       render: (value: string, record: RunHistoryRecord) => (
         <Space size={4}>
@@ -840,19 +843,19 @@ export function AIAssessmentView() {
     {
       title: "专项",
       key: "domain",
-      width: 110,
+      width: 100,
       render: (_: unknown, record: RunHistoryRecord) => DOMAIN_LABEL[record.domain || ""] || record.domain || "-"
     },
     {
       title: "状态",
       key: "status",
-      width: 90,
+      width: 84,
       render: (_: unknown, record: RunHistoryRecord) => record.status || "-"
     },
     {
-      title: "完成时间",
+      title: "时间",
       key: "finishedAt",
-      width: 170,
+      width: 160,
       render: (_: unknown, record: RunHistoryRecord) => {
         const at = record.finishedAt || record.startedAt || "";
         if (!at) return "-";
@@ -863,25 +866,25 @@ export function AIAssessmentView() {
     {
       title: "证据",
       key: "evidence",
-      width: 230,
       render: (_: unknown, record: RunHistoryRecord) => {
         const evidence = recordEvidence(record);
         const points = record.aiAnalysis?.suspicious_points?.length ?? extractSuspiciousPoints(record).length;
+        // 可用证据用蓝 Tag，缺的只留灰字：五个 Tag 并排会占掉半行，反而看不出哪些缺。
         return (
           <Space size={4} wrap>
             <Tag color={evidence.hasResult ? "blue" : "default"}>{evidence.hasResult ? "结果" : "无结果"}</Tag>
             <Tag color={evidence.hasMonitoring ? "blue" : "default"}>{evidence.hasMonitoring ? "监控" : "无监控"}</Tag>
-            <Tag color={evidence.hasAssessment ? "blue" : "default"}>{evidence.hasAssessment ? "规则评估" : "无评估"}</Tag>
-            <Tag color={evidence.hasLogs ? "blue" : "default"}>{evidence.hasLogs ? "日志" : "无日志"}</Tag>
+            <Tag color={evidence.hasAssessment ? "blue" : "default"}>{evidence.hasAssessment ? "评估" : "无评估"}</Tag>
+            {evidence.hasLogs ? <Tag color="blue">日志</Tag> : null}
             {points > 0 ? <Tag color="orange">{points} 可疑点</Tag> : null}
           </Space>
         );
       }
     },
     {
-      title: "分析时间",
+      title: "分析",
       key: "analyzedAt",
-      width: 170,
+      width: 150,
       render: (_: unknown, record: RunHistoryRecord) =>
         record.aiAnalysis ? String(record.aiAnalysis.analyzed_at || "").replace("T", " ").slice(0, 19) : "-"
     }
@@ -976,8 +979,48 @@ export function AIAssessmentView() {
         </Text>
       </div>
 
+      <StepNav
+        onSelect={(key) => {
+          const node = document.getElementById(key);
+          node?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }}
+        steps={[
+          {
+            key: "ai-step-llm",
+            label: "接入模型",
+            state: configured ? "done" : "current",
+            hint: configured ? config.model || "已配置" : "填 Base URL 与模型"
+          },
+          {
+            key: "ai-step-records",
+            label: "选择记录",
+            state: checkedIds.length ? "done" : configured ? "current" : "pending",
+            hint: checkedIds.length ? `已选 ${checkedIds.length} 条` : "勾选要分析的压测"
+          },
+          {
+            key: "ai-step-verdict",
+            label: "验收结论",
+            state: selected ? "done" : checkedIds.length ? "current" : "pending",
+            hint: selected ? "随记录保存" : "等待选择记录"
+          },
+          {
+            key: "ai-step-run",
+            label: "执行评估",
+            state: display ? "done" : selected && configured ? "current" : "pending",
+            hint: display ? "已出结论" : "约 30-90 秒"
+          },
+          {
+            key: "ai-step-report",
+            label: "生成报告",
+            state: template ? "done" : display ? "current" : "pending",
+            hint: template ? `${template.sections.length} 个章节` : "上传 .docx 模板"
+          }
+        ]}
+      />
+
       <Section
-        title="1. LLM 接入配置"
+        id="ai-step-llm"
+        title="接入模型"
         collapsible
         storageKey="ai-assessment-section-1"
         extra={
@@ -988,7 +1031,14 @@ export function AIAssessmentView() {
         </Space>
       }>
         {configLoading ? (
-          <Spin size="small" />
+          <Text type="secondary">正在从 Manager 读取 LLM 配置…</Text>
+        ) : configError ? (
+          <Alert
+            type="warning"
+            showIcon
+            message="读取 LLM 配置失败"
+            description={`${configError}。请确认 Manager 已启动且地址为 ${managerBase}，修改后可点「保存配置」重试，或刷新页面重新读取。`}
+          />
         ) : (
           <FieldGrid columns={3}>
             <Field
@@ -1078,33 +1128,46 @@ export function AIAssessmentView() {
             </Field>
           </FieldGrid>
         )}
-        <Alert
-          style={{ marginTop: 12 }}
-          type="warning"
-          showIcon
-          message="数据出境说明（本页分析会将数据发往上方 Base URL 指向的 LLM 服务）"
-          description={
-            <ul style={{ margin: 0, paddingLeft: 18 }}>
-              <li>
-                发送内容：结果统计与评估证据、资源指标摘要、可疑点标记、
-                {config.hide_logs ? "（日志已按配置禁止发送）" : "日志错误切片（默认脱敏后发送）"}、
-                产品知识库文档、你填写的补充说明。
-              </li>
-              <li>默认脱敏覆盖：Authorization/Token/JWT/API Key/WireGuard 密钥/设备指纹/用户 ID/手机号/邮箱。</li>
-              <li>公有云端点请保持脱敏开启；内网自建（vLLM/Ollama）如需原始日志细节，可临时关闭脱敏。</li>
-              <li>API Key 仅存 Manager 本地 llm-config.json（0600 权限），不会出现在回显或日志中。</li>
-            </ul>
-          }
-        />
+        <div style={{ marginTop: 12 }}>
+          <button
+            type="button"
+            className="ui-inline-disclosure"
+            aria-expanded={disclosureOpen}
+            onClick={() => setDisclosureOpen((value) => !value)}
+          >
+            <span className="ui-inline-disclosure-caret" aria-hidden="true" />
+            数据出境说明：分析会把结果与证据发往上面的 Base URL
+          </button>
+          {disclosureOpen ? (
+            <Alert
+              style={{ marginTop: 8 }}
+              type="warning"
+              showIcon
+              message="发送范围与脱敏规则"
+              description={
+                <ul style={{ margin: 0, paddingLeft: 18 }}>
+                  <li>
+                    发送内容：结果统计与评估证据、资源指标摘要、可疑点标记、
+                    {config.hide_logs ? "（日志已按配置禁止发送）" : "日志错误切片（默认脱敏后发送）"}、
+                    产品知识库文档、你填写的补充说明。
+                  </li>
+                  <li>默认脱敏覆盖：Authorization/Token/JWT/API Key/WireGuard 密钥/设备指纹/用户 ID/手机号/邮箱。</li>
+                  <li>公有云端点请保持脱敏开启；内网自建（vLLM/Ollama）如需原始日志细节，可临时关闭脱敏。</li>
+                  <li>API Key 仅存 Manager 本地 llm-config.json（0600 权限），不会出现在回显或日志中。</li>
+                </ul>
+              }
+            />
+          ) : null}
+        </div>
       </Section>
 
-      <Section title="2. 选择压测记录" collapsible storageKey="ai-assessment-section-2">
+      <Section id="ai-step-records" title="选择压测记录" collapsible storageKey="ai-assessment-section-2">
         <Alert
           style={{ marginBottom: 12 }}
           type="info"
           showIcon
-          message="勾选要分析的记录（每项分析针对单条记录）"
-          description="勾选框与行点击等效：勾选的记录同时作为第 4 步评估对象（最后勾选的那条）与第 6 步模板化报告的数据源，无需再选一次。第 3 步会展示该记录保存的验收目标结论。证据列标出该记录可用的结果/监控/规则评估/日志与自动检出的可疑点数量。"
+          message="勾选一条记录即可：它同时是评估对象和报告数据源"
+          description="勾选框与行点击等效，最后勾选的那条作为评估对象；验收结论随记录保存，不需要再选一次。证据列是该记录可用的结果 / 监控 / 规则评估 / 日志数量。"
         />
         <Table
           rowKey="id"
@@ -1131,7 +1194,21 @@ export function AIAssessmentView() {
               setCheckedIds((prev) => (prev.includes(record.id) ? prev : [...prev, record.id]));
             }
           })}
-          locale={{ emptyText: <Empty description="暂无历史记录，请先完成一次压测" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
+          locale={{
+            emptyText: (
+              <EmptyGuide
+                icon={<FileTextOutlined />}
+                title="还没有可分析的压测记录"
+                reason="AI 评估只读取已落盘的历史任务。完成一次压测后，记录会出现在这里，勾选即可生成可疑点预览和评估结论。"
+                actions={<Button onClick={() => setView("run")}>去跑一次压测</Button>}
+                preview={[
+                  { label: "可疑点预览", hint: "规则引擎自动标出的异常指标" },
+                  { label: "验收目标结论", hint: "该记录保存的四项验收判定" },
+                  { label: "AI 评估报告", hint: "结论、证据链与改进建议" }
+                ]}
+              />
+            )
+          }}
         />
         {selected ? (
           <Card size="small" style={{ marginTop: 12 }} title={`可疑点预览：${selected.name || selected.id}`} extra={<Tag>{suspiciousPoints.length} 个</Tag>}>
@@ -1186,7 +1263,7 @@ export function AIAssessmentView() {
 
       <AcceptanceVerdictSection record={selected || null} />
 
-      <Section title="4. 执行智能评估" collapsible storageKey="ai-assessment-section-3">
+      <Section id="ai-step-run" title="执行评估" collapsible storageKey="ai-assessment-section-3">
         <FieldGrid columns={1}>
           <Field label="补充说明（可选）：传给模型的额外关注点">
             <TextArea
@@ -1197,27 +1274,11 @@ export function AIAssessmentView() {
             />
           </Field>
         </FieldGrid>
-        <Space style={{ marginTop: 12 }} wrap>
-          <Button
-            type="primary"
-            icon={<ThunderboltOutlined />}
-            loading={analyzing}
-            disabled={!selected || !configured || diagBusy}
-            onClick={handleAnalyze}
-          >
-            {analyzing ? "分析中（约 30-90 秒）..." : "开始智能评估"}
-          </Button>
-          <Button
-            icon={<SafetyCertificateOutlined />}
-            loading={diagBusy}
-            disabled={!selected || !configured || analyzing}
-            onClick={handleDiagStart}
-          >
-            {diagBusy ? "排查进行中..." : "深度排查（首次确认后只读自动执行）"}
-          </Button>
-          {selected && !configured ? <Text type="danger">请先完成 LLM 配置</Text> : null}
-          {selected && configured ? <Text type="secondary">将分析「{selected.name || selected.id}」，含 {suspiciousPoints.length} 个可疑点</Text> : null}
-        </Space>
+        <Text type="secondary" style={{ display: "block", marginTop: 8, fontSize: 12 }}>
+          {selected
+            ? `将分析「${selected.name || selected.id}」，含 ${suspiciousPoints.length} 个可疑点；结果写入该记录，可随时回看。`
+            : "在上一步勾选一条记录后即可开始。"}
+        </Text>
         {diagLog.length ? (
           <div style={{ marginTop: 10, padding: "8px 12px", background: "#f8fafc", border: "1px solid #e4e7ec", borderRadius: 6 }}>
             {diagLog.map((line, index) => (
@@ -1275,7 +1336,7 @@ export function AIAssessmentView() {
 
       {display ? (
       <Section
-        title="5. 分析结论"
+        title="分析结论"
         collapsible
         storageKey="ai-assessment-section-4"
         extra={
@@ -1367,7 +1428,8 @@ export function AIAssessmentView() {
       ) : null}
 
       <Section
-        title="6. 模板化报告生成"
+        id="ai-step-report"
+        title="生成报告"
         collapsible
         storageKey="ai-assessment-section-5"
         extra={
@@ -1425,7 +1487,7 @@ export function AIAssessmentView() {
           </Field>
         </FieldGrid>
         <Text type="secondary" style={{ fontSize: 12, display: "block", marginTop: 4 }}>
-          报告数据源即「2. 选择压测记录」中勾选的 {checkedIds.length} 条记录，按专项自动映射到各章节，可在下方表格逐节改选。
+          报告数据源即「选择压测记录」中勾选的 {checkedIds.length} 条记录，按专项自动映射到各章节，可在下方表格逐节改选。
           生成时每完成一节自动存草稿，程序意外关闭后重新上传同一份模板即可续写。
         </Text>
 
@@ -1448,39 +1510,70 @@ export function AIAssessmentView() {
             pagination={{ pageSize: 6, showSizeChanger: false }}
           />
         ) : (
-          <Empty style={{ marginTop: 16 }} description="上传 .docx 报告模板后，这里会列出可生成的章节" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          <div style={{ marginTop: 16 }}>
+            <EmptyGuide
+              icon={<FileTextOutlined />}
+              title="还没有上传报告模板"
+              reason="上传一份公司 .docx 报告模板后，页面会按模板的标题层级拆出章节，并把压测数据自动映射到对应章节；正文由 AI 撰写，表格与曲线由程序从实测数据生成。"
+              actions={
+                <Button type="primary" icon={<FileTextOutlined />} onClick={() => templateInputRef.current?.click()}>
+                  上传报告模板
+                </Button>
+              }
+              preview={[
+                { label: "章节清单", hint: "按模板标题拆分，可逐节改选数据源" },
+                { label: "逐节生成", hint: "每完成一节自动存草稿" },
+                { label: "导出 Word", hint: "样式与页眉页脚原样保留" }
+              ]}
+            />
+          </div>
         )}
 
-        <Space style={{ marginTop: 12 }} wrap>
-          <Button
-            type="primary"
-            loading={generating}
-            disabled={generating || !reportSections.length || !configured || !checkedIds.length}
-            onClick={() => generateSections(reportSections.map((section) => section.id), { skipDone: true })}
-          >
-            生成未完成章节
-          </Button>
-          <Button
-            loading={generating}
-            disabled={generating || !configured || !Object.values(sectionStates).some((state) => state.status === "error")}
-            onClick={() => generateSections(Object.entries(sectionStates).filter(([, state]) => state.status === "error").map(([id]) => id))}
-          >
-            重试失败章节
-          </Button>
-          <Button danger onClick={cancelGenerate} disabled={!generating}>
-            取消
-          </Button>
-          <Button
-            icon={<FileTextOutlined />}
-            loading={exporting}
-            disabled={!template || !captionedSections().some((item) => item.blocks.length)}
-            onClick={() => void handleExportWord()}
-          >
-            生成 Word
-          </Button>
-          {!configured ? <Text type="danger">请先完成 LLM 配置</Text> : null}
-          {!checkedIds.length ? <Text type="secondary">未选择记录</Text> : null}
-        </Space>
+        <div style={{ marginTop: 12 }}>
+          <ActionBar
+            primary={
+              <>
+                <Button
+                  type="primary"
+                  loading={generating}
+                  disabled={generating || !reportSections.length || !configured || !checkedIds.length}
+                  onClick={() => generateSections(reportSections.map((section) => section.id), { skipDone: true })}
+                >
+                  生成未完成章节
+                </Button>
+                <Button
+                  icon={<FileTextOutlined />}
+                  loading={exporting}
+                  disabled={!template || !captionedSections().some((item) => item.blocks.length)}
+                  onClick={() => void handleExportWord()}
+                >
+                  生成 Word
+                </Button>
+                {generating ? <Button danger onClick={cancelGenerate}>取消</Button> : null}
+              </>
+            }
+            note={
+              !configured
+                ? "请先完成 LLM 配置"
+                : !checkedIds.length
+                  ? "未选择记录：先在上方勾选一条压测记录"
+                  : Object.values(sectionStates).some((state) => state.status === "error")
+                    ? "有章节生成失败，可点右侧「重试失败章节」"
+                    : undefined
+            }
+            secondary={
+              Object.values(sectionStates).some((state) => state.status === "error") ? (
+                <Button
+                  loading={generating}
+                  disabled={generating || !configured}
+                  onClick={() => generateSections(Object.entries(sectionStates).filter(([, state]) => state.status === "error").map(([id]) => id))}
+                >
+                  重试失败章节
+                </Button>
+              ) : undefined
+            }
+          />
+        </div>
 
         {generating ? (
           <Progress
@@ -1522,6 +1615,48 @@ export function AIAssessmentView() {
             />
           ))}
       </Section>
+
+      <ActionBar
+        sticky
+        primary={
+          <>
+            <Button
+              type="primary"
+              icon={<ThunderboltOutlined />}
+              loading={analyzing}
+              disabled={!selected || !configured || diagBusy}
+              onClick={handleAnalyze}
+            >
+              {analyzing ? "分析中（约 30-90 秒）..." : "开始智能评估"}
+            </Button>
+            <Button
+              icon={<SafetyCertificateOutlined />}
+              loading={diagBusy}
+              disabled={!selected || !configured || analyzing}
+              onClick={handleDiagStart}
+            >
+              {diagBusy ? "排查进行中..." : "深度排查"}
+            </Button>
+          </>
+        }
+        note={
+          !configured ? (
+            <Text type="danger">请先完成 LLM 配置</Text>
+          ) : selected ? (
+            `将分析「${selected.name || selected.id}」，含 ${suspiciousPoints.length} 个可疑点`
+          ) : (
+            "在「选择压测记录」勾选一条记录后即可开始"
+          )
+        }
+        secondary={
+          <Button
+            type="link"
+            onClick={() => document.getElementById("ai-step-report")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+          >
+            去生成报告
+          </Button>
+        }
+      />
     </Stack>
   );
 }
