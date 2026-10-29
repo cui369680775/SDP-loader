@@ -2535,7 +2535,12 @@ sudo ./install.sh http://<本机IP>:18081
       }
       const started = parsed as RemoteStartResponse;
       let finalStatus: RemoteStatusResponse | null = null;
-      for (let i = 0; i < 30; i += 1) {
+      // A debug run is one iteration, but it still has to authenticate, and a
+      // dependency chain runs every upstream step before the target. The old
+      // 30 x 500ms budget expired mid-chain and the UI then reported "failed"
+      // with no evidence even though the job was still running.
+      const debugDeadline = Date.now() + 180_000;
+      while (Date.now() < debugDeadline) {
         await new Promise((resolve) => window.setTimeout(resolve, 500));
         let statusParsed: any = null;
         try {
@@ -2557,10 +2562,26 @@ sudo ./install.sh http://<本机IP>:18081
       const loginRequest = String(loginDetail?.request || "");
       const preTicketEmpty = Boolean(loginStep && /"preTicket"\s*:\s*""/.test(loginRequest));
       const preTicketExtracted = debugLogs.includes("extract preTicket=");
+      const failedSteps = stepViews
+        .map((step) => ({ alias: step.alias, detail: debugLogMap.get(step.alias) }))
+        .filter((item) => item.detail?.error);
+      // The loader exits 0 whenever the run itself completed; business-code
+      // rejections live only in the step log. Report those as failures instead
+      // of showing a green "done" for a rejected request.
+      const timedOut = !finalStatus || (finalStatus.status !== "done" && finalStatus.status !== "failed" && finalStatus.status !== "stopped");
+      const debugOk = Boolean(finalStatus?.status === "done") && failedSteps.length === 0 && !timedOut;
+      const debugSummary = timedOut
+        ? `调试任务在 ${Math.round(180_000 / 1000)} 秒内未结束，任务仍在执行：${started.job_id}。可到 Agent 任务列表继续查看。`
+        : failedSteps.length
+          ? `调试执行完成，但有 ${failedSteps.length} 个步骤失败：${failedSteps.map((item) => `${item.alias} (${item.detail?.error})`).join("；")}`
+          : "调试执行完成，全部步骤成功。";
       setDebugResult({
-        status: finalStatus?.status === "done" ? 200 : finalStatus?.exit_code || 500,
+        status: debugOk ? 200 : (finalStatus?.status === "done" ? 502 : finalStatus?.exit_code || 504),
         data: {
           hint,
+          summary: debugSummary,
+          failed_steps: failedSteps.map((item) => ({ alias: item.alias, error: item.detail?.error })),
+          timed_out: timedOut,
           validation: loginStep ? {
             preTicketExtracted,
             preTicketEmpty,

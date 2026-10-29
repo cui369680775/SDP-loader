@@ -603,9 +603,11 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
   }, [summaryRaw]);
   const controlTrendPoints = useMemo(() => {
     if (trendPoints.length) return trendPoints;
-    const point = buildTrendPoint(rows);
+    // 导入的历史结果没有实时采样点，用运行时间兜底，别把导入时刻当采样时刻
+    const ranAt = String(summaryRaw?.run_started_at || "").trim() || undefined;
+    const point = buildTrendPoint(rows, ranAt);
     return point ? [point] : [];
-  }, [trendPoints, rows]);
+  }, [trendPoints, rows, summaryRaw]);
   const trendOverview = useMemo(() => {
     if (!controlTrendPoints.length) return null;
     const first = controlTrendPoints[0];
@@ -2749,21 +2751,44 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     view === "scenario" ? "assetControlScenarios" :
     view === "result" ? resultNavKeyBySubView[resultSubView] :
     view;
-  const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, acceptance: 4, run: runDomain === "env" ? 2 : 4, result: 5, history: 6, report: 7, aiAssessment: 8, aiDiagnostics: 8, license: 9 }[view] ?? 0);
-  const workflowItems = ["测试环境", "铺底数据", "终端管理", "配置资产", "性能测试", "测试结果", "历史对比", "专项报告", "AI智辅", "License授权"].map((title) => ({ title }));
+  const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, acceptance: 4, run: runDomain === "env" ? 2 : 4, result: 5, aiAssessment: 6, aiDiagnostics: 6, history: 7, report: 8, license: 9 }[view] ?? 0);
+  const workflowItems = ["测试环境", "铺底数据", "终端管理", "配置资产", "性能测试", "测试结果", "AI智辅", "历史对比", "专项报告", "License授权"].map((title) => ({ title }));
   const acceptanceSubMetricTitle = ({
     tunnel: "最大隧道吞吐量",
     online_users: "最大在线用户数",
     concurrent_connections: "最大并发连接",
     new_connections: "新建连接数/秒"
   } as const)[acceptanceSubMetric] || "最大隧道吞吐量";
-  // The breadcrumb must name the page the operator is on. Deriving it from
-  // workflowStepIndex made AI智能诊断 inherit the AI智能分析 title, because
-  // both sit at step 8 — the header contradicted the page right below it.
+  // 面包屑必须写出操作员当前所在的页面。原先按 workflowStepIndex 取名，
+  // 资源监控会显示成「终端管理」（同属第 3 步），配置资产四个子页全部显示
+  // 「配置资产」，AI智能诊断还会继承 AI智能评估——页头和下方内容对不上。
+  const navTitleByKey: Partial<Record<NavKey, string>> = {
+    environment: "测试环境",
+    seed: "铺底数据",
+    loadEnv: "终端管理",
+    monitoring: "资源监控",
+    assetControlInterfaces: "配置资产 › 控制层接口库",
+    assetControlScenarios: "配置资产 › 控制层场景库",
+    assetBusinessInterfaces: "配置资产 › 业务接口库",
+    assetBusinessScenarios: "配置资产 › 业务场景库",
+    runControl: "专项诊断 › 控制器专项",
+    runWireguard: "专项诊断 › 客户端专项",
+    runBusiness: "专项诊断 › 业务访问专项",
+    runTunnel: "专项诊断 › 网络链路专项",
+    runComposite: "专项诊断 › 真实业务场景",
+    resultControl: "测试结果 › 控制层结果",
+    resultWireguard: "测试结果 › 客户端业务结果",
+    resultBusiness: "测试结果 › 业务层结果",
+    resultTunnel: "测试结果 › 隧道链路结果",
+    resultScenario: "测试结果 › 真实业务场景结果",
+    history: "历史对比",
+    report: "专项报告"
+  };
   const workflowTitle =
     view === "acceptance" ? `目标验收 › ${acceptanceSubMetricTitle}` :
     view === "aiAssessment" ? "AI智辅 › AI智能评估" :
     view === "aiDiagnostics" ? "AI智辅 › AI智能诊断" :
+    navTitleByKey[selectedNavKey] ||
     workflowItems[workflowStepIndex]?.title || "测试环境";
 
 

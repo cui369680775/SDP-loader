@@ -1546,3 +1546,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Cap normalized paragraph text before it reaches export, preventing runaway model output from flooding a section.
 - Test section budgets and sanitization of oversized paragraphs.
 ---
+
+## 2026-10-29 :: 8edccb4 :: feat(gui): clarify analysis and acceptance workflows
+
+- Rework the AI assessment and diagnostics pages around explicit empty, loading, warning and result states.
+- Make acceptance targets, verdicts and result evidence easier to scan with consistent sections, metrics and action bars.
+- Update shared layout primitives and responsive styles so dense forms and tables stay aligned on narrow screens.
+- Modernize navigation grouping and control-result presentation without changing API contracts.
+---

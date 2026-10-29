@@ -15,6 +15,7 @@ import { categrafCollectorAgentIds, resolvePressureTestAgents } from "./pressure
 import { resolveWireGuardContextCsvInput } from "./appShellDataHelpers";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
+import { judgeBusinessDebugOutcome } from "./businessDebugOutcome";
 import { downloadText } from "./download";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, uninstallAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
@@ -2653,14 +2654,30 @@ const overrideCsv = String(options?.csvOverride || "").trim();
         throw new Error(`未获取到业务调试状态（任务 ${started.job_id}）。${lastStatusError || "状态查询超时"}`);
       }
       const statusTimedOut = !isTerminalJobStatus(status.status);
+      const summary = status.summary || {};
+      const outcome = judgeBusinessDebugOutcome({ jobStatus: status.status, jobError: status.error, summary });
+      // summary.success is only written by a debug run that got far enough to
+      // write summary.json. A job that dies while loading the scenario file has
+      // no summary at all, and `status.summary || {...}` used to hand the panel
+      // an object without `success`, which rendered as a green "done".
+      const debugSucceeded = !statusTimedOut && outcome.succeeded;
+      const failureReason = outcome.failureReason;
       setBusinessDebugResult({
-        status: statusTimedOut ? 504 : status.status === "failed" ? 500 : 200,
-        data: status.summary || { error: status.error || (statusTimedOut ? `调试任务仍在执行，状态查询已超时。${lastStatusError}` : "调试任务未返回 summary"), job_id: started.job_id, status: status.status, command: status.command || started.command },
+        status: debugSucceeded ? 200 : statusTimedOut ? 504 : 502,
+        data: {
+          ...(summary && typeof summary === "object" ? summary : {}),
+          ...(debugSucceeded ? {} : { success: false }),
+          error: failureReason || (statusTimedOut ? `调试任务仍在执行，状态查询已超时。${lastStatusError}` : ""),
+          failed_steps: outcome.failedSteps,
+          job_id: started.job_id,
+          status: status.status,
+          command: status.command || started.command
+        },
         logs: status.logs || "",
         time: new Date().toLocaleTimeString()
       });
-      if (status.status === "failed") {
-        message.error(`业务接口调试失败: ${status.error || "请查看调试页"}`);
+      if (!debugSucceeded && !statusTimedOut) {
+        message.error(`业务接口调试失败: ${failureReason || status.error || "请查看调试页"}`);
       } else if (statusTimedOut) {
         message.warning(`业务接口调试仍在执行，暂未取得终态（任务 ${started.job_id}）`);
       } else {

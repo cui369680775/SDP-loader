@@ -5287,7 +5287,10 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
       const parsedRows = parseSummaryObject(summary);
       setSummaryRaw(summary);
       setRows(parsedRows);
-      const importedTrend = appendTrendPoint([], buildTrendPoint(parsedRows));
+      // 导入的是历史结果，采样时刻必须取 summary 的运行时间，
+      // 否则「趋势采样」页签会把导入那一刻显示成压测时间。
+      const ranAt = String((summary as any)?.run_started_at || "").trim() || undefined;
+      const importedTrend = appendTrendPoint([], buildTrendPoint(parsedRows, ranAt));
       setTrendPoints(importedTrend);
       trendPointsRef.current = importedTrend;
       setResultSource("import");

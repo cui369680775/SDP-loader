@@ -280,11 +280,16 @@ export function clearRunHistory(): void {
   writeRunHistory([]);
 }
 
-export function buildTrendPoint(rows: ResultRow[]): TrendPoint | null {
+/**
+ * at 是采样时刻。实时压测时不传（用当前时间），但导入历史 summary 时必须传
+ * 运行时间：否则「趋势采样」页签会把导入那一刻当成采样时刻，显示一个
+ * 与压测无关的日期。
+ */
+export function buildTrendPoint(rows: ResultRow[], at?: string): TrendPoint | null {
   const overall = rows.find((row) => row.label === "overall") || rows[0];
   if (!overall) return null;
   return {
-    at: new Date().toISOString(),
+    at: at || new Date().toISOString(),
     samples: overall.samples,
     success: overall.success,
     fail: overall.fail,

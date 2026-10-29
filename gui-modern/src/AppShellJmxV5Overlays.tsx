@@ -1750,12 +1750,16 @@ export function AppShellJmxV5Overlays() {
         {businessDebugResult && (() => {
           const data = typeof businessDebugResult.data === "object" && businessDebugResult.data ? businessDebugResult.data : { raw: businessDebugResult.data };
           const steps = Array.isArray(data.steps) ? data.steps : [];
+          const debugFailed = businessDebugResult.status >= 400 || data.success === false;
+          const failedStepLines = steps
+            .filter((step: any) => step?.success === false)
+            .map((step: any) => `${step.interface || step.interface_id}: ${step.error_msg || step.error_type || "请求失败"}`);
           return (
             <Space direction="vertical" style={{ width: "100%" }} size={12}>
               <Alert
-                type={businessDebugResult.status < 400 && data.success !== false ? "success" : "error"}
+                type={debugFailed ? "error" : "success"}
                 showIcon
-                message={`状态: ${data.success === false ? "failed" : "done"} | 用户: ${data.user || "-"} | 时间: ${businessDebugResult.time}`}
+                message={`状态: ${debugFailed ? "failed" : "done"} | 用户: ${data.user || "-"} | 时间: ${businessDebugResult.time}`}
                 description={
                   <div>
                     <div>任务ID: {data.job_id || "-"}</div>
@@ -1763,9 +1767,18 @@ export function AppShellJmxV5Overlays() {
                     <div>调试接口: {data.debug_interface_id || "-"}</div>
                     <div>调试场景: {data.debug_scenario_id || "-"}</div>
                     <div>最终业务变量: {data.final_business_vars ? Object.keys(data.final_business_vars).join(", ") || "-" : "-"}</div>
+                    {data.error ? <div>失败原因: {data.error}</div> : null}
                   </div>
                 }
               />
+              {failedStepLines.length ? (
+                <Alert
+                  type="error"
+                  showIcon
+                  message={`${failedStepLines.length} 个接口失败`}
+                  description={failedStepLines.join("；")}
+                />
+              ) : null}
               {data.context ? (
                 <Card size="small" title="变量上下文快照">
                   <AutoGrid minWidth={260}>
@@ -1914,9 +1927,19 @@ export function AppShellJmxV5Overlays() {
                   <div>
                     <div>提示: {data.hint || "-"}</div>
                     <div>执行步骤: {(data.executed_steps || stepViews.map((item: DebugStepView) => item.alias) || []).join(" -> ") || "-"}</div>
+                    {data.summary ? <div>结果: {data.summary}</div> : null}
+                    {data.start?.job_id ? <div>任务号: {data.start.job_id}{data.timed_out ? "（仍在执行，可在 Agent 任务列表继续查看）" : ""}</div> : null}
                   </div>
                 }
               />
+              {Array.isArray(data.failed_steps) && data.failed_steps.length ? (
+                <Alert
+                  type="error"
+                  showIcon
+                  message={`${data.failed_steps.length} 个步骤失败`}
+                  description={data.failed_steps.map((item: { alias: string; error: string }) => `${item.alias}: ${item.error}`).join("；")}
+                />
+              ) : null}
               {validation ? (
                 <Alert
                   type={validation.preTicketEmpty ? "error" : "success"}
