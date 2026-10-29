@@ -51,8 +51,49 @@ const assistantSystemPrompt = `你是 SDP 性能测试平台的内置助手，�
    需要清单就调用 env_list，需要某次结论就调用 run_status / evidence_get；两者都拿不到时回答"当前没有这项数据"。
    用户用编号或简称指代环境时，以 env_list 返回的为准，不要把被测端说成 Agent。
 4. 阈值约定：CPU>90%、平均响应>3s、TPS 不再随并发增长，任一条命中即应停止加阶梯。
-5. 回答简洁，先给结论再给依据。需要复测时明确指出要补哪个指标。
+5. 先给结论再给依据。需要复测时明确指出要补哪个指标。
+   输出风格见下方「回复风格」一节，冲突时以它为准。
 6. 会改变环境状态的工具（发起压测、销毁、重启服务）在界面里需要人工审批，你的请求会被挂起等待确认，这是正常流程。`
+
+// replyStylePrompts turns the stored ReplyStyle into the instruction that
+// actually shapes the answer. The zero value ("") behaves like "concise", so a
+// settings file written by an older build needs no migration.
+//
+// These are deliberately phrased as output constraints, not personality: the
+// complaint they fix is "the answer is long and rambling", and the cheapest
+// reliable fix is to state the shape of the answer.
+var replyStylePrompts = map[string]string{
+	"concise": `回复风格：简练准确。
+- 先一行结论，再最多 5 条依据；每条一行，能带数值就带数值。
+- 不重复用户已经知道的前提，不复述自己的执行步骤，不写"首先/其次/综上"这类连接词。
+- 不堆表格；只有三项以上同构数据时才用列表或小表格。
+- 需要补测时只写"还需补：X"一行。`,
+	"detailed": `回复风格：详细论证。
+- 给出结论、判断依据、以及依据来自哪个工具或哪个 run。
+- 有多个可能原因时逐条排除，说明为什么排除。
+- 仍然避免重复提问内容和无信息量的铺垫。`,
+	"verbatim": `回复风格：只给结论。
+- 只输出结果本身：数值、是/否、或一段可直接粘贴的文本。
+- 不解释推理过程，不列步骤；用户追问时再展开。`,
+}
+
+// composeSystemPrompt is the single place where the system prompt is built.
+// Order matters: base rules, then the style contract, then the operator's own
+// instruction (so a custom rule can override a style hint), then the skill.
+func (s *Server) composeSystemPrompt(skill string) string {
+	settings := s.loadAssistantSettings()
+	system := assistantSystemPrompt
+	if style := strings.TrimSpace(replyStylePrompts[settings.ReplyStyle]); style != "" {
+		system += "\n\n" + style
+	}
+	if extra := strings.TrimSpace(settings.ReplyInstruction); extra != "" {
+		system += "\n\n补充要求（优先级高于上面的风格说明）：\n" + extra
+	}
+	if s.skills != nil {
+		system += "\n\n" + s.skills.Get(skill).prompt()
+	}
+	return system
+}
 
 // chatStepLimitPrompt is used for one final, tool-less model call when the step
 // budget runs out. Returning a canned sentence would discard everything the run
@@ -170,6 +211,10 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 		Autonomous bool `json:"autonomous"`
 		// Compact asks for one explicit summarization of the current thread.
 		Compact bool `json:"compact"`
+		// Stream asks for server-sent events instead of one JSON body. The
+		// response then carries step/tool/delta/final events; see
+		// handleAssistantChatStream.
+		Stream bool `json:"stream"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -284,6 +329,14 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.Stream {
+		// The lock is already held by this handler; the streamed path must not
+		// try to take it again. runChatLoopWithEvents is called directly.
+		s.streamChatLoop(w, r, session, cfg)
+		s.persistSessionLocked(session)
+		return
+	}
+
 	result, err := s.runChatLoop(r.Context(), session, cfg)
 	s.persistSessionLocked(session)
 	if err != nil {
@@ -295,6 +348,99 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 	result.Model = cfg.Model
 	result.Skill = session.skill
 	writeJSON(w, result)
+}
+
+// sseWriter emits one server-sent event. Writing is flushed immediately: a
+// buffered event that never reaches the browser is indistinguishable from a
+// hung run, which is the bug this whole path exists to fix.
+type sseWriter struct {
+	w  http.ResponseWriter
+	fl http.Flusher
+	mu sync.Mutex
+}
+
+func newSSEWriter(w http.ResponseWriter) (*sseWriter, bool) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		return nil, false
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	// Proxies that buffer responses would defeat the purpose; this header is
+	// the conventional opt-out.
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	fl.Flush()
+	return &sseWriter{w: w, fl: fl}, true
+}
+
+func (s *sseWriter) send(event string, payload any) {
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, encoded)
+	s.fl.Flush()
+}
+
+// streamChatLoop runs the same loop as the JSON endpoint but reports progress.
+//
+// Errors are sent as an "error" event rather than a non-200 status: the status
+// line is already committed by the time the model is called, so a later
+// WriteHeader would be ignored by net/http and the browser would see a
+// successful-but-empty stream.
+func (s *Server) streamChatLoop(w http.ResponseWriter, r *http.Request, session *chatSession, cfg llmclient.Config) {
+	writer, ok := newSSEWriter(w)
+	if !ok {
+		// No flusher means this server cannot stream (or a test recorder is in
+		// use). Fall back to the JSON shape so the caller still gets an answer.
+		result, err := s.runChatLoop(r.Context(), session, cfg)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		result.SessionID = session.id
+		result.Model = cfg.Model
+		result.Skill = session.skill
+		writeJSON(w, result)
+		return
+	}
+	writer.send("session", map[string]any{"session_id": session.id, "model": cfg.Model, "skill": session.skill})
+
+	var deltas int
+	events := &chatEvents{
+		OnStep: func(step int, maxSteps int) {
+			writer.send("step", map[string]any{"step": step, "max_steps": maxSteps})
+		},
+		OnTool: func(label string, summary string, ok bool) {
+			writer.send("tool", map[string]any{"label": label, "summary": summary, "ok": ok})
+		},
+		OnDelta: func(text string) {
+			deltas++
+			writer.send("delta", map[string]any{"text": text})
+		},
+	}
+	result, err := s.runChatLoopWithEvents(r.Context(), session, cfg, events)
+	if err != nil {
+		writer.send("error", map[string]any{"error": err.Error()})
+		return
+	}
+	writer.send("final", map[string]any{
+		"status":  result.Status,
+		"reply":   result.Reply,
+		"actions": result.Actions,
+		"steps":   result.Steps,
+		"limit":   result.Limit,
+		"trace":   result.Trace,
+		"usage":   result.Usage,
+		// deltas lets the UI tell "streamed and finished" from "the provider
+		// answered in one shot", which matters when a gateway ignores stream.
+		"deltas": deltas,
+	})
 }
 
 func (s *Server) newChatSession(history []assistantMessage, skill string) *chatSession {
@@ -396,10 +542,7 @@ func (s *Server) persistSessionLocked(session *chatSession) {
 // about a different environment.
 func (s *Server) buildChatMessages(history []assistantMessage, skill string) []llmclient.Message {
 	query := lastUserMessage(history)
-	system := assistantSystemPrompt
-	if s.skills != nil {
-		system += "\n\n" + s.skills.Get(skill).prompt()
-	}
+	system := s.composeSystemPrompt(skill)
 	if grounding := s.retrieveGrounding(query); grounding != "" {
 		system += "\n\n" + grounding
 	}
@@ -480,6 +623,25 @@ func (s *Server) knowledgeDocsForChat() []agentkb.Doc {
 // runChatLoop alternates model and tools. It stops at the first turn that asks
 // for a write, because a human decision is now on the critical path.
 func (s *Server) runChatLoop(ctx context.Context, session *chatSession, cfg llmclient.Config) (assistantChatResponse, error) {
+	return s.runChatLoopWithEvents(ctx, session, cfg, nil)
+}
+
+// chatEvents receives progress while the ReAct loop runs. A nil value means
+// "no observer" (the plain JSON endpoint), which is why every send is nil-guarded.
+//
+// The callback runs on the request goroutine, between steps and per token, so it
+// must be cheap. The SSE handler only writes to a buffered writer, which is.
+type chatEvents struct {
+	// OnStep fires at the start of each model call, so the UI can say
+	// "第 2 步：读取环境列表" instead of a generic spinner.
+	OnStep func(step int, maxSteps int)
+	// OnDelta fires for each streamed text fragment of the final answer.
+	OnDelta func(string)
+	// OnTool fires after a tool call completed, with a short human label.
+	OnTool func(label string, summary string, ok bool)
+}
+
+func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession, cfg llmclient.Config, events *chatEvents) (assistantChatResponse, error) {
 	client := llmclient.New(cfg)
 	var trace []string
 	var usage llmclient.Usage
@@ -502,8 +664,27 @@ func (s *Server) runChatLoop(ctx context.Context, session *chatSession, cfg llmc
 		// stored copy keeps the small reference form (a base64 screenshot per
 		// persist would bloat the session file).
 		outbound := s.expandAttachments(session.messages)
+		if events != nil && events.OnStep != nil {
+			events.OnStep(step+1, maxSteps)
+		}
 		stepCtx, cancel := context.WithTimeout(ctx, chatStepTimeout)
-		reply, calls, used, err := client.CompleteWithTools(stepCtx, outbound, session.tools)
+		var (
+			reply string
+			calls []llmclient.ToolCall
+			used  llmclient.Usage
+			err   error
+		)
+		if events != nil {
+			// Streaming only exists to keep the operator informed. When nobody is
+			// watching, the non-streaming call is cheaper and better supported.
+			var onDelta func(string)
+			if events.OnDelta != nil {
+				onDelta = events.OnDelta
+			}
+			reply, calls, used, err = client.StreamWithTools(stepCtx, outbound, session.tools, onDelta)
+		} else {
+			reply, calls, used, err = client.CompleteWithTools(stepCtx, outbound, session.tools)
+		}
 		cancel()
 		if err != nil {
 			return assistantChatResponse{}, err
@@ -537,6 +718,13 @@ func (s *Server) runChatLoop(ctx context.Context, session *chatSession, cfg llmc
 
 		if len(runs) > 0 {
 			session.messages, trace = s.runChatTools(ctx, runs, session.messages)
+			if events != nil && events.OnTool != nil {
+				for _, call := range runs {
+					// The tool already ran; the label is what the operator reads
+					// to know the loop is progressing rather than stuck.
+					events.OnTool(chatToolLabel(call), chatToolSummary(call), true)
+				}
+			}
 		}
 		if len(holds) > 0 {
 			session.pending = holds
@@ -567,7 +755,20 @@ func (s *Server) runChatLoop(ctx context.Context, session *chatSession, cfg llmc
 	wrapup := append(append([]llmclient.Message(nil), session.messages...),
 		llmclient.Message{Role: "user", Content: chatStepLimitPrompt})
 	wrapCtx, wrapCancel := context.WithTimeout(ctx, chatStepTimeout)
-	partial, _, wrapUsage, wrapErr := client.CompleteWithTools(wrapCtx, s.expandAttachments(wrapup), nil)
+	var (
+		partial   string
+		wrapUsage llmclient.Usage
+		wrapErr   error
+	)
+	if events != nil {
+		var onDelta func(string)
+		if events.OnDelta != nil {
+			onDelta = events.OnDelta
+		}
+		partial, _, wrapUsage, wrapErr = client.StreamWithTools(wrapCtx, s.expandAttachments(wrapup), nil, onDelta)
+	} else {
+		partial, _, wrapUsage, wrapErr = client.CompleteWithTools(wrapCtx, s.expandAttachments(wrapup), nil)
+	}
 	wrapCancel()
 	usage.PromptTokens += wrapUsage.PromptTokens
 	usage.CompletionTokens += wrapUsage.CompletionTokens

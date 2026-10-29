@@ -34,7 +34,24 @@ const (
 	maxRetainDays      = 365
 	minRetainMegabytes = 32
 	maxRetainMegabytes = 4096
+	// maxReplyInstructionRunes bounds the free-form prompt addition. It is
+	// long enough for a paragraph of house rules and short enough that it
+	// cannot silently eat the context window on every turn.
+	maxReplyInstructionRunes = 2000
 )
+
+// replyStyles are the accepted values of ReplyStyle.
+//
+// "" is deliberately NOT accepted: it is what a settings file written before
+// this field existed decodes to, and it must normalise to the default rather
+// than mean "no style". An unknown value is likewise treated as the default
+// rather than rejected, so a downgraded build does not fail every chat because
+// a newer build wrote a style it does not know.
+var replyStyles = map[string]bool{
+	"concise":  true,
+	"detailed": true,
+	"verbatim": true,
+}
 
 // AssistantSettings is the persisted form. Zero values mean "use the default",
 // so a file written by an older build keeps working.
@@ -46,8 +63,17 @@ type AssistantSettings struct {
 	// AttachmentMaxAgeDays is when an unreferenced screenshot expires.
 	AttachmentMaxAgeDays int `json:"attachment_max_age_days,omitempty"`
 	// AttachmentMaxMegabytes caps the attachment directory.
-	AttachmentMaxMegabytes int       `json:"attachment_max_megabytes,omitempty"`
-	UpdatedAt              time.Time `json:"updated_at,omitempty"`
+	AttachmentMaxMegabytes int `json:"attachment_max_megabytes,omitempty"`
+	// ReplyStyle selects how much prose the model is allowed to produce.
+	// "" / "concise" keep the platform default (brief, conclusion first);
+	// "detailed" asks for reasoning and evidence; "verbatim" removes the
+	// brevity rule entirely for operators who want the model's own voice.
+	ReplyStyle string `json:"reply_style"`
+	// ReplyInstruction is free-form text appended to the system prompt. It is
+	// how an operator says "always answer in a table" or "call me 老王"
+	// without a rebuild. Capped at maxReplyInstructionRunes.
+	ReplyInstruction string    `json:"reply_instruction"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
 }
 
 func defaultAssistantSettings() AssistantSettings {
@@ -56,6 +82,7 @@ func defaultAssistantSettings() AssistantSettings {
 		StepBudgetAutonomous:   chatAutonomousSteps,
 		AttachmentMaxAgeDays:   int(maxAttachmentAge.Hours() / 24),
 		AttachmentMaxMegabytes: int(maxAttachmentBytes >> 20),
+		ReplyStyle:             "concise",
 	}
 }
 
@@ -85,6 +112,10 @@ func (a AssistantSettings) withDefaults() AssistantSettings {
 	}
 	a.AttachmentMaxAgeDays = clampInt(a.AttachmentMaxAgeDays, minRetainDays, maxRetainDays)
 	a.AttachmentMaxMegabytes = clampInt(a.AttachmentMaxMegabytes, minRetainMegabytes, maxRetainMegabytes)
+	if !replyStyles[a.ReplyStyle] {
+		a.ReplyStyle = def.ReplyStyle
+	}
+	a.ReplyInstruction = truncateRunes(strings.TrimSpace(a.ReplyInstruction), maxReplyInstructionRunes)
 	return a
 }
 
@@ -104,6 +135,56 @@ func mergeAssistantSettings(current, incoming AssistantSettings) AssistantSettin
 	}
 	if incoming.AttachmentMaxMegabytes > 0 {
 		merged.AttachmentMaxMegabytes = incoming.AttachmentMaxMegabytes
+	}
+	// ReplyStyle and ReplyInstruction are strings, so "absent" and "empty" look
+	// the same over JSON. They are handled as explicit tri-state by the HTTP
+	// layer (see assistantSettingsPatch); merge keeps whatever it was given.
+	if incoming.ReplyStyle != "" {
+		merged.ReplyStyle = incoming.ReplyStyle
+	}
+	if strings.TrimSpace(incoming.ReplyInstruction) != "" {
+		merged.ReplyInstruction = incoming.ReplyInstruction
+	}
+	return merged
+}
+
+// replyStyleLabels is served to the GUI so the labels live in one place.
+var replyStyleLabels = map[string]string{
+	"concise":  "简练准确（默认）",
+	"detailed": "详细论证",
+	"verbatim": "只给结论，不复述过程",
+}
+
+// assistantSettingsPatch is the wire form of a settings save.
+//
+// The numeric fields use 0 for "not sent" (unchanged since the first version).
+// Strings cannot do that: "" is both "not sent" and "clear it", and an operator
+// clearing a custom instruction is a legitimate edit. Pointers make the three
+// states (absent / null / value) explicit.
+type assistantSettingsPatch struct {
+	StepBudgetConfirm      int     `json:"step_budget_confirm"`
+	StepBudgetAutonomous   int     `json:"step_budget_autonomous"`
+	AttachmentMaxAgeDays   int     `json:"attachment_max_age_days"`
+	AttachmentMaxMegabytes int     `json:"attachment_max_megabytes"`
+	ReplyStyle             *string `json:"reply_style"`
+	ReplyInstruction       *string `json:"reply_instruction"`
+}
+
+// apply folds the patch onto the current settings. Absent fields keep their
+// value; a present empty string clears a text field instead of being ignored.
+func (p assistantSettingsPatch) apply(current AssistantSettings) AssistantSettings {
+	incoming := AssistantSettings{
+		StepBudgetConfirm:      p.StepBudgetConfirm,
+		StepBudgetAutonomous:   p.StepBudgetAutonomous,
+		AttachmentMaxAgeDays:   p.AttachmentMaxAgeDays,
+		AttachmentMaxMegabytes: p.AttachmentMaxMegabytes,
+	}
+	merged := mergeAssistantSettings(current, incoming)
+	if p.ReplyStyle != nil {
+		merged.ReplyStyle = *p.ReplyStyle
+	}
+	if p.ReplyInstruction != nil {
+		merged.ReplyInstruction = *p.ReplyInstruction
 	}
 	return merged
 }
@@ -269,7 +350,22 @@ func sameSettings(a, b AssistantSettings) bool {
 	return a.StepBudgetConfirm == b.StepBudgetConfirm &&
 		a.StepBudgetAutonomous == b.StepBudgetAutonomous &&
 		a.AttachmentMaxAgeDays == b.AttachmentMaxAgeDays &&
-		a.AttachmentMaxMegabytes == b.AttachmentMaxMegabytes
+		a.AttachmentMaxMegabytes == b.AttachmentMaxMegabytes &&
+		a.ReplyStyle == b.ReplyStyle &&
+		a.ReplyInstruction == b.ReplyInstruction
+}
+
+// truncateRunes cuts to n runes. Byte slicing would produce invalid UTF-8 in
+// the middle of a Chinese character, which then breaks JSON encoding.
+func truncateRunes(value string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	runes := []rune(value)
+	if len(runes) <= n {
+		return value
+	}
+	return string(runes[:n])
 }
 
 // attachmentPolicyFromSettings turns the stored retention numbers into the
@@ -319,21 +415,27 @@ func (s *Server) handleAssistantSettings(w http.ResponseWriter, r *http.Request)
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	case http.MethodPost:
-		var incoming AssistantSettings
-		if err := decodeJSON(w, r, &incoming); err != nil {
+		var patch assistantSettingsPatch
+		if err := decodeJSON(w, r, &patch); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			writeJSON(w, map[string]string{"error": err.Error()})
 			return
 		}
 		// Merge, don't replace: a form that sends only the two step budgets must
 		// not silently reset retention to its default. Zero means "not sent".
-		settings, err := s.saveAssistantSettings(mergeAssistantSettings(s.loadAssistantSettings(), incoming))
+		settings, err := s.saveAssistantSettings(patch.apply(s.loadAssistantSettings()))
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			writeJSON(w, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "settings": settings})
+		writeJSON(w, map[string]any{
+			"ok":       true,
+			"settings": settings,
+			// Echo the effective style so the form can show what is in force
+			// even when the caller only changed the instruction text.
+			"reply_style_labels": replyStyleLabels,
+		})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		writeJSON(w, map[string]string{"error": "method not allowed"})
@@ -391,10 +493,10 @@ func (s *Server) handleAssistantSettingsRollback(w http.ResponseWriter, r *http.
 		return
 	}
 	writeJSON(w, map[string]any{
-		"ok":         true,
-		"settings":   restored,
+		"ok":          true,
+		"settings":    restored,
 		"replaced_at": target.ReplacedAt,
-		"remaining":  len(s.loadSettingsHistory()),
+		"remaining":   len(s.loadSettingsHistory()),
 	})
 }
 

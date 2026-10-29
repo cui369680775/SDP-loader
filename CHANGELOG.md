@@ -1516,3 +1516,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 
 ### 验证
 - tsc 0 错；vitest 57 文件 / 483 用例全过；gui-modern dist 重新构建并确认产物含新图例。
+
+## 2026-10-29 :: 0e7834f :: feat(llmclient): stream chat completion responses
+
+- Add an SSE client path that accumulates text and fragmented tool calls by index.
+- Fall back to plain JSON when a gateway ignores stream=true, and retain the existing retry behavior for transient upstream failures.
+- Cover split UTF-8-safe chunks, parallel tool calls, usage, provider errors, empty streams and the e2e stub shape.
+---
