@@ -36,7 +36,8 @@ $scripts = @(
   "e2e-settings.js",
   "e2e-skill-delete.js",
   "e2e-attachments.js",
-  "e2e-step-limit.js"
+  "e2e-step-limit.js",
+  "e2e-stream.js"
 )
 
 $results = @()

@@ -1554,3 +1554,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Update shared layout primitives and responsive styles so dense forms and tables stay aligned on narrow screens.
 - Modernize navigation grouping and control-result presentation without changing API contracts.
 ---
+
+## 2026-10-29 :: cd5add6 :: fix(gui): report debug failures and imported trend times accurately
+
+- Judge business debug runs from the job state and per-step summary instead of treating a completed process as success.
+- Preserve aliases containing spaces in debug logs and extend controller diagnostics long enough for dependency chains to finish.
+- Use the recorded run start time for imported trend samples and expose the current page in workflow headings.
+- Add focused tests for debug outcomes, spaced aliases and imported trend timestamps.
+---

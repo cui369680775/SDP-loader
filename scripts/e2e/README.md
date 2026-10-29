@@ -1,6 +1,6 @@
 # e2e 脚本
 
-内置助手的四条端到端回归路径。每条都曾经在真实摸底测试中出过问题，靠人工发现；
+内置助手的五条端到端回归路径。每条都曾经在真实摸底测试中出过问题，靠人工发现；
 这里把它们固定成可重复执行的脚本，避免下次改代码时同一个坑再踩一遍。
 
 ## 为什么是脚本，不是 Go 单元测试
@@ -43,7 +43,7 @@ node scripts/e2e/e2e-settings.js
 - 端口可用环境变量覆盖：`E2E_SETTINGS_PORT` / `E2E_SKILL_PORT` /
   `E2E_ATTACH_PORT` / `E2E_STEP_PORT` / `E2E_STUB_PORT`。
 
-## 四条路径
+## 五条路径
 
 ### e2e-settings.js — 助手执行设置
 护住的是「保存一个字段把别的字段冲掉」。断言默认值、越界截断（999 → 60）、
@@ -65,6 +65,15 @@ node scripts/e2e/e2e-settings.js
 要 `env_list`，无工具时给收尾文本）跑到上限，断言 `status=step_limit`、
 `steps==limit`、回复里有收尾内容、会话文件里没有合成指令、工具结果还在、
 线程能在列表里恢复、以及自主模式用的是自主预算而不是手动预算。
+
+### e2e-stream.js — 流式回复与提示词定制
+护住的是「点了发送只有"思考中"，看不到任何过程」和「回复太啰嗦且无法定制」。
+根因一是接口同步返回，整个 ReAct 循环跑完才有响应；二是 system prompt 写死。
+脚本起一个会说 SSE 的桩 LLM，断言：响应是 `text/event-stream`；首事件是
+`session`；至少两个 `delta` 且全部先于 `final`；拼接后的 delta 文本等于 final 的
+reply；首个 delta 与 final 的时间差 ≥ 40ms（缓冲实现会把它们挤在同一毫秒）；
+不传 `stream` 时仍走 JSON 且**不**向上游要流；回复风格与自定义指令真的进入了
+provider 收到的 system prompt；自定义指令可以被清空（字符串字段的空值三态）。
 
 ## 加新脚本
 
