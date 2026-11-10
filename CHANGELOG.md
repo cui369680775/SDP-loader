@@ -1580,5 +1580,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Send the saved or environment-provided MCP service token from the built-in assistant instead of the unrelated process token.
 - Accept string, JSON-RPC object and HTTP error envelopes, and return standards-compliant JSON-RPC authentication errors.
 - Expand the copied setup guide and documentation with exact HTTP and Manager token placement, rotation and JSON header examples.
+
+## 2026-11-10 :: 1563bd7 :: fix(gui): require explicit model selection after connection test
+
+- Keep connection tests side-effect free and show returned models only in the current form.
+- Render a searchable dropdown after a successful test instead of automatically selecting and saving the first model.
+- Require a selected model and an explicit Save Configuration action before the choice takes effect.
 ---
 ---
