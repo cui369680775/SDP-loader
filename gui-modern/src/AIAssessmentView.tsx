@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, AutoComplete, Button, Card, Empty, Input, message, Modal, Progress, Select, Space, Spin, Switch, Table, Tag, Typography } from "antd";
+import { Alert, Button, Card, Empty, Input, message, Modal, Progress, Select, Space, Spin, Switch, Table, Tag, Typography } from "antd";
 import { FileTextOutlined, RobotOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import {
@@ -50,6 +50,7 @@ import { buildDiagramSvg } from "./reportDiagram";
 import { diagramBlockSpecs, figureBlockSpecs, parsePictureBlockId, rasterizeSvgToPng } from "./reportFigures";
 import { clearReportDraft, loadReportDraft, reportDraftSignature, saveReportDraft } from "./reportDraft";
 import { loadReportConcurrency, saveReportConcurrency } from "./reportPrefs";
+import { DataEgressDemo } from "./DataEgressDemo";
 
 const { Text, Paragraph } = Typography;
 
@@ -218,9 +219,10 @@ export function AIAssessmentView() {
       return;
     }
     setTesting(true);
+    setModelOptions([]);
     try {
-      // 用表单里还没保存的值做一次性测试（服务端不落盘）：写错的 Key/地址
-      // 不会覆盖掉原本能用的配置，测通之后才保存。
+      // 用表单里还没保存的值做一次性测试，服务端不落盘。模型列表只进入
+      // 当前表单，必须由操作者选择后显式点击「保存配置」才会生效。
       const response = await testLLMConnection(managerBase, {
         ...config,
         base_url: config.base_url.trim(),
@@ -229,20 +231,12 @@ export function AIAssessmentView() {
       const models = (response.models || []).map((item) => String(item || "").trim()).filter(Boolean);
       setModelOptions(models);
       const currentModel = (config.model || "").trim();
-      // 已保存/已填的模型仍在列表里就沿用，否则默认选第一个可用模型。
-      const picked = models.length ? (currentModel && models.includes(currentModel) ? currentModel : models[0]) : currentModel;
-      const saved = await saveLLMConfig(managerBase, {
-        ...config,
-        base_url: config.base_url.trim(),
-        model: picked,
-        api_key: apiKeyInput
-      });
-      setConfig({ ...(saved.config || { ...config, model: picked }), model: picked });
-      setApiKeySet(Boolean(saved.api_key_set));
-      setApiKeyInput("");
+      // 原模型仍可用就保留；不在新列表里则清空，等待操作者从下拉框选择。
+      const picked = models.length && !models.includes(currentModel) ? "" : currentModel;
+      if (picked !== currentModel) setConfig({ ...config, model: picked });
       message.success(
         models.length
-          ? `连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型，已自动选择并保存「${picked}」`
+          ? `连接测试通过：${response.message || "连通正常"}，已获取 ${models.length} 个可用模型。请选择模型后点击「保存配置」`
           : `连接测试通过：${response.message || "连通正常"}（端点未返回模型列表，可手动输入模型名称）`
       );
     } catch (error) {
@@ -1027,7 +1021,15 @@ export function AIAssessmentView() {
         <Space>
           <Tag color={configured ? "green" : "red"}>{configured ? "已配置" : "未配置"}</Tag>
           <Button size="small" onClick={handleTestConnection} loading={testing} disabled={!config.base_url.trim() || configLoading}>测试连接</Button>
-          <Button size="small" type="primary" onClick={handleSaveConfig} loading={savingConfig}>保存配置</Button>
+          <Button
+            size="small"
+            type="primary"
+            onClick={handleSaveConfig}
+            loading={savingConfig}
+            disabled={!config.base_url.trim() || !config.model.trim() || configLoading}
+          >
+            保存配置
+          </Button>
         </Space>
       }>
         {configLoading ? (
@@ -1048,7 +1050,10 @@ export function AIAssessmentView() {
               <Input
                 value={config.base_url}
                 placeholder="https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1"
-                onChange={(event) => setConfig({ ...config, base_url: event.target.value })}
+                onChange={(event) => {
+                  setModelOptions([]);
+                  setConfig({ ...config, base_url: event.target.value });
+                }}
                 onBlur={() => {
                   // 失焦时做一次本地归一：粘贴完整 endpoint 后立刻看到干净的
                   // 前缀，不用等保存或测试才发现多了一段路径。
@@ -1059,13 +1064,16 @@ export function AIAssessmentView() {
               />
             </Field>
             {modelOptions.length > 0 ? (
-              <Field label="模型名称（测试连接已获取可用列表）" hint="可下拉选择，也支持手动输入其它模型名">
-                <AutoComplete
-                  value={config.model}
-                  options={[...new Set([config.model, ...modelOptions])].filter(Boolean).map((value) => ({ value }))}
-                  placeholder="请选择或输入模型名称"
-                  onChange={(value) => setConfig({ ...config, model: value })}
-                  filterOption={(input, option) => String(option?.value || "").toLowerCase().includes(input.toLowerCase())}
+              <Field label="模型名称（测试连接已获取可用列表）" hint="点击展开并选择模型，再点击右上角「保存配置」后生效">
+                <Select
+                  showSearch
+                  allowClear
+                  value={config.model || undefined}
+                  options={modelOptions.map((value) => ({ value, label: value }))}
+                  placeholder="请选择模型"
+                  optionFilterProp="label"
+                  notFoundContent="没有匹配的模型"
+                  onChange={(value) => setConfig({ ...config, model: value || "" })}
                 />
               </Field>
             ) : config.model ? (
@@ -1077,7 +1085,7 @@ export function AIAssessmentView() {
                 />
               </Field>
             ) : (
-              <Field label="模型名称" hint="点「测试连接」自动保存配置并拉取模型列表；也可直接手动输入">
+              <Field label="模型名称" hint="点「测试连接」拉取模型列表，选择后再点「保存配置」生效；也可直接手动输入">
                 <Input
                   value={config.model}
                   placeholder="测试连接后可从下拉选择，或直接输入如 qwen-max / deepseek-v3"
@@ -1128,6 +1136,7 @@ export function AIAssessmentView() {
             </Field>
           </FieldGrid>
         )}
+        <DataEgressDemo />
         <div style={{ marginTop: 12 }}>
           <button
             type="button"
