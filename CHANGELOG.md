@@ -1568,4 +1568,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Add an isolated Manager scenario with a timed SSE LLM stub that verifies event order, incremental delivery and final reply assembly.
 - Assert the legacy JSON path and reply-style prompt injection remain intact, including clearing a custom instruction.
 - Run the new streaming scenario from the aggregate e2e script and document its coverage and isolation constraints.
+
+## 2026-11-10 :: 6b39582 :: feat(agent): add governed container diagnostics
+
+- Add a closed container action allowlist with Manager authorization, audit metadata, write gating and active-run protection.
+- Expose diag_action to the built-in assistant, resolve terminal-management ids and base_urls, and add an ephemeral matching Agent snapshot.
+- Sanitize deployment addresses from built-in/custom skills, MCP metadata and stored session system prompts while preserving run evidence.
+---
 ---
