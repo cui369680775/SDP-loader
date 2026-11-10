@@ -1124,19 +1124,15 @@ func (s *Server) mcpRPC(ctx context.Context, method string, params map[string]an
 		if err != nil {
 			return err
 		}
-		var response struct {
-			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		}
+		var response json.RawMessage
 		if err := processMCPTestSource().RoundTrip(ctx, raw, &response); err != nil {
 			return err
 		}
-		if response.Error != nil {
-			return fmt.Errorf("%s", response.Error.Message)
+		result, err := decodeMCPEnvelope(response)
+		if err != nil {
+			return err
 		}
-		return json.Unmarshal(response.Result, out)
+		return json.Unmarshal(result, out)
 	}
 	body, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
@@ -1153,7 +1149,7 @@ func (s *Server) mcpRPC(ctx context.Context, method string, params map[string]an
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token := processMCPHTTPToken(); token != "" {
+	if token, _ := s.resolveMCPHTTPToken(); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	client := &http.Client{Timeout: chatStepTimeout}
@@ -1166,22 +1162,71 @@ func (s *Server) mcpRPC(ctx context.Context, method string, params map[string]an
 	if err != nil {
 		return err
 	}
+	result, envelopeErr := decodeMCPEnvelope(raw)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		if envelopeErr != nil {
+			return fmt.Errorf("MCP HTTP %d：%w", resp.StatusCode, envelopeErr)
+		}
+		return fmt.Errorf("MCP HTTP %d：%s", resp.StatusCode, clipRunes(strings.TrimSpace(string(raw)), 800))
+	}
+	if envelopeErr != nil {
+		return envelopeErr
+	}
+	return json.Unmarshal(result, out)
+}
+
+// decodeMCPEnvelope accepts both JSON-RPC errors and the plain HTTP error
+// shape returned by the auth middleware. The latter uses a string `error`
+// field, so decoding it into a struct previously failed before the actionable
+// message (for example, an invalid service token) could be shown.
+func decodeMCPEnvelope(raw []byte) (json.RawMessage, error) {
 	var envelope struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return fmt.Errorf("MCP 响应无法解析：%w", err)
+		return nil, fmt.Errorf("MCP 响应无法解析：%w；响应：%s", err, clipRunes(strings.TrimSpace(string(raw)), 800))
 	}
-	if envelope.Error != nil && envelope.Error.Message != "" {
-		return fmt.Errorf("%s", envelope.Error.Message)
+	if len(envelope.Error) > 0 && string(envelope.Error) != "null" {
+		message := decodeMCPErrorMessage(envelope.Error)
+		if strings.TrimSpace(envelope.Message) != "" && !strings.Contains(message, envelope.Message) {
+			if message == "" {
+				message = envelope.Message
+			} else {
+				message += "：" + envelope.Message
+			}
+		}
+		if strings.TrimSpace(message) == "" {
+			message = "MCP 返回未知错误"
+		}
+		return nil, fmt.Errorf("%s", message)
 	}
 	if len(envelope.Result) == 0 {
-		return fmt.Errorf("MCP 返回空结果")
+		return nil, fmt.Errorf("MCP 返回空结果")
 	}
-	return json.Unmarshal(envelope.Result, out)
+	return envelope.Result, nil
+}
+
+func decodeMCPErrorMessage(raw json.RawMessage) string {
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return strings.TrimSpace(text)
+	}
+	var payload struct {
+		Code    any    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		message := strings.TrimSpace(payload.Message)
+		if message != "" {
+			return message
+		}
+		if payload.Code != nil {
+			return fmt.Sprintf("MCP error %v", payload.Code)
+		}
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 // appendUserTurn adds only the messages the browser has not sent before.

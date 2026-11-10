@@ -120,8 +120,13 @@ func serveHTTP(ctx context.Context, server *Server, listen, managerURL, httpToke
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"error":   "UNAUTHORIZED",
-				"message": "a valid MCP service token is required",
+				"jsonrpc": jsonrpcVersion,
+				"id":      nil,
+				"error": map[string]any{
+					"code":    -32001,
+					"message": "a valid MCP service token is required",
+					"data":    map[string]any{"error": "UNAUTHORIZED"},
+				},
 			})
 			return
 		}

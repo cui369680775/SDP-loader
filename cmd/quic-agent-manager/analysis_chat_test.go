@@ -26,6 +26,21 @@ func TestChatToolArgsToleratesBadJSON(t *testing.T) {
 	}
 }
 
+func TestDecodeMCPEnvelopeAcceptsHTTPAndJSONRPCErrors(t *testing.T) {
+	_, err := decodeMCPEnvelope([]byte(`{"error":"UNAUTHORIZED","message":"a valid MCP service token is required"}`))
+	if err == nil || !strings.Contains(err.Error(), "UNAUTHORIZED") || !strings.Contains(err.Error(), "service token") {
+		t.Fatalf("string error must preserve code and message, got %v", err)
+	}
+	_, err = decodeMCPEnvelope([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"token missing"}}`))
+	if err == nil || !strings.Contains(err.Error(), "token missing") {
+		t.Fatalf("JSON-RPC object error must preserve message, got %v", err)
+	}
+	result, err := decodeMCPEnvelope([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`))
+	if err != nil || !strings.Contains(string(result), `"tools"`) {
+		t.Fatalf("valid result must decode, result=%s err=%v", result, err)
+	}
+}
+
 // The approval boundary is the whole safety story of the built-in agent. A
 // read action must run without a human, while every write action must not —
 // and diag.action is decided per action name, not per tool name.

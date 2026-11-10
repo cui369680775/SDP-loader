@@ -81,23 +81,64 @@ export function AIDiagnosticsView() {
     [managerBase, refresh]
   );
 
+  const saveToken = useCallback(
+    async (token: string) => {
+      const resp = await fetch(`${managerBase.replace(/\/+$/, "")}/api/analysis/mcp/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (data?.status) setStatus(data.status);
+        throw new Error(data?.error || `HTTP ${resp.status}`);
+      }
+      setStatus(data);
+    },
+    [managerBase]
+  );
+
   const copyGuide = useCallback(async () => {
     const guide = [
-      "# sdp-perf-mcp 接入片段",
+      "# SDP MCP 接入片段",
       "",
-      "Codex (config.toml):",
+      "## 1. Codex / Claude Desktop（stdio，本机）",
       "[mcp_servers.sdp_perf]",
       'command = "D:\\性能脚本优化\\quic-loader\\sdp-perf-mcp.exe"',
       'args = ["-manager", "http://127.0.0.1:18081", "-tool-name-style", "underscore"]',
+      'env = { SDP_MCP_MANAGER_TOKEN = "<控制令牌>" }',
+      "startup_timeout_sec = 30",
       "",
-      "DSH（设置 → 能力 → 添加能力 → 本地命令），参数每行一个：",
+      "控制令牌怎么填：",
+      '1. 先在启动 Manager 的终端设置 $env:SDP_MCP_MANAGER_TOKEN = "<自定义高熵令牌>"，再启动 Manager。',
+      "2. MCP 片段里的 SDP_MCP_MANAGER_TOKEN 必须填完全相同的值。",
+      "3. 未设置时 Manager 会生成仅自己可用的随机令牌，独立 stdio MCP 进程无法复用。",
+      "",
+      "## 2. DSH 本地命令",
+      "设置 → 能力 → 添加能力 → 本地命令；参数每行一个：",
       "-manager",
       "http://127.0.0.1:18081",
       "-tool-name-style",
       "underscore",
       "",
-      "HTTP 方式（已在页面开启对外暴露时）：",
-      `http://<ManagerIP>:${status?.port || 18089}/mcp`,
+      '环境变量 JSON：{"SDP_MCP_MANAGER_TOKEN":"<与 Manager 相同的控制令牌>"}',
+      "",
+      "## 3. HTTP 远程接入（已在页面开启对外暴露时）",
+      `URL: http://<ManagerIP>:${status?.port || 18089}/mcp`,
+      "Header: Authorization: Bearer <HTTP 服务令牌>",
+      "Header: Content-Type: application/json",
+      'DSH Headers JSON：{"Authorization":"Bearer <HTTP 服务令牌>"}',
+      "",
+      "HTTP 服务令牌怎么填：",
+      "1. 在本页『服务令牌』输入框点『生成』。",
+      "2. 保存前先点『复制』并妥善留存；保存后页面不会回显原文。",
+      "3. 将复制值完整粘贴到 Authorization 冒号后的位置；Bearer 和令牌之间保留一个空格。",
+      "4. 若令牌已丢失，请生成新令牌并保存/轮换，不要继续使用旧值。",
+      "5. 也可以用 SDP_MCP_HTTP_TOKEN 环境变量提供；环境变量优先于页面保存值。",
+      "",
+      "两种令牌不要混用：",
+      "- SDP_MCP_MANAGER_TOKEN：MCP 调 Manager 的控制令牌，stdio 方式使用。",
+      "- SDP_MCP_HTTP_TOKEN：其他机器连接 /mcp 的服务令牌，HTTP 方式使用。",
       "",
       "详细说明见 docs/sdp-perf-mcp接入指南.md"
     ].join("\n");
@@ -128,6 +169,7 @@ export function AIDiagnosticsView() {
         loadError={loadError}
         onRefresh={refresh}
         onToggle={toggle}
+        onSaveToken={saveToken}
         onCopyGuide={copyGuide}
       />
 

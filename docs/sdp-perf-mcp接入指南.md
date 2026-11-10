@@ -72,11 +72,54 @@ HTTP 适合"一台机器上跑一个常驻端点，多个 harness 共用"，代�
 端口固定 **18089**，不可改。原因：接入指南和防火墙规则都按它写；做成可配置，
 两份文档会同时失效，而报错信息不会提示这一点。
 
-> 对外开放后该端点**没有鉴权**，且 `diag.action` 含 7 个写操作（可重启/停止服务）。
-> 务必用防火墙限制来源 IP，不要直接暴露到办公网段。
+> 对外开放前必须先在页面「服务令牌」中生成并保存令牌，或通过
+> `SDP_MCP_HTTP_TOKEN` 环境变量提供；`/mcp` 会校验
+> `Authorization: Bearer <token>`。容器写能力还需要 Manager 启动参数
+> `-allow-container-writes`，默认关闭。即使令牌泄露，Manager 仍会拦截
+> 未映射宿主、运行中 Run 和状态不匹配的写入。
 
 内置 agent（「AI 智能分析」页的对话框）不需要开这个开关：它会自己以仅本机方式
 拉起 MCP，用的还是同一份 18 个工具。
+
+### 0.4 令牌配置
+
+| 配置项 | 设置位置 | 用途 |
+|---|---|---|
+| `SDP_MCP_HTTP_TOKEN` | 「AI 智能诊断 → MCP 服务 → 服务令牌」，或 Manager 环境变量 | 保护 HTTP `/mcp`；对外开放前必填 |
+| `SDP_MCP_MANAGER_TOKEN` | Manager 进程与独立 stdio MCP 进程 | 保护 MCP → Manager 的 `diag.action` 控制路径 |
+
+- 页面保存的 HTTP 令牌写入 `<work-dir>/mcp-http-token`（0600），保存后自动重启
+  MCP 使新令牌立即生效；状态接口只返回“是否已配置”和来源，不回显明文。
+- 环境变量 `SDP_MCP_HTTP_TOKEN` 优先级高于页面保存值；环境变量存在时页面不允许覆盖。
+- Manager 托管的 MCP 子进程会自动继承内部令牌，不需要把 token 写进命令参数。
+- 独立启动 stdio MCP 时，如需容器诊断/控制，两个进程必须配置同一个 `SDP_MCP_MANAGER_TOKEN`。
+- 不要把令牌写进 URL、工具参数、聊天消息或日志。页面保存会自动重启 MCP；
+  环境变量变更后需重启 Manager。
+
+```powershell
+$env:SDP_MCP_HTTP_TOKEN = '<high-entropy-http-token>'
+$env:SDP_MCP_MANAGER_TOKEN = '<high-entropy-control-token>'
+.\quic-agent-manager.exe -allow-container-writes
+```
+
+上面两个令牌用途不同，不能互相替代：
+
+| 令牌 | 谁发给谁 | 何时需要 |
+|---|---|---|
+| `SDP_MCP_HTTP_TOKEN` | 外部 MCP Host → `sdp-perf-mcp` HTTP 端点 | 其他机器以 HTTP 方式连接 `/mcp` 时必填 |
+| `SDP_MCP_MANAGER_TOKEN` | `sdp-perf-mcp` → Manager | 独立 stdio MCP 进程调用 `diag_action` 等控制接口时必填，并且必须与启动 Manager 时的值完全相同 |
+
+如果使用页面「服务令牌」：
+
+1. 在「AI 智能诊断 → MCP 服务 → 服务令牌」输入框点「生成」。
+2. **保存前先点「复制」并留存**；保存后页面只显示“已配置”，不会回显明文。
+3. HTTP 客户端填写 `Authorization: Bearer <刚复制的令牌>`，`Bearer` 和令牌之间保留一个空格。
+4. 令牌丢失时生成新令牌并保存轮换，不要继续使用旧值。
+
+如果使用环境变量，必须在启动 Manager 前设置；页面保存值会被环境变量覆盖。
+
+不传 `-allow-container-writes` 时，容器查询仍可用，`container_start/stop/restart`
+和 `service_start/stop/restart` 都会返回 `WRITE_DISABLED`。
 
 ## 1. 接入前自检（30 秒）
 
@@ -87,10 +130,12 @@ HTTP 适合"一台机器上跑一个常驻端点，多个 harness 共用"，代�
 # 2) MCP 二进制存在且是新版
 Get-Item .\sdp-perf-mcp.exe | Select-Object Length,LastWriteTime
 
-# 3) 起一个临时 HTTP 端点做冒烟
+# 3) 起一个临时 HTTP 端点做冒烟（令牌只放环境变量）
+$env:SDP_MCP_HTTP_TOKEN = '<high-entropy-token>'
+$env:SDP_MCP_MANAGER_TOKEN = '<same-token-as-manager>'
 .\sdp-perf-mcp.exe -manager http://127.0.0.1:18081 -listen 127.0.0.1:18089
 (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18089/healthz).Content
-# 期望：{"ok":true,"tools":18,"version":"0.1.0"}
+# 期望包含："ok":true、"tools":18
 ```
 
 工具数必须是 **18**。若是 17，说明二进制是加 `diag.action` 之前的版本，重新 `go build`。
@@ -107,8 +152,13 @@ Get-Item .\sdp-perf-mcp.exe | Select-Object Length,LastWriteTime
 [mcp_servers.sdp_perf]
 command = 'D:\性能脚本优化\quic-loader\sdp-perf-mcp.exe'
 args = ['-manager', 'http://127.0.0.1:18081']
+env = { SDP_MCP_MANAGER_TOKEN = '<replace-with-the-same-value-used-to-start-manager>' }
 startup_timeout_sec = 30
 ```
+
+`SDP_MCP_MANAGER_TOKEN` 不是固定字符串。先在启动 Manager 的环境里设置一个值，
+再把同一个值填到这里；如果 Manager 没有设置该环境变量，它会生成仅供内部子进程
+使用的随机令牌，外部独立启动的 `sdp-perf-mcp` 无法猜测。
 
 改完要**重启 Codex**，工具才会出现在会话里。
 
@@ -122,7 +172,10 @@ Claude Desktop 的 `claude_desktop_config.json`（Windows 在
   "mcpServers": {
     "sdp_perf": {
       "command": "D:\\性能脚本优化\\quic-loader\\sdp-perf-mcp.exe",
-      "args": ["-manager", "http://127.0.0.1:18081"]
+      "args": ["-manager", "http://127.0.0.1:18081"],
+      "env": {
+        "SDP_MCP_MANAGER_TOKEN": "<replace-with-the-same-value-used-to-start-manager>"
+      }
     }
   }
 }
@@ -131,7 +184,11 @@ Claude Desktop 的 `claude_desktop_config.json`（Windows 在
 Claude Code 用 CLI 注册：
 
 ```bash
-claude mcp add sdp_perf -- "D:/性能脚本优化/quic-loader/sdp-perf-mcp.exe" -manager http://127.0.0.1:18081
+claude mcp add sdp_perf \
+  -e SDP_MCP_MANAGER_TOKEN=<replace-with-the-same-value-used-to-start-manager> \
+  -- "D:/性能脚本优化/quic-loader/sdp-perf-mcp.exe" \
+  -manager http://127.0.0.1:18081 \
+  -tool-name-style underscore
 ```
 
 ### 2.3 其他 MCP Host
@@ -143,8 +200,15 @@ claude mcp add sdp_perf -- "D:/性能脚本优化/quic-loader/sdp-perf-mcp.exe" 
 | transport | `stdio` |
 | command | `D:\性能脚本优化\quic-loader\sdp-perf-mcp.exe` |
 | args | `["-manager", "http://127.0.0.1:18081"]` |
+| env | `SDP_MCP_MANAGER_TOKEN=<与启动 Manager 时相同的控制令牌>` |
 
 若宿主只支持 HTTP/SSE，用方式 B 起常驻端点，再填 `http://<host>:18089/mcp`。
+该方式还需要 HTTP Header：
+
+```text
+Authorization: Bearer <页面生成并保存前复制的 SDP_MCP_HTTP_TOKEN>
+Content-Type: application/json
+```
 
 ---
 
@@ -171,7 +235,7 @@ DSH 不是靠改配置文件加 MCP，而是在**设置 → 能力（Capabilitie
 | 连接 / Connection | `本地命令`（Local command） |
 | 命令 / Command | `D:\性能脚本优化\quic-loader\sdp-perf-mcp.exe` |
 | 参数 / Arguments（每行一个） | 见下方三行 |
-| 环境变量 / Environment (JSON) | `{}` |
+| 环境变量 / Environment (JSON) | `{"SDP_MCP_MANAGER_TOKEN":"<replace-with-the-same-value-used-to-start-manager>"}` |
 
 参数框**一行一个**，不要写成一整行：
 
@@ -233,8 +297,16 @@ matrix_stop  diag_action
 http://<MCP所在机器IP>:18089/mcp
 ```
 
-Headers 填 `{}`。这种方式**不需要点「允许」**，保存即就绪。
+Headers 填：
+
+```json
+{"Authorization":"Bearer <replace-with-the-token-copied-before-saving>"}
+```
+
+这种方式**不需要点「允许」**，保存即就绪。
 前提是 MCP 用 `-listen 0.0.0.0:18089` 启动，且防火墙放行 DSH 所在机器。
+`Authorization` 里的值来自「AI 智能诊断 → MCP 服务 → 服务令牌」；点「生成」后、
+保存前先复制，保存后页面不会回显明文。若已经丢失，重新生成并轮换。
 
 
 ### 常见配置错误（现场真实踩过）
@@ -385,9 +457,9 @@ python tools/sdp_perf_client.py call diag.action --args-file args.json
 它在 stdout/stdin 上仍是一个标准 MCP Server，只是把消息转发到远端 HTTP。
 启动 MCP 端时记得用 `-listen 0.0.0.0:18089`（默认只绑 127.0.0.1）。
 
-**安全提醒**：`/mcp` 端点没有鉴权，`diag.action` 里有 7 个写操作
-（重启/停止服务、etcd 操作）。跨机暴露时必须加防火墙白名单，
-只放行 harness 所在 IP，不要直接暴露到办公网段。
+**安全提醒**：`/mcp` 端点强制校验 `SDP_MCP_HTTP_TOKEN`。跨机使用时
+HTTP 客户端必须发送 `Authorization: Bearer <token>`，并继续用防火墙
+只放行 harness 所在 IP。令牌放在安全配置或进程环境中，不要放进 URL。
 
 ---
 
@@ -419,33 +491,44 @@ report.build    → 由已 finalize 的 run 生成 docx 对比报告
 
 当压测报错、Agent 异常、容器挂了，用它直接在 Agent 上查/修，不用 SSH。
 
-**10 个只读**（不需要 reason）：
+**13 个只读动作名**（不需要 reason；`service_*` 是兼容别名）：
 
 ```text
-container_list  container_read  container_spec  service_status  service_logs
-port_probe      tcp_probe       etcd_status      http_probe      http_probe_in
+container_list     container_status  container_logs  container_inspect
+container_read     container_spec    service_status  service_logs
+port_probe         tcp_probe         etcd_status     http_probe
+http_probe_in
 ```
 
-**7 个写操作**（强制 `reason`，会写进 Agent 审计日志）：
+**10 个写动作名**（强制 `reason`，会写进 Agent 审计日志）：
 
 ```text
-service_start  service_restart  service_stop  compose_up
-etcd_compact   etcd_defrag      etcd_disarm
+container_start  container_restart  container_stop
+service_start    service_restart    service_stop
+compose_up       etcd_compact       etcd_defrag       etcd_disarm
 ```
+
+容器写操作还必须传 `expected_state`，且只允许 `running`、`exited`、`paused`。
+Manager 只允许控制已映射的 SDP 宿主（103/104/27）；目标环境存在 `running`
+Run 时返回 `RUN_ACTIVE`，不会执行 Docker 写命令。
 
 示例：
 
 ```json
 {"agent": "10.19.174.103", "action": "port_probe", "port": 60001}
-{"agent": "10.19.174.103", "action": "service_status", "target": "xd-sdp-admin"}
-{"agent": "10.19.174.103", "action": "service_restart", "target": "xd-sdp-admin",
- "reason": "103 控制器无响应，重启恢复后复测", "ticket": "PERF-2026-1023"}
+{"agent": "10.19.174.103", "action": "container_status", "target": "xd-sdp-admin"}
+{"agent": "10.19.174.103", "action": "container_inspect", "target": "xd-sdp-admin"}
+{"agent": "10.19.174.103", "action": "container_restart", "target": "xd-sdp-admin",
+ "reason": "103 控制器无响应，重启恢复后复测", "expected_state": "running",
+ "ticket": "PERF-2026-1023"}
 ```
 
 两条硬约束在 MCP 侧就拦掉了，**不会打到主机**：
 
 - 动作不在白名单 → `CONFIG_INVALID`，报错里带完整白名单
 - 写操作缺 `reason` → `CONFIG_INVALID`，提示补哪个字段
+- 容器写缺 `expected_state`，或 MCP/Manager 写开关关闭 → 不执行 Docker
+- 目标不是已映射 SDP 宿主，或环境有 `running` Run → `TARGET_UNRESOLVED` / `RUN_ACTIVE`
 
 这样 Agent 的审计日志里不会留下半成品尝试。
 
@@ -467,9 +550,10 @@ etcd_compact   etcd_defrag      etcd_disarm
 
 ## 8. 能力边界（别让 harness 越界）
 
-1. **没有任意命令执行**。`diag.action` 只有 17 个固定动作，加动作要改
+1. **没有任意命令执行**。`diag.action` 只有 23 个固定动作名，加动作要改
    `internal/diagaction` 并补测试，这是故意的。
 2. **不能直连被测机**。所有主机侧操作都经 `/api/agent/proxy` 反向通道，
    没有"直连 URL"参数可填。
 3. **不会自己算指标**。TPS/CPS/在线用户全部来自 Manager 与 Agent 的原始数据。
-4. **默认绑定 127.0.0.1**。要跨机共享必须显式 `-listen 0.0.0.0:18089` 并配防火墙。
+4. **默认绑定 127.0.0.1**。要跨机共享必须配置 `SDP_MCP_HTTP_TOKEN`，
+   显式 `-listen 0.0.0.0:18089`，并继续配防火墙白名单。

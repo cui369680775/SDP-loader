@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -57,6 +58,15 @@ func TestHTTPMCPRejectsMissingOrWrongToken(t *testing.T) {
 			}
 			if strings.Contains(string(body), "service-token") {
 				t.Fatalf("unauthorized response leaked the configured token: %s", body)
+			}
+			var rpc struct {
+				Error struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(body, &rpc); err != nil || rpc.Error.Code != -32001 || rpc.Error.Message == "" {
+				t.Fatalf("unauthorized response must be a JSON-RPC error: %s, %v", body, err)
 			}
 			break
 		}
