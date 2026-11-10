@@ -53,6 +53,7 @@ type Agent struct {
 	BundleMismatch       bool      `json:"bundle_mismatch,omitempty"`
 	BundleMismatchReason string    `json:"bundle_mismatch_reason,omitempty"`
 	AuthToken            string    `json:"auth_token,omitempty"`
+	AuthConfigured       bool      `json:"auth_configured,omitempty"`
 	// CredentialReset marks an Agent record whose AuthToken was cleared via
 	// handleReverseCredentialReset (an explicit, authenticated administrator
 	// action). It lets authorizeReverseAgent allow exactly this one Agent ID to
@@ -182,10 +183,13 @@ type Server struct {
 	leases *LeaseStore
 	// mcpService hosts the MCP endpoint used by external agents (see mcp_service.go).
 	// Guarded by mcpMu so a status read never races a start/stop.
-	mcpMu      sync.Mutex
-	mcpService *mcpService
-	mcpBinPath string
-	listenAddr string
+	mcpMu            sync.Mutex
+	mcpService       *mcpService
+	mcpControlToken  string
+	containerWrites  bool
+	mcpBinPath       string
+	mcpHTTPTokenPath string
+	listenAddr       string
 	// chatSessions holds the built-in agent's conversations (see analysis_chat.go).
 	// Guarded by chatMu; each session has its own lock for the duration of a turn.
 	chatMu       sync.Mutex
@@ -250,6 +254,7 @@ func main() {
 	llmConfigFile := flag.String("llm-config", "", "persistence file for AI智能评估 LLM endpoint configuration (api key, 0600); empty = <work-dir>/llm-config.json")
 	knowledgeDirectory := flag.String("knowledge-dir", "", "directory of *.md knowledge documents for AI智能评估 (empty = built-in embedded knowledge)")
 	mcpBin := flag.String("mcp-bin", "./sdp-perf-mcp.exe", "path to the sdp-perf-mcp binary exposed on the AI 智能诊断 page")
+	containerWrites := flag.Bool("allow-container-writes", false, "allow sdp-perf-mcp container start/stop/restart calls")
 	analysisRemote := flag.Bool("analysis-remote", false, "allow non-loopback callers to reach /api/analysis/* (default: loopback only, so an exposed Manager port cannot repoint the LLM endpoint or spend API credit)")
 	publicURL := flag.String("public-url", "", "stable public Manager URL advertised to Agents and install bundles")
 	enrollmentToken := flag.String("agent-enrollment-token", "", "shared enrollment token for first Agent registration; if empty, one is auto-generated and persisted next to -store")
@@ -274,6 +279,19 @@ func main() {
 		resolvedEnrollmentToken = token
 	}
 
+	skills := NewSkillLibrary(*workDir)
+	if scrubbed, err := skills.SanitizeStoredSkills(); err != nil {
+		log.Printf("[skills] failed to sanitize stored skills: %v", err)
+	} else if scrubbed > 0 {
+		log.Printf("[skills] removed deployment addresses from %d stored skill file(s)", scrubbed)
+	}
+	memory := NewAgentMemory(*workDir)
+	if scrubbed, err := memory.SanitizeStoredSystemMessages(); err != nil {
+		log.Printf("[chat] failed to sanitize stored session prompts: %v", err)
+	} else if scrubbed > 0 {
+		log.Printf("[chat] removed deployment addresses from %d stored session prompt(s)", scrubbed)
+	}
+
 	s := &Server{
 		startedAt:              time.Now(),
 		agents:                 make(map[string]Agent),
@@ -292,6 +310,9 @@ func main() {
 		knowledgeDir:           strings.TrimSpace(*knowledgeDirectory),
 		analysisRemote:         *analysisRemote,
 		mcpBinPath:             *mcpBin,
+		mcpControlToken:        processMCPManagerToken(),
+		containerWrites:        *containerWrites,
+		mcpHTTPTokenPath:       filepath.Join(*workDir, "mcp-http-token"),
 		listenAddr:             addrForPort(*port),
 		diagSessions:           map[string]*diagSession{},
 		sshTunnels:             make(map[string]*SSHTunnel),
@@ -305,8 +326,8 @@ func main() {
 		leases:                 NewLeaseStore(filepath.Join(*workDir, "env-leases.json")),
 		runs:                   NewRunStore(*workDir),
 		matrices:               NewMatrixStore(*workDir),
-		memory:                 NewAgentMemory(*workDir),
-		skills:                 NewSkillLibrary(*workDir),
+		memory:                 memory,
+		skills:                 skills,
 	}
 	if abs, err := filepath.Abs(s.localAgentBin); err == nil {
 		s.localAgentBin = abs
@@ -342,6 +363,10 @@ func main() {
 		}
 	}
 	s.loadStore()
+	httpToken, httpTokenSource := s.resolveMCPHTTPToken()
+	mcpService := s.mcp()
+	mcpService.configureSecurity(s.mcpControlToken, httpToken, s.containerWrites)
+	mcpService.configureHTTPToken(httpToken, httpTokenSource)
 	go s.restoreSSHTunnels()
 
 	go s.startHealthCheckLoop()
@@ -1013,6 +1038,8 @@ func (s *Server) handleSSHConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func sanitizeAgentForResponse(a Agent) Agent {
+	a.AuthConfigured = strings.TrimSpace(a.AuthToken) != ""
+	a.AuthToken = ""
 	a.SSHPassword = ""
 	a.SSHPrivateKey = ""
 	return a
@@ -1986,12 +2013,30 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isDiagAction := isDiagActionPath(u.Path)
+	if isDiagAction && !s.authorizeMCPControl(w, r) {
+		return
+	}
 	agent, requestPath, found := s.findAgentByTarget(targetURL)
 	if !found {
 		http.Error(w, "target Agent not found", http.StatusNotFound)
 		return
 	}
 	requestBody := []byte(req.Body)
+	if isDiagAction {
+		if err := s.authorizeContainerControl(r, agent, requestBody); err != nil {
+			if writeContainerControlError(w, err) {
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		requestBody = enrichDiagControlBody(agent, requestBody)
+		requestPath = "/api/diag/action"
+		if u.RawQuery != "" {
+			requestPath += "?" + u.RawQuery
+		}
+	}
 	requestBody, lease, leaseErr := s.prepareIperfRequest(agent, requestPath, requestBody)
 	if leaseErr != nil {
 		http.Error(w, leaseErr.Error(), http.StatusConflict)

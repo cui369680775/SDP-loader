@@ -76,6 +76,39 @@ func TestChatToolLabelIncludesDiagAction(t *testing.T) {
 	}
 }
 
+func TestRuntimeAgentInventoryIsEphemeralAndIdentifiesBaseURL(t *testing.T) {
+	server := &Server{agents: map[string]Agent{
+		"agt-demo": {
+			ID:          "agt-demo",
+			Host:        "192.0.2.10",
+			BaseURL:     "http://192.0.2.10:18080",
+			DisplayName: "demo-agent",
+			Status:      "online",
+		},
+	}}
+	messages := []llmclient.Message{
+		{Role: "system", Content: "base prompt"},
+		{Role: "user", Content: "检查 http://192.0.2.10:18080 上的容器"},
+	}
+	outbound := server.withRuntimeAgentInventory(messages)
+	if len(outbound) != 2 || !strings.Contains(outbound[0].Content, "base_url=http://192.0.2.10:18080") {
+		t.Fatalf("runtime inventory missing Agent base_url: %#v", outbound)
+	}
+	if !strings.Contains(outbound[0].Content, "调用 diag_action") {
+		t.Fatalf("runtime inventory must explain how to use the address: %s", outbound[0].Content)
+	}
+	if messages[0].Content != "base prompt" {
+		t.Fatal("runtime inventory must not mutate the persisted session transcript")
+	}
+	unrelated := server.withRuntimeAgentInventory([]llmclient.Message{
+		{Role: "system", Content: "base prompt"},
+		{Role: "user", Content: "统计 1000 并发下的错误率"},
+	})
+	if len(unrelated) != 2 || unrelated[0].Content != "base prompt" {
+		t.Fatal("unrelated questions must not receive the Agent inventory")
+	}
+}
+
 func TestAssistantRejectsNonLoopback(t *testing.T) {
 	s := &Server{llmConfigPath: filepath.Join(t.TempDir(), "llm-config.json")}
 	req := httptest.NewRequest(http.MethodPost, "/api/analysis/chat", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))

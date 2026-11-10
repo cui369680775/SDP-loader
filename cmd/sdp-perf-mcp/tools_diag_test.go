@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -19,7 +20,7 @@ func TestDiagActionRequiresReasonForWrites(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"agents":[]}`))
 	})
-	for _, action := range []string{"service_restart", "service_stop", "service_start", "compose_up", "etcd_compact", "etcd_defrag", "etcd_disarm"} {
+	for _, action := range []string{"container_restart", "container_stop", "container_start", "service_restart", "service_stop", "service_start", "compose_up", "etcd_compact", "etcd_defrag", "etcd_disarm"} {
 		isErr, payload := callTool(t, server, "diag.action", map[string]any{
 			"agent":  "10.19.240.28",
 			"action": action,
@@ -33,6 +34,59 @@ func TestDiagActionRequiresReasonForWrites(t *testing.T) {
 	}
 	if posts != 0 {
 		t.Fatalf("rejected calls must never reach the Manager, got %d proxy calls", posts)
+	}
+}
+
+func TestDiagActionContainerWritesDisabledByDefault(t *testing.T) {
+	called := false
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		http.Error(w, "must not be called", http.StatusInternalServerError)
+	})
+	isErr, payload := callTool(t, server, "diag.action", map[string]any{
+		"agent":          "10.19.240.28",
+		"action":         "container_restart",
+		"target":         "xd-sdp-controller",
+		"reason":         "approved change window",
+		"expected_state": "running",
+	})
+	if !isErr || payload["error"] != "WRITE_DISABLED" {
+		t.Fatalf("disabled container writes must fail locally: %v", payload)
+	}
+	if called {
+		t.Fatal("disabled write reached the Manager")
+	}
+}
+
+func TestDiagActionContainerWriteRequiresExpectedState(t *testing.T) {
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("invalid write must not reach the Manager: %s", r.URL.Path)
+	})
+	server.SetContainerWrites(true)
+	isErr, payload := callTool(t, server, "diag.action", map[string]any{
+		"agent":  "10.19.240.28",
+		"action": "container_restart",
+		"target": "xd-sdp-controller",
+		"reason": "approved change window",
+	})
+	if !isErr || payload["error"] != "CONFIG_INVALID" {
+		t.Fatalf("missing expected_state must fail: %v", payload)
+	}
+}
+
+func TestDiagActionContainerAliasUsesCanonicalGuard(t *testing.T) {
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("disabled alias must not reach the Manager: %s", r.URL.Path)
+	})
+	isErr, payload := callTool(t, server, "diag.action", map[string]any{
+		"agent":          "10.19.240.28",
+		"action":         "service_restart",
+		"target":         "xd-sdp-controller",
+		"reason":         "approved change window",
+		"expected_state": "running",
+	})
+	if !isErr || payload["error"] != "WRITE_DISABLED" {
+		t.Fatalf("legacy alias bypassed the canonical write guard: %v", payload)
 	}
 }
 
@@ -154,6 +208,41 @@ func TestDiagActionAllowsReadWithoutReason(t *testing.T) {
 	}
 }
 
+func TestDiagActionContainerWriteForwardsExpectedState(t *testing.T) {
+	var received map[string]any
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agent/list":
+			_, _ = w.Write([]byte(`{"agents":[{"id":"agt-sdp","host":"10.19.174.103","status":"online"}]}`))
+		case "/api/agent/proxy":
+			var envelope map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&envelope)
+			_ = json.Unmarshal([]byte(fmtAny(envelope["body"])), &received)
+			_, _ = w.Write([]byte(`{"action":"container_restart","exit_code":0,"audit_id":"aud-1","verified":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	server.SetContainerWrites(true)
+	isErr, payload := callTool(t, server, "diag.action", map[string]any{
+		"agent":          "10.19.174.103",
+		"action":         "service_restart",
+		"target":         "xd-sdp-controller",
+		"reason":         "approved change window",
+		"expected_state": "running",
+		"ticket":         "CHG-1",
+	})
+	if isErr {
+		t.Fatalf("authorized container write failed: %v", payload)
+	}
+	if received["action"] != "service_restart" || received["expected_state"] != "running" {
+		t.Fatalf("expected_state not forwarded under the legacy action name: %v", received)
+	}
+	if payload["canonical_action"] != "container_restart" {
+		t.Fatalf("canonical action missing: %v", payload)
+	}
+}
+
 // The reverse channel is the only reachable path from outside the SUT network,
 // so the tool must dispatch on the Agent id, not on a direct host URL.
 func TestDiagActionDispatchesOverReverseChannel(t *testing.T) {
@@ -179,6 +268,19 @@ func TestDiagActionDispatchesOverReverseChannel(t *testing.T) {
 	}
 }
 
+func TestResolveAgentRefAcceptsTerminalManagementBaseURL(t *testing.T) {
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"agents":[{"id":"agt-demo","host":"192.0.2.10","base_url":"http://192.0.2.10:18080/","display_name":"demo-agent","status":"online"}]}`))
+	})
+	id, host, err := server.resolveAgentRef(context.Background(), "http://192.0.2.10:18080")
+	if err != nil {
+		t.Fatalf("base_url should resolve to the registered Agent: %v", err)
+	}
+	if id != "agt-demo" || host != "192.0.2.10" {
+		t.Fatalf("resolved (%s, %s), want (agt-demo, 192.0.2.10)", id, host)
+	}
+}
+
 func TestDiagActionRejectsOfflineAgent(t *testing.T) {
 	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"agents":[{"id":"agt-28","host":"10.19.240.28","status":"offline"}]}`))
@@ -198,10 +300,10 @@ func TestDiagActionRejectsOfflineAgent(t *testing.T) {
 // Design doc §8 requires a machine-readable playbook, not just a boolean.
 func TestErrorsCarryNextActions(t *testing.T) {
 	cases := map[string]string{
-		"LEASE_HELD":         "run.status",
+		"LEASE_HELD":          "run.status",
 		"MANAGER_UNREACHABLE": "18081",
-		"INVALID_SPEC":       "env.validate",
-		"CLEANUP_INCOMPLETE": "finalize",
+		"INVALID_SPEC":        "env.validate",
+		"CLEANUP_INCOMPLETE":  "finalize",
 	}
 	for code, want := range cases {
 		actions := nextActions(code)

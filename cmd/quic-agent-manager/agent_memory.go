@@ -152,6 +152,7 @@ func (m *AgentMemory) SaveSessionWithSkill(id, skill string, messages []llmclien
 	if err := m.ensure(); err != nil {
 		return err
 	}
+	messages, _ = sanitizeStoredSystemMessages(messages)
 	payload := storedSession{ID: id, Updated: time.Now(), Skill: strings.TrimSpace(skill), Messages: messages}
 	// Preserve operator metadata. Saving a turn must not silently reset a
 	// renamed title or drop a compaction note; that would make both features
@@ -194,7 +195,66 @@ func (m *AgentMemory) LoadSession(id string) ([]llmclient.Message, time.Time, bo
 	if len(stored.Messages) == 0 {
 		return nil, time.Time{}, false
 	}
+	stored.Messages, _ = sanitizeStoredSystemMessages(stored.Messages)
 	return stored.Messages, stored.Updated, true
+}
+
+func sanitizeStoredSystemMessages(messages []llmclient.Message) ([]llmclient.Message, bool) {
+	out := append([]llmclient.Message(nil), messages...)
+	changed := false
+	for index := range out {
+		if strings.TrimSpace(out[index].Role) != "system" {
+			continue
+		}
+		clean := sanitizeSkillText(out[index].Content)
+		if clean != out[index].Content {
+			out[index].Content = clean
+			changed = true
+		}
+	}
+	return out, changed
+}
+
+// SanitizeStoredSystemMessages scrubs legacy skill/system prompts from saved
+// conversations. User and tool messages are intentionally left untouched:
+// those contain the live addresses and evidence needed to understand a run.
+func (m *AgentMemory) SanitizeStoredSystemMessages() (int, error) {
+	entries, err := os.ReadDir(m.sessionDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	changed := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(m.sessionDir(), entry.Name())
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return changed, err
+		}
+		var stored storedSession
+		if err := json.Unmarshal(raw, &stored); err != nil || len(stored.Messages) == 0 {
+			continue
+		}
+		clean, didChange := sanitizeStoredSystemMessages(stored.Messages)
+		if !didChange {
+			continue
+		}
+		stored.Messages = clean
+		data, err := json.MarshalIndent(stored, "", "  ")
+		if err != nil {
+			return changed, err
+		}
+		if err := writeFileAtomic(path, data, 0o644); err != nil {
+			return changed, err
+		}
+		changed++
+	}
+	return changed, nil
 }
 
 // SessionSkill reports the skill a stored conversation was using, so the UI can

@@ -22,6 +22,7 @@ func (s *Server) registerAnalysisRoutes() {
 	http.HandleFunc("/api/analysis/diag/start", s.handleAnalysisDiagStart)
 	http.HandleFunc("/api/analysis/diag/authorize", s.handleAnalysisDiagAuthorize)
 	http.HandleFunc("/api/analysis/mcp", s.handleMCPStatus)
+	http.HandleFunc("/api/analysis/mcp/token", s.handleMCPToken)
 	http.HandleFunc("/api/analysis/chat", s.handleAssistantChat)
 	http.HandleFunc("/api/analysis/agent/settings", s.handleAssistantSettings)
 	http.HandleFunc("/api/analysis/agent/settings/history", s.handleAssistantSettingsHistory)

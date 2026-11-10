@@ -151,7 +151,7 @@ func validateDraft(draft skillDraft, available map[string]bool) (Skill, error) {
 	if len(tools) == 0 {
 		return Skill{}, fmt.Errorf("工具集不能为空")
 	}
-	return Skill{
+	skill := Skill{
 		Name:           name,
 		Title:          title,
 		Description:    strings.TrimSpace(draft.Description),
@@ -164,13 +164,16 @@ func validateDraft(draft skillDraft, available map[string]bool) (Skill, error) {
 		// response disagree with the very next list, which is how the UI ended
 		// up with a skill it did not consider deletable.
 		Source: "file",
-	}, nil
+	}
+	skill, _ = sanitizeSkillDeploymentRefs(skill)
+	return skill, nil
 }
 
 // RenderSkillFile writes the canonical markdown form. Round-tripping through
 // this format is what makes a generated skill editable by hand: the operator
 // changes the threshold in the file and the next request picks it up.
 func RenderSkillFile(skill Skill) string {
+	skill, _ = sanitizeSkillDeploymentRefs(skill)
 	var builder strings.Builder
 	builder.WriteString("---\n")
 	builder.WriteString("name: " + skill.Name + "\n")

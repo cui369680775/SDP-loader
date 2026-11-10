@@ -6,19 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"syscall"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"quic-loader/internal/analysis"
 	"quic-loader/internal/diagaction"
 )
 
@@ -38,34 +39,39 @@ import (
 // host, and no performance test needs it.
 
 type diagActionRequest struct {
-	Action   string `json:"action"`
-	Target   string `json:"target,omitempty"`
-	Host     string `json:"host,omitempty"`
-	Port     int    `json:"port,omitempty"`
-	Path     string `json:"path,omitempty"`
-	Method   string `json:"method,omitempty"`
-	Command  string `json:"command,omitempty"`
-	Payload  string `json:"payload,omitempty"`
-	Tail     int    `json:"tail,omitempty"`
-	WaitSec  int    `json:"wait_sec,omitempty"`
-	Reason   string `json:"reason,omitempty"`
-	Operator string `json:"operator,omitempty"`
-	Ticket   string `json:"ticket,omitempty"`
+	Action        string `json:"action"`
+	Target        string `json:"target,omitempty"`
+	Host          string `json:"host,omitempty"`
+	Port          int    `json:"port,omitempty"`
+	Path          string `json:"path,omitempty"`
+	Method        string `json:"method,omitempty"`
+	Command       string `json:"command,omitempty"`
+	Payload       string `json:"payload,omitempty"`
+	Tail          int    `json:"tail,omitempty"`
+	WaitSec       int    `json:"wait_sec,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Operator      string `json:"operator,omitempty"`
+	Ticket        string `json:"ticket,omitempty"`
+	ExpectedState string `json:"expected_state,omitempty"`
+	AgentID       string `json:"agent_id,omitempty"`
+	EnvironmentID string `json:"environment_id,omitempty"`
+	Source        string `json:"source,omitempty"`
 }
 
 type diagActionResponse struct {
-	Action     string         `json:"action"`
-	Target     string         `json:"target,omitempty"`
-	Command    string         `json:"command"`
-	ExitCode   int            `json:"exit_code"`
-	Output     string         `json:"output"`
-	Truncated  bool           `json:"truncated"`
-	DurationMs int64          `json:"duration_ms"`
-	Error      string         `json:"error,omitempty"`
-	AuditID    string         `json:"audit_id"`
-	Before     map[string]any `json:"before,omitempty"`
-	After      map[string]any `json:"after,omitempty"`
-	Verified   *bool          `json:"verified,omitempty"`
+	Action     string              `json:"action"`
+	Target     string              `json:"target,omitempty"`
+	Command    string              `json:"command"`
+	ExitCode   int                 `json:"exit_code"`
+	Output     string              `json:"output"`
+	Truncated  bool                `json:"truncated"`
+	DurationMs int64               `json:"duration_ms"`
+	Error      string              `json:"error,omitempty"`
+	AuditID    string              `json:"audit_id"`
+	AuditError string              `json:"audit_error,omitempty"`
+	Before     map[string]any      `json:"before,omitempty"`
+	After      map[string]any      `json:"after,omitempty"`
+	Verified   *bool               `json:"verified,omitempty"`
 	Probe      *diagHTTPProbeTimes `json:"probe,omitempty"`
 	TCPProbe   *diagTCPProbeTimes  `json:"tcp_probe,omitempty"`
 }
@@ -82,8 +88,9 @@ const (
 	diagActionMaxWaitSec      = 180
 	diagActionDefaultTail     = 200
 	diagActionMaxTail         = 2000
-	diagActionAuditDir        = "/opt/quic-remote/audit"
 )
+
+var diagActionAuditDir = "/opt/quic-remote/audit"
 
 // Container/service names: docker allows [a-zA-Z0-9][a-zA-Z0-9_.-]. No spaces,
 // slashes, semicolons, quotes or leading dashes, which also keeps flag-shaped
@@ -125,6 +132,10 @@ func normalizeDiagAction(req *diagActionRequest) error {
 	req.Reason = strings.TrimSpace(req.Reason)
 	req.Operator = strings.TrimSpace(req.Operator)
 	req.Ticket = strings.TrimSpace(req.Ticket)
+	req.ExpectedState = strings.ToLower(strings.TrimSpace(req.ExpectedState))
+	req.AgentID = strings.TrimSpace(req.AgentID)
+	req.EnvironmentID = strings.TrimSpace(req.EnvironmentID)
+	req.Source = strings.TrimSpace(req.Source)
 
 	spec, ok := diagActionKinds[req.Action]
 	if !ok {
@@ -135,6 +146,9 @@ func normalizeDiagAction(req *diagActionRequest) error {
 	}
 	if req.Operator == "" {
 		req.Operator = "api"
+	}
+	if req.Source == "" {
+		req.Source = "api"
 	}
 	if req.Ticket == "" {
 		req.Ticket = "-"
@@ -150,6 +164,14 @@ func normalizeDiagAction(req *diagActionRequest) error {
 	}
 	if req.Tail > diagActionMaxTail {
 		req.Tail = diagActionMaxTail
+	}
+	canonical := diagaction.Canonical(req.Action)
+	if isContainerWrite(canonical) {
+		switch req.ExpectedState {
+		case "running", "exited", "paused":
+		default:
+			return fmt.Errorf("%s 需要 expected_state，且仅允许 running / exited / paused", canonical)
+		}
 	}
 	if req.Port < 0 || req.Port > 65535 {
 		return fmt.Errorf("port 必须在 1-65535 之间")
@@ -205,14 +227,15 @@ func normalizeDiagAction(req *diagActionRequest) error {
 		if req.Target != "" && !diagActionTargetPattern.MatchString(req.Target) {
 			return fmt.Errorf("target 只允许 [A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 		}
-			case "container_spec":
+	case "container_spec", "container_inspect":
 		if req.Target == "" {
-			return fmt.Errorf("container_spec 需要 target（容器名）")
+			return fmt.Errorf("%s 需要 target（容器名）", req.Action)
 		}
 		if !diagActionTargetPattern.MatchString(req.Target) {
 			return fmt.Errorf("target 只允许 [A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 		}
-	case "service_status", "service_logs", "service_start", "service_restart", "service_stop", "compose_up":
+	case "container_status", "container_logs", "container_start", "container_restart", "container_stop",
+		"service_status", "service_logs", "service_start", "service_restart", "service_stop", "compose_up":
 		if req.Target == "" {
 			return fmt.Errorf("%s 需要 target（容器或 compose 服务名）", req.Action)
 		}
@@ -223,20 +246,47 @@ func normalizeDiagAction(req *diagActionRequest) error {
 	return nil
 }
 
+func isContainerWrite(action string) bool {
+	switch action {
+	case "container_start", "container_restart", "container_stop":
+		return true
+	}
+	return false
+}
+
 // requireContainer rejects any target that is not a real container on this
 // host. This is the second half of the no-injection contract: even a
 // well-formed name must correspond to something docker knows about.
-func requireContainer(target string) error {
+var dockerContainerExists = func(target string) (bool, error) {
 	names, err := listContainerNames(true)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, name := range names {
 		if name == target {
-			return nil
+			return true, nil
 		}
 	}
-	return fmt.Errorf("容器 %q 不存在（docker ps -a 未返回该名称）", target)
+	return false, nil
+}
+
+type containerNotFoundError struct {
+	target string
+}
+
+func (e *containerNotFoundError) Error() string {
+	return fmt.Sprintf("容器 %q 不存在（docker ps -a 未返回该名称）", e.target)
+}
+
+func requireContainer(target string) error {
+	exists, err := dockerContainerExists(target)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	return &containerNotFoundError{target: target}
 }
 
 func listContainerNames(all bool) ([]string, error) {
@@ -347,7 +397,8 @@ type diagActionStep struct {
 
 func buildDiagActionSteps(req diagActionRequest) ([]diagActionStep, error) {
 	spec := diagActionKinds[req.Action]
-	switch req.Action {
+	action := diagaction.Canonical(req.Action)
+	switch action {
 	case "port_probe":
 		return nil, nil // handled without a subprocess
 	case "http_probe_in", "tcp_probe":
@@ -383,6 +434,17 @@ func buildDiagActionSteps(req diagActionRequest) ([]diagActionStep, error) {
 			display: "docker inspect --format resources " + req.Target,
 			timeout: spec.timeout,
 		}}, nil
+	case "container_inspect":
+		if err := requireContainer(req.Target); err != nil {
+			return nil, err
+		}
+		return []diagActionStep{{
+			argv: []string{"docker", "inspect", "--format",
+				"cpu_quota={{.HostConfig.CpuQuota}} cpu_period={{.HostConfig.CpuPeriod}} nano_cpus={{.HostConfig.NanoCpus}} cpuset={{.HostConfig.CpusetCpus}} memory={{.HostConfig.Memory}} memory_reservation={{.HostConfig.MemoryReservation}} pids_limit={{.HostConfig.PidsLimit}} network_mode={{.HostConfig.NetworkMode}} restart_policy={{.HostConfig.RestartPolicy.Name}} pid_mode={{.HostConfig.PidMode}} privileged={{.HostConfig.Privileged}} healthcheck={{if .Config.Healthcheck}}configured{{else}}-{{end}}",
+				req.Target},
+			display: "docker inspect --format container-config " + req.Target,
+			timeout: spec.timeout,
+		}}, nil
 	case "container_list":
 		return []diagActionStep{{
 			argv: []string{"docker", "ps", "-a", "--format",
@@ -390,7 +452,7 @@ func buildDiagActionSteps(req diagActionRequest) ([]diagActionStep, error) {
 			display: "docker ps -a (names/status/image)",
 			timeout: spec.timeout,
 		}}, nil
-	case "service_status":
+	case "container_status":
 		if err := requireContainer(req.Target); err != nil {
 			return nil, err
 		}
@@ -401,7 +463,7 @@ func buildDiagActionSteps(req diagActionRequest) ([]diagActionStep, error) {
 			display: "docker inspect --format status/exit/restarts " + req.Target,
 			timeout: spec.timeout,
 		}}, nil
-	case "service_logs":
+	case "container_logs":
 		if err := requireContainer(req.Target); err != nil {
 			return nil, err
 		}
@@ -410,11 +472,11 @@ func buildDiagActionSteps(req diagActionRequest) ([]diagActionStep, error) {
 			display: fmt.Sprintf("docker logs --tail %d %s", req.Tail, req.Target),
 			timeout: spec.timeout,
 		}}, nil
-	case "service_start", "service_restart", "service_stop":
+	case "container_start", "container_restart", "container_stop":
 		if err := requireContainer(req.Target); err != nil {
 			return nil, err
 		}
-		verb := strings.TrimPrefix(req.Action, "service_")
+		verb := strings.TrimPrefix(action, "container_")
 		return []diagActionStep{{
 			argv:    []string{"docker", verb, req.Target},
 			display: "docker " + verb + " " + req.Target,
@@ -549,8 +611,6 @@ func diagProbePayloadList() string {
 	sort.Strings(names)
 	return strings.Join(names, ", ")
 }
-
-
 
 type diagThreadCPU struct {
 	TID   int   `json:"tid"`
@@ -728,12 +788,12 @@ func probeTCPRoundTrip(host string, port int, payload []byte, readBytes int) dia
 
 // diagTCPProbePayloads are the only request bytes a tcp_probe may send.
 var diagTCPProbePayloads = map[string]struct {
-	Payload    []byte
-	ReadBytes  int
+	Payload   []byte
+	ReadBytes int
 }{
-	"ping":     {[]byte("PING\r\n"), 7},
-	"redis":    {[]byte("*1\r\n$4\r\nPING\r\n"), 7},
-	"none":     {nil, 0},
+	"ping":  {[]byte("PING\r\n"), 7},
+	"redis": {[]byte("*1\r\n$4\r\nPING\r\n"), 7},
+	"none":  {nil, 0},
 }
 
 func diagTCPProbeList() string {
@@ -752,47 +812,46 @@ const diagCurlTimingFormat = "dns=%{time_namelookup} connect=%{time_connect} sta
 // container_read. Nothing here takes caller-supplied arguments, writes a file, or
 // talks to the network, so the reverse channel still cannot be turned into a shell.
 var diagContainerReadCommands = map[string][]string{
-	"toolchain": {"sh", "-c", "command -v curl; command -v ss; command -v nstat; command -v netstat; command -v cat; command -v wget; command -v timeout"},
-	"wget_gateway": {"wget", "-q", "-T", "20", "-O", "/dev/null", "--post-data", "{\"devId\":\"probe\",\"userId\":\"probe\",\"isSpecDev\":\"0\",\"sdpAgent\":\"linux\"}", "http://127.0.0.1:60041/decision/v1/govern/gatewayInfo"},
-	"ss_summary": {"ss", "-s"},
-	"ss_ports": {"ss", "-lntup"},
-	"ss_60041": {"ss", "-tnp", "sport = :60041 or dport = :60041"},
-	"nstat": {"nstat", "-az"},
-	"hosts": {"cat", "/etc/hosts"},
-	"resolv": {"cat", "/etc/resolv.conf"},
-	"limits": {"cat", "/proc/1/limits"},
-	"cgroup_cpu": {"cat", "/sys/fs/cgroup/cpu.max"},
-	"cgroup_stat": {"cat", "/sys/fs/cgroup/cpu.stat"},
-	"cgroup_mem": {"cat", "/sys/fs/cgroup/memory.max"},
-	"cgroup_memcur": {"cat", "/sys/fs/cgroup/memory.current"},
-	"cgroup_pids": {"cat", "/sys/fs/cgroup/pids.current"},
+	"toolchain":      {"sh", "-c", "command -v curl; command -v ss; command -v nstat; command -v netstat; command -v cat; command -v wget; command -v timeout"},
+	"wget_gateway":   {"wget", "-q", "-T", "20", "-O", "/dev/null", "--post-data", "{\"devId\":\"probe\",\"userId\":\"probe\",\"isSpecDev\":\"0\",\"sdpAgent\":\"linux\"}", "http://127.0.0.1:60041/decision/v1/govern/gatewayInfo"},
+	"ss_summary":     {"ss", "-s"},
+	"ss_ports":       {"ss", "-lntup"},
+	"ss_60041":       {"ss", "-tnp", "sport = :60041 or dport = :60041"},
+	"nstat":          {"nstat", "-az"},
+	"hosts":          {"cat", "/etc/hosts"},
+	"resolv":         {"cat", "/etc/resolv.conf"},
+	"limits":         {"cat", "/proc/1/limits"},
+	"cgroup_cpu":     {"cat", "/sys/fs/cgroup/cpu.max"},
+	"cgroup_stat":    {"cat", "/sys/fs/cgroup/cpu.stat"},
+	"cgroup_mem":     {"cat", "/sys/fs/cgroup/memory.max"},
+	"cgroup_memcur":  {"cat", "/sys/fs/cgroup/memory.current"},
+	"cgroup_pids":    {"cat", "/sys/fs/cgroup/pids.current"},
 	"cgroup_pidsmax": {"cat", "/sys/fs/cgroup/pids.max"},
-	"net_iface": {"cat", "/proc/net/dev"},
-	"net_snmp": {"cat", "/proc/net/snmp"},
-	"net_route": {"cat", "/proc/net/route"},
-	"net_tcp": {"cat", "/proc/net/tcp"},
-	"loadavg": {"cat", "/proc/loadavg"},
-	"vmstat": {"cat", "/proc/vmstat"},
-	"softnet": {"cat", "/proc/net/softnet_stat"},
-	"env": {"cat", "/proc/1/environ"},
-	"cmdline": {"cat", "/proc/1/cmdline"},
-	"threads": {"cat", "/proc/1/status"},
-	"procstat": {"cat", "/proc/1/stat"},
-	"ps": {"ps", "-eo", "pid,ppid,nlwp,pcpu,pmem,rss,etimes,comm,args", "--sort=-pcpu"},
-	"ps_top": {"ps", "-eo", "pid,ppid,nlwp,pcpu,rss,etimes,comm", "--sort=-pcpu"},
-	"ss_all": {"ss", "-tnp"},
-	"proc_io": {"cat", "/proc/7/io"},
-	"ace_schedstat": {"cat", "/proc/7/schedstat"},
-	"ace_errlog":    {"tail", "-c", "8000", "/app/zts-sdp-ace/logs/zts-sdp-ace-error.log"},
-	"ace_maps":      {"cat", "/proc/7/maps"},
-	"ace_stat7":     {"cat", "/proc/7/stat"},
-	"cg_quota":      {"cat", "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"},
-	"cg_period":     {"cat", "/sys/fs/cgroup/cpu/cpu.cfs_period_us"},
-	"cg_shares":     {"cat", "/sys/fs/cgroup/cpu/cpu.shares"},
-	"cg_cpustat":    {"cat", "/sys/fs/cgroup/cpu/cpu.stat"},
-	"cg_cpuset":     {"cat", "/sys/fs/cgroup/cpuset/cpuset.cpus"},
-	"cg_memlimit":   {"cat", "/sys/fs/cgroup/memory/memory.limit_in_bytes"},
-	"ace_status7":   {"cat", "/proc/7/status"},
+	"net_iface":      {"cat", "/proc/net/dev"},
+	"net_snmp":       {"cat", "/proc/net/snmp"},
+	"net_route":      {"cat", "/proc/net/route"},
+	"net_tcp":        {"cat", "/proc/net/tcp"},
+	"loadavg":        {"cat", "/proc/loadavg"},
+	"vmstat":         {"cat", "/proc/vmstat"},
+	"softnet":        {"cat", "/proc/net/softnet_stat"},
+	"cmdline":        {"cat", "/proc/1/cmdline"},
+	"threads":        {"cat", "/proc/1/status"},
+	"procstat":       {"cat", "/proc/1/stat"},
+	"ps":             {"ps", "-eo", "pid,ppid,nlwp,pcpu,pmem,rss,etimes,comm,args", "--sort=-pcpu"},
+	"ps_top":         {"ps", "-eo", "pid,ppid,nlwp,pcpu,rss,etimes,comm", "--sort=-pcpu"},
+	"ss_all":         {"ss", "-tnp"},
+	"proc_io":        {"cat", "/proc/7/io"},
+	"ace_schedstat":  {"cat", "/proc/7/schedstat"},
+	"ace_errlog":     {"tail", "-c", "8000", "/app/zts-sdp-ace/logs/zts-sdp-ace-error.log"},
+	"ace_maps":       {"cat", "/proc/7/maps"},
+	"ace_stat7":      {"cat", "/proc/7/stat"},
+	"cg_quota":       {"cat", "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"},
+	"cg_period":      {"cat", "/sys/fs/cgroup/cpu/cpu.cfs_period_us"},
+	"cg_shares":      {"cat", "/sys/fs/cgroup/cpu/cpu.shares"},
+	"cg_cpustat":     {"cat", "/sys/fs/cgroup/cpu/cpu.stat"},
+	"cg_cpuset":      {"cat", "/sys/fs/cgroup/cpuset/cpuset.cpus"},
+	"cg_memlimit":    {"cat", "/sys/fs/cgroup/memory/memory.limit_in_bytes"},
+	"ace_status7":    {"cat", "/proc/7/status"},
 }
 
 func diagContainerReadList() string {
@@ -850,7 +909,7 @@ func probeHTTPInProcess(method, url, payload string) diagHTTPProbeTimes {
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, addr)
 		},
-		DisableKeepAlives: true,
+		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: 5 * time.Second,
 	}
 	defer transport.CloseIdleConnections()
@@ -908,7 +967,7 @@ func composeServices() ([]string, error) {
 	return services, nil
 }
 
-func runDiagActionStep(step diagActionStep) (int, string, string, time.Duration) {
+var runDiagActionStep = func(step diagActionStep) (int, string, string, time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), step.timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, step.argv[0], step.argv[1:]...)
@@ -937,25 +996,130 @@ func runDiagActionStep(step diagActionStep) (int, string, string, time.Duration)
 	return exitCode, buf.String(), errText, duration
 }
 
-func auditAction(rec map[string]any) string {
-	id := fmt.Sprintf("act-%s-%04d", time.Now().Format("20060102-150405"), time.Now().Nanosecond()%10000)
+var dockerInspectOutput = func(target string) ([]byte, error) {
+	return exec.Command("docker", "inspect", "--format",
+		"status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} started={{.State.StartedAt}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}",
+		target).Output()
+}
+
+func inspectContainerState(target string) (map[string]any, error) {
+	out, err := dockerInspectOutput(target)
+	if err != nil {
+		return nil, fmt.Errorf("读取容器状态失败: %w", friendlyExecErr(err))
+	}
+	state := map[string]any{
+		"target": target,
+	}
+	for _, field := range strings.Fields(strings.TrimSpace(string(out))) {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok || key == "" {
+			continue
+		}
+		switch key {
+		case "exit", "restarts":
+			if number, parseErr := strconv.Atoi(value); parseErr == nil {
+				state[key] = number
+				continue
+			}
+		}
+		state[key] = value
+	}
+	if status, _ := state["status"].(string); status == "" {
+		return nil, fmt.Errorf("容器 %q 未返回有效状态", target)
+	}
+	return state, nil
+}
+
+func waitForContainerState(target, want string, timeout time.Duration) (map[string]any, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		state, err := inspectContainerState(target)
+		if err == nil {
+			if status, _ := state["status"].(string); status == want {
+				return state, true
+			}
+		}
+		if time.Now().After(deadline) {
+			return state, false
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func newAuditID() string {
+	return fmt.Sprintf("act-%s-%04d", time.Now().Format("20060102-150405"), time.Now().Nanosecond()%10000)
+}
+
+func writeAuditRecord(id string, rec map[string]any) error {
 	rec["audit_id"] = id
 	rec["at"] = time.Now().Format(time.RFC3339)
 	if err := os.MkdirAll(diagActionAuditDir, 0o750); err != nil {
-		return id
+		return fmt.Errorf("创建审计目录失败: %w", err)
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
-		return id
+		return fmt.Errorf("序列化审计记录失败: %w", err)
 	}
 	path := filepath.Join(diagActionAuditDir, "actions-"+time.Now().Format("20060102")+".jsonl")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return id
+		return fmt.Errorf("打开审计文件失败: %w", err)
 	}
 	defer f.Close()
-	_, _ = f.Write(append(line, '\n'))
-	return id
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return fmt.Errorf("写入审计记录失败: %w", err)
+	}
+	return nil
+}
+
+func auditAction(rec map[string]any) (string, error) {
+	id := newAuditID()
+	return id, writeAuditRecord(id, rec)
+}
+
+func setAuditResult(resp *diagActionResponse, rec map[string]any) {
+	id, err := auditAction(rec)
+	setAuditResultForID(resp, id, err)
+}
+
+func setAuditResultForID(resp *diagActionResponse, id string, err error) {
+	resp.AuditID = id
+	if err != nil {
+		resp.AuditError = analysis.RedactText(err.Error())
+	}
+}
+
+func beginContainerWriteAudit(resp *diagActionResponse, rec map[string]any) (string, error) {
+	id := newAuditID()
+	err := writeAuditRecord(id, rec)
+	setAuditResultForID(resp, id, err)
+	return id, err
+}
+
+func auditBlockedContainerWrite(resp *diagActionResponse, req diagActionRequest, canonicalAction, result string, before map[string]any) error {
+	verified := false
+	resp.Before = before
+	resp.Verified = &verified
+	auditRecord := map[string]any{
+		"action": req.Action, "canonical_action": canonicalAction, "target": req.Target,
+		"operator": req.Operator, "ticket": req.Ticket, "reason": req.Reason,
+		"before": before, "expected_state": req.ExpectedState,
+		"verified": false, "write": true, "result": result, "audit_status": result,
+	}
+	addDiagAuditIdentity(auditRecord, req)
+	id, err := auditAction(auditRecord)
+	setAuditResultForID(resp, id, err)
+	if err != nil {
+		resp.Error = "AUDIT_FAILED"
+		resp.Output = "容器写操作未执行，但审计写入失败，结果不可确认。"
+	}
+	return err
+}
+
+func addDiagAuditIdentity(rec map[string]any, req diagActionRequest) {
+	rec["agent_id"] = req.AgentID
+	rec["environment_id"] = req.EnvironmentID
+	rec["source"] = req.Source
 }
 
 func handleDiagAction(w http.ResponseWriter, r *http.Request) {
@@ -994,7 +1158,7 @@ func handleDiagAction(w http.ResponseWriter, r *http.Request) {
 		resp.After = before
 		resp.Verified = &listening
 		resp.DurationMs = time.Since(started).Milliseconds()
-		resp.AuditID = auditAction(map[string]any{
+		setAuditResult(&resp, map[string]any{
 			"action": req.Action, "host": req.Host, "port": req.Port,
 			"operator": req.Operator, "ticket": req.Ticket, "reason": req.Reason,
 			"listening": listening, "write": false,
@@ -1012,14 +1176,14 @@ func handleDiagAction(w http.ResponseWriter, r *http.Request) {
 	if req.Action == "http_probe" {
 		probe := probeHTTPInProcess(req.Method, "http://"+req.Host+":"+strconv.Itoa(req.Port)+req.Path, diagProbePayloads[req.Payload])
 		resp.Probe = &probe
-		resp.Command = "in-process " + req.Method + " "+"http://"+req.Host+":"+strconv.Itoa(req.Port)+req.Path
+		resp.Command = "in-process " + req.Method + " " + "http://" + req.Host + ":" + strconv.Itoa(req.Port) + req.Path
 		resp.Output = fmt.Sprintf("dns=%dms connect=%dms ttfb=%dms total=%dms code=%d", probe.DNSMs, probe.ConnectMs, probe.TTFBMs, probe.TotalMs, probe.StatusCode)
 		if probe.Error != "" {
 			resp.Error = probe.Error
 			resp.ExitCode = -1
 		}
 		resp.DurationMs = probe.TotalMs
-		resp.AuditID = auditAction(map[string]any{
+		setAuditResult(&resp, map[string]any{
 			"action": req.Action, "host": req.Host, "port": req.Port, "path": req.Path,
 			"operator": req.Operator, "ticket": req.Ticket, "reason": req.Reason,
 			"total_ms": probe.TotalMs, "status_code": probe.StatusCode, "write": false,
@@ -1043,7 +1207,7 @@ func handleDiagAction(w http.ResponseWriter, r *http.Request) {
 			resp.ExitCode = -1
 		}
 		resp.DurationMs = probe.TotalMs
-		resp.AuditID = auditAction(map[string]any{
+		setAuditResult(&resp, map[string]any{
 			"action": req.Action, "target": req.Target, "host": req.Host, "port": req.Port,
 			"operator": req.Operator, "ticket": req.Ticket, "reason": req.Reason,
 			"total_ms": probe.TotalMs, "write": false,
@@ -1067,7 +1231,7 @@ func handleDiagAction(w http.ResponseWriter, r *http.Request) {
 			resp.ExitCode = -1
 		}
 		resp.DurationMs = probe.EnterMs + probe.TotalMs
-		resp.AuditID = auditAction(map[string]any{
+		setAuditResult(&resp, map[string]any{
 			"action": req.Action, "target": req.Target, "host": req.Host, "port": req.Port, "path": req.Path,
 			"operator": req.Operator, "ticket": req.Ticket, "reason": req.Reason,
 			"total_ms": probe.TotalMs, "enter_ms": probe.EnterMs, "status_code": probe.StatusCode, "write": false,
@@ -1079,10 +1243,106 @@ func handleDiagAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, resp)
 		return
 	}
+
+	canonicalAction := diagaction.Canonical(req.Action)
+	if isContainerWrite(canonicalAction) {
+		exists, err := dockerContainerExists(req.Target)
+		if err != nil {
+			resp.ExitCode = -1
+			resp.DurationMs = time.Since(started).Milliseconds()
+			resp.Error = "STATE_CHECK_FAILED"
+			resp.Output = analysis.RedactText("读取容器列表失败: " + err.Error())
+			auditErr := auditBlockedContainerWrite(&resp, req, canonicalAction, "state_check_failed", nil)
+			status := http.StatusBadGateway
+			if auditErr != nil {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, resp)
+			return
+		}
+		if !exists {
+			resp.ExitCode = -1
+			resp.DurationMs = time.Since(started).Milliseconds()
+			resp.Error = "NOT_FOUND"
+			resp.Output = fmt.Sprintf("容器 %q 不存在；写操作未执行", req.Target)
+			auditErr := auditBlockedContainerWrite(&resp, req, canonicalAction, "not_found", nil)
+			status := http.StatusNotFound
+			if auditErr != nil {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, resp)
+			return
+		}
+		beforeState, err := inspectContainerState(req.Target)
+		if err != nil {
+			resp.ExitCode = -1
+			resp.DurationMs = time.Since(started).Milliseconds()
+			resp.Error = "STATE_CHECK_FAILED"
+			resp.Output = analysis.RedactText(err.Error())
+			auditErr := auditBlockedContainerWrite(&resp, req, canonicalAction, "state_check_failed", nil)
+			status := http.StatusBadGateway
+			if auditErr != nil {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, resp)
+			return
+		}
+		before = beforeState
+		resp.Before = beforeState
+		if status, _ := beforeState["status"].(string); status != req.ExpectedState {
+			verified := false
+			resp.Verified = &verified
+			resp.Error = "STATE_CONFLICT"
+			resp.Output = fmt.Sprintf("container %s is %s, expected %s; write was not executed", req.Target, status, req.ExpectedState)
+			auditRecord := map[string]any{
+				"action": req.Action, "canonical_action": canonicalAction, "target": req.Target,
+				"operator": req.Operator, "ticket": req.Ticket, "reason": req.Reason,
+				"before": beforeState, "expected_state": req.ExpectedState,
+				"verified": false, "write": true, "result": "state_conflict", "audit_status": "state_conflict",
+			}
+			addDiagAuditIdentity(auditRecord, req)
+			setAuditResult(&resp, auditRecord)
+			writeJSON(w, http.StatusConflict, resp)
+			return
+		}
+	}
+
 	steps, err := buildDiagActionSteps(req)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		code := "CONFIG_INVALID"
+		var notFound *containerNotFoundError
+		if errors.As(err, &notFound) {
+			status = http.StatusNotFound
+			code = "NOT_FOUND"
+		}
+		writeJSON(w, status, map[string]any{
+			"error":   code,
+			"message": err.Error(),
+			"action":  req.Action,
+			"target":  req.Target,
+		})
 		return
+	}
+
+	auditID := ""
+	if isContainerWrite(canonicalAction) {
+		auditRecord := map[string]any{
+			"action": req.Action, "canonical_action": canonicalAction,
+			"target": req.Target, "operator": req.Operator, "ticket": req.Ticket, "reason": req.Reason,
+			"before": before, "expected_state": req.ExpectedState,
+			"write": true, "result": "pending", "audit_status": "pending",
+		}
+		addDiagAuditIdentity(auditRecord, req)
+		auditID, err = beginContainerWriteAudit(&resp, auditRecord)
+		if err != nil {
+			resp.ExitCode = -1
+			resp.DurationMs = time.Since(started).Milliseconds()
+			resp.Error = "AUDIT_FAILED"
+			resp.Output = "容器写操作因审计不可写而被阻止，未执行 Docker 命令。"
+			writeJSON(w, http.StatusServiceUnavailable, resp)
+			return
+		}
 	}
 
 	var outputs []string
@@ -1098,6 +1358,24 @@ func handleDiagAction(w http.ResponseWriter, r *http.Request) {
 			totalExit = exitCode
 			lastErr = errText
 			break
+		}
+	}
+
+	wantState := ""
+	if isContainerWrite(canonicalAction) && totalExit == 0 {
+		switch canonicalAction {
+		case "container_start", "container_restart":
+			wantState = "running"
+		case "container_stop":
+			wantState = "exited"
+		}
+		afterState, ok := waitForContainerState(req.Target, wantState, time.Duration(req.WaitSec)*time.Second)
+		after = afterState
+		resp.After = afterState
+		resp.Verified = &ok
+		if !ok {
+			totalExit = -1
+			lastErr = fmt.Sprintf("VERIFY_FAILED: container %s did not reach %s", req.Target, wantState)
 		}
 	}
 
@@ -1122,15 +1400,34 @@ func handleDiagAction(w http.ResponseWriter, r *http.Request) {
 	resp.Output = output
 	resp.Truncated = truncated
 	resp.DurationMs = time.Since(started).Milliseconds()
-	resp.Error = lastErr
+	resp.Error = analysis.RedactText(lastErr)
+	resp.Output = analysis.RedactText(output)
 
-	resp.AuditID = auditAction(map[string]any{
-		"action": req.Action, "target": req.Target, "host": req.Host, "port": req.Port,
+	auditRecord := map[string]any{
+		"action": req.Action, "canonical_action": canonicalAction,
+		"target": req.Target, "host": req.Host, "port": req.Port,
 		"operator": req.Operator, "ticket": req.Ticket, "reason": req.Reason,
 		"command": resp.Command, "exit_code": resp.ExitCode, "duration_ms": resp.DurationMs,
-		"before": before, "after": after, "verified": resp.Verified,
-		"output_preview": trimUTF8Bytes(output, 2048), "write": spec.write,
-	})
+		"before": before, "after": after, "expected_state": req.ExpectedState,
+		"verified": resp.Verified, "output_preview": analysis.RedactText(trimUTF8Bytes(output, 2048)),
+		"write": spec.write,
+	}
+	addDiagAuditIdentity(auditRecord, req)
+	if auditID == "" {
+		setAuditResult(&resp, auditRecord)
+	} else {
+		result := "completed"
+		if totalExit != 0 {
+			result = "failed"
+			if strings.HasPrefix(lastErr, "VERIFY_FAILED:") {
+				result = "verify_failed"
+			}
+		}
+		auditRecord["result"] = result
+		auditRecord["audit_status"] = result
+		err := writeAuditRecord(auditID, auditRecord)
+		setAuditResultForID(&resp, auditID, err)
+	}
 
 	status := http.StatusOK
 	if resp.ExitCode != 0 {

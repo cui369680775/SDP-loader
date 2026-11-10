@@ -19,8 +19,9 @@ import (
 // everything it can do, a human can do from the GUI, which keeps the Agent
 // path auditable and prevents "it worked for the AI but not for me".
 type ManagerClient struct {
-	base string
-	http *http.Client
+	base      string
+	http      *http.Client
+	authToken string
 }
 
 func NewManagerClient(base string) *ManagerClient {
@@ -28,6 +29,14 @@ func NewManagerClient(base string) *ManagerClient {
 		base: strings.TrimRight(base, "/"),
 		http: &http.Client{Timeout: 30 * time.Second},
 	}
+}
+
+// WithAuthToken attaches the Manager-issued credential to every request. The
+// token is held only on the client and is never copied into tool arguments,
+// result payloads or logs.
+func (c *ManagerClient) WithAuthToken(token string) *ManagerClient {
+	c.authToken = strings.TrimSpace(token)
+	return c
 }
 
 // APIError keeps the upstream status and body so a caller can tell a contract
@@ -72,6 +81,9 @@ func (c *ManagerClient) Post(ctx context.Context, path string, payload any, out 
 }
 
 func (c *ManagerClient) do(request *http.Request, out any) error {
+	if c.authToken != "" && request.Header.Get("Authorization") == "" {
+		request.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		return &APIError{Status: 0, Code: "MANAGER_UNREACHABLE", Message: err.Error()}
@@ -116,6 +128,9 @@ func (c *ManagerClient) Watch(ctx context.Context, query url.Values) (map[string
 		return nil, err
 	}
 	client := &http.Client{Timeout: watchHTTPTimeout(query.Get("timeout_ms"))}
+	if c.authToken != "" {
+		request.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, &APIError{Status: 0, Code: "MANAGER_UNREACHABLE", Message: err.Error()}

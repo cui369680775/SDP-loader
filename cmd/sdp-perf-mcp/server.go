@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 )
 
 // JSON-RPC 2.0 over MCP. This is intentionally a small, dependency-free
@@ -154,14 +155,16 @@ func nextActions(code string) []string {
 	}
 	return []string{"read message and the run/evidence payload; do not retry blindly"}
 }
+
 type ToolFunc func(ctx context.Context, args map[string]any) ToolResult
 
 type Server struct {
-	client *ManagerClient
-	tools  map[string]ToolDef
-	order  []string
-	funcs  map[string]ToolFunc
-	mu     sync.Mutex
+	client          *ManagerClient
+	tools           map[string]ToolDef
+	order           []string
+	funcs           map[string]ToolFunc
+	containerWrites bool
+	mu              sync.Mutex
 }
 
 func NewServer(client *ManagerClient) *Server {
@@ -172,6 +175,22 @@ func NewServer(client *ManagerClient) *Server {
 	server.registerReportTools()
 	server.registerDiagActionTool()
 	return server
+}
+
+// SetContainerWrites is the global capability gate for state-changing
+// container actions. It is deliberately one switch, not an RBAC matrix.
+func (s *Server) SetContainerWrites(enabled bool) {
+	s.containerWrites = enabled
+}
+
+func (s *Server) healthPayload() map[string]any {
+	return map[string]any{
+		"ok":               true,
+		"version":          Version,
+		"tools":            len(s.order),
+		"container_writes": s.containerWrites,
+		"time":             time.Now().UTC().Format(time.RFC3339),
+	}
 }
 
 // applyToolNameStyle rewrites dotted tool names to underscore form.

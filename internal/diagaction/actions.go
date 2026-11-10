@@ -16,6 +16,7 @@ package diagaction
 type Spec struct {
 	Write          bool
 	TimeoutSeconds int
+	AliasOf        string
 }
 
 const (
@@ -29,6 +30,9 @@ const (
 // Order is the presentation order used in error messages and tool enums.
 var Order = []string{
 	"container_list",
+	"container_status",
+	"container_logs",
+	"container_inspect",
 	"service_status",
 	"service_logs",
 	"port_probe",
@@ -38,6 +42,9 @@ var Order = []string{
 	"container_read",
 	"container_spec",
 	"tcp_probe",
+	"container_start",
+	"container_restart",
+	"container_stop",
 	"service_start",
 	"service_restart",
 	"service_stop",
@@ -50,23 +57,29 @@ var Order = []string{
 // Actions is the allowlist. Anything absent here cannot be executed at all:
 // the Agent validates against this table before building any argv.
 var Actions = map[string]Spec{
-	"container_list":  {Write: false, TimeoutSeconds: readTimeout},
-	"service_status":  {Write: false, TimeoutSeconds: readTimeout},
-	"service_logs":    {Write: false, TimeoutSeconds: readTimeout},
-	"port_probe":      {Write: false, TimeoutSeconds: readTimeout},
-	"etcd_status":     {Write: false, TimeoutSeconds: readTimeout},
-	"http_probe":      {Write: false, TimeoutSeconds: readTimeout},
-	"http_probe_in":   {Write: false, TimeoutSeconds: probeTimeout},
-	"container_read":  {Write: false, TimeoutSeconds: readTimeout},
-	"container_spec":  {Write: false, TimeoutSeconds: readTimeout},
-	"tcp_probe":       {Write: false, TimeoutSeconds: readTimeout},
-	"service_start":   {Write: true, TimeoutSeconds: serviceTimeout},
-	"service_restart": {Write: true, TimeoutSeconds: serviceTimeout},
-	"service_stop":    {Write: true, TimeoutSeconds: serviceTimeout},
-	"compose_up":      {Write: true, TimeoutSeconds: serviceTimeout},
-	"etcd_compact":    {Write: true, TimeoutSeconds: etcdTimeout},
-	"etcd_defrag":     {Write: true, TimeoutSeconds: defragTimeout},
-	"etcd_disarm":     {Write: true, TimeoutSeconds: etcdTimeout},
+	"container_list":    {Write: false, TimeoutSeconds: readTimeout},
+	"container_status":  {Write: false, TimeoutSeconds: readTimeout},
+	"container_logs":    {Write: false, TimeoutSeconds: readTimeout},
+	"container_inspect": {Write: false, TimeoutSeconds: readTimeout},
+	"service_status":    {Write: false, TimeoutSeconds: readTimeout, AliasOf: "container_status"},
+	"service_logs":      {Write: false, TimeoutSeconds: readTimeout, AliasOf: "container_logs"},
+	"port_probe":        {Write: false, TimeoutSeconds: readTimeout},
+	"etcd_status":       {Write: false, TimeoutSeconds: readTimeout},
+	"http_probe":        {Write: false, TimeoutSeconds: readTimeout},
+	"http_probe_in":     {Write: false, TimeoutSeconds: probeTimeout},
+	"container_read":    {Write: false, TimeoutSeconds: readTimeout},
+	"container_spec":    {Write: false, TimeoutSeconds: readTimeout},
+	"tcp_probe":         {Write: false, TimeoutSeconds: readTimeout},
+	"container_start":   {Write: true, TimeoutSeconds: serviceTimeout},
+	"container_restart": {Write: true, TimeoutSeconds: serviceTimeout},
+	"container_stop":    {Write: true, TimeoutSeconds: serviceTimeout},
+	"service_start":     {Write: true, TimeoutSeconds: serviceTimeout, AliasOf: "container_start"},
+	"service_restart":   {Write: true, TimeoutSeconds: serviceTimeout, AliasOf: "container_restart"},
+	"service_stop":      {Write: true, TimeoutSeconds: serviceTimeout, AliasOf: "container_stop"},
+	"compose_up":        {Write: true, TimeoutSeconds: serviceTimeout},
+	"etcd_compact":      {Write: true, TimeoutSeconds: etcdTimeout},
+	"etcd_defrag":       {Write: true, TimeoutSeconds: defragTimeout},
+	"etcd_disarm":       {Write: true, TimeoutSeconds: etcdTimeout},
 }
 
 // Lookup returns the spec for an action and whether it is allowed.
@@ -79,4 +92,14 @@ func Lookup(action string) (Spec, bool) {
 func IsWrite(action string) bool {
 	spec, ok := Actions[action]
 	return ok && spec.Write
+}
+
+// Canonical returns the action a call should be executed as. Legacy service_*
+// names remain callable, but every state transition and guard runs against one
+// container_* implementation so the two spellings cannot drift.
+func Canonical(action string) string {
+	if spec, ok := Actions[action]; ok && spec.AliasOf != "" {
+		return spec.AliasOf
+	}
+	return action
 }

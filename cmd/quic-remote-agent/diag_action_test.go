@@ -1,8 +1,15 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeDiagActionRejectsUnknownAction(t *testing.T) {
@@ -13,10 +20,27 @@ func TestNormalizeDiagActionRejectsUnknownAction(t *testing.T) {
 }
 
 func TestNormalizeDiagActionRequiresReasonForWrites(t *testing.T) {
-	for _, action := range []string{"service_restart", "service_stop", "compose_up", "etcd_compact", "etcd_defrag", "etcd_disarm"} {
-		req := diagActionRequest{Action: action, Target: "xd-sdp-admin"}
+	for _, action := range []string{"container_start", "container_restart", "container_stop", "service_restart", "service_stop", "compose_up", "etcd_compact", "etcd_defrag", "etcd_disarm"} {
+		req := diagActionRequest{Action: action, Target: "xd-sdp-admin", ExpectedState: "running"}
 		if err := normalizeDiagAction(&req); err == nil {
 			t.Fatalf("%s must require reason", action)
+		}
+	}
+}
+
+func TestNormalizeDiagActionContainerWritesRequireExpectedState(t *testing.T) {
+	for _, action := range []string{"container_start", "container_restart", "container_stop", "service_start", "service_restart", "service_stop"} {
+		req := diagActionRequest{Action: action, Target: "xd-sdp-admin", Reason: "change window"}
+		if err := normalizeDiagAction(&req); err == nil {
+			t.Fatalf("%s must require expected_state", action)
+		}
+		req.ExpectedState = "deleted"
+		if err := normalizeDiagAction(&req); err == nil {
+			t.Fatalf("%s must reject unknown expected_state", action)
+		}
+		req.ExpectedState = "running"
+		if err := normalizeDiagAction(&req); err != nil {
+			t.Fatalf("%s should accept running: %v", action, err)
 		}
 	}
 }
@@ -236,5 +260,408 @@ func TestBuildDiagActionStepsContainerSpec(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("container_spec must report %s: %s", want, joined)
 		}
+	}
+}
+
+func TestBuildDiagActionStepsContainerAliasesUseCanonicalDockerVerb(t *testing.T) {
+	for alias, want := range map[string]string{
+		"service_start":   "start",
+		"service_restart": "restart",
+		"service_stop":    "stop",
+	} {
+		previous := dockerContainerExists
+		t.Cleanup(func() { dockerContainerExists = previous })
+		dockerContainerExists = func(string) (bool, error) { return true, nil }
+		steps, err := buildDiagActionSteps(diagActionRequest{Action: alias, Target: "xd-sdp-controller", ExpectedState: "running"})
+		if err != nil {
+			t.Fatalf("%s: %v", alias, err)
+		}
+		if len(steps) != 1 || len(steps[0].argv) < 3 {
+			t.Fatalf("%s: unexpected steps: %v", alias, steps)
+		}
+		if steps[0].argv[1] != want {
+			t.Fatalf("%s must use docker %s, got %v", alias, want, steps[0].argv)
+		}
+	}
+}
+
+func TestContainerReadHasNoEnvironmentDump(t *testing.T) {
+	if _, ok := diagContainerReadCommands["env"]; ok {
+		t.Fatal("container_read must not expose /proc/1/environ")
+	}
+}
+
+func TestInspectContainerStateParsesFixedDockerOutput(t *testing.T) {
+	previous := dockerInspectOutput
+	t.Cleanup(func() { dockerInspectOutput = previous })
+	dockerInspectOutput = func(target string) ([]byte, error) {
+		if target != "xd-sdp-controller" {
+			t.Fatalf("target = %q", target)
+		}
+		return []byte("status=running exit=0 restarts=2 started=2026-11-02T08:00:00Z health=healthy\n"), nil
+	}
+	state, err := inspectContainerState("xd-sdp-controller")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state["status"] != "running" || state["exit"] != 0 || state["restarts"] != 2 || state["health"] != "healthy" {
+		t.Fatalf("unexpected state: %#v", state)
+	}
+}
+
+func TestInspectContainerStateFailsClosedOnDockerError(t *testing.T) {
+	previous := dockerInspectOutput
+	t.Cleanup(func() { dockerInspectOutput = previous })
+	dockerInspectOutput = func(string) ([]byte, error) {
+		return nil, errors.New("docker unavailable")
+	}
+	if _, err := inspectContainerState("xd-sdp-controller"); err == nil {
+		t.Fatal("Docker error must prevent a write")
+	}
+}
+
+func TestContainerWriteAuditUsesPendingThenSameIDResult(t *testing.T) {
+	previous := diagActionAuditDir
+	t.Cleanup(func() { diagActionAuditDir = previous })
+	diagActionAuditDir = t.TempDir()
+
+	var response diagActionResponse
+	id, err := beginContainerWriteAudit(&response, map[string]any{
+		"action": "container_restart", "result": "pending", "audit_status": "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.AuditID != id || response.AuditError != "" {
+		t.Fatalf("pending audit response = %+v", response)
+	}
+	if err := writeAuditRecord(id, map[string]any{
+		"action": "container_restart", "result": "completed", "audit_status": "completed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := os.ReadDir(diagActionAuditDir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("audit files = %v, err=%v", files, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(diagActionAuditDir, files[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("audit lines = %d, want 2: %s", len(lines), raw)
+	}
+	var records []map[string]any
+	for _, line := range lines {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, record)
+	}
+	if records[0]["audit_id"] != id || records[1]["audit_id"] != id {
+		t.Fatalf("pending and final records must share an audit id: %v", records)
+	}
+	if records[0]["result"] != "pending" || records[1]["result"] != "completed" {
+		t.Fatalf("unexpected audit lifecycle: %v", records)
+	}
+}
+
+func TestContainerWriteAuditRecordsControlIdentity(t *testing.T) {
+	previousDir := diagActionAuditDir
+	previousInspect := dockerInspectOutput
+	previousRunner := runDiagActionStep
+	previousExists := dockerContainerExists
+	t.Cleanup(func() {
+		diagActionAuditDir = previousDir
+		dockerInspectOutput = previousInspect
+		runDiagActionStep = previousRunner
+		dockerContainerExists = previousExists
+	})
+
+	diagActionAuditDir = t.TempDir()
+	dockerContainerExists = func(string) (bool, error) { return true, nil }
+	dockerInspectOutput = func(string) ([]byte, error) {
+		return []byte("status=running exit=0 restarts=0 started=2026-11-02T08:00:00Z health=healthy"), nil
+	}
+	runDiagActionStep = func(diagActionStep) (int, string, string, time.Duration) {
+		return 0, "", "", 0
+	}
+
+	body := `{"action":"container_restart","target":"xd-sdp-controller","reason":"approved","expected_state":"running","wait_sec":1,"agent_id":"agt-103","environment_id":"103","source":"mcp"}`
+	response := httptest.NewRecorder()
+	handleDiagAction(response, httptest.NewRequest(http.MethodPost, "/api/diag/action", strings.NewReader(body)))
+	if response.Code != http.StatusOK {
+		t.Fatalf("container restart status = %d body=%s", response.Code, response.Body.String())
+	}
+
+	files, err := os.ReadDir(diagActionAuditDir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("audit files = %v, err=%v", files, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(diagActionAuditDir, files[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("audit lines = %d, want 2: %s", len(lines), raw)
+	}
+	for index, line := range lines {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["agent_id"] != "agt-103" || record["environment_id"] != "103" || record["source"] != "mcp" {
+			t.Fatalf("audit record %d lacks control identity: %v", index, record)
+		}
+	}
+}
+
+func TestContainerWriteFailsClosedWhenPendingAuditCannotBeWritten(t *testing.T) {
+	previousDir := diagActionAuditDir
+	previousInspect := dockerInspectOutput
+	previousExists := dockerContainerExists
+	t.Cleanup(func() {
+		diagActionAuditDir = previousDir
+		dockerInspectOutput = previousInspect
+		dockerContainerExists = previousExists
+	})
+
+	blockedPath := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blockedPath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diagActionAuditDir = blockedPath
+	dockerInspectOutput = func(string) ([]byte, error) {
+		return []byte("status=running exit=0 restarts=0 started=2026-11-02T08:00:00Z health=healthy"), nil
+	}
+	dockerContainerExists = func(string) (bool, error) { return true, nil }
+
+	body := `{"action":"container_restart","target":"xd-sdp-controller","reason":"approved","expected_state":"running","wait_sec":1}`
+	response := httptest.NewRecorder()
+	handleDiagAction(response, httptest.NewRequest(http.MethodPost, "/api/diag/action", strings.NewReader(body)))
+
+	var payload diagActionResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v body=%s", err, response.Body.String())
+	}
+	if response.Code != http.StatusServiceUnavailable || payload.Error != "AUDIT_FAILED" {
+		t.Fatalf("pre-audit failure must fail closed: status=%d payload=%+v", response.Code, payload)
+	}
+	if payload.AuditID == "" || payload.AuditError == "" {
+		t.Fatalf("audit failure must be visible: %+v", payload)
+	}
+}
+
+func TestContainerWriteStateConflictDoesNotRunDocker(t *testing.T) {
+	previousDir := diagActionAuditDir
+	previousExists := dockerContainerExists
+	previousInspect := dockerInspectOutput
+	previousRunner := runDiagActionStep
+	t.Cleanup(func() {
+		diagActionAuditDir = previousDir
+		dockerContainerExists = previousExists
+		dockerInspectOutput = previousInspect
+		runDiagActionStep = previousRunner
+	})
+	diagActionAuditDir = t.TempDir()
+	dockerContainerExists = func(string) (bool, error) { return true, nil }
+	dockerInspectOutput = func(string) ([]byte, error) {
+		return []byte("status=exited exit=1 restarts=0 started=2026-11-02T08:00:00Z health=-"), nil
+	}
+	called := false
+	runDiagActionStep = func(diagActionStep) (int, string, string, time.Duration) {
+		called = true
+		return 0, "", "", 0
+	}
+
+	body := `{"action":"container_restart","target":"xd-sdp-controller","reason":"approved","expected_state":"running","wait_sec":1}`
+	response := httptest.NewRecorder()
+	handleDiagAction(response, httptest.NewRequest(http.MethodPost, "/api/diag/action", strings.NewReader(body)))
+
+	var payload diagActionResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusConflict || payload.Error != "STATE_CONFLICT" {
+		t.Fatalf("state mismatch must be rejected: status=%d payload=%+v", response.Code, payload)
+	}
+	if called {
+		t.Fatal("Docker write ran despite expected_state mismatch")
+	}
+}
+
+func TestContainerWriteNotFoundIsAuditedWithoutRunningDocker(t *testing.T) {
+	previousDir := diagActionAuditDir
+	previousExists := dockerContainerExists
+	previousRunner := runDiagActionStep
+	t.Cleanup(func() {
+		diagActionAuditDir = previousDir
+		dockerContainerExists = previousExists
+		runDiagActionStep = previousRunner
+	})
+
+	diagActionAuditDir = t.TempDir()
+	dockerContainerExists = func(string) (bool, error) { return false, nil }
+	called := false
+	runDiagActionStep = func(diagActionStep) (int, string, string, time.Duration) {
+		called = true
+		return 0, "", "", 0
+	}
+
+	body := `{"action":"container_restart","target":"missing-container","reason":"approved","expected_state":"running","wait_sec":1}`
+	response := httptest.NewRecorder()
+	handleDiagAction(response, httptest.NewRequest(http.MethodPost, "/api/diag/action", strings.NewReader(body)))
+
+	var payload diagActionResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusNotFound || payload.Error != "NOT_FOUND" {
+		t.Fatalf("missing container must be rejected as NOT_FOUND: status=%d payload=%+v", response.Code, payload)
+	}
+	if payload.AuditID == "" || payload.AuditError != "" {
+		t.Fatalf("missing container attempt must be audited: %+v", payload)
+	}
+	if called {
+		t.Fatal("Docker write ran for a missing container")
+	}
+	files, err := os.ReadDir(diagActionAuditDir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("audit files = %v, err=%v", files, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(diagActionAuditDir, files[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &record); err != nil {
+		t.Fatal(err)
+	}
+	if record["result"] != "not_found" || record["audit_status"] != "not_found" {
+		t.Fatalf("unexpected missing-container audit: %v", record)
+	}
+}
+
+func TestContainerStatusNotFoundUsesStructuredError(t *testing.T) {
+	previousExists := dockerContainerExists
+	t.Cleanup(func() { dockerContainerExists = previousExists })
+	dockerContainerExists = func(string) (bool, error) { return false, nil }
+
+	body := `{"action":"container_status","target":"missing-container"}`
+	response := httptest.NewRecorder()
+	handleDiagAction(response, httptest.NewRequest(http.MethodPost, "/api/diag/action", strings.NewReader(body)))
+
+	var payload map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusNotFound || payload["error"] != "NOT_FOUND" {
+		t.Fatalf("missing container status must be NOT_FOUND: status=%d payload=%v", response.Code, payload)
+	}
+	if payload["action"] != "container_status" || payload["target"] != "missing-container" {
+		t.Fatalf("structured error must retain action and target: %v", payload)
+	}
+}
+
+func TestContainerWriteStateCheckFailureIsAuditedWithoutRunningDocker(t *testing.T) {
+	previousDir := diagActionAuditDir
+	previousExists := dockerContainerExists
+	previousInspect := dockerInspectOutput
+	previousRunner := runDiagActionStep
+	t.Cleanup(func() {
+		diagActionAuditDir = previousDir
+		dockerContainerExists = previousExists
+		dockerInspectOutput = previousInspect
+		runDiagActionStep = previousRunner
+	})
+
+	diagActionAuditDir = t.TempDir()
+	dockerContainerExists = func(string) (bool, error) { return true, nil }
+	dockerInspectOutput = func(string) ([]byte, error) {
+		return nil, errors.New("docker daemon unavailable")
+	}
+	called := false
+	runDiagActionStep = func(diagActionStep) (int, string, string, time.Duration) {
+		called = true
+		return 0, "", "", 0
+	}
+
+	body := `{"action":"container_restart","target":"xd-sdp-controller","reason":"approved","expected_state":"running","wait_sec":1}`
+	response := httptest.NewRecorder()
+	handleDiagAction(response, httptest.NewRequest(http.MethodPost, "/api/diag/action", strings.NewReader(body)))
+
+	var payload diagActionResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusBadGateway || payload.Error != "STATE_CHECK_FAILED" {
+		t.Fatalf("state check failure must be reported: status=%d payload=%+v", response.Code, payload)
+	}
+	if payload.AuditID == "" || payload.AuditError != "" {
+		t.Fatalf("state check failure must be audited: %+v", payload)
+	}
+	if called {
+		t.Fatal("Docker write ran after a failed state check")
+	}
+}
+
+func TestContainerWriteVerificationFailureIsReported(t *testing.T) {
+	previousDir := diagActionAuditDir
+	previousInspect := dockerInspectOutput
+	previousRunner := runDiagActionStep
+	previousExists := dockerContainerExists
+	t.Cleanup(func() {
+		diagActionAuditDir = previousDir
+		dockerInspectOutput = previousInspect
+		runDiagActionStep = previousRunner
+		dockerContainerExists = previousExists
+	})
+	diagActionAuditDir = t.TempDir()
+	dockerContainerExists = func(string) (bool, error) { return true, nil }
+	inspects := 0
+	dockerInspectOutput = func(string) ([]byte, error) {
+		inspects++
+		if inspects == 1 {
+			return []byte("status=running exit=0 restarts=0 started=2026-11-02T08:00:00Z health=healthy"), nil
+		}
+		return []byte("status=exited exit=1 restarts=0 started=2026-11-02T08:00:00Z health=-"), nil
+	}
+	runDiagActionStep = func(diagActionStep) (int, string, string, time.Duration) {
+		return 0, "", "", 0
+	}
+
+	body := `{"action":"container_restart","target":"xd-sdp-controller","reason":"approved","expected_state":"running","wait_sec":1}`
+	response := httptest.NewRecorder()
+	handleDiagAction(response, httptest.NewRequest(http.MethodPost, "/api/diag/action", strings.NewReader(body)))
+
+	var payload diagActionResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusBadGateway || !strings.HasPrefix(payload.Error, "VERIFY_FAILED") {
+		t.Fatalf("post-write mismatch must be visible: status=%d payload=%+v", response.Code, payload)
+	}
+	if payload.AuditID == "" || payload.Before == nil || payload.After == nil {
+		t.Fatalf("verification failure must retain audit and state evidence: %+v", payload)
+	}
+}
+
+func TestWaitForContainerStateUsesBoundedTimeout(t *testing.T) {
+	previous := dockerInspectOutput
+	t.Cleanup(func() { dockerInspectOutput = previous })
+	dockerInspectOutput = func(string) ([]byte, error) {
+		return []byte("status=exited exit=1 restarts=0 started=2026-11-02T08:00:00Z health=-"), nil
+	}
+	started := time.Now()
+	state, ok := waitForContainerState("xd-sdp-controller", "running", 20*time.Millisecond)
+	if ok || state["status"] != "exited" {
+		t.Fatalf("state verification must report the observed state: ok=%t state=%v", ok, state)
+	}
+	if time.Since(started) > time.Second {
+		t.Fatal("state verification exceeded its small test timeout")
 	}
 }

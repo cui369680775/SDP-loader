@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -55,6 +56,7 @@ func main() {
 	managerURL := flag.String("manager", "http://127.0.0.1:18081", "Manager base URL")
 	listen := flag.String("listen", "", "Serve MCP over HTTP on this address (e.g. 127.0.0.1:18089); empty means stdio")
 	toolStyle := flag.String("tool-name-style", "dotted", "Advertised tool names: dotted (diag.action) or underscore (diag_action)")
+	containerWrites := flag.Bool("allow-container-writes", false, "Enable state-changing container actions")
 	flag.Parse()
 
 	// A host that joins its argument list into one string (DSH did) turns
@@ -64,8 +66,9 @@ func main() {
 	if err := verifyManagerURL(*managerURL, os.Args[1:]); err != nil {
 		log.Fatal(err)
 	}
-	client := NewManagerClient(*managerURL)
+	client := NewManagerClient(*managerURL).WithAuthToken(os.Getenv("SDP_MCP_MANAGER_TOKEN"))
 	server := NewServer(client)
+	server.SetContainerWrites(*containerWrites)
 	if err := server.applyToolNameStyle(*toolStyle); err != nil {
 		log.Fatal(err)
 	}
@@ -84,27 +87,42 @@ func main() {
 		return
 	}
 
-	if err := serveHTTP(ctx, server, *listen, *managerURL); err != nil {
+	if err := serveHTTP(ctx, server, *listen, *managerURL, os.Getenv("SDP_MCP_HTTP_TOKEN")); err != nil {
 		log.Fatal(err)
 	}
 }
 
 // serveHTTP is the streamable-http transport: one POST per JSON-RPC message,
 // plus a health endpoint for liveness checks.
-func serveHTTP(ctx context.Context, server *Server, listen, managerURL string) error {
+func serveHTTP(ctx context.Context, server *Server, listen, managerURL, httpToken string) error {
+	if strings.TrimSpace(httpToken) == "" {
+		return fmt.Errorf("SDP_MCP_HTTP_TOKEN is required when -listen is set")
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": Version, "tools": len(server.order)})
+		_ = json.NewEncoder(w).Encode(server.healthPayload())
 	})
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Mcp-Session-Id")
 		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		token := r.Header.Get("Authorization")
+		if token == "" {
+			token = r.Header.Get("X-MCP-Token")
+		}
+		if strings.TrimSpace(httpToken) == "" || !tokenMatches(token, httpToken) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":   "UNAUTHORIZED",
+				"message": "a valid MCP service token is required",
+			})
 			return
 		}
 		// A tool call may legitimately wait on run.watch, so the body read is
@@ -143,4 +161,19 @@ func serveHTTP(ctx context.Context, server *Server, listen, managerURL string) e
 		return fmt.Errorf("serve: %w", err)
 	}
 	return nil
+}
+
+func tokenMatches(header, want string) bool {
+	const prefix = "Bearer "
+	header = strings.TrimSpace(header)
+	got := header
+	if len(header) > len(prefix) && strings.EqualFold(header[:len(prefix)], prefix) {
+		got = strings.TrimSpace(header[len(prefix):])
+	}
+	got = strings.TrimSpace(got)
+	want = strings.TrimSpace(want)
+	if got == "" || want == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }

@@ -53,14 +53,47 @@ type mcpService struct {
 	// generation identifies the current child, so a reaper from a previous
 	// start cannot mark a freshly started child as dead. Reading m.proc from
 	// the goroutine would race with start()/stop().
-	generation atomic.Int64
+	generation      atomic.Int64
+	controlToken    string
+	httpToken       string
+	httpTokenSource string
+	httpTokenAuto   bool
+	allowWrites     bool
+	// manageMCP is false for tests that only need an MCP tool source; the
+	// process-wide test source is started lazily by mcp().
+	manageMCP bool
 }
 
 func newMCPService(binPath, managerURL string, port int) *mcpService {
 	if port == 0 {
 		port = mcpDefaultPort
 	}
-	return &mcpService{binPath: resolveMCPBinary(binPath), manager: managerURL, port: port}
+	return &mcpService{
+		binPath:         resolveMCPBinary(binPath),
+		manager:         managerURL,
+		port:            port,
+		httpToken:       processMCPHTTPToken(),
+		httpTokenSource: "process",
+		httpTokenAuto:   strings.TrimSpace(os.Getenv("SDP_MCP_HTTP_TOKEN")) == "",
+		manageMCP:       true,
+	}
+}
+
+func (m *mcpService) configureSecurity(managerToken, httpToken string, allowWrites bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.controlToken = strings.TrimSpace(managerToken)
+	m.httpToken = strings.TrimSpace(httpToken)
+	m.httpTokenAuto = m.httpToken == ""
+	m.allowWrites = allowWrites
+}
+
+func (m *mcpService) configureHTTPToken(token, source string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.httpToken = strings.TrimSpace(token)
+	m.httpTokenSource = strings.TrimSpace(source)
+	m.httpTokenAuto = m.httpTokenSource == "" || m.httpTokenSource == "process"
 }
 
 // resolveMCPBinary finds the adapter in the layouts we actually ship.
@@ -126,16 +159,20 @@ func (m *mcpService) probe() (mcpHealth, bool) {
 }
 
 type mcpStatus struct {
-	Running       bool   `json:"running"`
-	Exposed       bool   `json:"exposed"`
-	Port          int    `json:"port"`
-	Endpoint      string `json:"endpoint"`
-	Tools         int    `json:"tools"`
-	Version       string `json:"version"`
-	PID           int    `json:"pid"`
-	StartedAt     string `json:"started_at"`
-	LastError     string `json:"last_error"`
-	BinaryPresent bool   `json:"binary_present"`
+	Running             bool   `json:"running"`
+	Exposed             bool   `json:"exposed"`
+	Port                int    `json:"port"`
+	Endpoint            string `json:"endpoint"`
+	Tools               int    `json:"tools"`
+	Version             string `json:"version"`
+	PID                 int    `json:"pid"`
+	StartedAt           string `json:"started_at"`
+	LastError           string `json:"last_error"`
+	BinaryPresent       bool   `json:"binary_present"`
+	AuthRequired        bool   `json:"auth_required"`
+	ContainerWrites     bool   `json:"container_writes"`
+	HTTPTokenConfigured bool   `json:"http_token_configured"`
+	HTTPTokenSource     string `json:"http_token_source"`
 }
 
 func (m *mcpService) status() mcpStatus {
@@ -144,14 +181,18 @@ func (m *mcpService) status() mcpStatus {
 	health, healthy := m.probe()
 	_, statErr := os.Stat(m.binPath)
 	status := mcpStatus{
-		Running:       healthy,
-		Exposed:       m.expose,
-		Port:          m.port,
-		Endpoint:      fmt.Sprintf("http://%s:%d/mcp", hostForDisplay(m.expose), m.port),
-		Tools:         health.Tools,
-		Version:       health.Version,
-		LastError:     m.lastError,
-		BinaryPresent: statErr == nil,
+		Running:             healthy,
+		Exposed:             m.expose,
+		Port:                m.port,
+		Endpoint:            fmt.Sprintf("http://%s:%d/mcp", hostForDisplay(m.expose), m.port),
+		Tools:               health.Tools,
+		Version:             health.Version,
+		LastError:           m.lastError,
+		BinaryPresent:       statErr == nil,
+		AuthRequired:        true,
+		ContainerWrites:     m.allowWrites,
+		HTTPTokenConfigured: !m.httpTokenAuto,
+		HTTPTokenSource:     m.httpTokenSource,
 	}
 	if m.proc != nil {
 		status.PID = m.proc.Pid
@@ -174,6 +215,21 @@ func hostForDisplay(exposed bool) string {
 func (m *mcpService) start(expose bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.startLocked(expose)
+}
+
+func (m *mcpService) startLocked(expose bool) error {
+	if !m.manageMCP {
+		return nil
+	}
+	if strings.TrimSpace(m.httpToken) == "" {
+		m.lastError = "MCP HTTP service token is not configured"
+		return fmt.Errorf("%s", m.lastError)
+	}
+	if m.allowWrites && strings.TrimSpace(m.controlToken) == "" {
+		m.lastError = "container writes require an MCP control credential"
+		return fmt.Errorf("%s", m.lastError)
+	}
 	if _, healthy := m.probe(); healthy {
 		if m.proc == nil {
 			// Something else already owns 18089 (a previous Manager that was
@@ -195,6 +251,10 @@ func (m *mcpService) start(expose bool) error {
 			return err
 		}
 	}
+	if expose && m.httpTokenAuto {
+		m.lastError = "对外开放 MCP 前必须通过 SDP_MCP_HTTP_TOKEN 配置服务令牌"
+		return fmt.Errorf("%s", m.lastError)
+	}
 	if _, err := os.Stat(m.binPath); err != nil {
 		m.lastError = fmt.Sprintf("MCP 二进制不存在：%s", m.binPath)
 		return fmt.Errorf("%s", m.lastError)
@@ -205,7 +265,17 @@ func (m *mcpService) start(expose bool) error {
 		"-listen", m.listenAddr(),
 		"-tool-name-style", "underscore",
 	}
+	if m.allowWrites {
+		args = append(args, "-allow-container-writes")
+	}
 	cmd := exec.Command(m.binPath, args...)
+	cmd.Env = os.Environ()
+	if m.controlToken != "" {
+		cmd.Env = append(cmd.Env, "SDP_MCP_MANAGER_TOKEN="+m.controlToken)
+	}
+	if m.httpToken != "" {
+		cmd.Env = append(cmd.Env, "SDP_MCP_HTTP_TOKEN="+m.httpToken)
+	}
 	applyHiddenProcess(cmd)
 	cmd.Dir = filepath.Dir(m.binPath)
 	cmd.Stdout = os.Stdout
@@ -256,6 +326,28 @@ func (m *mcpService) start(expose bool) error {
 	_ = m.stopLocked()
 	m.lastError = "MCP 启动后健康检查未通过"
 	return fmt.Errorf("%s", m.lastError)
+}
+
+// replaceHTTPToken updates the token and restarts an already-running child so
+// connected agents are forced through the new credential immediately.
+func (m *mcpService) replaceHTTPToken(token, source string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	wasRunning := m.proc != nil
+	wasExposed := m.expose
+	if wasRunning {
+		if err := m.stopLocked(); err != nil {
+			return err
+		}
+	}
+	m.httpToken = strings.TrimSpace(token)
+	m.httpTokenSource = strings.TrimSpace(source)
+	m.httpTokenAuto = m.httpTokenSource == "" || m.httpTokenSource == "process"
+	m.lastError = ""
+	if !wasRunning {
+		return nil
+	}
+	return m.startLocked(wasExposed)
 }
 
 func (m *mcpService) stop() error {

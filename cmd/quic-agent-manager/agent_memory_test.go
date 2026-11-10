@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +33,48 @@ func TestMemorySavesAndLoadsSession(t *testing.T) {
 	}
 	if time.Since(updated) > time.Minute {
 		t.Fatalf("updated timestamp looks wrong: %v", updated)
+	}
+}
+
+func TestStoredSessionSystemPromptIsSanitizedButEvidenceIsPreserved(t *testing.T) {
+	memory := NewAgentMemory(t.TempDir())
+	if err := memory.ensure(); err != nil {
+		t.Fatal(err)
+	}
+	legacy := storedSession{
+		ID:      "chat-legacy",
+		Updated: time.Now(),
+		Messages: []llmclient.Message{
+			{Role: "system", Content: "只看 103/104/27 和 10.19.174.103。"},
+			{Role: "user", Content: "检查 10.19.240.28 上的容器"},
+			{Role: "tool", Content: `{"host":"10.19.240.28","status":"running"}`},
+		},
+	}
+	raw, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(memory.sessionDir(), "chat-legacy.json")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := memory.SanitizeStoredSystemMessages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed != 1 {
+		t.Fatalf("changed sessions = %d, want 1", changed)
+	}
+	messages, _, ok := memory.LoadSession("chat-legacy")
+	if !ok {
+		t.Fatal("session must still load")
+	}
+	if skillIPv4Pattern.MatchString(messages[0].Content) || strings.Contains(messages[0].Content, "103/104/27") {
+		t.Fatalf("system prompt still contains deployment data: %s", messages[0].Content)
+	}
+	if !strings.Contains(messages[1].Content, "10.19.240.28") ||
+		!strings.Contains(messages[2].Content, "10.19.240.28") {
+		t.Fatal("user/tool evidence must remain intact")
 	}
 }
 
@@ -207,7 +250,7 @@ func TestSkillFileWithoutFrontmatterUsesFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 	skill := library.Get("my-skill")
-	if skill.Name != "my-skill" || skill.SystemHint != "只看 27 环境。" {
+	if skill.Name != "my-skill" || skill.SystemHint != "只看 运行时目标。" {
 		t.Fatalf("filename fallback failed: %#v", skill)
 	}
 }

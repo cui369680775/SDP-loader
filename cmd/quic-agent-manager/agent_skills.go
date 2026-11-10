@@ -16,8 +16,10 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -42,9 +44,20 @@ var (
 		"env_list", "env_validate", "agent_list", "run_status",
 		"run_watch", "evidence_get", "diag_collect", "matrix_status",
 	}
-	skillRunTools = []string{
+	skillGeneralTools = append(append([]string{}, skillReadTools...), "diag_action")
+	skillRunTools     = []string{
 		"plan_create", "run_apply", "run_stop", "run_finalize", "evidence_upsert",
 	}
+)
+
+const skillAddressPlaceholder = "运行时地址（请通过 agent_list 查询）"
+
+var (
+	skillIPv4Pattern = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	skillAliasSeq    = regexp.MustCompile(`\b(?:27|28|29|30|103|104)(?:\s*[/、,，]\s*(?:27|28|29|30|103|104))+\b`)
+	skillAliasLabel  = regexp.MustCompile(`(?i)(环境|节点|Agent|地址)\s*(?:编号|ID|标识)?\s*(?:27|28|29|30|103|104)\b|\b(?:27|28|29|30|103|104)\s*(?:号)?(?:环境|节点|Agent|地址)`)
+	skillEnvID       = regexp.MustCompile(`\b(?:103|104)\b`)
+	skillShortAlias  = regexp.MustCompile(`\b(?:27|28|29|30)\b\s*(?:环境|节点|Agent|地址|的)`)
 )
 
 func builtinSkills() []Skill {
@@ -63,7 +76,7 @@ func builtinSkills() []Skill {
 		{
 			Name:        "anomaly_triage",
 			Title:       "异常定位",
-			Description: "压测报错、容量上不去、数据不可信时，按域归因。",
+			Description: "压测报错、容量上不去、数据不可信，或需要排查 Agent 容器、服务与端口时使用。",
 			SystemHint: "先取 diag_collect 和 run_status，判断问题属于 Agent 执行端、WireGuard 网关还是认证控制层。" +
 				"不要在没有证据时把失败归因为被测产品容量不足：Agent 的 CPU/内存/fd 耗尽同样会造成创建失败。" +
 				"每次只读动作可以直接执行；重启类动作必须先说明理由再请求批准。",
@@ -83,10 +96,10 @@ func builtinSkills() []Skill {
 		{
 			Name:        "env_compare",
 			Title:       "三环境对比",
-			Description: "对比 103/104/27 在同一指标上的差异，并解释差异来自配置还是瓶颈。",
+			Description: "对比多个测试环境在同一指标上的差异，并解释差异来自配置还是瓶颈。",
 			SystemHint: "先确认三份数据口径一致（协议、单位、阶梯、判定阈值）。口径不一致时先说明，不要直接比大小。" +
 				"差异要落到配置（核数/内存）或瓶颈（客户端 fd、Mock backlog、accessPolicy 串行）上，" +
-				"不能只说「27 更快」。",
+				"不能用环境编号代替具体证据。",
 			Tools:          append([]string{}, skillReadTools...),
 			OutputContract: "对比表（三列同单位）→ 倍率 → 差异归因 → 口径风险提示。",
 		},
@@ -101,8 +114,8 @@ func defaultSkill() Skill {
 		Name:           "general",
 		Title:          "通用问答",
 		Description:    "不限定场景，只读排查与数据查询。",
-		SystemHint:     "按问题自行选择只读工具。涉及写操作时先说明理由。",
-		Tools:          append([]string{}, skillReadTools...),
+		SystemHint:     "按问题自行选择工具。涉及 Agent 地址或容器诊断时先查 agent_list，再调用 diag_action；写操作必须先说明理由并等待批准。",
+		Tools:          append([]string{}, skillGeneralTools...),
 		OutputContract: "先结论后依据，数值必须带单位和来源。",
 		Source:         "builtin",
 	}
@@ -130,6 +143,7 @@ func (l *SkillLibrary) List() []Skill {
 		order = append(order, skill.Name)
 	}
 	for _, skill := range l.loadFiles() {
+		skill, _ = sanitizeSkillDeploymentRefs(skill)
 		if _, exists := byName[skill.Name]; !exists {
 			order = append(order, skill.Name)
 		}
@@ -249,9 +263,74 @@ func parseSkillFile(fileName, raw string) (Skill, bool) {
 		return Skill{}, false
 	}
 	if len(skill.Tools) == 0 {
-		skill.Tools = append([]string{}, skillReadTools...)
+		skill.Tools = append([]string{}, skillGeneralTools...)
 	}
+	skill, _ = sanitizeSkillDeploymentRefs(skill)
 	return skill, true
+}
+
+// Skills are reusable method prompts, not deployment inventory. Strip concrete
+// IPs and known testbed aliases before they reach the model or are written back
+// to disk; the live identifier must come from agent_list at call time.
+func sanitizeSkillDeploymentRefs(skill Skill) (Skill, bool) {
+	originalTitle := skill.Title
+	originalDescription := skill.Description
+	originalHint := skill.SystemHint
+	originalContract := skill.OutputContract
+	skill.Title = sanitizeSkillText(skill.Title)
+	skill.Description = sanitizeSkillText(skill.Description)
+	skill.SystemHint = sanitizeSkillText(skill.SystemHint)
+	skill.OutputContract = sanitizeSkillText(skill.OutputContract)
+	changed := skill.Title != originalTitle ||
+		skill.Description != originalDescription ||
+		skill.SystemHint != originalHint ||
+		skill.OutputContract != originalContract
+	return skill, changed
+}
+
+func sanitizeSkillText(value string) string {
+	value = skillIPv4Pattern.ReplaceAllStringFunc(value, func(candidate string) string {
+		if net.ParseIP(candidate) == nil {
+			return candidate
+		}
+		return skillAddressPlaceholder
+	})
+	value = skillAliasSeq.ReplaceAllString(value, "多个运行时目标")
+	value = skillAliasLabel.ReplaceAllString(value, "运行时目标")
+	value = skillShortAlias.ReplaceAllString(value, "运行时目标")
+	return skillEnvID.ReplaceAllString(value, "运行时环境")
+}
+
+// SanitizeStoredSkills upgrades legacy files once at startup. Runtime filtering
+// alone would hide the address from the model but leave it persisted on disk.
+func (l *SkillLibrary) SanitizeStoredSkills() (int, error) {
+	entries, err := os.ReadDir(l.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	changed := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		path := filepath.Join(l.dir, entry.Name())
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return changed, err
+		}
+		clean := sanitizeSkillText(string(raw))
+		if clean == string(raw) {
+			continue
+		}
+		if err := writeFileAtomic(path, []byte(clean), 0o644); err != nil {
+			return changed, err
+		}
+		changed++
+	}
+	return changed, nil
 }
 
 // prompt renders the skill as a system-prompt section.

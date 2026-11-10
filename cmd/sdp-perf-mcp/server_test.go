@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -15,6 +16,25 @@ func newTestServer(t *testing.T, handler http.HandlerFunc) (*Server, *httptest.S
 	upstream := httptest.NewServer(handler)
 	t.Cleanup(upstream.Close)
 	return NewServer(NewManagerClient(upstream.URL)), upstream
+}
+
+func TestToolMetadataContainsNoDeploymentRefs(t *testing.T) {
+	server := NewServer(NewManagerClient("http://127.0.0.1:1"))
+	ipv4 := regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	alias := regexp.MustCompile(`\b(?:27|28|29|103|104)\b`)
+	for _, name := range server.order {
+		raw, err := json.Marshal(server.tools[name])
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		if match := ipv4.FindString(text); match != "" {
+			t.Fatalf("%s exposes deployment address %s", name, match)
+		}
+		if match := alias.FindString(text); match != "" {
+			t.Fatalf("%s exposes deployment alias %s", name, match)
+		}
+	}
 }
 
 func decodeResponse(t *testing.T, response *rpcResponse) (map[string]any, ToolResult) {

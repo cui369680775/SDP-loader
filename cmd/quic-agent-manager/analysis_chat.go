@@ -21,12 +21,14 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"quic-loader/internal/agentkb"
+	"quic-loader/internal/contract"
 	"quic-loader/internal/diagaction"
 	"quic-loader/internal/llmclient"
 	"quic-loader/knowledge"
@@ -47,8 +49,11 @@ const assistantSystemPrompt = `你是 SDP 性能测试平台的内置助手，�
 规则：
 1. 需要数据时调用工具去取，不要凭印象回答。没有取到就直说"当前没有这项数据"，绝不编造数值。
 2. 涉及容量结论时，区分"实测值"与"推断值"，并说明推断依据（哪个 run、哪个环境、哪个指标）。
-3. 环境关系：被测端（控制器）与施压 Agent 是两类不同角色，地址随部署变化，不要凭记忆写死。
-   需要清单就调用 env_list，需要某次结论就调用 run_status / evidence_get；两者都拿不到时回答"当前没有这项数据"。
+3. 环境与终端关系：被测端（控制器）与施压 Agent 是两类不同角色，地址随部署变化，不要凭记忆写死。
+   需要环境清单就调用 env_list，需要某次结论就调用 run_status / evidence_get；两者都拿不到时回答"当前没有这项数据"。
+   用户给出 Agent 地址、ID、显示名或终端管理里的 base_url 时，先调用 agent_list，按返回的
+   host / id / display_name / name / label / base_url 匹配。需要查看或操作该 Agent 上的容器、
+   服务或端口时调用 diag_action；只读动作直接执行，写动作等待人工批准。不要因为地址不在静态提示中就说没有能力。
    用户用编号或简称指代环境时，以 env_list 返回的为准，不要把被测端说成 Agent。
 4. 阈值约定：CPU>90%、平均响应>3s、TPS 不再随并发增长，任一条命中即应停止加阶梯。
 5. 先给结论再给依据。需要复测时明确指出要补哪个指标。
@@ -125,6 +130,7 @@ type chatActionView struct {
 	Summary string         `json:"summary"`
 	Args    map[string]any `json:"args,omitempty"`
 	Reason  string         `json:"reason,omitempty"`
+	Warning string         `json:"warning,omitempty"`
 	Write   bool           `json:"write"`
 }
 
@@ -620,6 +626,140 @@ func (s *Server) knowledgeDocsForChat() []agentkb.Doc {
 	return out
 }
 
+// withRuntimeAgentInventory adds a current, non-persisted view of terminal
+// management to the provider request. The transcript still contains only the
+// clean system prompt, while the model can recognize a base_url or host the
+// operator copied from the terminal page without first guessing an identifier.
+func (s *Server) withRuntimeAgentInventory(messages []llmclient.Message) []llmclient.Message {
+	inventory := s.runtimeAgentInventory(messages)
+	if inventory == "" {
+		return messages
+	}
+	out := append([]llmclient.Message(nil), messages...)
+	for index := range out {
+		if strings.TrimSpace(out[index].Role) == "system" {
+			out[index].Content = strings.TrimSpace(out[index].Content) + "\n\n" + inventory
+			return out
+		}
+	}
+	return append([]llmclient.Message{{Role: "system", Content: inventory}}, out...)
+}
+
+func (s *Server) runtimeAgentInventory(messages []llmclient.Message) string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	agents := make([]Agent, 0, len(s.agents))
+	for _, agent := range s.agents {
+		agents = append(agents, agent)
+	}
+	s.mu.Unlock()
+	if len(agents) == 0 {
+		return ""
+	}
+	query := recentUserText(messages, 3)
+	matched := make([]Agent, 0, len(agents))
+	for _, agent := range agents {
+		if runtimeAgentMentioned(query, agent) {
+			matched = append(matched, agent)
+		}
+	}
+	if len(matched) == 0 {
+		return ""
+	}
+	agents = matched
+	sort.Slice(agents, func(i, j int) bool {
+		left := firstNonEmpty(agents[i].Host, agents[i].BaseURL, agents[i].ID)
+		right := firstNonEmpty(agents[j].Host, agents[j].BaseURL, agents[j].ID)
+		if left == right {
+			return agents[i].ID < agents[j].ID
+		}
+		return left < right
+	})
+	var builder strings.Builder
+	builder.WriteString("当前终端管理 Agent 快照（运行时生成，不写入技能或历史会话）：")
+	for index, agent := range agents {
+		if index == 24 {
+			builder.WriteString("\n- 其余 Agent 请调用 agent_list 查看")
+			break
+		}
+		_, mapped := contract.FindEnvironment(agent.Host)
+		containerControl := "false"
+		if mapped && agent.Status == "online" {
+			containerControl = "true"
+		}
+		fmt.Fprintf(&builder,
+			"\n- id=%s host=%s base_url=%s name=%s status=%s container_control=%s",
+			firstNonEmpty(agent.ID, "-"),
+			firstNonEmpty(agent.Host, "-"),
+			firstNonEmpty(agent.BaseURL, "-"),
+			firstNonEmpty(agent.DisplayName, agent.Name, agent.Label, agent.ID, "-"),
+			firstNonEmpty(agent.Status, "unknown"),
+			containerControl,
+		)
+	}
+	builder.WriteString("\n用户提到以上任一项时，应直接视为已注册 Agent；调用 diag_action 时 agent 参数传原始 host、id 或 base_url。")
+	return builder.String()
+}
+
+func recentUserText(messages []llmclient.Message, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	parts := make([]string, 0, limit)
+	for index := len(messages) - 1; index >= 0 && len(parts) < limit; index-- {
+		if strings.TrimSpace(messages[index].Role) == "user" {
+			parts = append(parts, messages[index].Content)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func runtimeAgentMentioned(query string, agent Agent) bool {
+	query = strings.ToLower(query)
+	if strings.TrimSpace(query) == "" {
+		return false
+	}
+	for _, alias := range []string{
+		agent.ID, agent.Host, agent.BaseURL, agent.DisplayName, agent.Name, agent.Label,
+	} {
+		alias = strings.TrimSpace(alias)
+		if alias != "" && containsAgentAlias(query, strings.ToLower(alias)) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAgentAlias(text, alias string) bool {
+	if len(alias) > 3 {
+		return strings.Contains(text, alias)
+	}
+	offset := 0
+	for {
+		index := strings.Index(text[offset:], alias)
+		if index < 0 {
+			return false
+		}
+		index += offset
+		beforeOK := index == 0 || !isASCIIWordByte(text[index-1])
+		after := index + len(alias)
+		afterOK := after == len(text) || !isASCIIWordByte(text[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = index + len(alias)
+	}
+}
+
+func isASCIIWordByte(value byte) bool {
+	return value >= 'a' && value <= 'z' ||
+		value >= 'A' && value <= 'Z' ||
+		value >= '0' && value <= '9' ||
+		value == '_'
+}
+
 // runChatLoop alternates model and tools. It stops at the first turn that asks
 // for a write, because a human decision is now on the critical path.
 func (s *Server) runChatLoop(ctx context.Context, session *chatSession, cfg llmclient.Config) (assistantChatResponse, error) {
@@ -663,7 +803,7 @@ func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession
 		// results appended by the previous step must be visible, while the
 		// stored copy keeps the small reference form (a base64 screenshot per
 		// persist would bloat the session file).
-		outbound := s.expandAttachments(session.messages)
+		outbound := s.withRuntimeAgentInventory(s.expandAttachments(session.messages))
 		if events != nil && events.OnStep != nil {
 			events.OnStep(step+1, maxSteps)
 		}
@@ -730,11 +870,15 @@ func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession
 			session.pending = holds
 			views := make([]chatActionView, 0, len(holds))
 			for _, call := range holds {
+				args := chatToolArgs(call)
+				action, _ := args["action"].(string)
+				agentRef, _ := args["agent"].(string)
 				views = append(views, chatActionView{
 					Tool:    chatToolLabel(call),
 					Summary: chatToolSummary(call),
-					Args:    chatToolArgs(call),
+					Args:    args,
 					Reason:  chatToolReason(call),
+					Warning: s.containerActionWarning(action, agentRef),
 					Write:   true,
 				})
 			}
@@ -906,9 +1050,11 @@ func clipRunes(text string, limit int) string {
 // operator flipped the "expose to other agents" switch.
 func (s *Server) mcpToolDefs(ctx context.Context) ([]llmclient.Tool, error) {
 	svc := s.mcp()
-	if _, healthy := svc.probe(); !healthy {
-		if err := svc.start(false); err != nil {
-			return nil, err
+	if processMCPTestSource() == nil {
+		if _, healthy := svc.probe(); !healthy {
+			if err := svc.start(false); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var out struct {
@@ -968,6 +1114,30 @@ func (s *Server) callMCPTool(ctx context.Context, name string, args map[string]a
 }
 
 func (s *Server) mcpRPC(ctx context.Context, method string, params map[string]any, out any) error {
+	if processMCPTestSource() != nil {
+		raw, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  method,
+			"params":  params,
+		})
+		if err != nil {
+			return err
+		}
+		var response struct {
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := processMCPTestSource().RoundTrip(ctx, raw, &response); err != nil {
+			return err
+		}
+		if response.Error != nil {
+			return fmt.Errorf("%s", response.Error.Message)
+		}
+		return json.Unmarshal(response.Result, out)
+	}
 	body, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -983,6 +1153,9 @@ func (s *Server) mcpRPC(ctx context.Context, method string, params map[string]an
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token := processMCPHTTPToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	client := &http.Client{Timeout: chatStepTimeout}
 	resp, err := client.Do(req)
 	if err != nil {

@@ -13,7 +13,7 @@ func (s *Server) registerRunTools() {
 		Description: "Freeze a TestSpec and compute the weighted Agent split. Returns the plan without starting load. Re-submitting the same spec+environment+specialty returns the same run (duplicate=true) instead of starting a second load.",
 		InputSchema: objectSchema(map[string]any{
 			"spec":            map[string]any{"type": "object", "description": "TestSpec document (apiVersion sdp-perf/v1)"},
-			"environment":     map[string]any{"type": "string", "description": "103/104/27; overrides spec.environmentRef"},
+			"environment":     map[string]any{"type": "string", "description": "Environment id or host returned by env_list; overrides spec.environmentRef"},
 			"specialty":       map[string]any{"type": "string"},
 			"actor":           map[string]any{"type": "string"},
 			"idempotency_key": map[string]any{"type": "string", "description": "Optional explicit run id"},

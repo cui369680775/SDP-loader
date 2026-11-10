@@ -20,7 +20,7 @@ func (s *Server) registerEnvTools() {
 		Name:        "env.validate",
 		Description: "Validate an environment id, specialty and (optionally) a user-count ladder against the measurement contract. Returns ok=false with the exact reason when the value would make the result incomparable.",
 		InputSchema: objectSchema(map[string]any{
-			"environment": map[string]any{"type": "string", "description": "Environment id (103/104/27) or host"},
+			"environment": map[string]any{"type": "string", "description": "Environment id or host returned by env_list"},
 			"specialty":   map[string]any{"type": "string", "description": "e.g. max_online_users, control_online, concurrent_connections"},
 			"ladder":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional ladder to check"},
 			"iperf_port":  map[string]any{"type": "integer"},
@@ -30,7 +30,7 @@ func (s *Server) registerEnvTools() {
 
 	s.register(ToolDef{
 		Name:        "agent.list",
-		Description: "List Agents registered with the Manager, including which can generate load. Use it to confirm 28/29/30 are online before applying a run.",
+		Description: "List Agents registered with the Manager, including which can generate load. Use the returned id, host, name, label, display_name, or base_url when calling diag.action.",
 		InputSchema: objectSchema(map[string]any{}, nil),
 	}, s.agentList)
 }

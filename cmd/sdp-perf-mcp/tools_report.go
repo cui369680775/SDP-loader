@@ -18,7 +18,7 @@ func (s *Server) registerReportTools() {
 
 	s.register(ToolDef{
 		Name:        "matrix.create",
-		Description: "Register a serial comparison walk over environments (default 103 -> 104 -> 27, always normalised to contract order). Does not start load.",
+		Description: "Register a serial comparison walk over environments in contract order. Does not start load.",
 		InputSchema: objectSchema(map[string]any{
 			"spec":         map[string]any{"type": "object", "description": "TestSpec; environmentRef is overridden per step"},
 			"environments": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
