@@ -1574,5 +1574,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Add a closed container action allowlist with Manager authorization, audit metadata, write gating and active-run protection.
 - Expose diag_action to the built-in assistant, resolve terminal-management ids and base_urls, and add an ephemeral matching Agent snapshot.
 - Sanitize deployment addresses from built-in/custom skills, MCP metadata and stored session system prompts while preserving run evidence.
+
+## 2026-11-10 :: 62f8d78 :: fix(mcp): use configured service token and clarify setup
+
+- Send the saved or environment-provided MCP service token from the built-in assistant instead of the unrelated process token.
+- Accept string, JSON-RPC object and HTTP error envelopes, and return standards-compliant JSON-RPC authentication errors.
+- Expand the copied setup guide and documentation with exact HTTP and Manager token placement, rotation and JSON header examples.
 ---
 ---
