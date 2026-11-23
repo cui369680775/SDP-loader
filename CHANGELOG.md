@@ -1588,3 +1588,15 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Require a selected model and an explicit Save Configuration action before the choice takes effect.
 ---
 ---
+
+## 2026-11-23 :: cb9d235 :: feat(platform): deployment-owned contract, streamed assistant and host diagnostics
+
+- Move systems-under-test and load Agents out of compiled constants into Manager-owned deployment data; load Agents are derived from the live terminal registry and an unconfigured install reports none.
+- Serve the environment list through /api/contract/environments and keep the MCP tools reading the Manager instead of a local copy.
+- Stream assistant replies with a separate reasoning channel, tool start/finish events, a repeat-call guard and explicit goal discipline; raise the default tool budget to 60.
+- Extend diag_action with host_read for bare-metal Agents and normalize container_read to an exact allowed argv instead of passing caller text through.
+- Refuse to dispatch a run without a user pool and give each shard a disjoint CSV row window so Agents no longer log in as the same accounts.
+- Require the wireguard-go userspace binary in the Linux bundle, guard the packaged install.sh against re-encoded text, and refresh the repo-root MCP binary during the desktop build.
+- Add the Agent listen-port override to /api/agent/deploy and /api/bundle/info so hosts where 18080 is taken (cAdvisor) can still be on-boarded; expose it in the Agent manual.
+- Add the usage guide, data-egress demo and guide-flow views, and restyle the shell around the new navigation.
+---
