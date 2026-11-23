@@ -386,17 +386,35 @@ Write-Host "bundle ready: $bundle"
 $portableDist = Join-Path $root "dist\desktop-windows-amd64\dist"
 if (Test-Path $portableDist) {
   $portableBundle = Join-Path $portableDist $bundleLeaf
+  # Compare full paths, never the possibly relative $bundle: with
+  # "-OutDir .\dist" the string carries a ".\" segment that
+  # FileInfo.FullName does not, so the old Substring($bundle.Length) ate the
+  # first character of every entry (install-agent.sh -> nstall-agent.sh).
+  # The Manager then could not find the installer and silently served the
+  # generated fallback, which drops --listen on re-install.
+  $bundleFull = [System.IO.Path]::GetFullPath($bundle).TrimEnd("\", "/")
+  $bundlePrefix = $bundleFull + [System.IO.Path]::DirectorySeparatorChar
+  $portableFull = [System.IO.Path]::GetFullPath($portableBundle).TrimEnd("\", "/")
+  $portablePrefix = $portableFull + [System.IO.Path]::DirectorySeparatorChar
+  # Start from an empty copy: names mangled by the old bug would otherwise
+  # survive beside the correct ones and keep being served.
+  if (Test-Path -LiteralPath $portableFull) {
+    Remove-Item -LiteralPath $portableFull -Recurse -Force
+  }
   [void](New-Item -ItemType Directory -Path $portableBundle -Force)
   $sourceNames = @{}
-  foreach ($file in (Get-ChildItem -LiteralPath $bundle -Recurse -File)) {
-    $relative = $file.FullName.Substring($bundle.Length).TrimStart("\")
+  foreach ($file in (Get-ChildItem -LiteralPath $bundleFull -Recurse -File)) {
+    if (-not $file.FullName.StartsWith($bundlePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw "Bundle file is outside bundle directory: $($file.FullName)"
+    }
+    $relative = $file.FullName.Substring($bundlePrefix.Length)
     $sourceNames[$relative] = $true
     $target = Join-Path $portableBundle $relative
     [void](New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force)
     Copy-Item -LiteralPath $file.FullName -Destination $target -Force
   }
-  foreach ($file in (Get-ChildItem -LiteralPath $portableBundle -Recurse -File)) {
-    $relative = $file.FullName.Substring($portableBundle.Length).TrimStart("\")
+  foreach ($file in (Get-ChildItem -LiteralPath $portableFull -Recurse -File)) {
+    $relative = $file.FullName.Substring($portablePrefix.Length)
     if (-not $sourceNames.ContainsKey($relative)) { Remove-Item -LiteralPath $file.FullName -Force }
   }
   if (Test-Path $outArchive) {

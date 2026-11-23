@@ -46,6 +46,8 @@ LISTEN=":18080"
 USER_MODE=0
 INSTALL_DIR_EXPLICIT=0
 CONFIG_PATH_EXPLICIT=0
+LISTEN_EXPLICIT=0
+NAME_EXPLICIT=0
 ROLES=()
 LABELS=()
 
@@ -53,17 +55,28 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --manager-url) MANAGER_URL="${2:-}"; shift 2 ;;
     --mode) MODE="${2:-}"; shift 2 ;;
-    --name) AGENT_NAME="${2:-}"; shift 2 ;;
+    --name) AGENT_NAME="${2:-}"; NAME_EXPLICIT=1; shift 2 ;;
     --role) ROLES+=("${2:-}"); shift 2 ;;
     --label) LABELS+=("${2:-}"); shift 2 ;;
     --install-dir) INSTALL_DIR="${2:-}"; INSTALL_DIR_EXPLICIT=1; shift 2 ;;
     --config) CONFIG_PATH="${2:-}"; CONFIG_PATH_EXPLICIT=1; shift 2 ;;
-    --listen) LISTEN="${2:-}"; shift 2 ;;
+    --listen) LISTEN="${2:-}"; LISTEN_EXPLICIT=1; shift 2 ;;
     --user-mode) USER_MODE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 4 ;;
   esac
 done
+
+# The listen address is written into the YAML config, and on re-install into the
+# existing file. Keep it to the characters a host:port address can contain so a
+# stray quote or shell metacharacter cannot escape into the config.
+case "$LISTEN" in
+  *:*) ;;
+  *) echo "--listen must be a host:port address, e.g. :18082 (got: $LISTEN)" >&2; exit 4 ;;
+esac
+case "$LISTEN" in
+  *[!A-Za-z0-9.:\[\]-]*) echo "--listen accepts only host:port characters (got: $LISTEN)" >&2; exit 4 ;;
+esac
 
 # User mode: everything lives under the user's home directory, no sudo,
 # no systemd, no system-wide sysctl/limits changes. Suitable for
@@ -501,6 +514,44 @@ if [ -f "$ROOT/samples/users_base_info.csv" ]; then
 fi
 
 if [ -f "$CONFIG_PATH" ]; then
+  # Re-installing over an existing config used to keep every key, so --listen
+  # and --name were silently ignored exactly where they matter: a host whose
+  # default 18080 is already taken (business nodes run cAdvisor on it) kept
+  # failing to bind, and cloned machines kept one identical display name.
+  # Only explicitly supplied values are rewritten; agent id, credentials,
+  # roles and labels in the existing file are preserved.
+  if [ "$LISTEN_EXPLICIT" = 1 ] || [ "$NAME_EXPLICIT" = 1 ]; then
+    cfg_tmp="$CONFIG_PATH.tmp.$$"
+    awk -v listen="$LISTEN" -v name="$AGENT_NAME" \
+        -v set_listen="$LISTEN_EXPLICIT" -v set_name="$NAME_EXPLICIT" '
+      BEGIN {
+        gsub(/\\/, "\\\\", name)
+        gsub(/"/, "\\\"", name)
+        wrote_listen = 0
+        wrote_name = 0
+      }
+      /^listen:/ {
+        if (set_listen == 1) { printf "listen: \"%s\"\n", listen; wrote_listen = 1; next }
+      }
+      /^display_name:/ {
+        if (set_name == 1) { printf "display_name: \"%s\"\n", name; wrote_name = 1; next }
+      }
+      { print }
+      END {
+        if (set_listen == 1 && wrote_listen == 0) { printf "listen: \"%s\"\n", listen }
+        if (set_name == 1 && wrote_name == 0) { printf "display_name: \"%s\"\n", name }
+      }
+    ' "$CONFIG_PATH" > "$cfg_tmp"
+    if [ -s "$cfg_tmp" ]; then
+      cat "$cfg_tmp" > "$CONFIG_PATH"
+      if [ "$LISTEN_EXPLICIT" = 1 ]; then echo ">> Agent listen address set to $LISTEN"; fi
+      if [ "$NAME_EXPLICIT" = 1 ]; then echo ">> Agent display name set to $AGENT_NAME"; fi
+      echo "   Existing Agent id and credentials kept: $CONFIG_PATH"
+    else
+      echo "[WARN] Failed to rewrite $CONFIG_PATH; keeping the previous listen/name" >&2
+    fi
+    rm -f "$cfg_tmp"
+  fi
   "$INSTALL_DIR/agentctl" -config "$CONFIG_PATH" manager set "$MANAGER_URL"
 else
   TOKEN="${SDP_AGENT_TOKEN:-}"

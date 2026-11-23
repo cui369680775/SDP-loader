@@ -195,6 +195,40 @@ func TestAgentInstallerUserModeSkipsSudoSteps(t *testing.T) {
 	}
 }
 
+// A re-install over an existing config used to keep every key, so --listen and
+// --name were silently ignored on exactly the hosts that need them: a node
+// whose default 18080 is taken kept crash-looping on bind, and cloned machines
+// kept one identical display name.
+func TestAgentInstallerReinstallAppliesListenAndName(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	for _, want := range []string{
+		"LISTEN_EXPLICIT=1",
+		"NAME_EXPLICIT=1",
+		`if [ "$LISTEN_EXPLICIT" = 1 ] || [ "$NAME_EXPLICIT" = 1 ]; then`,
+		"wrote_listen",
+		"wrote_name",
+		"Agent listen address set to $LISTEN",
+		"Agent display name set to $AGENT_NAME",
+		"Existing Agent id and credentials kept",
+		"--listen must be a host:port address",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("Agent installer re-install rewrite missing %q", want)
+		}
+	}
+	// The rewrite has to happen before agentctl sets the manager URL, otherwise
+	// the config that gets validated is the one with the old listen address.
+	branch := strings.Index(script, `if [ "$LISTEN_EXPLICIT" = 1 ] || [ "$NAME_EXPLICIT" = 1 ]; then`)
+	managerSet := strings.Index(script, `manager set "$MANAGER_URL"`)
+	if branch < 0 || managerSet < 0 || branch > managerSet {
+		t.Fatalf("re-install rewrite must precede agentctl manager set (branch=%d managerSet=%d)", branch, managerSet)
+	}
+}
+
 func TestBundleRevisionTracksOnlyInstalledAgentRuntime(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "build-linux-bundle.ps1"))
 	if err != nil {
