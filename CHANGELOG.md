@@ -1600,3 +1600,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Add the Agent listen-port override to /api/agent/deploy and /api/bundle/info so hosts where 18080 is taken (cAdvisor) can still be on-boarded; expose it in the Agent manual.
 - Add the usage guide, data-egress demo and guide-flow views, and restyle the shell around the new navigation.
 ---
+
+## 2026-11-23 :: 726b0e5 :: fix(install): apply --listen and --name when reinstalling over an existing Agent
+
+- Re-install over an existing agent.yaml used to keep every key, so --listen was silently ignored on exactly the hosts that need it: a node whose default 18080 is taken kept crash-looping on bind while the installer reported an unhealthy Agent.
+- Rewrite listen and display_name in place when they are supplied explicitly, keeping agent id, credentials, roles and labels untouched.
+- Reject a listen address outside the host:port character set before it is written into the config.
+- Normalize the bundle paths before syncing the portable copy; with a relative OutDir the old Substring dropped the first character of every entry, so the Manager could not find install-agent.sh and served the generated fallback instead.
+---
