@@ -1762,8 +1762,12 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
               const job = await proxyAgentRequest(managerBase, updated.base_url, `/api/run/${encodeURIComponent(resp.job_id)}/status?log_tail=200`) as { status?: string; error?: string; logs?: string };
               lastJobDetail = [job.error, job.logs].filter(Boolean).join("\n").trim() || lastJobDetail;
               if (job.status === "failed") {
-                const detail = job.error || job.logs || "安装任务执行失败";
-                throw new Error(`Agent 自更新任务失败：${detail}`);
+                // job.error is only the wrapper line ("FAILED with exit code 2").
+                // The actual cause lives in the job log; keep both so the toast
+                // is actionable instead of showing a bare exit code.
+                const detail = lastJobDetail || "安装任务执行失败";
+                const condensed = detail.length > 900 ? `…${detail.slice(-900)}` : detail;
+                throw new Error(`Agent 自更新任务失败：${condensed}`);
               }
               updateJobScheduled = updateJobScheduled || job.status === "done";
             } catch (jobError) {

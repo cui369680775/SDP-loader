@@ -15,8 +15,12 @@ import (
 func TestSettingsHistoryRecordsReplacedValue(t *testing.T) {
 	dir := t.TempDir()
 	s := &Server{llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	// The first save must be a no-op against the shipped defaults, otherwise it
+	// records a predecessor of its own. Derive them instead of hard-coding 8/18:
+	// the defaults move with chatMaxSteps.
+	def := defaultAssistantSettings()
 
-	if _, err := s.saveAssistantSettings(AssistantSettings{StepBudgetConfirm: 8, StepBudgetAutonomous: 18}); err != nil {
+	if _, err := s.saveAssistantSettings(def); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.saveAssistantSettings(AssistantSettings{StepBudgetConfirm: 12, StepBudgetAutonomous: 30}); err != nil {
@@ -34,8 +38,8 @@ func TestSettingsHistoryRecordsReplacedValue(t *testing.T) {
 	if stack[0].Settings.StepBudgetConfirm != 12 || stack[0].Settings.StepBudgetAutonomous != 30 {
 		t.Fatalf("newest history entry = %+v, want 12/30", stack[0].Settings)
 	}
-	if stack[1].Settings.StepBudgetConfirm != 8 || stack[1].Settings.StepBudgetAutonomous != 18 {
-		t.Fatalf("oldest history entry = %+v, want 8/18", stack[1].Settings)
+	if stack[1].Settings.StepBudgetConfirm != def.StepBudgetConfirm || stack[1].Settings.StepBudgetAutonomous != def.StepBudgetAutonomous {
+		t.Fatalf("oldest history entry = %+v, want the shipped defaults %+v", stack[1].Settings, def)
 	}
 }
 

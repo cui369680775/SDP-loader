@@ -10,7 +10,11 @@
 // "when to stop" must be read from here.
 package contract
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
 
 // Version identifies the measurement contract. It changes whenever a rule that
 // affects comparability across environments changes.
@@ -44,8 +48,8 @@ func Snapshot() ContractJSON {
 	return ContractJSON{
 		Version:      Version,
 		Ports:        map[string]int{"iperf": IperfPort, "mock": MockPort},
-		Environments: append([]Environment(nil), Environments...),
-		LoadAgents:   append([]string(nil), LoadAgents...),
+		Environments: Environments(),
+		LoadAgents:   LoadAgents(),
 		Ladders:      ladders,
 		Specialties:  append([]string(nil), Specialties...),
 		Tunnel:       TunnelContract{Parallelism: append([]int(nil), TunnelParallelism...), DurationSec: TunnelDurationSec},
@@ -72,19 +76,42 @@ type Environment struct {
 	Mem        string `json:"mem"`
 }
 
+// Environments and load agents are deployment data, not contract rules: the
+// same build runs against whatever machines the operator is testing today.
+// Hard-coding yesterday's hosts is how the assistant ended up probing retired
+// servers; an unconfigured install must say "none configured" instead.
+var (
+	registryMu   sync.RWMutex
+	environments []Environment
+	loadAgents   []string
+)
+
+// Configure installs the live deployment sets. Called by the Manager at
+// startup and whenever environments.json is saved. Empty slices are valid.
+func Configure(envs []Environment, agents []string) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	environments = append([]Environment(nil), envs...)
+	loadAgents = append([]string(nil), agents...)
+}
+
 // Environments is the ordered set of systems under test. Order matters: the
 // matrix runner walks it serially so results stay comparable.
-var Environments = []Environment{
-	{ID: "103", Host: "10.19.174.103", Port: 60001, WGEndpoint: "10.19.174.103:60002", CPU: "16C", Mem: "31.1 GB"},
-	{ID: "104", Host: "10.19.174.104", Port: 60001, WGEndpoint: "10.19.174.104:60002", CPU: "8C", Mem: "15.4 GB"},
-	{ID: "27", Host: "10.19.214.27", Port: 60001, WGEndpoint: "10.19.214.27:60002", CPU: "32C", Mem: "62.6 GB"},
+func Environments() []Environment {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	return append([]Environment(nil), environments...)
 }
 
 // LoadAgents are the machines that generate pressure. All multi-Agent
 // measurements must use the full set: a single Agent is bounded by its own
 // ephemeral ports and fd limit, so its number describes the load generator,
 // not the device under test.
-var LoadAgents = []string{"10.19.240.28", "10.19.240.29", "10.19.240.30"}
+func LoadAgents() []string {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	return append([]string(nil), loadAgents...)
+}
 
 // ResourceRedline is the shared stop threshold for every specialty.
 type ResourceRedline struct {
@@ -157,7 +184,10 @@ const TunnelDurationSec = 30
 
 // FindEnvironment returns the environment with the given ID.
 func FindEnvironment(id string) (Environment, bool) {
-	for _, environment := range Environments {
+	if strings.TrimSpace(id) == "" {
+		return Environment{}, false
+	}
+	for _, environment := range Environments() {
 		if environment.ID == id || environment.Host == id {
 			return environment, true
 		}

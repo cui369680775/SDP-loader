@@ -40,6 +40,7 @@ function Assert-Path($relative) {
   if (-not (Test-Path $path)) {
     throw "missing package item: $relative ($path)"
   }
+  Write-Host "[OK] $relative"
 }
 
 function Find-VersionedBundleDir($baseDir) {
@@ -49,8 +50,6 @@ function Find-VersionedBundleDir($baseDir) {
   $legacy = Join-Path $dist "quic-remote-bundle-linux-amd64"
   if (Test-Path $legacy) { return $legacy }
   return $null
-}
-  Write-Host "[OK] $relative"
 }
 
 function Invoke-Json($url, $method = "GET") {
@@ -86,6 +85,8 @@ foreach ($item in @(
   "dist\sdp-agent-v*\quic-loader",
   "dist\sdp-agent-v*\business-loader",
   "dist\sdp-agent-v*\seed-loader",
+  "dist\sdp-agent-v*\wg-loader",
+  "dist\sdp-agent-v*\wireguard-go",
   "dist\sdp-agent-v*\assets\categraf-v0.5.17-linux-amd64.tar.gz",
   "dist\sdp-agent-v*\assets\categraf-v0.5.17-linux-arm64.tar.gz",
   "dist\sdp-agent-v*\manifest.json",

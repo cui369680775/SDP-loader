@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -106,11 +107,14 @@ func TestRuntimeAgentInventoryIsEphemeralAndIdentifiesBaseURL(t *testing.T) {
 		{Role: "user", Content: "检查 http://192.0.2.10:18080 上的容器"},
 	}
 	outbound := server.withRuntimeAgentInventory(messages)
-	if len(outbound) != 2 || !strings.Contains(outbound[0].Content, "base_url=http://192.0.2.10:18080") {
-		t.Fatalf("runtime inventory missing Agent base_url: %#v", outbound)
+	if len(outbound) != 2 || !strings.Contains(outbound[0].Content, "host=192.0.2.10") {
+		t.Fatalf("runtime inventory missing Agent host: %#v", outbound)
 	}
 	if !strings.Contains(outbound[0].Content, "调用 diag_action") {
 		t.Fatalf("runtime inventory must explain how to use the address: %s", outbound[0].Content)
+	}
+	if !strings.Contains(outbound[0].Content, "container_list") || !strings.Contains(outbound[0].Content, "target 只表示 Docker 容器名") {
+		t.Fatalf("runtime inventory must explain the container discovery contract: %s", outbound[0].Content)
 	}
 	if messages[0].Content != "base prompt" {
 		t.Fatal("runtime inventory must not mutate the persisted session transcript")
@@ -119,8 +123,33 @@ func TestRuntimeAgentInventoryIsEphemeralAndIdentifiesBaseURL(t *testing.T) {
 		{Role: "system", Content: "base prompt"},
 		{Role: "user", Content: "统计 1000 并发下的错误率"},
 	})
-	if len(unrelated) != 2 || unrelated[0].Content != "base prompt" {
-		t.Fatal("unrelated questions must not receive the Agent inventory")
+	if len(unrelated) != 2 || !strings.Contains(unrelated[0].Content, "共 1 个") {
+		t.Fatal("every turn must receive the authoritative terminal inventory")
+	}
+}
+
+func TestRuntimeAgentInventoryMatchesShortNodeNumber(t *testing.T) {
+	server := &Server{agents: map[string]Agent{
+		"agt-201": {
+			ID:          "agt-201",
+			Host:        "192.168.91.201",
+			DisplayName: "jmeter-slave-201",
+			Status:      "online",
+			Transport:   "reverse",
+		},
+	}}
+	out := server.runtimeAgentInventory([]llmclient.Message{{
+		Role: "user", Content: "看下 201 的容器状态",
+	}})
+	for _, want := range []string{
+		"host=192.168.91.201",
+		"aliases=192.168.91.201|agt-201|jmeter-slave-201|201",
+		"mentioned=true",
+		"readonly_diagnostics=true",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("inventory missing %q:\n%s", want, out)
+		}
 	}
 }
 
@@ -165,7 +194,9 @@ func TestChatStepLimitReturnsPartialAnswer(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if len(body.Tools) > 0 {
 			toolTurns++
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_status","arguments":"{}"}}]}}]}`))
+			// Vary the arguments: identical calls now trip the drift guard, and
+			// this test is about exhausting the budget, not about drifting.
+			_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":"","tool_calls":[{"id":"c%d","type":"function","function":{"name":"run_status","arguments":"{\"i\":%d}"}}]}}]}`, toolTurns, toolTurns)
 			return
 		}
 		wrapTurns++
@@ -218,13 +249,15 @@ func TestChatStepLimitReturnsPartialAnswer(t *testing.T) {
 // The synthetic wrap-up instruction must not be stored: the next turn would
 // otherwise look like the operator asked for a summary out of nowhere.
 func TestChatStepLimitKeepsInstructionOutOfTranscript(t *testing.T) {
+	turns := 0
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Tools []any `json:"tools"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if len(body.Tools) > 0 {
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_status","arguments":"{}"}}]}}]}`))
+			turns++
+			_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":"","tool_calls":[{"id":"c%d","type":"function","function":{"name":"run_status","arguments":"{\"i\":%d}"}}]}}]}`, turns, turns)
 			return
 		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"partial"}}]}`))
@@ -243,6 +276,59 @@ func TestChatStepLimitKeepsInstructionOutOfTranscript(t *testing.T) {
 	for _, message := range session.messages {
 		if strings.Contains(message.Content, "本轮工具调用次数已达上限") {
 			t.Fatal("wrap-up instruction leaked into the stored transcript")
+		}
+	}
+}
+
+// Drift guard: a model that asks the same question three times is not making
+// progress. Stop early and return what it has, instead of spending the whole
+// 60-step budget on identical probes.
+func TestChatStopsOnRepeatedIdenticalToolCalls(t *testing.T) {
+	var toolTurns, wrapTurns int
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tools []any `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Tools) > 0 {
+			toolTurns++
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_status","arguments":"{}"}}]}}]}`))
+			return
+		}
+		wrapTurns++
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"未取到：目标 CPU。已确认：Agent 在线。"}}]}`))
+	}))
+	defer llm.Close()
+
+	server := &Server{}
+	session := &chatSession{
+		id: "chat-drift", autonomous: true,
+		tools:    []llmclient.Tool{{Type: "function"}},
+		messages: []llmclient.Message{{Role: "user", Content: "查 243 的 CPU"}},
+	}
+	result, err := server.runChatLoop(context.Background(), session, llmclient.Config{BaseURL: llm.URL, Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "drift" {
+		t.Fatalf("status = %q, want drift", result.Status)
+	}
+	if toolTurns != chatRepeatLimit {
+		t.Fatalf("tool turns = %d, want %d (must stop at the repeat limit)", toolTurns, chatRepeatLimit)
+	}
+	if wrapTurns != 1 {
+		t.Fatalf("wrap-up calls = %d, want 1", wrapTurns)
+	}
+	if result.Limit != 0 {
+		t.Fatalf("limit = %d, want 0 so the UI does not claim the budget was spent", result.Limit)
+	}
+	if !strings.Contains(result.Reply, "重复调用同一工具") {
+		t.Fatalf("reply must explain the early stop: %q", result.Reply)
+	}
+	for _, message := range session.messages {
+		if strings.Contains(message.Content, "本轮检测到重复调用") {
+			t.Fatal("drift instruction leaked into the stored transcript")
 		}
 	}
 }

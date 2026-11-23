@@ -63,12 +63,12 @@ func (s *Server) authorizeContainerControl(r *http.Request, agent Agent, body []
 		return &containerControlError{Status: http.StatusForbidden, Code: "WRITE_DISABLED", Message: "container write capability is disabled"}
 	}
 
-	environment, ok := contract.FindEnvironment(agent.Host)
-	if !ok {
-		return &containerControlError{Status: http.StatusForbidden, Code: "TARGET_UNRESOLVED", Message: fmt.Sprintf("agent host %q is not a mapped SDP environment", agent.Host)}
-	}
 	if !spec.Write {
 		return nil
+	}
+	environment, ok := contract.FindEnvironment(agent.Host)
+	if !ok {
+		return &containerControlError{Status: http.StatusForbidden, Code: "TARGET_UNRESOLVED", Message: fmt.Sprintf("agent host %q is not a mapped SDP environment; container writes are limited to mapped SDP hosts", agent.Host)}
 	}
 	if strings.TrimSpace(req.Reason) == "" {
 		return &containerControlError{Status: http.StatusBadRequest, Code: "CONFIG_INVALID", Message: "container writes require a reason"}

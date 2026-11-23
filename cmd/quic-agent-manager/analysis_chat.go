@@ -35,13 +35,20 @@ import (
 )
 
 const (
-	chatMaxSteps = 8
-	// chatAutonomousSteps is the ceiling in ReAct mode. 18 covers a full
-	// compare-three-environments sweep; beyond that the model is looping.
-	chatAutonomousSteps = 18
+	// chatMaxSteps is the default per-turn tool budget in 逐步确认 mode.
+	// 8 was too tight for a run + host + evidence walk in one turn; 60 is
+	// also maxStepBudget (agent_settings.go), the hard ceiling.
+	chatMaxSteps = 60
+	// chatAutonomousSteps is the ceiling in ReAct mode. withDefaults keeps it
+	// >= chatMaxSteps, so 60 is the effective default there as well.
+	chatAutonomousSteps = 60
 	chatStepTimeout     = 90 * time.Second
 	chatSessionTTL      = 30 * time.Minute
 	chatResultMaxRune   = 12000
+	// chatRepeatLimit is how many times the same tool+arguments may be called
+	// in one turn before the loop concludes the model is circling. Two repeats
+	// are legitimate (retry after a transient Agent error); the third is not.
+	chatRepeatLimit = 3
 )
 
 const assistantSystemPrompt = `你是 SDP 性能测试平台的内置助手，服务于正在做摸底测试的性能测试工程师。
@@ -49,16 +56,32 @@ const assistantSystemPrompt = `你是 SDP 性能测试平台的内置助手，�
 规则：
 1. 需要数据时调用工具去取，不要凭印象回答。没有取到就直说"当前没有这项数据"，绝不编造数值。
 2. 涉及容量结论时，区分"实测值"与"推断值"，并说明推断依据（哪个 run、哪个环境、哪个指标）。
-3. 环境与终端关系：被测端（控制器）与施压 Agent 是两类不同角色，地址随部署变化，不要凭记忆写死。
-   需要环境清单就调用 env_list，需要某次结论就调用 run_status / evidence_get；两者都拿不到时回答"当前没有这项数据"。
-   用户给出 Agent 地址、ID、显示名或终端管理里的 base_url 时，先调用 agent_list，按返回的
-   host / id / display_name / name / label / base_url 匹配。需要查看或操作该 Agent 上的容器、
-   服务或端口时调用 diag_action；只读动作直接执行，写动作等待人工批准。不要因为地址不在静态提示中就说没有能力。
-   用户用编号或简称指代环境时，以 env_list 返回的为准，不要把被测端说成 Agent。
+3. 终端管理是 Agent 清单的唯一权威来源。被测端、施压 Agent 是两类不同角色，地址随部署变化，
+   不得凭记忆写死，也不得用测量契约里的地址替代终端管理里的 Agent。
+   - 用户提到 Agent 地址、短编号（如 201）、ID、显示名、name、label 或 base_url 时，先看当前终端快照，
+     必要时调用 agent_list；按完整 host、host 末段、id、display_name、name、label、base_url 匹配。
+   - 短编号指向 Agent 时，不要调用 env_validate，也不要把“不是测量契约环境”当成“终端不存在”。
+   - 找到在线 Agent 后，先调用 diag_action(action=container_list) 判断它是容器部署还是裸机部署；只有 container_list 返回真实容器名时，container_status/container_logs/container_inspect/container_spec/service_status/service_logs/container_read/http_probe_in 才能使用该精确容器名。
+   - 如果 container_list 为空，说明 Agent 是裸机或当前没有 Docker 容器；读取主机 CPU/内存/磁盘/负载时调用 diag_action(action=host_read, command=cpu|mem|disk|loadavg|ps|net|os)，不要伪造 target。
+   - target 只表示 Docker 容器名，不得填 host、system、文件路径（如 /proc/meminfo）或凭空猜测的服务名；host 只表示探测目标主机，path 只表示 HTTP 路径，command 只表示固定的 container_read 命令名。
+   - 只读动作可直接执行，写动作等待人工批准。若 container_list 为空，停止所有 container_read 重试，改用 host_read 或直接说明没有该项数据。
+   - env_list 用于测量契约和系统承载规则；只有用户明确问被测环境/验收契约时才以它为主。
 4. 阈值约定：CPU>90%、平均响应>3s、TPS 不再随并发增长，任一条命中即应停止加阶梯。
 5. 先给结论再给依据。需要复测时明确指出要补哪个指标。
    输出风格见下方「回复风格」一节，冲突时以它为准。
 6. 会改变环境状态的工具（发起压测、销毁、重启服务）在界面里需要人工审批，你的请求会被挂起等待确认，这是正常流程。`
+
+// chatGoalDiscipline addresses the failure mode where a diagnosis drifts into
+// "collect and summarise everything": the model keeps probing, loses the
+// original object, and ends with a data inventory instead of an answer.
+// It is a separate block so the ordering rule (base → discipline → style →
+// operator instruction) stays readable.
+const chatGoalDiscipline = `目标纪律（优先级高于任何取数冲动）：
+- 本轮目标 = 用户这句话里点名的对象（Agent/环境/接口）与现象。第一次调用工具前先确定它。
+- 目标对象一旦确定，不得中途换成别的地址、别的环境，也不得改成"先把全部数据梳理一遍"。
+- 同一个工具用同样的参数重复 2 次仍没有新信息，就停止这条路：写"未取到：X，原因：Y"，不要换个目标硬凑。
+- 用户没给目标地址时先问一句，不要拿测量契约或记忆里的地址顶上。
+- 每轮结束时必须回答用户最初的问题；取不到数据也要给出"结论 + 缺什么 + 下一步"。`
 
 // replyStylePrompts turns the stored ReplyStyle into the instruction that
 // actually shapes the answer. The zero value ("") behaves like "concise", so a
@@ -68,15 +91,16 @@ const assistantSystemPrompt = `你是 SDP 性能测试平台的内置助手，�
 // complaint they fix is "the answer is long and rambling", and the cheapest
 // reliable fix is to state the shape of the answer.
 var replyStylePrompts = map[string]string{
-	"concise": `回复风格：简练准确。
-- 先一行结论，再最多 5 条依据；每条一行，能带数值就带数值。
-- 不重复用户已经知道的前提，不复述自己的执行步骤，不写"首先/其次/综上"这类连接词。
-- 不堆表格；只有三项以上同构数据时才用列表或小表格。
-- 需要补测时只写"还需补：X"一行。`,
+	"concise": `回复风格：结论优先，只给结论与关键数据。
+- 第 1 行一句话结论；其后最多 5 行依据，每行一个指标，写成"指标：值 单位"。
+- 禁止复制工具原文、JSON、日志片段、引用块；要说明出处只写"来源：工具名/字段名"。
+- 不使用多级编号（如 1.1），不写"本轮/我/首先/其次/综上"，不复述执行过程。
+- 正文不超过 12 行；超了就是在展开，不是在回答。
+- 没有取到的数据写"未取到：X"，不要推断，也不要用推测填满篇幅。`,
 	"detailed": `回复风格：详细论证。
 - 给出结论、判断依据、以及依据来自哪个工具或哪个 run。
 - 有多个可能原因时逐条排除，说明为什么排除。
-- 仍然避免重复提问内容和无信息量的铺垫。`,
+- 仍然避免重复提问内容、无信息量的铺垫，以及整段粘贴工具原文。`,
 	"verbatim": `回复风格：只给结论。
 - 只输出结果本身：数值、是/否、或一段可直接粘贴的文本。
 - 不解释推理过程，不列步骤；用户追问时再展开。`,
@@ -88,6 +112,7 @@ var replyStylePrompts = map[string]string{
 func (s *Server) composeSystemPrompt(skill string) string {
 	settings := s.loadAssistantSettings()
 	system := assistantSystemPrompt
+	system += "\n\n" + chatGoalDiscipline
 	if style := strings.TrimSpace(replyStylePrompts[settings.ReplyStyle]); style != "" {
 		system += "\n\n" + style
 	}
@@ -112,6 +137,16 @@ const chatStepLimitPrompt = `本轮工具调用次数已达上限，需要先收
 3. 如果还需要继续，列出下一步要做的最多 3 件事，按优先级排序。
 
 没有数据支撑的部分直接写"未取到"，不要推断。`
+
+// chatDriftPrompt is the wrap-up when the loop stopped because the model kept
+// asking the same question. It must not invite more tool calls: the whole point
+// is to turn what was already learned into an answer.
+const chatDriftPrompt = `本轮检测到重复调用同一个工具（参数相同）且没有获得新信息，继续下去不会推进目标。
+停止取数，不要调用任何工具，直接按下面三点回答：
+1. 已经能确认的结论（带数值和来源）；没有就写"未取到"。
+2. 还缺哪些数据，为什么取不到。
+3. 最多 3 个下一步动作，按优先级。
+不要复述执行过程，不要粘贴工具原文。`
 
 type assistantMessage struct {
 	Role    string `json:"role"`
@@ -318,7 +353,7 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 		}
 		session.pending = nil
 	case req.Approve && len(session.pending) > 0:
-		session.messages, _ = s.runChatTools(r.Context(), session.pending, session.messages)
+		session.messages, _ = s.runChatTools(r.Context(), session.pending, session.messages, nil)
 		session.pending = nil
 	}
 
@@ -422,12 +457,20 @@ func (s *Server) streamChatLoop(w http.ResponseWriter, r *http.Request, session 
 		OnStep: func(step int, maxSteps int) {
 			writer.send("step", map[string]any{"step": step, "max_steps": maxSteps})
 		},
-		OnTool: func(label string, summary string, ok bool) {
-			writer.send("tool", map[string]any{"label": label, "summary": summary, "ok": ok})
+		OnToolStart: func(id string, label string, summary string) {
+			writer.send("tool_start", map[string]any{"id": id, "label": label, "summary": summary})
+		},
+		OnTool: func(id string, label string, summary string, ok bool, detail string) {
+			writer.send("tool", map[string]any{
+				"id": id, "label": label, "summary": summary, "ok": ok, "detail": detail,
+			})
 		},
 		OnDelta: func(text string) {
 			deltas++
 			writer.send("delta", map[string]any{"text": text})
+		},
+		OnReasoning: func(text string) {
+			writer.send("reasoning", map[string]any{"text": text})
 		},
 	}
 	result, err := s.runChatLoopWithEvents(r.Context(), session, cfg, events)
@@ -659,17 +702,19 @@ func (s *Server) runtimeAgentInventory(messages []llmclient.Message) string {
 		return ""
 	}
 	query := recentUserText(messages, 3)
-	matched := make([]Agent, 0, len(agents))
+	matched := make(map[string]bool, len(agents))
 	for _, agent := range agents {
 		if runtimeAgentMentioned(query, agent) {
-			matched = append(matched, agent)
+			matched[agent.ID] = true
 		}
 	}
-	if len(matched) == 0 {
-		return ""
-	}
-	agents = matched
 	sort.Slice(agents, func(i, j int) bool {
+		if matched[agents[i].ID] != matched[agents[j].ID] {
+			return matched[agents[i].ID]
+		}
+		if (agents[i].Status == "online") != (agents[j].Status == "online") {
+			return agents[i].Status == "online"
+		}
 		left := firstNonEmpty(agents[i].Host, agents[i].BaseURL, agents[i].ID)
 		right := firstNonEmpty(agents[j].Host, agents[j].BaseURL, agents[j].ID)
 		if left == right {
@@ -678,29 +723,78 @@ func (s *Server) runtimeAgentInventory(messages []llmclient.Message) string {
 		return left < right
 	})
 	var builder strings.Builder
-	builder.WriteString("当前终端管理 Agent 快照（运行时生成，不写入技能或历史会话）：")
+	builder.WriteString("当前终端管理 Agent 快照（每轮从 Manager 运行时生成，是 Agent/容器问题的唯一权威清单；不写入技能或历史会话）：")
+	fmt.Fprintf(&builder, "\n- 共 %d 个；短编号按 host 最后一段匹配；标有 mentioned=true 的与当前问题直接相关。", len(agents))
 	for index, agent := range agents {
-		if index == 24 {
+		if index == 64 {
 			builder.WriteString("\n- 其余 Agent 请调用 agent_list 查看")
 			break
 		}
 		_, mapped := contract.FindEnvironment(agent.Host)
-		containerControl := "false"
-		if mapped && agent.Status == "online" {
-			containerControl = "true"
+		readonlyDiagnostics := agent.Status == "online"
+		containerWrite := mapped && agent.Status == "online"
+		aliases := runtimeAgentAliases(agent)
+		if len(aliases) > 8 {
+			aliases = aliases[:8]
 		}
 		fmt.Fprintf(&builder,
-			"\n- id=%s host=%s base_url=%s name=%s status=%s container_control=%s",
-			firstNonEmpty(agent.ID, "-"),
+			"\n- host=%s id=%s name=%s status=%s transport=%s readonly_diagnostics=%t container_write=%t mentioned=%t aliases=%s",
 			firstNonEmpty(agent.Host, "-"),
-			firstNonEmpty(agent.BaseURL, "-"),
+			firstNonEmpty(agent.ID, "-"),
 			firstNonEmpty(agent.DisplayName, agent.Name, agent.Label, agent.ID, "-"),
 			firstNonEmpty(agent.Status, "unknown"),
-			containerControl,
+			firstNonEmpty(agent.Transport, "-"),
+			readonlyDiagnostics,
+			containerWrite,
+			matched[agent.ID],
+			strings.Join(aliases, "|"),
 		)
 	}
-	builder.WriteString("\n用户提到以上任一项时，应直接视为已注册 Agent；调用 diag_action 时 agent 参数传原始 host、id 或 base_url。")
+	builder.WriteString("\n用户提到以上任一项时，应直接视为已注册 Agent；调用 diag_action 时 agent 参数传原始 host、host 末段、id、display_name、name、label 或 base_url。")
+	builder.WriteString("\n容器诊断必须先调用 diag_action(action=container_list)；后续 target 只表示 Docker 容器名，且只填该结果中的精确名称，不填 host、system 或文件路径。若清单为空，读取主机资源改用 diag_action(action=host_read, command=cpu|mem|disk|loadavg|ps|net|os)，host_read 不填 target。")
 	return builder.String()
+}
+
+func runtimeAgentAliases(agent Agent) []string {
+	seen := map[string]bool{}
+	aliases := make([]string, 0, 8)
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		aliases = append(aliases, value)
+	}
+	for _, value := range []string{agent.Host, agent.ID, agent.BaseURL, agent.DisplayName, agent.Name, agent.Label} {
+		add(value)
+	}
+	if host := strings.TrimSpace(agent.Host); host != "" {
+		parts := strings.Split(host, ".")
+		if len(parts) == 4 {
+			add(parts[3])
+		}
+	}
+	for _, value := range []string{agent.DisplayName, agent.Name} {
+		fields := strings.FieldsFunc(value, func(r rune) bool {
+			return r == '-' || r == '_' || r == '.' || r == ':' || r == '/' || r == ' '
+		})
+		for _, field := range fields {
+			if len(field) >= 2 && len(field) <= 4 {
+				allDigits := true
+				for _, r := range field {
+					if r < '0' || r > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					add(field)
+				}
+			}
+		}
+	}
+	return aliases
 }
 
 func recentUserText(messages []llmclient.Message, limit int) string {
@@ -721,9 +815,7 @@ func runtimeAgentMentioned(query string, agent Agent) bool {
 	if strings.TrimSpace(query) == "" {
 		return false
 	}
-	for _, alias := range []string{
-		agent.ID, agent.Host, agent.BaseURL, agent.DisplayName, agent.Name, agent.Label,
-	} {
+	for _, alias := range runtimeAgentAliases(agent) {
 		alias = strings.TrimSpace(alias)
 		if alias != "" && containsAgentAlias(query, strings.ToLower(alias)) {
 			return true
@@ -777,14 +869,27 @@ type chatEvents struct {
 	OnStep func(step int, maxSteps int)
 	// OnDelta fires for each streamed text fragment of the final answer.
 	OnDelta func(string)
+	// OnReasoning fires for each streamed reasoning fragment. Providers that do
+	// not expose the channel never call it, so the UI renders the block only
+	// when it received something.
+	OnReasoning func(string)
+	// OnToolStart fires before a tool leaves the Manager, so a slow Agent
+	// probe is visible instead of looking like a frozen model call.
+	OnToolStart func(id string, label string, summary string)
 	// OnTool fires after a tool call completed, with a short human label.
-	OnTool func(label string, summary string, ok bool)
+	OnTool func(id string, label string, summary string, ok bool, detail string)
 }
 
 func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession, cfg llmclient.Config, events *chatEvents) (assistantChatResponse, error) {
 	client := llmclient.New(cfg)
 	var trace []string
 	var usage llmclient.Usage
+	// seenCalls counts identical (tool, arguments) pairs across the turn. A
+	// model that has lost the plot repeats the same probe instead of concluding;
+	// without this guard the 60-step budget just buys more of the same.
+	seenCalls := map[string]int{}
+	drifted := false
+	stepsUsed := 0
 
 	// ReAct mode raises the step ceiling: the point of autonomy is to let the
 	// model chain "check the environment -> pull evidence -> compare" without a
@@ -799,6 +904,7 @@ func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession
 		maxSteps = settings.StepBudgetAutonomous
 	}
 	for step := 0; step < maxSteps; step++ {
+		stepsUsed = step + 1
 		// Expand attach:// refs for the provider only, once per step: tool
 		// results appended by the previous step must be visible, while the
 		// stored copy keeps the small reference form (a base64 screenshot per
@@ -821,7 +927,11 @@ func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession
 			if events.OnDelta != nil {
 				onDelta = events.OnDelta
 			}
-			reply, calls, used, err = client.StreamWithTools(stepCtx, outbound, session.tools, onDelta)
+			var onReasoning func(string)
+			if events.OnReasoning != nil {
+				onReasoning = events.OnReasoning
+			}
+			reply, calls, used, err = client.StreamWithToolsReasoning(stepCtx, outbound, session.tools, onDelta, onReasoning)
 		} else {
 			reply, calls, used, err = client.CompleteWithTools(stepCtx, outbound, session.tools)
 		}
@@ -847,6 +957,14 @@ func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession
 			Role: "assistant", Content: reply, ToolCalls: calls,
 		})
 
+		for _, call := range calls {
+			key := call.Function.Name + "\x00" + call.Function.Arguments
+			seenCalls[key]++
+			if seenCalls[key] >= chatRepeatLimit {
+				drifted = true
+			}
+		}
+
 		var holds, runs []llmclient.ToolCall
 		for _, call := range calls {
 			if chatNeedsApproval(call) {
@@ -857,14 +975,7 @@ func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession
 		}
 
 		if len(runs) > 0 {
-			session.messages, trace = s.runChatTools(ctx, runs, session.messages)
-			if events != nil && events.OnTool != nil {
-				for _, call := range runs {
-					// The tool already ran; the label is what the operator reads
-					// to know the loop is progressing rather than stuck.
-					events.OnTool(chatToolLabel(call), chatToolSummary(call), true)
-				}
-			}
+			session.messages, trace = s.runChatTools(ctx, runs, session.messages, events)
 		}
 		if len(holds) > 0 {
 			session.pending = holds
@@ -891,13 +1002,20 @@ func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession
 				Trace:   trace,
 			}, nil
 		}
+		if drifted {
+			break
+		}
 	}
 	// Budget exhausted while the model still wanted tools. One tool-less call
 	// turns the accumulated results into a partial answer plus a next-step list.
 	// The synthetic instruction is kept out of the session: persisting it would
 	// make the next turn look like the operator asked for a summary.
+	wrapPrompt := chatStepLimitPrompt
+	if drifted {
+		wrapPrompt = chatDriftPrompt
+	}
 	wrapup := append(append([]llmclient.Message(nil), session.messages...),
-		llmclient.Message{Role: "user", Content: chatStepLimitPrompt})
+		llmclient.Message{Role: "user", Content: wrapPrompt})
 	wrapCtx, wrapCancel := context.WithTimeout(ctx, chatStepTimeout)
 	var (
 		partial   string
@@ -927,16 +1045,31 @@ func (s *Server) runChatLoopWithEvents(ctx context.Context, session *chatSession
 	if reply == "" {
 		reply = "已达到本轮工具调用上限（" + strconv.Itoa(maxSteps) + " 步），先停在这里。"
 	}
-	reply += "\n\n---\n本轮已用满 " + strconv.Itoa(maxSteps) + " 步工具调用上限" +
-		"（" + modeLabel(session.autonomous) + "）。需要接着做，点「继续执行」，" +
-		"或在输入框里说明下一步；也可以切到逐步确认模式，一步一步看。"
+	if drifted {
+		reply += "\n\n---\n本轮检测到重复调用同一工具，已提前停止（目标没有推进）。" +
+			"换个目标或补充数据后可以继续。"
+	} else {
+		reply += "\n\n---\n本轮已用满 " + strconv.Itoa(maxSteps) + " 步工具调用上限" +
+			"（" + modeLabel(session.autonomous) + "）。需要接着做，点「继续执行」，" +
+			"或在输入框里说明下一步；也可以切到逐步确认模式，一步一步看。"
+	}
+	status := "step_limit"
+	// Limit 0 on drift keeps the GUI from claiming the whole budget was spent:
+	// the run ended early, and the reply says why.
+	limit := maxSteps
+	steps := maxSteps
+	if drifted {
+		status = "drift"
+		limit = 0
+		steps = stepsUsed
+	}
 	return assistantChatResponse{
-		Status: "step_limit",
+		Status: status,
 		Reply:  reply,
 		// Steps is what the GUI shows as "used N steps", so it must be the
 		// budget that was actually consumed, not the wrap-up call.
-		Steps: maxSteps,
-		Limit: maxSteps,
+		Steps: steps,
+		Limit: limit,
 		Usage: usage,
 		Trace: trace,
 	}, nil
@@ -953,20 +1086,33 @@ func modeLabel(autonomous bool) string {
 
 // runChatTools executes calls through the local MCP endpoint so the built-in
 // agent and an external agent go down one code path, not two.
-func (s *Server) runChatTools(ctx context.Context, calls []llmclient.ToolCall, messages []llmclient.Message) ([]llmclient.Message, []string) {
+func (s *Server) runChatTools(ctx context.Context, calls []llmclient.ToolCall, messages []llmclient.Message, events *chatEvents) ([]llmclient.Message, []string) {
 	var trace []string
 	for _, call := range calls {
+		label := chatToolLabel(call)
+		summary := chatToolSummary(call)
+		if events != nil && events.OnToolStart != nil {
+			events.OnToolStart(call.ID, label, summary)
+		}
 		text, err := s.callMCPTool(ctx, call.Function.Name, chatToolArgs(call))
+		ok := err == nil
 		if err != nil {
 			text = text + "工具调用失败：" + err.Error()
 		}
-		trace = append(trace, chatToolLabel(call))
+		trace = append(trace, label)
 		messages = append(messages, llmclient.Message{
 			Role:       "tool",
 			ToolCallID: call.ID,
 			Name:       call.Function.Name,
 			Content:    clipRunes(text, chatResultMaxRune),
 		})
+		if events != nil && events.OnTool != nil {
+			detail := strings.TrimSpace(text)
+			if detail == "" {
+				detail = summary
+			}
+			events.OnTool(call.ID, label, summary, ok, clipRunes(detail, 220))
+		}
 	}
 	return messages, trace
 }
@@ -995,7 +1141,28 @@ func chatToolSummary(call llmclient.ToolCall) string {
 	name := strings.ReplaceAll(strings.TrimSpace(call.Function.Name), ".", "_")
 	switch name {
 	case "diag_action":
-		return "在 Agent 上执行白名单动作（可能改变主机状态）"
+		action, _ := chatToolArgs(call)["action"].(string)
+		if diagaction.IsWrite(action) {
+			return "在 Agent 上执行会改变主机状态的白名单动作"
+		}
+		if strings.TrimSpace(action) != "" {
+			return "在 Agent 上执行只读诊断：" + action
+		}
+		return "在 Agent 上执行只读诊断"
+	case "env_list":
+		return "读取测量契约与当前终端摘要"
+	case "env_validate":
+		return "校验测量环境编号与档位"
+	case "agent_list":
+		return "读取终端管理中的 Agent 清单"
+	case "run_status", "run_watch":
+		return "读取压测任务状态"
+	case "evidence_get":
+		return "读取测试证据"
+	case "diag_collect":
+		return "收集诊断上下文"
+	case "matrix_status":
+		return "读取矩阵任务状态"
 	case "run_apply":
 		return "创建并启动一次压测任务"
 	case "run_stop":

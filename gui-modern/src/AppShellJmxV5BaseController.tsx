@@ -13,6 +13,7 @@ import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
 import { explainBusinessError } from "./businessErrorHints";
+import { syncContractEnvironments, toContractEnvironments } from "./contractSync";
 import { downloadText } from "./download";
 import { probeLicense, readLicenseStartupFailure } from "./licenseBridge";
 import { isLicenseBlocking } from "./licenseStatus";
@@ -284,6 +285,117 @@ type AppShellJmxV5BaseFutureDependencies = {
   csvVariableNames: string[];
   phaseFromAllJobs: (quicJobs: ExecutionJob[], tunnels: TunnelExecutionJob[]) => RunPhase;
 };
+
+// Agent 手册里允许改监听端口：业务节点上 18080 常被 cAdvisor 占用，
+// 安装脚本因此起不来。端口改动交给 Manager 重新生成命令，前端不改写命令文本。
+function AgentManualContent({ managerBase, initialCommand, enrollmentToken }: { managerBase: string; initialCommand: string; enrollmentToken: string }) {
+  const [listenPort, setListenPort] = useState("");
+  const [command, setCommand] = useState(initialCommand);
+  const [commandError, setCommandError] = useState("");
+  const port = listenPort.trim();
+  const healthPort = port || "18080";
+
+  useEffect(() => {
+    if (!port) {
+      setCommand(initialCommand);
+      setCommandError("");
+      return;
+    }
+    const portNumber = Number(port);
+    if (!/^\d{1,5}$/.test(port) || portNumber < 1 || portNumber > 65535) {
+      setCommandError("监听端口需为 1-65535 的数字，例如 18082");
+      return;
+    }
+    setCommandError("");
+    const timer = setTimeout(() => {
+      fetchBundleInfo(managerBase, `:${port}`)
+        .then((data) => setCommand(String(data?.curl_command || data?.secure_curl_command || initialCommand)))
+        .catch((e) => setCommandError(`安装命令生成失败: ${(e as Error).message}`));
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [port, managerBase, initialCommand]);
+
+  return (
+    <Space direction="vertical" style={{ width: "100%" }} size={10}>
+      <Space size={8} wrap>
+        <Input
+          addonBefore="监听端口"
+          placeholder="默认 18080"
+          value={listenPort}
+          style={{ width: 220 }}
+          onChange={(e) => setListenPort(e.target.value)}
+        />
+        <Typography.Text type="secondary">18080 已被占用时（业务节点上的 cAdvisor 就监听 18080），改填 18082 再复制命令。</Typography.Text>
+      </Space>
+      {commandError ? <Typography.Text type="warning">{commandError}</Typography.Text> : null}
+      <pre style={{ background: "#f5f5f5", padding: 12, borderRadius: 4, whiteSpace: "pre-wrap" }}>
+        {`# 安装/更新 Agent
+# 当前 GUI 期望 Agent 版本: ${EXPECTED_AGENT_VERSION}
+# 如果列表中显示“旧版/未知/需升级”，请重新执行下面命令。
+# 安装脚本会自动检测并尝试安装 iproute2/iproute 与 wireguard-tools，用于多 WireGuard 客户端 namespace 验证。
+# 正式 systemd 服务名为 sdp-perf-agent.service；quic-remote-agent 是二进制名，不是服务名。
+# 监听端口: ${healthPort}${port ? "（18080 被占用时的替代端口）" : "（默认）"}
+# Manager 已自动生成本机 enrollment token，下面命令已带上该 token，可直接复制执行；
+# 该 token 相当于 Agent 的入网凭证，请勿泄露给非授权人员。当前 token: ${enrollmentToken || "(获取中，可点击“复制安装/更新命令”重试)"}
+${command}
+
+# 查看状态
+sudo systemctl status sdp-perf-agent --no-pager
+curl -fsS http://127.0.0.1:${healthPort}/health
+
+# 启动/停止/重启/开机自启
+sudo systemctl start sdp-perf-agent
+sudo systemctl stop sdp-perf-agent
+sudo systemctl restart sdp-perf-agent
+sudo systemctl enable sdp-perf-agent
+
+# 查看日志
+sudo journalctl -u sdp-perf-agent -n 200 --no-pager
+sudo journalctl -u sdp-perf-agent -f
+
+# 反向连接恢复
+# GUI 退出时本地 Manager 会停止；GUI 重新打开后会自动启动 Manager。
+# 保持 sdp-perf-agent 运行即可自动重连，不需要重装 Agent。
+# 若日志显示 "invalid Agent credential" 或页面持续离线：
+# 在终端管理中，对该离线反向 Agent 点击“恢复连接”并确认。
+# 此操作只清除 Manager 侧的过期凭据；Agent 下次轮询会自动领取新凭据，无需重新提供 enrollment token。
+#
+# 若该 Agent 记录已被从终端管理中删除（不再是“已知但离线”，而是“未知”），
+# 则无法用“恢复连接”找回；必须使用上面带 enrollment token 的安装命令重新入网。
+
+# WireGuard / namespace 依赖
+# 新版本安装脚本会自动尝试安装 iproute2/iproute 与 wireguard-tools。
+# 如果 Agent 健康检查显示“多WG验证”未就绪，可手工执行：
+# CentOS/RHEL:
+sudo yum install -y iproute wireguard-tools
+# Ubuntu/Debian:
+sudo apt-get update && sudo apt-get install -y iproute2 wireguard-tools
+
+# WireGuard 隧道链路测试依赖
+# 新版本 Agent 安装包会优先携带 /opt/quic-remote/iperf3。
+# 如果 Agent 健康检查显示 iperf3 不可用，可用系统包安装：
+# CentOS/RHEL:
+sudo yum install -y iperf3
+# Ubuntu/Debian:
+sudo apt-get update && sudo apt-get install -y iperf3
+
+# 启动 iperf3 服务端示例
+iperf3 -s -p 10021
+
+# 手工验证 UDP 打流示例
+iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 10021 -t 30
+
+# 卸载
+sudo systemctl disable --now sdp-perf-agent
+sudo rm -f /etc/systemd/system/sdp-perf-agent.service
+sudo systemctl daemon-reload
+sudo rm -rf /opt/quic-remote
+sudo rm -rf /etc/sdp-perf-agent`}
+      </pre>
+    </Space>
+  );
+}
+
 export function useAppShellJmxV5BaseController(baseFutureDependencies: { current: AppShellJmxV5BaseFutureDependencies }) {
   const [model, setModel] = useState<AppModel>(() => loadModel());
   // modelRef 始终指向最新模型，供异步回调（Agent 轮询对账等）读取，避免用闭包里的
@@ -662,6 +774,17 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const selectedEnvironment = environmentList.find((item) => item.id === selectedEnvironmentId) || environmentList[0] || model.environment;
   const selectedEnvironmentIsActive = selectedEnvironment.id === model.activeEnvironmentId;
   const activeEnvironment = model.environment;
+  // 当前生效的测试环境是本项目的唯一事实来源：切换环境后自动同步到 Manager
+  // 的测量契约。只同步生效的那一条——environmentList 里还有历史上保存过的
+  // 环境，把它们一起同步等于把旧服务器塞回契约。
+  useEffect(() => {
+    const environments = toContractEnvironments([activeEnvironment]);
+    if (!environments.length) return;
+    const timer = window.setTimeout(() => {
+      void syncContractEnvironments(managerBase, environments);
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [activeEnvironment, managerBase]);
   const environmentController = `${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.controllerPort}`;
   const environmentAdminBase = `${activeEnvironment.controllerScheme}://${activeEnvironment.controllerHost}:${activeEnvironment.adminPort || 65443}`;
   const csvInputSummary = (preferredPath = "") => {
@@ -2287,71 +2410,9 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     }
     Modal.info({
       title: "Agent手册",
-      width: 720,
+      width: 760,
       content: (
-        <pre style={{ background: "#f5f5f5", padding: 12, borderRadius: 4, whiteSpace: "pre-wrap" }}>
-          {`# 安装/更新 Agent
-# 当前 GUI 期望 Agent 版本: ${EXPECTED_AGENT_VERSION}
-# 如果列表中显示“旧版/未知/需升级”，请重新执行下面命令。
-# 安装脚本会自动检测并尝试安装 iproute2/iproute 与 wireguard-tools，用于多 WireGuard 客户端 namespace 验证。
-# 正式 systemd 服务名为 sdp-perf-agent.service；quic-remote-agent 是二进制名，不是服务名。
-# Manager 已自动生成本机 enrollment token，下面命令已带上该 token，可直接复制执行；
-# 该 token 相当于 Agent 的入网凭证，请勿泄露给非授权人员。当前 token: ${enrollmentToken || "(获取中，可点击“复制安装/更新命令”重试)"}
-${command}
-
-# 查看状态
-sudo systemctl status sdp-perf-agent --no-pager
-curl -fsS http://127.0.0.1:18080/health
-
-# 启动/停止/重启/开机自启
-sudo systemctl start sdp-perf-agent
-sudo systemctl stop sdp-perf-agent
-sudo systemctl restart sdp-perf-agent
-sudo systemctl enable sdp-perf-agent
-
-# 查看日志
-sudo journalctl -u sdp-perf-agent -n 200 --no-pager
-sudo journalctl -u sdp-perf-agent -f
-
-# 反向连接恢复
-# GUI 退出时本地 Manager 会停止；GUI 重新打开后会自动启动 Manager。
-# 保持 sdp-perf-agent 运行即可自动重连，不需要重装 Agent。
-# 若日志显示 "invalid Agent credential" 或页面持续离线：
-# 在终端管理中，对该离线反向 Agent 点击“恢复连接”并确认。
-# 此操作只清除 Manager 侧的过期凭据；Agent 下次轮询会自动领取新凭据，无需重新提供 enrollment token。
-#
-# 若该 Agent 记录已被从终端管理中删除（不再是“已知但离线”，而是“未知”），
-# 则无法用“恢复连接”找回；必须使用上面带 enrollment token 的安装命令重新入网。
-
-# WireGuard / namespace 依赖
-# 新版本安装脚本会自动尝试安装 iproute2/iproute 与 wireguard-tools。
-# 如果 Agent 健康检查显示“多WG验证”未就绪，可手工执行：
-# CentOS/RHEL:
-sudo yum install -y iproute wireguard-tools
-# Ubuntu/Debian:
-sudo apt-get update && sudo apt-get install -y iproute2 wireguard-tools
-
-# WireGuard 隧道链路测试依赖
-# 新版本 Agent 安装包会优先携带 /opt/quic-remote/iperf3。
-# 如果 Agent 健康检查显示 iperf3 不可用，可用系统包安装：
-# CentOS/RHEL:
-sudo yum install -y iperf3
-# Ubuntu/Debian:
-sudo apt-get update && sudo apt-get install -y iperf3
-
-# 启动 iperf3 服务端示例
-iperf3 -s -p 10021
-
-# 手工验证 UDP 打流示例
-iperf3 -J -u -b 100M -c <iperf3-server-ip> -p 10021 -t 30
-
-# 卸载
-sudo systemctl disable --now sdp-perf-agent
-sudo rm -f /etc/systemd/system/sdp-perf-agent.service
-sudo systemctl daemon-reload
-sudo rm -rf /opt/quic-remote
-sudo rm -rf /etc/sdp-perf-agent`}
-        </pre>
+        <AgentManualContent managerBase={managerBase} initialCommand={command} enrollmentToken={enrollmentToken} />
       )
     });
   };

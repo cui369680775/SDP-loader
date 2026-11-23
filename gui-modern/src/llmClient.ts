@@ -1,6 +1,7 @@
 import type { AIAnalysisReport, AIAnalysisResponse } from "./analysisReport";
 import type { SuspiciousPoint } from "./suspiciousPoints";
 import type { BlockSpec, PriorSection, ReportSectionResult, ReportSectionSpec } from "./reportBlocks";
+import { readAnalysisStream } from "./analysisStream";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_ANALYSIS_TIMEOUT_SEC = 180;
@@ -90,6 +91,49 @@ async function request<T>(
   }
 }
 
+async function requestAnalysisStream<T>(
+  managerBase: string,
+  path: string,
+  payload: unknown,
+  timeoutMs: number,
+  onProgress?: (progress: { stage: string; chars: number }) => void,
+  externalSignal?: AbortSignal
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    const resp = await fetch(`${managerBase.replace(/\/+$/, "")}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    if (!resp.ok) {
+      const text = await resp.text();
+      let detail = text.slice(0, 300);
+      try {
+        detail = String(JSON.parse(text)?.error || detail);
+      } catch {
+        // Keep the response snippet for non-JSON proxy errors.
+      }
+      throw new Error(detail || `HTTP ${resp.status}`);
+    }
+    return await readAnalysisStream<T>(resp, onProgress);
+  } catch (error) {
+    if (externalSignal?.aborted) throw new Error("已取消本次生成");
+    if (error instanceof DOMException && error.name === "AbortError") throw new Error(`网络请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onAbort);
+  }
+}
+
 export function fetchLLMConfig(managerBase: string): Promise<LLMConfigResponse> {
   return request<LLMConfigResponse>(managerBase, "/api/analysis/config");
 }
@@ -119,16 +163,13 @@ export async function testLLMConnection(managerBase: string, config?: LLMConfig)
   );
 }
 
-export function runAIAnalysis(managerBase: string, payload: AnalysisRunPayload, timeoutSec?: number): Promise<AIAnalysisResponse> {
-  return request<AIAnalysisResponse>(
+export function runAIAnalysis(managerBase: string, payload: AnalysisRunPayload, timeoutSec?: number, onProgress?: (progress: { stage: string; chars: number }) => void): Promise<AIAnalysisResponse> {
+  return requestAnalysisStream<AIAnalysisResponse>(
     managerBase,
     "/api/analysis/llm",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    },
-    analysisTimeoutMs(timeoutSec)
+    payload,
+    analysisTimeoutMs(timeoutSec),
+    onProgress
   );
 }
 
@@ -156,17 +197,15 @@ export function runReportSection(
   managerBase: string,
   payload: ReportSectionPayload,
   signal?: AbortSignal,
-  timeoutSec?: number
+  timeoutSec?: number,
+  onProgress?: (progress: { stage: string; chars: number }) => void
 ): Promise<ReportSectionResult> {
-  return request<ReportSectionResult>(
+  return requestAnalysisStream<ReportSectionResult>(
     managerBase,
     "/api/analysis/report/section",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    },
+    payload,
     analysisTimeoutMs(timeoutSec),
+    onProgress,
     signal
   );
 }

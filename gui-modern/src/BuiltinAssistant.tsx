@@ -1,14 +1,21 @@
-import { Alert, Button, Divider, Drawer, Dropdown, Empty, Form, Input, InputNumber, List, Popconfirm, Select, Space, Spin, Table, Tag, Tooltip, Typography, Upload, message } from "antd";
+import { Alert, Button, Divider, Drawer, Dropdown, Form, Input, InputNumber, List, Popconfirm, Select, Space, Spin, Switch, Table, Tag, Tooltip, Typography, Upload, message } from "antd";
 import {
+  ArrowUpOutlined,
+  CheckCircleFilled,
+  CloseCircleFilled,
+  CopyOutlined,
   DeleteOutlined,
+  DownOutlined,
   EditOutlined,
   FileTextOutlined,
+  LoadingOutlined,
   MoreOutlined,
   PaperClipOutlined,
   PictureOutlined,
   PlusOutlined,
   RobotOutlined,
-  SendOutlined,
+  RightOutlined,
+  ToolOutlined,
   ThunderboltOutlined,
   UserOutlined
 } from "@ant-design/icons";
@@ -19,12 +26,10 @@ import {
   SIDEBAR_STORAGE_KEY,
   SKILL_STORAGE_KEY,
   canSend,
-  clipReply,
   formatTime,
   readAttachment,
   splitCodeBlocks,
   toWireAttachments,
-  transcriptStats,
   useCallback,
   useEffect,
   useMemo,
@@ -38,6 +43,7 @@ import { REPLY_STYLE_OPTIONS } from "./assistantChat";
 import type {
   Attachment,
   AttachmentStats,
+  AssistantActivity,
   AssistantSettingLimits,
   AssistantSettings,
   AssistantSettingsHistoryEntry,
@@ -56,206 +62,338 @@ export type ChatAction = {
   summary: string;
   args?: Record<string, unknown>;
   reason?: string;
+  warning?: string;
   write: boolean;
 };
 
-/** Fenced code gets its own bounded scroll box; a long JSON dump must not stretch the bubble. */
+/** Fenced code gets its own bounded scroll box; a long JSON dump must not stretch the page. */
 function CodeBlock(props: { lang: string; text: string }) {
   const { lang, text } = props;
   return (
-    <div style={{ margin: "8px 0" }}>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          fontSize: 11,
-          color: "#8c8c8c",
-          padding: "2px 8px",
-          background: "#f0f0f0",
-          borderRadius: "6px 6px 0 0"
-        }}
-      >
+    <div className="assistant-code-block">
+      <div className="assistant-code-head">
         <span>{lang || "text"}</span>
         <span>{text.split("\n").length} 行</span>
       </div>
-      <pre
-        style={{
-          margin: 0,
-          padding: "8px 10px",
-          background: "#fafafa",
-          border: "1px solid #f0f0f0",
-          borderTop: "none",
-          borderRadius: "0 0 6px 6px",
-          fontSize: 12,
-          lineHeight: 1.55,
-          maxHeight: 320,
-          overflow: "auto",
-          whiteSpace: "pre"
-        }}
+      <pre>{text}</pre>
+    </div>
+  );
+}
+
+function inlineMarkdown(text: string, keyPrefix: string) {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, index) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={`${keyPrefix}-b-${index}`}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code key={`${keyPrefix}-c-${index}`} className="assistant-inline-code">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <span key={`${keyPrefix}-t-${index}`}>{part}</span>;
+  });
+}
+
+function AssistantMarkdown(props: { text: string }) {
+  const nodes: React.ReactNode[] = [];
+  let paragraph: string[] = [];
+  let list: { ordered: boolean; items: string[] } | null = null;
+  let blockIndex = 0;
+
+  const flushParagraph = () => {
+    if (paragraph.length === 0) return;
+    const key = `p-${blockIndex++}`;
+    nodes.push(
+      <p key={key} className="assistant-markdown-paragraph">
+        {inlineMarkdown(paragraph.join("\n"), key)}
+      </p>
+    );
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!list || list.items.length === 0) return;
+    const current = list;
+    const key = `list-${blockIndex++}`;
+    const items = current.items.map((item, index) => (
+      <li key={`${key}-${index}`}>{inlineMarkdown(item, `${key}-${index}`)}</li>
+    ));
+    nodes.push(current.ordered ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>);
+    list = null;
+  };
+
+  for (const rawLine of props.text.replace(/\r\n/g, "\n").split("\n")) {
+    const line = rawLine.trimEnd();
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+    const heading = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    if (heading) {
+      flushParagraph();
+      flushList();
+      const level = heading[1].length;
+      const key = `h-${blockIndex++}`;
+      const content = inlineMarkdown(heading[2], key);
+      nodes.push(
+        level === 1
+          ? <h2 key={key}>{content}</h2>
+          : level === 2
+            ? <h3 key={key}>{content}</h3>
+            : <h4 key={key}>{content}</h4>
+      );
+      continue;
+    }
+    if (/^---+$/.test(trimmed)) {
+      flushParagraph();
+      flushList();
+      nodes.push(<hr key={`hr-${blockIndex++}`} />);
+      continue;
+    }
+    const bullet = /^[-*]\s+(.+)$/.exec(trimmed);
+    const numbered = /^\d+\.\s+(.+)$/.exec(trimmed);
+    if (bullet || numbered) {
+      flushParagraph();
+      const ordered = Boolean(numbered);
+      if (!list || list.ordered !== ordered) {
+        flushList();
+        list = { ordered, items: [] };
+      }
+      list.items.push((bullet || numbered)![1]);
+      continue;
+    }
+    flushList();
+    paragraph.push(line);
+  }
+  flushParagraph();
+  flushList();
+
+  return <div className="assistant-markdown">{nodes}</div>;
+}
+
+function activityIcon(status: AssistantActivity["status"]) {
+  if (status === "running") return <LoadingOutlined spin />;
+  if (status === "error") return <CloseCircleFilled />;
+  return <CheckCircleFilled />;
+}
+
+type ActivityGroup = {
+  label: string;
+  count: number;
+  status: AssistantActivity["status"];
+  detail?: string;
+};
+
+/**
+ * Collapse repeated calls into one row.
+ *
+ * A diagnostic turn probes the same target a dozen times ("http_probe_in" per
+ * container) and the old trace printed one row each, which is what buried the
+ * answer. Grouping keeps the count visible without the repetition.
+ */
+function groupActivities(activities: AssistantActivity[]): ActivityGroup[] {
+  const groups: ActivityGroup[] = [];
+  const seen = new Map<string, number>();
+  for (const activity of activities) {
+    const at = seen.get(activity.label);
+    if (at === undefined) {
+      seen.set(activity.label, groups.length);
+      groups.push({ label: activity.label, count: 1, status: activity.status, detail: activity.detail });
+      continue;
+    }
+    const group = groups[at];
+    group.count += 1;
+    if (activity.status === "error") {
+      group.status = "error";
+      group.detail = activity.detail || group.detail;
+    } else if (group.status !== "error" && activity.status === "running") {
+      group.status = "running";
+    }
+  }
+  return groups;
+}
+
+function AssistantActivityTrace(props: { item: ChatMessage }) {
+  const { item } = props;
+  // Collapsed by default: the trace is evidence, not the answer.
+  const [open, setOpen] = useState(false);
+  const activities = useMemo<AssistantActivity[]>(() => {
+    if (item.activities && item.activities.length > 0) return item.activities;
+    return (item.steps || []).map((label, index) => ({
+      id: `${label}-${index}`,
+      label,
+      summary: "",
+      status: "done" as const
+    }));
+  }, [item.activities, item.steps]);
+
+  if (activities.length === 0) return null;
+  const running = activities.some((activity) => activity.status === "running");
+  const failed = activities.some((activity) => activity.status === "error");
+  const groups = groupActivities(activities);
+
+  return (
+    <div className={`assistant-activity ${running ? "is-running" : ""}`}>
+      <button
+        type="button"
+        className="assistant-activity-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
       >
-        {text}
-      </pre>
+        <ToolOutlined />
+        <span>{running ? "正在执行工具" : failed ? "工具调用有异常" : "工具调用"}</span>
+        <span className="assistant-activity-count">{activities.length}</span>
+        {open ? <DownOutlined /> : <RightOutlined />}
+      </button>
+      {open ? (
+        <div className="assistant-activity-list">
+          {groups.map((group) => (
+            <div key={group.label} className={`assistant-activity-row is-${group.status}`}>
+              <span className="assistant-activity-icon">{activityIcon(group.status)}</span>
+              <div className="assistant-activity-copy">
+                <div className="assistant-activity-label">
+                  {group.label}
+                  {group.count > 1 ? <span className="assistant-activity-count">×{group.count}</span> : null}
+                </div>
+                {group.status === "error" && group.detail ? (
+                  <div className="assistant-activity-detail">{group.detail}</div>
+                ) : null}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
 
 /**
- * One assistant reply.
+ * The model's reasoning, shown as one collapsed line.
  *
- * The old version rendered the raw string in one bubble with pre-wrap, so a
- * 200-line tool dump pushed every later message off screen. Long replies now
- * collapse at a paragraph boundary, code blocks scroll inside themselves, and
- * the bubble itself is bounded.
+ * Why collapsed: the reasoning is useful when a conclusion looks wrong, and is
+ * pure noise the other 95% of the time. Keeping it out of the answer text also
+ * stops the model from restating it there.
  */
-export function AssistantBubble(props: { item: ChatMessage }) {
-  const { item } = props;
-  const [expanded, setExpanded] = useState(false);
-  const { head, tail, clipped } = useMemo(() => clipReply(item.text, 700), [item.text]);
-  // A streaming reply is always shown in full: clipping it mid-answer makes the
-  // text jump as the threshold is crossed, and there is nothing to scroll back
-  // to yet.
-  const shown = expanded || item.streaming ? item.text : head;
+function AssistantReasoning(props: { text?: string; streaming?: boolean }) {
+  const { text, streaming } = props;
+  const [open, setOpen] = useState(false);
+  const body = (text || "").trim();
+  if (!body) return null;
+  return (
+    <div className="assistant-reasoning">
+      <button
+        type="button"
+        className="assistant-reasoning-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <ThunderboltOutlined />
+        <span>{streaming ? "思考中" : "思考过程"}</span>
+        <span className="assistant-reasoning-count">{body.length} 字</span>
+        {open ? <DownOutlined /> : <RightOutlined />}
+      </button>
+      {open ? <pre className="assistant-reasoning-body">{body}</pre> : null}
+    </div>
+  );
+}
+
+export function AssistantBubble(props: { item: ChatMessage; hideThinking?: boolean; hideToolCalls?: boolean }) {
+  const { item, hideThinking, hideToolCalls } = props;
+  const [copied, setCopied] = useState(false);
+
+  const copyReply = useCallback(async () => {
+    if (!item.text.trim()) return;
+    try {
+      await navigator.clipboard.writeText(item.text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      message.warning("浏览器拒绝写入剪贴板");
+    }
+  }, [item.text]);
 
   return (
-    <div style={{ display: "flex", gap: 8, marginBottom: 12, alignItems: "flex-start" }}>
-      <div
-        style={{
-          width: 26,
-          height: 26,
-          borderRadius: 13,
-          background: "#f0f5ff",
-          color: "#1677ff",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          flex: "0 0 auto",
-          marginTop: 2
-        }}
-      >
+    <article className="assistant-message assistant-message-bot">
+      <div className="assistant-avatar">
         <RobotOutlined />
       </div>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div
-          style={{
-            background: "#fff",
-            border: "1px solid rgba(0,0,0,0.08)",
-            borderRadius: 8,
-            padding: "8px 12px",
-            maxHeight: expanded ? "none" : 420,
-            overflow: expanded ? "visible" : "auto"
-          }}
-        >
-          {splitCodeBlocks(shown).map((block, index) =>
-            block.kind === "code" ? (
-              <CodeBlock key={index} lang={block.lang} text={block.text} />
-            ) : (
-              <div key={index} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", lineHeight: 1.62 }}>
-                {block.text}
-              </div>
+      <div className="assistant-message-body">
+        <div className="assistant-message-head">
+          <span>助手</span>
+          {item.streaming && item.liveStep && !hideThinking ? <span>处理中 · 第 {item.liveStep} 步</span> : null}
+        </div>
+        {hideThinking ? null : <AssistantReasoning text={item.reasoning} streaming={item.streaming} />}
+        {hideToolCalls ? null : <AssistantActivityTrace item={item} />}
+        <div className={`assistant-answer ${item.streaming ? "is-streaming" : ""}`}>
+          {item.text ? (
+            splitCodeBlocks(item.text).map((block, index) =>
+              block.kind === "code" ? (
+                <CodeBlock key={index} lang={block.lang} text={block.text} />
+              ) : (
+                <AssistantMarkdown key={index} text={block.text} />
+              )
             )
-          )}
-          {item.streaming ? (
+          ) : item.streaming ? (
+            <div className="assistant-live-placeholder">
+              <LoadingOutlined spin />
+              <span>正在整理终端数据和测试上下文</span>
+            </div>
+          ) : null}
+          {item.streaming && item.text ? (
             <span className="assistant-caret" aria-label="正在生成">
               ▌
             </span>
           ) : null}
-          {clipped && !expanded && !item.streaming ? (
-            <div style={{ color: "#bfbfbf", fontSize: 12, marginTop: 4 }}>…还有 {tail.length} 字</div>
+        </div>
+        <div className="assistant-message-actions">
+          {item.compacted ? <Tag color="blue">已压缩</Tag> : null}
+          {item.text ? (
+            <Tooltip title={copied ? "已复制" : "复制回答"}>
+              <Button
+                type="text"
+                size="small"
+                aria-label={copied ? "已复制" : "复制回答"}
+                icon={copied ? <CheckCircleFilled /> : <CopyOutlined />}
+                onClick={() => void copyReply()}
+              />
+            </Tooltip>
           ) : null}
         </div>
-        <Space size={12} style={{ marginTop: 4 }} wrap>
-          {item.streaming && item.liveStep ? (
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              第 {item.liveStep} 步
-            </Text>
-          ) : null}
-          {item.streaming && item.liveTools && item.liveTools.length > 0 ? (
-            <Tooltip title={item.liveTools.join(" → ")}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                <ThunderboltOutlined /> 正在调用 {item.liveTools.length} 个工具
-              </Text>
-            </Tooltip>
-          ) : null}
-          {clipped && !item.streaming ? (
-            <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setExpanded(!expanded)}>
-              {expanded ? "收起" : "展开全文"}
-            </Button>
-          ) : null}
-          {item.steps && item.steps.length > 0 ? (
-            <Tooltip title={item.steps.join(" → ")}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                <ThunderboltOutlined /> 调用 {item.steps.length} 次工具
-              </Text>
-            </Tooltip>
-          ) : null}
-          {item.compacted ? (
-            <Tag color="blue" style={{ fontSize: 11 }}>
-              已压缩
-            </Tag>
-          ) : null}
-        </Space>
       </div>
-    </div>
+    </article>
   );
 }
 
 function UserBubble(props: { item: ChatMessage }) {
   const { item } = props;
   return (
-    <div style={{ display: "flex", gap: 8, marginBottom: 12, justifyContent: "flex-end", alignItems: "flex-start" }}>
-      <div style={{ maxWidth: "78%", minWidth: 0 }}>
-        <div
-          style={{
-            background: "#1677ff",
-            color: "#fff",
-            borderRadius: 8,
-            padding: "8px 12px",
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-            lineHeight: 1.6
-          }}
-        >
-          {item.text || "（仅附件）"}
-        </div>
+    <article className="assistant-message assistant-message-user">
+      <div className="assistant-user-content">
+        <div className="assistant-user-bubble">{item.text || "（仅附件）"}</div>
         {item.images && item.images.length > 0 ? (
-          <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <div className="assistant-user-images">
             {item.images.map((src, index) => (
-              <img
-                key={index}
-                src={src}
-                alt="附件"
-                style={{ width: 96, height: 96, objectFit: "cover", borderRadius: 6, border: "1px solid rgba(0,0,0,0.1)" }}
-              />
+              <img key={index} src={src} alt="附件" />
             ))}
           </div>
         ) : null}
         {item.attachments && item.attachments.length > 0 ? (
-          <div style={{ marginTop: 4, textAlign: "right" }}>
+          <div className="assistant-user-files">
             {item.attachments.map((file, index) => (
-              <Tag key={index} icon={<FileTextOutlined />} style={{ marginTop: 4 }}>
+              <Tag key={index} icon={<FileTextOutlined />}>
                 {file.name}
               </Tag>
             ))}
           </div>
         ) : null}
       </div>
-      <div
-        style={{
-          width: 26,
-          height: 26,
-          borderRadius: 13,
-          background: "#f5f5f5",
-          color: "#595959",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          flex: "0 0 auto",
-          marginTop: 2
-        }}
-      >
+      <div className="assistant-avatar is-user">
         <UserOutlined />
       </div>
-    </div>
+    </article>
   );
 }
 
@@ -334,6 +472,19 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
   useEffect(() => {
     window.localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarOpen ? "1" : "0");
   }, [sidebarOpen]);
+
+  useEffect(() => {
+    const raw = window.sessionStorage.getItem("sdp-assistant-handoff");
+    if (!raw) return;
+    window.sessionStorage.removeItem("sdp-assistant-handoff");
+    try {
+      const handoff = JSON.parse(raw) as { prompt?: unknown; skill?: unknown };
+      if (typeof handoff.prompt === "string" && handoff.prompt.trim()) setDraft(handoff.prompt);
+      if (typeof handoff.skill === "string" && handoff.skill) setSkill(handoff.skill);
+    } catch {
+      // Ignore a stale or malformed one-time handoff.
+    }
+  }, []);
 
   const loadSkills = useCallback(async () => {
     try {
@@ -429,6 +580,8 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
         step_budget_autonomous: settings.step_budget_autonomous,
         attachment_max_age_days: settings.attachment_max_age_days,
         attachment_max_megabytes: settings.attachment_max_megabytes,
+        hide_thinking: Boolean(settings.hide_thinking),
+        hide_tool_calls: Boolean(settings.hide_tool_calls),
         reply_style: settings.reply_style || "concise",
         reply_instruction: settings.reply_instruction || ""
       };
@@ -557,6 +710,7 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
       };
 
       try {
+        if (streaming) openPlaceholder();
         const resp = await fetch(`${base}/api/analysis/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -564,6 +718,11 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
         });
         const contentType = String(resp.headers.get("Content-Type") || "");
         if (!streaming || !resp.ok || !contentType.includes("event-stream") || !resp.body) {
+          if (placeholderIndex !== null) {
+            const index = placeholderIndex;
+            setMessages((prev) => prev.filter((_, i) => i !== index));
+            placeholderIndex = null;
+          }
           // Plain JSON path: either the caller opted out, the request was
           // rejected before streaming started (400/403), or the server cannot
           // stream. All three end with one response body.
@@ -573,16 +732,24 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
           return;
         }
 
-        openPlaceholder();
         let state = emptyAccumulator();
         await readAssistantStream(resp.body, (event) => {
           state = applyStreamEvent(state, event);
           if (event.event === "delta") {
-            patchPlaceholder({ text: state.text, streaming: true, liveStep: state.step });
+            patchPlaceholder({
+              text: state.text,
+              streaming: true,
+              liveStep: state.step,
+              activities: state.activities
+            });
           } else if (event.event === "step") {
             patchPlaceholder({ liveStep: state.step });
+          } else if (event.event === "reasoning") {
+            patchPlaceholder({ reasoning: state.reasoning });
+          } else if (event.event === "tool_start") {
+            patchPlaceholder({ activities: state.activities, liveTools: state.tools });
           } else if (event.event === "tool") {
-            patchPlaceholder({ liveTools: state.tools });
+            patchPlaceholder({ activities: state.activities, liveTools: state.tools });
           } else if (event.event === "session") {
             const id = String(event.data?.session_id || "");
             if (id) setSessionId(id);
@@ -600,7 +767,9 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
         if (finalReply) {
           patchPlaceholder({
             text: finalReply,
+            reasoning: state.reasoning,
             steps: state.tools,
+            activities: state.activities,
             streaming: false,
             liveStep: undefined,
             liveTools: undefined
@@ -870,16 +1039,15 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
   }, []);
 
   const currentSkill = skills.find((item) => item.name === skill);
-  const stats = transcriptStats(messages);
 
   return (
     <Section
-      title="内置助手（内置 AI Agent）"
+      title="内置助手"
       collapsible
       storageKey="ai-diagnostics-assistant"
       extra={
         <Space wrap>
-          <Tag color={configured ? "green" : "red"}>{configured ? "使用评估页配置" : "未配置"}</Tag>
+          <Tag color={configured ? "green" : "red"}>{configured ? "模型已连接" : "未配置模型"}</Tag>
           {!configured && onConfigure ? (
             <Button size="small" onClick={onConfigure}>
               去配置
@@ -888,54 +1056,6 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
         </Space>
       }
     >
-      <Paragraph type="secondary" style={{ marginBottom: 12 }}>
-        复用「AI智能评估 › LLM 接入配置」，API Key 不会离开 Manager。只读工具自动执行，会改变环境的操作需要你批准；会话落盘，重启后可恢复。
-      </Paragraph>
-
-      <Space wrap style={{ marginBottom: 10 }}>
-        <Tooltip title={currentSkill?.description}>
-          <Select
-            size="small"
-            style={{ minWidth: 200 }}
-            value={skill}
-            onChange={setSkill}
-            options={(skills.length > 0
-              ? skills
-              : [{ name: "acceptance_probe", title: "验收摸底", description: "" }]
-            ).map((item) => ({
-              value: item.name,
-              label: `${item.title || item.name}${item.source !== "builtin" ? " · 自定义" : ""}`
-            }))}
-          />
-        </Tooltip>
-        <Tooltip title="自主模式：模型可连续调用只读工具完成多步排查，写操作仍需批准">
-          <Button
-            size="small"
-            type={autonomous ? "primary" : "default"}
-            icon={<ThunderboltOutlined />}
-            onClick={() => setAutonomous(!autonomous)}
-          >
-            {autonomous ? "自主执行" : "逐步确认"}
-          </Button>
-        </Tooltip>
-        <Dropdown
-          trigger={["click"]}
-          menu={{
-            items: [
-              { key: "compact", label: "压缩上下文", disabled: !sessionId || busy, onClick: () => void compact() },
-              { key: "skills", label: "技能管理", onClick: () => setSkillsOpen(true) },
-              { key: "facts", label: "实测结论", onClick: () => setFactsOpen(true) },
-              { key: "attach", label: "附件存储", onClick: () => setAttachOpen(true) },
-              { key: "settings", label: "执行设置", onClick: () => setSettingsOpen(true) }
-            ]
-          }}
-        >
-          <Button size="small" icon={<MoreOutlined />}>
-            更多
-          </Button>
-        </Dropdown>
-      </Space>
-
       <div className="assistant-shell">
         <AssistantSessionSidebar
           sessions={sessions}
@@ -954,240 +1074,230 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
           onRefresh={() => void loadSessions()}
         />
         <div className="assistant-main">
-
-      {autonomous ? (
-        <Alert
-          style={{ marginBottom: 10 }}
-          type="info"
-          showIcon
-          message="自主执行已开启"
-          description="模型会连续取数、比对、得出结论，最多 18 步。重启服务、发起压测这类写操作仍会停下来等你批准。"
-        />
-      ) : null}
-
-      {compactNote ? (
-        <Alert
-          style={{ marginBottom: 10 }}
-          type="success"
-          showIcon
-          closable
-          onClose={() => setCompactNote("")}
-          message="上下文已压缩"
-          description={<Text style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>{compactNote}</Text>}
-        />
-      ) : null}
-
-      <div
-        style={{
-          border: "1px solid rgba(0,0,0,0.06)",
-          borderRadius: 10,
-          background: "rgba(0,0,0,0.015)",
-          marginBottom: 10
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            padding: "6px 12px",
-            borderBottom: "1px solid rgba(0,0,0,0.06)",
-            fontSize: 12,
-            color: "#8c8c8c"
-          }}
-        >
-          <span>
-            {messages.length === 0
-              ? sessionHeading(sessions, sessionId)
-              : `${stats.users} 轮 · ${messages.length} 条消息`}
-            {currentSkill ? ` · ${currentSkill.title}` : ""}
-          </span>
-          <span>{autonomous ? "自主执行" : "逐步确认"}</span>
-        </div>
-        <div
-          ref={listRef}
-          style={{
-            // Fixed 460px forced a scroll for the composer on a 768px-tall
-            // window, which is the common laptop viewport. Sizing against the
-            // viewport keeps input and transcript visible together, with a
-            // floor so the transcript never collapses to a sliver.
-            height: "clamp(300px, calc(100vh - 400px), 640px)",
-            overflowY: "auto",
-            padding: 12
-          }}
-        >
-          {messages.length === 0 && !busy ? (
-            <Empty
-              image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description={<Text type="secondary">问点什么，比如「当前环境现在能承载多少在线用户」</Text>}
-            />
-          ) : (
-            messages.map((item, index) =>
-              item.role === "user" ? (
-                <UserBubble key={index} item={item} />
-              ) : (
-                <AssistantBubble key={index} item={item} />
-              )
-            )
-          )}
-          {busy ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 8, paddingLeft: 34 }}>
-              <Spin size="small" />
-              <Text type="secondary">
-                {/* Once the stream has opened, the placeholder bubble carries
-                    the live text, so this row only explains what is happening. */}
-                {(() => {
-                  const live = messages[messages.length - 1];
-                  if (live?.role === "assistant" && live.streaming) {
-                    if (live.liveStep) return `正在生成（第 ${live.liveStep} 步）…`;
-                    return "正在生成…";
-                  }
-                  return autonomous ? "自主执行中，正在连续取数…" : "正在等待模型响应…";
-                })()}
-              </Text>
+          <header className="assistant-toolbar">
+            <div className="assistant-toolbar-title">
+              <div>{sessionId ? sessionHeading(sessions, sessionId) : "新对话"}</div>
+              <span>{currentSkill?.title || "验收摸底"} · {autonomous ? "自主执行" : "逐步确认"}</span>
             </div>
-          ) : null}
-        </div>
-      </div>
-
-      {stepLimit > 0 ? (
-        <Alert
-          style={{ marginBottom: 10 }}
-          type="warning"
-          showIcon
-          message={`本轮已用满 ${stepLimit} 步工具调用上限`}
-          description={
-            <Space direction="vertical" size={6}>
-              <Text style={{ fontSize: 12 }}>
-                上面的回复是「已取到的数据 + 待办」，不是最终结论。点「继续执行」从待办接着做；
-                剩余数据较多时，也可以先「压缩上下文」再继续，避免上下文过长。
-              </Text>
-              <Space wrap>
-                <Button size="small" type="primary" loading={busy} onClick={() => void continueRun()}>
-                  继续执行
+            <Space size={6} wrap>
+              <Tooltip title={currentSkill?.description || "当前工作方式"}>
+                <Select
+                  size="small"
+                  className="assistant-skill-select"
+                  value={skill}
+                  onChange={setSkill}
+                  options={(skills.length > 0
+                    ? skills
+                    : [{ name: "acceptance_probe", title: "验收摸底", description: "" }]
+                  ).map((item) => ({
+                    value: item.name,
+                    label: `${item.title || item.name}${item.source !== "builtin" ? " · 自定义" : ""}`
+                  }))}
+                />
+              </Tooltip>
+              <Tooltip title="自主模式会连续调用只读工具，写操作仍需批准">
+                <Button
+                  size="small"
+                  type={autonomous ? "primary" : "default"}
+                  icon={<ThunderboltOutlined />}
+                  onClick={() => setAutonomous(!autonomous)}
+                >
+                  {autonomous ? "自主" : "逐步"}
                 </Button>
-                <Button size="small" disabled={busy || !sessionId} onClick={() => void compact()}>
-                  压缩上下文后再继续
-                </Button>
-                <Button size="small" onClick={() => setStepLimit(0)}>
-                  忽略
-                </Button>
-              </Space>
+              </Tooltip>
+              <Dropdown
+                trigger={["click"]}
+                menu={{
+                  items: [
+                    { key: "compact", label: "压缩上下文", disabled: !sessionId || busy, onClick: () => void compact() },
+                    { key: "skills", label: "技能管理", onClick: () => setSkillsOpen(true) },
+                    { key: "facts", label: "实测结论", onClick: () => setFactsOpen(true) },
+                    { key: "attach", label: "附件存储", onClick: () => setAttachOpen(true) },
+                    { key: "settings", label: "执行设置", onClick: () => setSettingsOpen(true) }
+                  ]
+                }}
+              >
+                <Tooltip title="更多">
+                  <Button size="small" aria-label="更多" icon={<MoreOutlined />} />
+                </Tooltip>
+              </Dropdown>
             </Space>
-          }
-        />
-      ) : null}
+          </header>
 
-      {pending.length > 0 && (
-        <Alert
-          style={{ marginBottom: 10 }}
-          type="warning"
-          showIcon
-          message="以下操作会改变环境状态，需要你确认"
-          description={
-            <div>
-              {pending.map((item, index) => (
-                <div key={index} style={{ marginBottom: 8 }}>
-                  <Text strong>{item.tool}</Text>
-                  <div>{item.summary}</div>
-                  {item.reason && <Text type="secondary">原因：{item.reason}</Text>}
-                  <pre
-                    style={{
-                      margin: "4px 0 0",
-                      fontSize: 12,
-                      whiteSpace: "pre-wrap",
-                      maxHeight: 160,
-                      overflow: "auto"
-                    }}
-                  >
-                    {JSON.stringify(item.args || {}, null, 2)}
-                  </pre>
-                </div>
-              ))}
-              <Space>
-                <Button type="primary" danger loading={busy} onClick={() => void decide(true)}>
-                  批准并执行
-                </Button>
-                <Button disabled={busy} onClick={() => void decide(false)}>
-                  拒绝
-                </Button>
-              </Space>
-            </div>
-          }
-        />
-      )}
-
-      {error && <Alert style={{ marginBottom: 8 }} type="error" showIcon message={error} />}
-
-      {attachments.length > 0 ? (
-        <Space size={6} wrap style={{ marginBottom: 8 }}>
-          {attachments.map((item) => (
-            <Tag
-              key={item.id}
-              icon={item.kind === "image" ? <PictureOutlined /> : <FileTextOutlined />}
+          {compactNote ? (
+            <Alert
+              className="assistant-inline-alert"
+              type="success"
+              showIcon
               closable
-              onClose={() => setAttachments((prev) => prev.filter((entry) => entry.id !== item.id))}
-            >
-              {item.name}
-            </Tag>
-          ))}
-        </Space>
-      ) : null}
+              onClose={() => setCompactNote("")}
+              message="上下文已压缩"
+              description={<Text style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>{compactNote}</Text>}
+            />
+          ) : null}
 
-      <div
-        style={{
-          // Sticky composer: on a 768px-tall laptop the section starts below
-          // the fold, and a composer at the end of a long transcript is the
-          // difference between "usable" and "scroll hunting".
-          position: "sticky",
-          bottom: 0,
-          zIndex: 2,
-          display: "flex",
-          gap: 8,
-          alignItems: "flex-end",
-          background: "#fff",
-          paddingTop: 8,
-          paddingBottom: 8,
-          borderTop: "1px solid rgba(0,0,0,0.06)"
-        }}
-      >
-        <Upload
-          multiple
-          showUploadList={false}
-          beforeUpload={(file) => {
-            void onPickFiles([file as File]);
-            return false;
-          }}
-          accept="image/*,.txt,.log,.csv,.json,.md,.yaml,.yml,.xml,.html"
-        >
-          <Tooltip title={`图片（≤${MAX_IMAGE_BYTES / 1024 / 1024}MB）或文本文件`}>
-            <Button icon={<PaperClipOutlined />} disabled={!configured || busy} />
-          </Tooltip>
-        </Upload>
-        <Input.TextArea
-          style={{ flex: 1 }}
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          placeholder={configured ? "输入问题，Enter 发送，Shift+Enter 换行" : "请先在「AI智能评估 › LLM 接入配置」里配置模型"}
-          autoSize={{ minRows: 1, maxRows: 6 }}
-          disabled={!configured || busy}
-          onPressEnter={(event) => {
-            if (!event.shiftKey) {
-              event.preventDefault();
-              void send();
-            }
-          }}
-        />
-        <Button
-          type="primary"
-          icon={<SendOutlined />}
-          loading={busy}
-          disabled={!configured || !canSend(draft, attachments, busy)}
-          onClick={() => void send()}
-        >
-          发送
-        </Button>
-      </div>
+          <div ref={listRef} className="assistant-thread">
+            {messages.length === 0 && !busy ? (
+              <div className="assistant-empty">
+                <div className="assistant-empty-mark">
+                  <RobotOutlined />
+                </div>
+                <h3>今天想排查什么？</h3>
+                <p>从终端管理读取实时状态，也可以结合压测证据给出判断。</p>
+                <div className="assistant-suggestions">
+                  {["检查 201 的容器状态", "当前有哪些 Agent 在线", "最近一次压测说明了什么"].map((prompt) => (
+                    <button key={prompt} type="button" onClick={() => setDraft(prompt)}>
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              messages.map((item, index) =>
+                item.role === "user" ? (
+                  <UserBubble key={index} item={item} />
+                ) : (
+                  <AssistantBubble
+                    key={index}
+                    item={item}
+                    hideThinking={Boolean(settings?.hide_thinking)}
+                    hideToolCalls={Boolean(settings?.hide_tool_calls)}
+                  />
+                )
+              )
+            )}
+            {busy && !(messages[messages.length - 1]?.role === "assistant" && messages[messages.length - 1]?.streaming) ? (
+              <div className="assistant-waiting">
+                <LoadingOutlined spin />
+                <span>{autonomous ? "正在连续读取数据" : "正在连接模型"}</span>
+              </div>
+            ) : null}
+          </div>
 
+          <div className="assistant-notices">
+            {autonomous ? (
+              <Alert
+                type="info"
+                showIcon
+                message="自主执行已开启"
+                description="只读步骤会自动连续执行；重启服务、发起压测等写操作仍会停下等待批准。"
+              />
+            ) : null}
+
+            {stepLimit > 0 ? (
+              <Alert
+                type="warning"
+                showIcon
+                message={`本轮已用满 ${stepLimit} 步工具调用上限`}
+                description={
+                  <Space direction="vertical" size={6}>
+                    <Text style={{ fontSize: 12 }}>
+                      上面的回复是已取到的数据和待办，不是最终结论。
+                    </Text>
+                    <Space wrap>
+                      <Button size="small" type="primary" loading={busy} onClick={() => void continueRun()}>
+                        继续执行
+                      </Button>
+                      <Button size="small" disabled={busy || !sessionId} onClick={() => void compact()}>
+                        压缩后继续
+                      </Button>
+                      <Button size="small" onClick={() => setStepLimit(0)}>
+                        忽略
+                      </Button>
+                    </Space>
+                  </Space>
+                }
+              />
+            ) : null}
+
+            {pending.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                message="以下操作会改变环境状态"
+                description={
+                  <div>
+                    {pending.map((item, index) => (
+                      <div key={index} className="assistant-approval">
+                        <Text strong>{item.tool}</Text>
+                        <div>{item.summary}</div>
+                        {item.reason && <Text type="secondary">原因：{item.reason}</Text>}
+                        {item.warning ? <Alert type="warning" showIcon message={item.warning} /> : null}
+                        <pre>{JSON.stringify(item.args || {}, null, 2)}</pre>
+                      </div>
+                    ))}
+                    <Space>
+                      <Button type="primary" danger loading={busy} onClick={() => void decide(true)}>
+                        批准并执行
+                      </Button>
+                      <Button disabled={busy} onClick={() => void decide(false)}>
+                        拒绝
+                      </Button>
+                    </Space>
+                  </div>
+                }
+              />
+            )}
+
+            {error ? <Alert type="error" showIcon message={error} /> : null}
+          </div>
+
+          <div className="assistant-composer-wrap">
+            {attachments.length > 0 ? (
+              <Space size={6} wrap className="assistant-attachments">
+                {attachments.map((item) => (
+                  <Tag
+                    key={item.id}
+                    icon={item.kind === "image" ? <PictureOutlined /> : <FileTextOutlined />}
+                    closable
+                    onClose={() => setAttachments((prev) => prev.filter((entry) => entry.id !== item.id))}
+                  >
+                    {item.name}
+                  </Tag>
+                ))}
+              </Space>
+            ) : null}
+            <div className={`assistant-composer ${busy ? "is-busy" : ""}`}>
+              <Upload
+                multiple
+                showUploadList={false}
+                beforeUpload={(file) => {
+                  void onPickFiles([file as File]);
+                  return false;
+                }}
+                accept="image/*,.txt,.log,.csv,.json,.md,.yaml,.yml,.xml,.html"
+              >
+                <Tooltip title={`图片（≤${MAX_IMAGE_BYTES / 1024 / 1024}MB）或文本文件`}>
+                  <Button type="text" aria-label="添加附件" icon={<PaperClipOutlined />} disabled={!configured || busy} />
+                </Tooltip>
+              </Upload>
+              <Input.TextArea
+                className="assistant-input"
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                placeholder={configured ? "问终端状态、压测结论或诊断下一步" : "请先在「AI智能评估」里配置模型"}
+                autoSize={{ minRows: 1, maxRows: 6 }}
+                disabled={!configured || busy}
+                onPressEnter={(event) => {
+                  if (!event.shiftKey) {
+                    event.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+              <Tooltip title="发送">
+                <Button
+                  className="assistant-send"
+                  type="primary"
+                  shape="circle"
+                  aria-label="发送"
+                  icon={busy ? <LoadingOutlined spin /> : <ArrowUpOutlined />}
+                  disabled={!configured || !canSend(draft, attachments, busy)}
+                  onClick={() => void send()}
+                />
+              </Tooltip>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1405,6 +1515,18 @@ export function BuiltinAssistant(props: { managerBase: string; configured: boole
                   onChange={(value) =>
                     setSettings({ ...settings, step_budget_autonomous: Number(value) || 0 })
                   }
+                />
+              </Field>
+              <Field label="隐藏思考过程">
+                <Switch
+                  checked={Boolean(settings.hide_thinking)}
+                  onChange={(checked) => setSettings({ ...settings, hide_thinking: checked })}
+                />
+              </Field>
+              <Field label="隐藏工具调用展示">
+                <Switch
+                  checked={Boolean(settings.hide_tool_calls)}
+                  onChange={(checked) => setSettings({ ...settings, hide_tool_calls: checked })}
                 />
               </Field>
               <Field label={`附件保留天数（${settingLimits?.retain_days_min ?? 1}-${settingLimits?.retain_days_max ?? 365}）`}>

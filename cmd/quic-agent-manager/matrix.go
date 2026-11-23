@@ -201,8 +201,9 @@ func matrixPlan(environments []string) ([]string, error) {
 }
 
 func contractOrder() []string {
-	ids := make([]string, 0, len(contract.Environments))
-	for _, environment := range contract.Environments {
+	environments := contract.Environments()
+	ids := make([]string, 0, len(environments))
+	for _, environment := range environments {
 		ids = append(ids, environment.ID)
 	}
 	return ids

@@ -22,6 +22,7 @@ func (s *Server) registerRunRoutes() {
 	http.HandleFunc("/api/runs/evidence", s.handleEvidenceGet)
 	http.HandleFunc("/api/runs/evidence/upsert", s.handleEvidenceUpsert)
 	http.HandleFunc("/api/contract", s.handleContract)
+	http.HandleFunc("/api/contract/environments", s.handleContractEnvironments)
 	// Run state machine: create+plan, apply, observe, stop, finalize.
 	http.HandleFunc("/api/runs", s.handleRunCreate)
 	http.HandleFunc("/api/runs/status", s.handleRunStatus)

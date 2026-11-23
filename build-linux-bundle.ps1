@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$GoExe = "D:\Program Files\Go\bin\go.exe",
   [string]$GoOS = "linux",
   [string]$GoArch = "amd64",
@@ -87,8 +87,10 @@ try {
   }
 
   $wireguardGoSource = Join-Path $root "tools\wireguard-go-linux-amd64"
-  $wireguardGoBundled = $false
-  if (Test-Path $wireguardGoSource) { Copy-Item -LiteralPath $wireguardGoSource -Destination (Join-Path $bundle "wireguard-go") -Force; $wireguardGoBundled = $true }
+  if (-not (Test-Path $wireguardGoSource)) {
+    throw "Linux wireguard-go binary is required: $wireguardGoSource"
+  }
+  Copy-Item -LiteralPath $wireguardGoSource -Destination (Join-Path $bundle "wireguard-go") -Force
 
   $wireguardCompatBundleDir = Join-Path $bundle "assets\wireguard-compat"
   $wireguardCompatFiles = @(
@@ -184,9 +186,18 @@ try {
   if (-not $primaryLANIP) { $primaryLANIP = "172.11.3.16" }
   $defaultManagerUrl = "http://$primaryLANIP`:18081"
   if (Test-Path (Join-Path $root "scripts\install.sh")) {
-    $installShContent = Get-Content -LiteralPath (Join-Path $root "scripts\install.sh") -Raw
+    # Read as UTF-8 explicitly. Get-Content -Raw falls back to the system ANSI
+    # code page under Windows PowerShell 5.1, which turns the Chinese help text
+    # into mojibake and can break shell quoting: the packaged installer then
+    # dies with "unexpected token (" and self-update exits 2.
+    $installShContent = [System.IO.File]::ReadAllText((Join-Path $root "scripts\install.sh"))
     $installShContent = $installShContent -replace 'DEFAULT_MANAGER_URL=".*?"', "DEFAULT_MANAGER_URL=`"$defaultManagerUrl`""
     $installShContent = $installShContent -replace "`r`n", "`n"
+    foreach ($marker in @("SDP 性能压测 Agent 离线一键部署", "usage_cn", "DEFAULT_MANAGER_URL=")) {
+      if (-not $installShContent.Contains($marker)) {
+        throw "Packaged install.sh lost UTF-8 content (missing marker: $marker); check the bundle build encoding"
+      }
+    }
     [System.IO.File]::WriteAllText((Join-Path $bundle "install.sh"), $installShContent, [System.Text.UTF8Encoding]::new($false))
   }
   if (Test-Path (Join-Path $root "scripts\uninstall.sh")) {
@@ -225,7 +236,7 @@ mkdir -p "$ROOT/manager-data"
   if ($iperfBundled) {
     $fileNames += "iperf3"
   }
-  if ($wireguardGoBundled) { $fileNames += "wireguard-go" }
+  $fileNames += "wireguard-go"
   foreach ($compatName in $wireguardCompatFiles) { $fileNames += ("assets\wireguard-compat\" + $compatName) }
   foreach ($rpmName in $rpmBundled) {
     $fileNames += ("linux-rpms\" + $rpmName)
@@ -246,12 +257,17 @@ mkdir -p "$ROOT/manager-data"
     }
   }
   $assetFiles = Get-ChildItem -LiteralPath (Join-Path $bundle "assets") -Recurse -File
+  $bundleFull = [System.IO.Path]::GetFullPath($bundle).TrimEnd("\", "/")
+  $bundlePrefix = $bundleFull + [System.IO.Path]::DirectorySeparatorChar
   foreach ($asset in $assetFiles) {
-    $relativePath = [System.IO.Path]::GetRelativePath($bundle, $asset.FullName).Replace('\', '/')
+    if (-not $asset.FullName.StartsWith($bundlePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw "Bundle asset is outside bundle directory: $($asset.FullName)"
+    }
+    $relativePath = $asset.FullName.Substring($bundlePrefix.Length).Replace('\', '/')
     if ($manifest.files.Contains($relativePath)) { continue }
     $fileNames += $relativePath
   }
-  $revisionFileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "agentctl", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
+  $revisionFileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "wireguard-go", "quic-remote-agent", "agentctl", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
   if ($iperfBundled) {
     $revisionFileNames += "iperf3"
   }

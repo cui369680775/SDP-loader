@@ -199,6 +199,57 @@ func TestAnalysisLLMKnowledgeInjection(t *testing.T) {
 	}
 }
 
+func TestAnalysisLLMStreamsProgressAndValidatedResult(t *testing.T) {
+	report := `{"summary":"ok","confidence":"medium","data_quality":"partial","findings":[{"title":"t","severity":"info","detail":"d","evidence_refs":["data.basic"]}],"limitations":[],"recommendations":[]}`
+	var upstreamStream bool
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		upstreamStream = body.Stream
+		encoded, _ := json.Marshal(report)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(streamBody(`{"choices":[{"delta":{"content":`+string(encoded)+`}}]}`, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`)))
+	}))
+	defer llm.Close()
+
+	dir := t.TempDir()
+	historyPath := filepath.Join(dir, "run-history.json")
+	if err := os.WriteFile(historyPath, []byte(`[{"id":"run-1","status":"done"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{historyPath: historyPath, llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	if err := s.saveLLMConfig(llmclient.Config{BaseURL: llm.URL, Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := analysisRequest(http.MethodPost, "/api/analysis/llm", strings.NewReader(`{"record_id":"run-1","include_knowledge":false}`))
+	req.Header.Set("Accept", "text/event-stream")
+	rec := newStreamRecorder()
+	s.handleAnalysisLLM(rec, req)
+
+	if !upstreamStream {
+		t.Fatal("streaming client request must enable upstream streaming")
+	}
+	events := parseSSE(t, rec.Body.String())
+	if len(events) < 3 || events[0][0] != "progress" || events[len(events)-1][0] != "result" {
+		t.Fatalf("expected progress followed by validated result, got %#v", events)
+	}
+	for _, event := range events {
+		if event[0] == "delta" {
+			t.Fatal("unvalidated model JSON must not be sent to the UI")
+		}
+	}
+	var result analysisLLMResponse
+	if err := json.Unmarshal([]byte(events[len(events)-1][1]), &result); err != nil {
+		t.Fatalf("invalid result event: %v", err)
+	}
+	if result.Report.Summary != "ok" || len(result.EvidenceKeys) == 0 {
+		t.Fatalf("result was not sanitized/complete: %+v", result)
+	}
+}
+
 func TestAnalysisLLMEgressPolicyFromConfig(t *testing.T) {
 	var lastUserPrompt string
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

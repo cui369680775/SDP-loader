@@ -166,8 +166,19 @@ func TestRunStopRequiresReason(t *testing.T) {
 	}
 }
 
+// contractFixtureHandler serves the deployment contract the env tools read, so
+// the tests exercise the real "fetch from Manager" path instead of a local copy.
+func contractFixtureHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path != "/api/contract" {
+		_, _ = w.Write([]byte(`{}`))
+		return
+	}
+	_, _ = w.Write([]byte(`{"version":"v5-test","environments":[{"id":"103","host":"10.19.174.103","port":60001},{"id":"27","host":"10.19.214.27","port":60001}],"load_agents":[],"ports":{"iperf":10021,"mock":10022},"ladders":{},"specialties":[],"redline":{}}`))
+}
+
 func TestEnvValidateRejectsDriftedPorts(t *testing.T) {
-	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {})
+	server, _ := newTestServer(t, contractFixtureHandler)
 	isErr, payload := callTool(t, server, "env.validate", map[string]any{
 		"environment": "103", "specialty": "tunnel_throughput", "iperf_port": 10022, "mock_port": 10027,
 	})
@@ -183,7 +194,7 @@ func TestEnvValidateRejectsDriftedPorts(t *testing.T) {
 }
 
 func TestEnvValidateAcceptsContractPorts(t *testing.T) {
-	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {})
+	server, _ := newTestServer(t, contractFixtureHandler)
 	_, payload := callTool(t, server, "env.validate", map[string]any{
 		"environment": "27", "specialty": "max_online_users",
 		"iperf_port": 10021, "mock_port": 10022,
@@ -195,7 +206,7 @@ func TestEnvValidateAcceptsContractPorts(t *testing.T) {
 }
 
 func TestEnvValidateRejectsEditedLadder(t *testing.T) {
-	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {})
+	server, _ := newTestServer(t, contractFixtureHandler)
 	_, payload := callTool(t, server, "env.validate", map[string]any{
 		"environment": "103", "specialty": "control_online", "ladder": []any{50, 100, 200, 300},
 	})
@@ -293,14 +304,32 @@ func TestRunWatchForwardsCursor(t *testing.T) {
 	}
 }
 
-func TestAgentListReportsMissingAgents(t *testing.T) {
+func TestAgentListUsesLiveTerminalInventory(t *testing.T) {
 	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"agents":[{"host":"10.19.240.28","status":"online","capabilities":["client_runtime"]}]}`))
+		_, _ = w.Write([]byte(`{"agents":[{"id":"agt-28","host":"10.19.240.28","status":"online","capabilities":["client_runtime"]},{"id":"agt-201","host":"192.168.91.201","display_name":"jmeter-slave-201","status":"online","capabilities":["client_runtime"]}]}`))
 	})
 	_, payload := callTool(t, server, "agent.list", map[string]any{})
-	missing, _ := payload["agents_missing"].([]any)
-	if len(missing) != 2 {
-		t.Fatalf("want 2 missing agents, got %v", payload["agents_missing"])
+	compact, _ := payload["agents"].(map[string]any)
+	items, _ := compact["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("want every live Agent, got %v", payload["agents"])
+	}
+	found201 := false
+	for _, item := range items {
+		agent, _ := item.(map[string]any)
+		if agent["host"] == "192.168.91.201" {
+			found201 = true
+			aliases, _ := agent["aliases"].([]any)
+			if len(aliases) == 0 {
+				t.Fatalf("live Agent must carry short aliases: %v", agent)
+			}
+		}
+	}
+	if !found201 {
+		t.Fatalf("201 missing from complete live inventory: %v", items)
+	}
+	if _, hardcoded := payload["agents_missing"]; hardcoded {
+		t.Fatal("Agent inventory must not be compared to a hard-coded host list")
 	}
 }
 

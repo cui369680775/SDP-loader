@@ -2751,7 +2751,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     view === "scenario" ? "assetControlScenarios" :
     view === "result" ? resultNavKeyBySubView[resultSubView] :
     view;
-  const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, acceptance: 4, run: runDomain === "env" ? 2 : 4, result: 5, aiAssessment: 6, aiDiagnostics: 6, history: 7, report: 8, license: 9 }[view] ?? 0);
+  const workflowStepIndex = ({ environment: 0, seed: 1, monitoring: 2, agents: 2, interfaces: 3, scenario: 3, acceptance: 4, run: runDomain === "env" ? 2 : 4, result: 5, aiAssessment: 6, aiDiagnostics: 6, history: 7, report: 8, license: 9, guide: -1 }[view] ?? 0);
   const workflowItems = ["测试环境", "铺底数据", "终端管理", "配置资产", "性能测试", "测试结果", "AI智辅", "历史对比", "专项报告", "License授权"].map((title) => ({ title }));
   const acceptanceSubMetricTitle = ({
     tunnel: "最大隧道吞吐量",
@@ -2782,9 +2782,11 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     resultTunnel: "测试结果 › 隧道链路结果",
     resultScenario: "测试结果 › 真实业务场景结果",
     history: "历史对比",
-    report: "专项报告"
+    report: "专项报告",
+    guide: "新手使用向导"
   };
   const workflowTitle =
+    view === "guide" ? "帮助 › 新手使用向导" :
     view === "acceptance" ? `目标验收 › ${acceptanceSubMetricTitle}` :
     view === "aiAssessment" ? "AI智辅 › AI智能评估" :
     view === "aiDiagnostics" ? "AI智辅 › AI智能诊断" :

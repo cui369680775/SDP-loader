@@ -17,7 +17,7 @@ func TestAllowlistWriteFlags(t *testing.T) {
 			t.Fatalf("%s must be a write action (requires reason)", name)
 		}
 	}
-	reads := []string{"container_list", "container_status", "container_logs", "container_inspect", "service_status", "service_logs", "port_probe", "etcd_status", "http_probe", "http_probe_in", "container_read", "container_spec", "tcp_probe"}
+	reads := []string{"container_list", "container_status", "container_logs", "container_inspect", "service_status", "service_logs", "port_probe", "etcd_status", "http_probe", "http_probe_in", "container_read", "container_spec", "host_read", "tcp_probe"}
 	for _, name := range reads {
 		spec, ok := Lookup(name)
 		if !ok {

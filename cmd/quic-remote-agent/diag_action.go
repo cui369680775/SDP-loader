@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"quic-loader/internal/analysis"
 	"quic-loader/internal/diagaction"
@@ -234,6 +235,28 @@ func normalizeDiagAction(req *diagActionRequest) error {
 		if !diagActionTargetPattern.MatchString(req.Target) {
 			return fmt.Errorf("target 只允许 [A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 		}
+	case "host_read":
+		if req.Target != "" {
+			return fmt.Errorf("host_read 是主机级读取，不接受 target；请只传固定 command")
+		}
+		if req.Command == "" {
+			return fmt.Errorf("host_read 需要 command（cpu、mem、disk、loadavg、ps、net 或 os）")
+		}
+		if _, ok := diagHostReadCommands[req.Command]; !ok {
+			return fmt.Errorf("host_read command 只允许: %s", diagHostReadList())
+		}
+	case "container_read":
+		if req.Target == "" {
+			return fmt.Errorf("container_read 需要 target（container_list 返回的精确容器名）")
+		}
+		if !diagActionTargetPattern.MatchString(req.Target) {
+			return fmt.Errorf("target 只允许 [A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+		}
+		token, ok := normalizeContainerReadCommand(req.Target, req.Command)
+		if !ok {
+			return fmt.Errorf("container_read command 只允许固定名称，或与该容器完全等价的 docker exec 命令（例如 docker exec %s cat /etc/hosts 等价于 hosts）: %s", req.Target, diagContainerReadList())
+		}
+		req.Command = token
 	case "container_status", "container_logs", "container_start", "container_restart", "container_stop",
 		"service_status", "service_logs", "service_start", "service_restart", "service_stop", "compose_up":
 		if req.Target == "" {
@@ -416,14 +439,25 @@ func buildDiagActionSteps(req diagActionRequest) ([]diagActionStep, error) {
 			timeout: spec.timeout,
 		}}, nil
 	case "container_read":
-		argv, ok := diagContainerReadCommands[req.Command]
+		token, ok := normalizeContainerReadCommand(req.Target, req.Command)
 		if !ok {
 			return nil, fmt.Errorf("container_read 只允许: %s", diagContainerReadList())
 		}
+		argv := diagContainerReadCommands[token]
 		full := append([]string{"exec", req.Target}, argv...)
 		return []diagActionStep{{
 			argv:    append([]string{"docker"}, full...),
 			display: "docker exec " + req.Target + " " + strings.Join(argv, " "),
+			timeout: spec.timeout,
+		}}, nil
+	case "host_read":
+		argv, ok := diagHostReadCommands[req.Command]
+		if !ok {
+			return nil, fmt.Errorf("host_read 只允许: %s", diagHostReadList())
+		}
+		return []diagActionStep{{
+			argv:    append([]string(nil), argv...),
+			display: "host read " + req.Command,
 			timeout: spec.timeout,
 		}}, nil
 	case "container_spec":
@@ -439,9 +473,7 @@ func buildDiagActionSteps(req diagActionRequest) ([]diagActionStep, error) {
 			return nil, err
 		}
 		return []diagActionStep{{
-			argv: []string{"docker", "inspect", "--format",
-				"cpu_quota={{.HostConfig.CpuQuota}} cpu_period={{.HostConfig.CpuPeriod}} nano_cpus={{.HostConfig.NanoCpus}} cpuset={{.HostConfig.CpusetCpus}} memory={{.HostConfig.Memory}} memory_reservation={{.HostConfig.MemoryReservation}} pids_limit={{.HostConfig.PidsLimit}} network_mode={{.HostConfig.NetworkMode}} restart_policy={{.HostConfig.RestartPolicy.Name}} pid_mode={{.HostConfig.PidMode}} privileged={{.HostConfig.Privileged}} healthcheck={{if .Config.Healthcheck}}configured{{else}}-{{end}}",
-				req.Target},
+			argv:    []string{"docker", "inspect", "--format", diagContainerInspectFormat, req.Target},
 			display: "docker inspect --format container-config " + req.Target,
 			timeout: spec.timeout,
 		}}, nil
@@ -457,9 +489,7 @@ func buildDiagActionSteps(req diagActionRequest) ([]diagActionStep, error) {
 			return nil, err
 		}
 		return []diagActionStep{{
-			argv: []string{"docker", "inspect", "--format",
-				"status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} started={{.State.StartedAt}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}",
-				req.Target},
+			argv:    []string{"docker", "inspect", "--format", diagContainerStatusFormat, req.Target},
 			display: "docker inspect --format status/exit/restarts " + req.Target,
 			timeout: spec.timeout,
 		}}, nil
@@ -808,6 +838,15 @@ func diagTCPProbeList() string {
 // diagCurlTimingFormat splits a call into DNS / connect / TLS-free TTFB / total.
 const diagCurlTimingFormat = "dns=%{time_namelookup} connect=%{time_connect} starttransfer=%{time_starttransfer} total=%{time_total} code=%{http_code}\n"
 
+// Docker inspect renders these templates against map[string]any, so a missing
+// key such as Config.Healthcheck is a hard template error, not a nil value.
+// `index` returns the zero value for a missing key and keeps containers
+// without a healthcheck inspectable.
+const (
+	diagContainerInspectFormat = `cpu_quota={{.HostConfig.CpuQuota}} cpu_period={{.HostConfig.CpuPeriod}} nano_cpus={{.HostConfig.NanoCpus}} cpuset={{.HostConfig.CpusetCpus}} memory={{.HostConfig.Memory}} memory_reservation={{.HostConfig.MemoryReservation}} pids_limit={{.HostConfig.PidsLimit}} network_mode={{.HostConfig.NetworkMode}} restart_policy={{.HostConfig.RestartPolicy.Name}} pid_mode={{.HostConfig.PidMode}} privileged={{.HostConfig.Privileged}} healthcheck={{if index .Config "Healthcheck"}}configured{{else}}-{{end}}`
+	diagContainerStatusFormat  = `status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} started={{.State.StartedAt}} health={{with index .State "Health"}}{{.Status}}{{else}}-{{end}}`
+)
+
 // diagContainerReadCommands is the complete read-only surface reachable through
 // container_read. Nothing here takes caller-supplied arguments, writes a file, or
 // talks to the network, so the reverse channel still cannot be turned into a shell.
@@ -854,6 +893,27 @@ var diagContainerReadCommands = map[string][]string{
 	"ace_status7":    {"cat", "/proc/7/status"},
 }
 
+// diagHostReadCommands is the bounded host-level read surface for Agents that
+// run directly on a machine without a Docker workload container.
+var diagHostReadCommands = map[string][]string{
+	"cpu":     {"nproc"},
+	"mem":     {"cat", "/proc/meminfo"},
+	"disk":    {"df", "-P", "-B1", "/"},
+	"loadavg": {"cat", "/proc/loadavg"},
+	"ps":      {"ps", "-eo", "pid,ppid,nlwp,pcpu,pmem,rss,etimes,comm,args", "--sort=-pcpu"},
+	"net":     {"cat", "/proc/net/dev"},
+	"os":      {"uname", "-a"},
+}
+
+func diagHostReadList() string {
+	names := make([]string, 0, len(diagHostReadCommands))
+	for name := range diagHostReadCommands {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
+
 func diagContainerReadList() string {
 	names := make([]string, 0, len(diagContainerReadCommands))
 	for name := range diagContainerReadCommands {
@@ -861,6 +921,87 @@ func diagContainerReadList() string {
 	}
 	sort.Strings(names)
 	return strings.Join(names, ", ")
+}
+
+// normalizeContainerReadCommand accepts either a fixed token from the table or
+// the literal `docker exec <container> <argv>` form an LLM tends to copy from a
+// previous suggestion. Only an exact argv match is accepted; the input string
+// is never handed to a shell or executed as-is.
+func normalizeContainerReadCommand(target, raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if _, ok := diagContainerReadCommands[raw]; ok {
+		return raw, true
+	}
+	fields := splitDiagCommandWords(raw)
+	if len(fields) == 0 {
+		return "", false
+	}
+	if len(fields) >= 3 && fields[0] == "docker" && fields[1] == "exec" {
+		rest := fields[2:]
+		if len(rest) > 0 && (rest[0] == "-i" || rest[0] == "-it" || rest[0] == "-t") {
+			rest = rest[1:]
+		}
+		if len(rest) > 0 && rest[0] == target {
+			fields = rest[1:]
+		}
+	}
+	for token, argv := range diagContainerReadCommands {
+		if equalDiagArgv(fields, argv) {
+			return token, true
+		}
+	}
+	return "", false
+}
+
+func equalDiagArgv(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+// splitDiagCommandWords is a deliberately small shell-word splitter: quotes and
+// backslash escapes only. It exists to compare input against the fixed argv
+// table, not to execute anything.
+func splitDiagCommandWords(raw string) []string {
+	var words []string
+	var current strings.Builder
+	var quote rune
+	escaped := false
+	flush := func() {
+		if current.Len() > 0 {
+			words = append(words, current.String())
+			current.Reset()
+		}
+	}
+	for _, char := range raw {
+		switch {
+		case escaped:
+			current.WriteRune(char)
+			escaped = false
+		case char == '\\' && quote != '\'':
+			escaped = true
+		case quote != 0:
+			if char == quote {
+				quote = 0
+			} else {
+				current.WriteRune(char)
+			}
+		case char == '\'' || char == '"':
+			quote = char
+		case unicode.IsSpace(char):
+			flush()
+		default:
+			current.WriteRune(char)
+		}
+	}
+	flush()
+	return words
 }
 
 // diagHTTPProbeTimes performs the probe in-process. docker exec costs a
@@ -997,9 +1138,7 @@ var runDiagActionStep = func(step diagActionStep) (int, string, string, time.Dur
 }
 
 var dockerInspectOutput = func(target string) ([]byte, error) {
-	return exec.Command("docker", "inspect", "--format",
-		"status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} started={{.State.StartedAt}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}",
-		target).Output()
+	return exec.Command("docker", "inspect", "--format", diagContainerStatusFormat, target).Output()
 }
 
 func inspectContainerState(target string) (map[string]any, error) {

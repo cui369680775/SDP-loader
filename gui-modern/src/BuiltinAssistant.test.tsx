@@ -35,74 +35,94 @@ const longReply = [
   ""
 ].join("\n");
 
-describe("AssistantBubble long-content rendering", () => {
-  it("collapses a long reply and offers expand", () => {
+describe("AssistantBubble conversation rendering", () => {
+  it("renders the complete long reply without a nested scroll box", () => {
     const el = mount(<AssistantBubble item={{ role: "assistant", text: longReply }} />);
-    expect(el.textContent).toContain("展开全文");
-    expect(el.textContent).toContain("还有");
-    // The tail of the reply must not be rendered while collapsed.
-    expect(el.textContent).not.toContain("第 40 条证据");
+    expect(el.textContent).toContain("第 40 条证据");
+    expect(el.textContent).not.toContain("展开全文");
+    expect(el.querySelector(".assistant-answer")?.getAttribute("style")).toBeNull();
   });
 
-  it("expands to the full text on click", () => {
+  it("renders headings and lists from assistant markdown", () => {
     const el = mount(<AssistantBubble item={{ role: "assistant", text: longReply }} />);
-    const button = Array.from(el.querySelectorAll("button")).find((b) => b.textContent === "展开全文");
-    expect(button).toBeTruthy();
-    act(() => button!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    expect(el.textContent).toContain("第 40 条证据");
-    expect(el.textContent).toContain("收起");
+    const headings = Array.from(el.querySelectorAll("h3")).map((item) => item.textContent || "");
+    expect(headings.some((text) => text.includes("结论"))).toBe(true);
+    expect(headings.some((text) => text.includes("证据"))).toBe(true);
+    expect(el.querySelectorAll(".assistant-markdown-paragraph").length).toBeGreaterThanOrEqual(2);
   });
 
   it("renders fenced blocks in a bounded pre, not inline", () => {
     const el = mount(<AssistantBubble item={{ role: "assistant", text: longReply }} />);
-    const button = Array.from(el.querySelectorAll("button")).find((b) => b.textContent === "展开全文");
-    act(() => button!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     const pre = el.querySelector("pre");
     expect(pre).toBeTruthy();
     expect(pre!.textContent).toContain('"env":"103"');
-    expect(pre!.getAttribute("style")).toContain("max-height");
+    expect(el.querySelector(".assistant-code-block")).toBeTruthy();
   });
 
-  it("shows the tool-call count when steps are present", () => {
+  it("keeps the execution trace collapsed until asked", () => {
     const el = mount(<AssistantBubble item={{ role: "assistant", text: "短回复", steps: ["env_list", "evidence_get"] }} />);
-    expect(el.textContent).toContain("调用 2 次工具");
+    // The answer is the answer: the trace must not push it off screen.
+    expect(el.textContent).not.toContain("env_list");
+    const toggle = Array.from(el.querySelectorAll("button")).find((button) => button.textContent?.includes("工具调用"));
+    expect(toggle).toBeTruthy();
+    act(() => toggle!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(el.textContent).toContain("env_list");
+    expect(el.textContent).toContain("evidence_get");
   });
 
-  it("does not collapse a short reply", () => {
-    const el = mount(<AssistantBubble item={{ role: "assistant", text: "103 在线 600 用户。" }} />);
-    expect(el.textContent).not.toContain("展开全文");
+  it("groups repeated identical tool calls into one row", () => {
+    const calls = Array.from({ length: 4 }, (_, i) => ({
+      id: `probe-${i}`,
+      label: "http_probe_in",
+      summary: "",
+      status: "done" as const
+    }));
+    const el = mount(<AssistantBubble item={{ role: "assistant", text: "ok", activities: calls }} />);
+    const toggle = Array.from(el.querySelectorAll("button")).find((button) => button.textContent?.includes("工具调用"));
+    act(() => toggle!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(el.textContent).toContain("http_probe_in");
+    expect(el.textContent).toContain("×4");
+  });
+
+  it("hides the trace and the reasoning block on request", () => {
+    const el = mount(
+      <AssistantBubble
+        item={{ role: "assistant", text: "结论", reasoning: "先看 243 的 CPU", steps: ["env_list"] }}
+        hideThinking
+        hideToolCalls
+      />
+    );
+    expect(el.textContent).toContain("结论");
+    expect(el.textContent).not.toContain("工具调用");
+    expect(el.textContent).not.toContain("思考过程");
   });
 });
 
 describe("AssistantBubble streaming rendering", () => {
-  it("shows a caret and the live step while tokens arrive", () => {
+  it("shows a caret, live step and execution trace while tokens arrive", () => {
     const el = mount(
-      <AssistantBubble item={{ role: "assistant", text: "正在", streaming: true, liveStep: "2/18", liveTools: ["env_list"] }} />
+      <AssistantBubble
+        item={{
+          role: "assistant",
+          text: "正在",
+          streaming: true,
+          liveStep: "2/18",
+          liveTools: ["env_list"],
+          activities: [{ id: "call-1", label: "agent_list", summary: "读取终端管理", status: "running" }]
+        }}
+      />
     );
     expect(el.textContent).toContain("第 2/18 步");
-    expect(el.textContent).toContain("正在调用 1 个工具");
+    expect(el.textContent).toContain("正在执行工具");
+    const toggle = Array.from(el.querySelectorAll("button")).find((button) => button.textContent?.includes("正在执行工具"));
+    act(() => toggle!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(el.textContent).toContain("agent_list");
     expect(el.querySelector('[aria-label="正在生成"]')).toBeTruthy();
   });
 
-  it("never clips a streaming reply", () => {
-    // Clipping mid-stream would make the text jump when it crosses the
-    // threshold, and there is no earlier content to scroll back to yet.
-    const el = mount(<AssistantBubble item={{ role: "assistant", text: longReply, streaming: true }} />);
-    expect(el.textContent).toContain("第 40 条证据");
-    expect(el.textContent).not.toContain("展开全文");
-  });
-
-  it("drops the caret and restores clipping once the stream ends", () => {
+  it("drops the caret once the stream ends", () => {
     const el = mount(<AssistantBubble item={{ role: "assistant", text: longReply, streaming: false }} />);
     expect(el.querySelector('[aria-label="正在生成"]')).toBeNull();
-    expect(el.textContent).toContain("展开全文");
-  });
-
-  it("shows the settled tool count instead of the live chip after finishing", () => {
-    const el = mount(
-      <AssistantBubble item={{ role: "assistant", text: "结论", streaming: false, steps: ["env_list", "run_status"] }} />
-    );
-    expect(el.textContent).toContain("调用 2 次工具");
-    expect(el.textContent).not.toContain("正在调用");
+    expect(el.textContent).toContain("第 40 条证据");
   });
 });

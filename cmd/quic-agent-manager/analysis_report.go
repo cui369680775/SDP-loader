@@ -124,6 +124,10 @@ func (s *Server) handleAnalysisReportSection(w http.ResponseWriter, r *http.Requ
 	defer cancel()
 
 	client := llmclient.New(cfg)
+	streaming := wantsAnalysisStream(r) && beginAnalysisStream(w)
+	if streaming {
+		writeAnalysisEvent(w, "progress", analysisProgress{Stage: "数据上下文已整理，正在请求模型"})
+	}
 	var answer analysis.SectionAnswer
 	var usage llmclient.Usage
 	var warnings []string
@@ -134,20 +138,43 @@ func (s *Server) handleAnalysisReportSection(w http.ResponseWriter, r *http.Requ
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		attempts++
-		content, attemptUsage, err := client.Complete(ctx, messages)
+		var content string
+		var attemptUsage llmclient.Usage
+		var err error
+		if streaming {
+			writeAnalysisEvent(w, "progress", analysisProgress{Stage: fmt.Sprintf("生成章节内容（第 %d 次）", attempts)})
+			generated := 0
+			content, _, attemptUsage, err = client.StreamWithTools(ctx, messages, nil, func(delta string) {
+				generated += len([]rune(delta))
+				writeAnalysisEvent(w, "progress", analysisProgress{Stage: "模型生成章节内容", Chars: generated})
+			})
+		} else {
+			content, attemptUsage, err = client.Complete(ctx, messages)
+		}
 		if err != nil {
 			log.Printf("[analysis] report section llm call failed (section=%s records=%d model=%s attempt=%d): %v",
 				section.ID, len(runs), cfg.Model, attempt+1, err)
+			if streaming {
+				writeAnalysisEvent(w, "error", map[string]any{"error": err.Error(), "attempts": attempts})
+				return
+			}
 			w.WriteHeader(http.StatusBadGateway)
 			writeJSON(w, map[string]any{"error": err.Error(), "attempts": attempts, "evidence_keys": built.EvidenceKeys})
 			return
 		}
 		usage = attemptUsage
+		if streaming {
+			writeAnalysisEvent(w, "progress", analysisProgress{Stage: "正在校验章节结构与证据"})
+		}
 		parsed, parseErr := analysis.ParseSectionAnswer(content)
 		if parseErr != nil {
 			if attempt == 0 {
 				messages = analysis.BuildReportSectionRepairMessages(built, section, req.PriorSections, req.ExtraNotes, []string{parseErr.Error()})
 				continue
+			}
+			if streaming {
+				writeAnalysisEvent(w, "error", map[string]string{"error": "LLM 输出无法解析: " + parseErr.Error()})
+				return
 			}
 			w.WriteHeader(http.StatusBadGateway)
 			writeJSON(w, map[string]string{"error": "LLM 输出无法解析: " + parseErr.Error()})
@@ -168,6 +195,10 @@ func (s *Server) handleAnalysisReportSection(w http.ResponseWriter, r *http.Requ
 		break
 	}
 	if len(answer.Blocks) == 0 {
+		if streaming {
+			writeAnalysisEvent(w, "error", map[string]any{"error": "LLM 未返回可用内容", "attempts": attempts, "warnings": warnings})
+			return
+		}
 		w.WriteHeader(http.StatusBadGateway)
 		writeJSON(w, map[string]any{"error": "LLM 未返回可用内容", "attempts": attempts, "warnings": warnings})
 		return
@@ -178,7 +209,7 @@ func (s *Server) handleAnalysisReportSection(w http.ResponseWriter, r *http.Requ
 
 	log.Printf("[analysis] report section done (section=%s records=%d model=%s attempts=%d blocks=%d warnings=%d)",
 		section.ID, len(runs), cfg.Model, attempts, len(answer.Blocks), len(warnings))
-	writeJSON(w, reportSectionResponse{
+	response := reportSectionResponse{
 		SectionID:     section.ID,
 		Blocks:        answer.Blocks,
 		DataQuality:   answer.DataQuality,
@@ -193,7 +224,12 @@ func (s *Server) handleAnalysisReportSection(w http.ResponseWriter, r *http.Requ
 		RecordIDs:     recordIDs,
 		AnalyzedAt:    time.Now().UTC().Format(time.RFC3339),
 		Attempts:      attempts,
-	})
+	}
+	if streaming {
+		writeAnalysisEvent(w, "result", response)
+		return
+	}
+	writeJSON(w, response)
 }
 
 // resolveReportRuns loads the requested records in request order and pairs

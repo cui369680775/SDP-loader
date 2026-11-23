@@ -3,16 +3,13 @@ import { Alert, Button, Card, Empty, Input, message, Modal, Progress, Select, Sp
 import { FileTextOutlined, RobotOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import {
-  authorizeDiagAction,
   bytesToBase64,
   exportReportDocx,
   fetchLLMConfig,
   runAIAnalysis,
   runReportSection,
   saveLLMConfig,
-  startDiagAnalysis,
   testLLMConnection,
-  type DiagResponse,
   type LLMConfig,
   type ReportSectionPayload
 } from "./llmClient";
@@ -49,7 +46,6 @@ import { AcceptanceVerdictSection } from "./AcceptanceVerdictSection";
 import { buildDiagramSvg } from "./reportDiagram";
 import { diagramBlockSpecs, figureBlockSpecs, parsePictureBlockId, rasterizeSvgToPng } from "./reportFigures";
 import { clearReportDraft, loadReportDraft, reportDraftSignature, saveReportDraft } from "./reportDraft";
-import { loadReportConcurrency, saveReportConcurrency } from "./reportPrefs";
 import { DataEgressDemo } from "./DataEgressDemo";
 
 const { Text, Paragraph } = Typography;
@@ -117,6 +113,7 @@ export function AIAssessmentView() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [testing, setTesting] = useState(false);
   const [selectedId, setSelectedId] = useState("");
+  const [analysisProgress, setAnalysisProgress] = useState({ stage: "", chars: 0 });
   // 勾选的记录同时服务两处：AI 评估对象（最后勾选的那一条）与模板化报告的
   // 数据源，因此报告步骤不再放第二个记录选择器。
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
@@ -125,10 +122,6 @@ export function AIAssessmentView() {
   const [analysisError, setAnalysisError] = useState("");
   const [result, setResult] = useState<AIAnalysisResponse | null>(null);
   const [resultIssues, setResultIssues] = useState<string[]>([]);
-  const [diagBusy, setDiagBusy] = useState(false);
-  const [pendingDiag, setPendingDiag] = useState<DiagResponse | null>(null);
-  const [diagLog, setDiagLog] = useState<string[]>([]);
-  const diagPointsRef = useRef<SuspiciousPoint[]>([]);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
 
   // ---- 5. 模板化报告生成 ----
@@ -141,21 +134,19 @@ export function AIAssessmentView() {
   const [sectionStates, setSectionStates] = useState<Record<string, SectionState>>({});
   const [generating, setGenerating] = useState(false);
   const [genProgress, setGenProgress] = useState({ done: 0, total: 0 });
+  const [activeReportProgress, setActiveReportProgress] = useState({ section: "", stage: "", chars: 0 });
   const [genTokens, setGenTokens] = useState({ prompt: 0, completion: 0 });
   const [reportError, setReportError] = useState("");
   const [draftSaveFailed, setDraftSaveFailed] = useState(false);
-  const [reportConcurrency, setReportConcurrencyState] = useState(() => loadReportConcurrency());
   const [exporting, setExporting] = useState(false);
   const [reportNotes, setReportNotes] = useState("");
   const reportAbortRef = useRef<AbortController | null>(null);
   // Manager 导出失败回退浏览器装配只提示一次，别每次点导出都刷屏。
   const exportFallbackNotified = useRef(false);
-  // 本轮深度排查里用户是否已批准过只读采集：批准一次后，后续只读采集
-  // 自动执行（只记日志），每次重新发起排查会重置。
-  const diagAutoApprovedRef = useRef(false);
   // 图表渲染结果按记录缓存：同一张图只光栅化一次。
   const figureCacheRef = useRef<Map<string, ReportFigure[]>>(new Map());
   const sectionStatesRef = useRef<Record<string, SectionState>>({});
+  const recordDefaultsInitializedRef = useRef(false);
   useEffect(() => {
     sectionStatesRef.current = sectionStates;
   }, [sectionStates]);
@@ -190,12 +181,16 @@ export function AIAssessmentView() {
   }, [managerBase]);
 
   useEffect(() => {
-    // 首次进入时默认勾选最近一条：评估对象与报告数据源都有默认值，不会出现"两边都没选"。
-    if (records.length && !checkedIds.length && !selectedId) {
-      setCheckedIds([records[0].id]);
-      setSelectedId(records[0].id);
+    if (!records.length) return;
+    if (!recordDefaultsInitializedRef.current) {
+      recordDefaultsInitializedRef.current = true;
+      if (!selectedId) setSelectedId(records[0].id);
+      if (!checkedIds.length) setCheckedIds([records[0].id]);
+      return;
     }
-  }, [records, checkedIds, selectedId]);
+    if (selectedId && !records.some((record) => record.id === selectedId)) setSelectedId(records[0].id);
+    setCheckedIds((current) => current.filter((id) => records.some((record) => record.id === id)));
+  }, [records, checkedIds.length, selectedId]);
 
   const handleSaveConfig = async () => {
     setSavingConfig(true);
@@ -275,106 +270,45 @@ export function AIAssessmentView() {
     setAnalysisError("");
     setResult(null);
     setResultIssues([]);
+    setAnalysisProgress({ stage: "准备评估上下文", chars: 0 });
     try {
       const points: SuspiciousPoint[] = extractSuspiciousPoints(selected);
       const response = await runAIAnalysis(managerBase, {
         record_id: selected.id,
         suspicious_points: points,
         extra_notes: extraNotes.trim()
-      }, config.timeout_sec);
+      }, config.timeout_sec, setAnalysisProgress);
       finalizeAnalysis(response, points);
     } catch (error) {
       setAnalysisError(error instanceof Error ? error.message : String(error));
     } finally {
       setAnalyzing(false);
+      setAnalysisProgress({ stage: "", chars: 0 });
     }
   };
 
-  const handleDiagResponse = (resp: DiagResponse) => {
-    if (resp.status === "pending_authorization" && resp.action && resp.session_id) {
-      const action = resp.action;
-      // 用户在本轮首次批准过只读采集后，其余纯只读采集直接放行，只在日志里留痕；
-      // 任何非只读动作（服务端 read_only=false，将来若新增会改动系统的工具）
-      // 仍然逐条弹框。
-      if (action.read_only && diagAutoApprovedRef.current) {
-        setDiagLog((prev) => [
-          ...prev,
-          `第 ${resp.iterations} 轮：按本轮已授权自动执行只读采集【${action.summary}】— ${action.reason}`
-        ]);
-        void runDiagAuthorize(resp.session_id, true);
-        return;
-      }
-      setDiagLog((prev) => [...prev, `第 ${resp.iterations} 轮：请求采集【${action.summary}】— ${action.reason}`]);
-      setPendingDiag(resp);
-      return;
-    }
-    if (resp.report) {
-      const normalized: AIAnalysisResponse = {
-        report: resp.report,
-        record_id: resp.record_id || selectedId,
-        model: resp.model || "",
-        evidence_keys: resp.evidence_keys || [],
-        omitted_sections: resp.omitted_sections || [],
-        knowledge_docs: resp.knowledge_docs,
-        truncated: Boolean(resp.truncated),
-        warnings: resp.warnings || [],
-        analyzed_at: resp.analyzed_at || new Date().toISOString(),
-        attempts: resp.attempts || resp.iterations
-      };
-      finalizeAnalysis(normalized, diagPointsRef.current);
-      setDiagLog((prev) => [...prev, `完成：${normalized.attempts} 轮调用，产出 ${normalized.report.findings.length} 条发现`]);
-      return;
-    }
-    setAnalysisError("排查结束但未返回结论");
-  };
-
-  const handleDiagStart = async () => {
+  const handoffToAgent = () => {
     if (!selected) return;
-    setDiagBusy(true);
-    setAnalysisError("");
-    setResult(null);
-    setResultIssues([]);
-    diagAutoApprovedRef.current = false;
-    setDiagLog(["发起深度排查：首次只读采集会弹出风险确认；确认后本轮其余只读采集自动执行并在日志中留痕…"]);
-    try {
-      const points = extractSuspiciousPoints(selected);
-      diagPointsRef.current = points;
-      const resp = await startDiagAnalysis(managerBase, {
-        record_id: selected.id,
-        suspicious_points: points,
-        extra_notes: extraNotes.trim()
-      }, config.timeout_sec);
-      handleDiagResponse(resp);
-    } catch (error) {
-      setAnalysisError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setDiagBusy(false);
-    }
-  };
-
-  /** 提交一次授权/拒绝并接回后续轮次：弹框按钮与只读自动放行共用同一条链路。 */
-  const runDiagAuthorize = async (sessionId: string, approve: boolean) => {
-    setDiagBusy(true);
-    setDiagLog((prev) => [...prev, approve ? "→ 已授权，执行只读采集…" : "→ 已拒绝该采集请求，模型将基于已有证据继续"]);
-    try {
-      const resp = await authorizeDiagAction(managerBase, sessionId, approve, config.timeout_sec);
-      handleDiagResponse(resp);
-    } catch (error) {
-      setAnalysisError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setDiagBusy(false);
-    }
-  };
-
-  const handleDiagDecision = (approve: boolean) => {
-    const current = pendingDiag;
-    if (!current?.session_id) return;
-    setPendingDiag(null);
-    if (approve) {
-      // 首次批准即视为本轮"只读采集免弹框"授权。
-      diagAutoApprovedRef.current = true;
-    }
-    void runDiagAuthorize(current.session_id, approve);
+    const pointSummary = suspiciousPoints.length
+      ? suspiciousPoints.map((point) => `${point.metric}: ${point.reason}`).join("\n")
+      : "当前记录没有规则命中的可疑点，请先查看监控与日志证据。";
+    const assessmentSummary = display
+      ? [
+          `AI 评估摘要：${display.report.summary}`,
+          ...display.report.findings.map((finding) =>
+            `- [${AI_SEVERITY_LABEL[finding.severity] || finding.severity}] ${finding.title}：${finding.detail}`
+          )
+        ].join("\n")
+      : "";
+    const prompt = [
+      `请基于压测记录「${selected.name || selected.id}」（run_id=${selected.id}，专项=${selected.domain || "未知"}）排查本次问题。`,
+      `规则引擎可疑点：\n${pointSummary}`,
+      assessmentSummary,
+      extraNotes.trim() ? `补充关注：${extraNotes.trim()}` : "",
+      "先从终端管理读取当前 Agent 清单，只有确认目标后才执行只读诊断；短编号按 Agent host 末段匹配。不要把压测记录里的历史地址当作当前在线 Agent，也不要猜容器名。容器诊断先查 container_list，再使用返回的精确容器名；若无法匹配目标，说明缺少的目标信息并停止。结论请区分已有压测证据与新增采集证据。"
+    ].filter(Boolean).join("\n\n");
+    window.sessionStorage.setItem("sdp-assistant-handoff", JSON.stringify({ prompt, skill: "anomaly_triage" }));
+    setView("aiDiagnostics");
   };
 
   const display: { report: AIStoredAnalysis["report"]; meta: AIStoredAnalysis } | null = useMemo(() => {
@@ -569,9 +503,6 @@ export function AIAssessmentView() {
   ];
 
   // 只有收敛型章节才带上前面各节的摘要，其余章节拿全文摘要反而容易跑题。
-  const carriesPrior = (section: ReportSectionSpec) =>
-    section.level === 1 || /(总结|结论|评估|准出|概述|总述|汇总|改进)/.test(section.title);
-
   // 每完成一节立即落盘：程序崩溃/被关掉后，重新上传同一份模板即可续写。
   // 写入失败（浏览器存储满）必须让用户知道，否则"有草稿"是假的。
   const persistDraft = () => {
@@ -642,12 +573,15 @@ export function AIAssessmentView() {
           record_ids: recordIds,
           suspicious_points: Object.fromEntries(recordIds.map((id) => [id, pointsForRecord(id)])),
           section: { id: section.id, title: section.title, level: section.level, guidance: section.guidance || "" },
-          // 摘要按模板顺序给出，避免并发完成顺序把总结类章节的引用打乱。
-          prior_sections: carriesPrior(section) && prior.length ? sortPriors(prior, template.sections) : undefined,
+          // 后续章节共享已完成章节摘要，帮助整份报告保持一致口径。
+          prior_sections: prior.length ? sortPriors(prior, template.sections) : undefined,
           available_blocks: availableBlocksFor(recordIds),
           extra_notes: reportNotes.trim() || undefined
         };
-        const response = await runReportSection(managerBase, payload, controller.signal, config.timeout_sec);
+        setActiveReportProgress({ section: `${section.id} ${section.title}`, stage: "准备章节上下文", chars: 0 });
+        const response = await runReportSection(managerBase, payload, controller.signal, config.timeout_sec, (progress) => {
+          setActiveReportProgress({ section: `${section.id} ${section.title}`, ...progress });
+        });
         updateSectionState(sectionId, { status: "done", result: response, error: undefined });
         if (response.usage) {
           const { prompt_tokens: prompt = 0, completion_tokens: completion = 0 } = response.usage;
@@ -669,17 +603,90 @@ export function AIAssessmentView() {
     };
 
     try {
-      // 普通章节互不依赖（不看前文摘要），受限并发跑；总结类章节等摘要齐了再按顺序跑。
-      const plain = queue.filter((id) => !carriesPrior(sectionById(id)!));
-      const summary = queue.filter((id) => carriesPrior(sectionById(id)!));
-      await runLimited(plain, reportConcurrency, controller.signal, runOne);
-      if (!controller.signal.aborted) await runLimited(summary, 1, controller.signal, runOne);
+      // 模板顺序串行生成，确保后续章节拿到稳定的前文摘要。
+      for (const id of queue) {
+        if (controller.signal.aborted) break;
+        await runOne(id);
+      }
     } finally {
       reportAbortRef.current = null;
       setGenerating(false);
+      setActiveReportProgress({ section: "", stage: "", chars: 0 });
       persistDraft();
     }
   };
+
+  const confirmReportPlan = (skipDone: boolean) => {
+    if (!template || !checkedIds.length) {
+      message.warning("请先上传模板并选择报告数据源");
+      return;
+    }
+    const planned = template.sections.filter((section) =>
+      isGeneratable(section) && (!skipDone || sectionStates[section.id]?.status !== "done")
+    );
+    if (!planned.length) {
+      message.info("没有待生成的章节");
+      return;
+    }
+    const lines = planned.map((section) => {
+      const ids = sectionStates[section.id]?.recordIds?.length ? sectionStates[section.id].recordIds : checkedIds;
+      const labels = ids.map((id) => records.find((record) => record.id === id)?.name || id);
+      return `${section.id} ${section.title}：${labels.length ? labels.join("、") : "无匹配记录"}`;
+    });
+    Modal.confirm({
+      title: "确认报告章节与数据源",
+      width: 680,
+      content: (
+        <Stack gap="xs">
+          <Text type="secondary">将按模板顺序生成 {planned.length} 节。表格与图表仍由实测数据生成；本次映射仅影响 AI 叙述上下文。</Text>
+          <div style={{ maxHeight: 320, overflowY: "auto", padding: "8px 10px", border: "1px solid #e5e7eb", borderRadius: 4 }}>
+            {lines.map((line) => <div key={line} style={{ padding: "3px 0" }}>{line}</div>)}
+          </div>
+        </Stack>
+      ),
+      okText: "确认并生成",
+      cancelText: "返回调整",
+      onOk: () => generateSections(template.sections.map((section) => section.id), { skipDone })
+    });
+  };
+
+  const reportAudit = useMemo(() => {
+    const completed = reportSections.filter((section) => sectionStates[section.id]?.status === "done");
+    if (!completed.length) return [];
+    const issues: string[] = [];
+    const incomplete = reportSections.filter((section) => isGeneratable(section) && sectionStates[section.id]?.status !== "done");
+    if (incomplete.length) issues.push(`尚有 ${incomplete.length} 个可生成章节未完成，不能视为完整报告。`);
+    const paragraphs = new Map<string, string>();
+    for (const section of completed) {
+      const state = sectionStates[section.id];
+      const expectedRecordIds = state?.recordIds || checkedIds;
+      const actualRecordIds = state?.result?.record_ids || [];
+      if (actualRecordIds.length && !sameIdSet(expectedRecordIds, actualRecordIds)) {
+        issues.push(`${section.id} ${section.title}：生成结果记录集与当前章节数据源不一致。`);
+      }
+      const allowedEvidence = new Set(state?.result?.evidence_keys || []);
+      if (state?.result?.data_quality !== "complete") {
+        issues.push(`${section.id} ${section.title}：数据质量为 ${AI_DATA_QUALITY_LABEL[state?.result?.data_quality || "missing"] || "未知"}。`);
+      }
+      for (const block of blocksOf(state)) {
+        const invalidRefs = (block.evidence_refs || []).filter((ref) => !allowedEvidence.has(ref));
+        if (invalidRefs.length) {
+          issues.push(`${section.id} ${section.title}：存在未在本节证据清单中的引用（${invalidRefs.join("、")}）。`);
+        }
+        if (block.type !== "paragraph") continue;
+        const normalized = (block.text || "").replace(/\s+/g, "").trim();
+        if (!normalized) continue;
+        const priorSection = paragraphs.get(normalized);
+        if (priorSection) issues.push(`${section.id} ${section.title}：与 ${priorSection} 存在重复段落。`);
+        else paragraphs.set(normalized, `${section.id} ${section.title}`);
+      }
+      const stateWarnings = state?.result?.warnings || [];
+      if (stateWarnings.some((warning) => /验收判定措辞/.test(warning))) {
+        issues.push(`${section.id} ${section.title}：包含验收判定措辞告警，请以规则引擎结论为准。`);
+      }
+    }
+    return issues;
+  }, [reportSections, sectionStates, checkedIds]);
 
   const cancelGenerate = () => reportAbortRef.current?.abort();
 
@@ -988,14 +995,14 @@ export function AIAssessmentView() {
           {
             key: "ai-step-records",
             label: "选择记录",
-            state: checkedIds.length ? "done" : configured ? "current" : "pending",
-            hint: checkedIds.length ? `已选 ${checkedIds.length} 条` : "勾选要分析的压测"
+            state: selected ? "done" : configured ? "current" : "pending",
+            hint: selected ? selected.name || selected.id : "选择评估对象"
           },
           {
             key: "ai-step-verdict",
             label: "验收结论",
-            state: selected ? "done" : checkedIds.length ? "current" : "pending",
-            hint: selected ? "随记录保存" : "等待选择记录"
+            state: selected ? "done" : configured ? "current" : "pending",
+            hint: selected ? "来自规则引擎并随记录保存" : "等待选择评估对象"
           },
           {
             key: "ai-step-run",
@@ -1016,6 +1023,7 @@ export function AIAssessmentView() {
         id="ai-step-llm"
         title="接入模型"
         collapsible
+        defaultCollapsed
         storageKey="ai-assessment-section-1"
         extra={
         <Space>
@@ -1175,8 +1183,8 @@ export function AIAssessmentView() {
           style={{ marginBottom: 12 }}
           type="info"
           showIcon
-          message="勾选一条记录即可：它同时是评估对象和报告数据源"
-          description="勾选框与行点击等效，最后勾选的那条作为评估对象；验收结论随记录保存，不需要再选一次。证据列是该记录可用的结果 / 监控 / 规则评估 / 日志数量。"
+          message="选择一条记录作为本次评估对象"
+          description="这里的选择只影响验收证据与 AI 评估。报告数据源在下方「生成报告」中单独选择，互不联动。"
         />
         <Table
           rowKey="id"
@@ -1185,23 +1193,16 @@ export function AIAssessmentView() {
           dataSource={records}
           pagination={{ pageSize: 8, showSizeChanger: false }}
           rowSelection={{
-            type: "checkbox",
-            selectedRowKeys: checkedIds,
-            onSelect: (record, selected) => {
-              // 勾选=加入报告数据源；最后勾选的一条同时作为 AI 评估对象。
-              // 取消勾选不释放评估对象（分析必须有目标记录）。
-              const id = (record as RunHistoryRecord).id;
-              setCheckedIds((prev) => (selected ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((item) => item !== id)));
-              if (selected) selectRecord(record as RunHistoryRecord);
-            },
-            getCheckboxProps: () => ({ name: "ai-analysis-record" })
-          }}
-          rowClassName={(record) => (checkedIds.includes(record.id) ? "ant-table-row-selected" : "")}
-          onRow={(record) => ({
-            onClick: () => {
-              selectRecord(record);
-              setCheckedIds((prev) => (prev.includes(record.id) ? prev : [...prev, record.id]));
+            type: "radio",
+            selectedRowKeys: selectedId ? [selectedId] : [],
+            onChange: (keys) => {
+              const record = records.find((item) => item.id === keys[0]);
+              if (record) selectRecord(record);
             }
+          }}
+          rowClassName={(record) => (selectedId === record.id ? "ant-table-row-selected" : "")}
+          onRow={(record) => ({
+            onClick: () => selectRecord(record)
           })}
           locale={{
             emptyText: (
@@ -1272,7 +1273,7 @@ export function AIAssessmentView() {
 
       <AcceptanceVerdictSection record={selected || null} />
 
-      <Section id="ai-step-run" title="执行评估" collapsible storageKey="ai-assessment-section-3">
+      <Section id="ai-step-run" title="AI 评估" collapsible storageKey="ai-assessment-section-3">
         <FieldGrid columns={1}>
           <Field label="补充说明（可选）：传给模型的额外关注点">
             <TextArea
@@ -1288,60 +1289,19 @@ export function AIAssessmentView() {
             ? `将分析「${selected.name || selected.id}」，含 ${suspiciousPoints.length} 个可疑点；结果写入该记录，可随时回看。`
             : "在上一步勾选一条记录后即可开始。"}
         </Text>
-        {diagLog.length ? (
-          <div style={{ marginTop: 10, padding: "8px 12px", background: "#f8fafc", border: "1px solid #e4e7ec", borderRadius: 6 }}>
-            {diagLog.map((line, index) => (
-              <div key={index}>
-                <Text type="secondary" style={{ fontSize: 12 }}>{line}</Text>
-              </div>
-            ))}
-          </div>
-        ) : null}
         {analysisError ? (
           <Alert style={{ marginTop: 12 }} type="error" showIcon message="分析失败" description={analysisError} />
         ) : null}
-      </Section>
-
-      <Modal
-        title="深度排查 · 采集授权"
-        open={Boolean(pendingDiag?.action)}
-        onCancel={() => handleDiagDecision(false)}
-        footer={[
-          <Button key="deny" onClick={() => handleDiagDecision(false)}>拒绝</Button>,
-          <Button key="approve" type="primary" onClick={() => handleDiagDecision(true)}>批准执行</Button>
-        ]}
-      >
-        {pendingDiag?.action ? (
-          <Stack gap="xs">
-            <Space wrap>
-              <Tag color="orange">{pendingDiag.action.tool}</Tag>
-              <Text strong>{pendingDiag.action.summary}</Text>
-            </Space>
-            <div>
-              <Text type="secondary">目标执行端：</Text>
-              <Text code>{pendingDiag.action.target}</Text>
-            </div>
-            <div>
-              <Text type="secondary">将执行（只读）：</Text>
-              <Text code style={{ whiteSpace: "pre-wrap" }}>{pendingDiag.action.command}</Text>
-            </div>
-            <div>
-              <Text type="secondary">模型申请理由：</Text>
-              <Text>{pendingDiag.action.reason}</Text>
-            </div>
-            <Alert type="warning" showIcon message="风险说明" description={pendingDiag.action.risk} />
+        {analyzing ? (
+          <div style={{ marginTop: 12 }}>
+            <Progress status="active" percent={100} showInfo={false} />
             <Text type="secondary" style={{ fontSize: 12 }}>
-              拒绝后模型将基于已有证据继续分析，不会重复请求同一工具。采集输出经脱敏后才会发给 LLM。
+              {analysisProgress.stage || "正在处理"}
+              {analysisProgress.chars ? ` · 已接收 ${analysisProgress.chars.toLocaleString()} 字符（待结构与证据校验）` : ""}
             </Text>
-            <Alert
-              type="info"
-              showIcon
-              message="批准一次即可"
-              description="本次排查中，后续纯只读采集（不修改任何配置、数据、进程）将自动执行并在日志中留痕，不再逐条弹框；任何非只读操作仍会单独询问。"
-            />
-          </Stack>
+          </div>
         ) : null}
-      </Modal>
+      </Section>
 
       {display ? (
       <Section
@@ -1433,6 +1393,14 @@ export function AIAssessmentView() {
             message="红线提示"
             description="以上为 LLM 基于真实证据的诊断参考，不构成验收判定；验收结论请以目标验收页与报告中的规则引擎评估为准。"
           />
+          <div style={{ marginTop: 12 }}>
+            <Button icon={<SafetyCertificateOutlined />} onClick={handoffToAgent}>
+              基于这些发现交给 Agent 排查
+            </Button>
+            <Text type="secondary" style={{ marginLeft: 10 }}>
+              将带上 run、可疑点和补充说明；Agent 会先匹配当前终端清单，再请求只读采集。
+            </Text>
+          </div>
         </Section>
       ) : null}
 
@@ -1468,22 +1436,21 @@ export function AIAssessmentView() {
         <Alert
           type="info"
           showIcon
-          message="按公司报告模板逐节生成，导出可直接交付的 .docx"
-          description="模板的标题层级、编号、样式与页眉页脚原样保留；正文按所选模式替换或追加。表格数字与曲线图全部来自压测实测数据（由程序生成，不经过模型），验收结论由规则引擎给出，AI 只写叙述。"
+          message="先确认整份报告的数据源，再生成章节"
+          description="模板结构与样式保留；报告数据源独立于本次 AI 评估。表格、曲线与验收结论来自实测和规则引擎，AI 负责叙述，章节会按模板顺序逐节生成并共享前文摘要。"
         />
         {templateError ? (
           <Alert style={{ marginTop: 12 }} type="error" showIcon message="模板解析失败" description={templateError} />
         ) : null}
         <FieldGrid columns={2}>
-          <Field label="并发生成章节数" hint="越高整体越快，但本地单并发端点无收益、云端可能触发限流；不影响总结类章节（按顺序收敛全文）">
+          <Field label="报告数据源" hint="不会改变上方 AI 评估对象。章节可在下表按需覆盖数据源。">
             <Select
-              size="small"
-              value={reportConcurrency}
-              options={[1, 2, 3, 4].map((value) => ({ value, label: `${value} 节` }))}
-              onChange={(value: number) => {
-                setReportConcurrencyState(value);
-                saveReportConcurrency(value);
-              }}
+              mode="multiple"
+              value={checkedIds}
+              options={recordOptions}
+              placeholder="选择纳入报告的压测记录"
+              onChange={setCheckedIds}
+              style={{ width: "100%" }}
             />
           </Field>
           <Field label="贯穿全文的补充要求（可选）">
@@ -1496,8 +1463,7 @@ export function AIAssessmentView() {
           </Field>
         </FieldGrid>
         <Text type="secondary" style={{ fontSize: 12, display: "block", marginTop: 4 }}>
-          报告数据源即「选择压测记录」中勾选的 {checkedIds.length} 条记录，按专项自动映射到各章节，可在下方表格逐节改选。
-          生成时每完成一节自动存草稿，程序意外关闭后重新上传同一份模板即可续写。
+          已选 {checkedIds.length} 条报告记录。模板章节按专项自动建议数据源；生成时依模板顺序将已完成章节摘要传给后续章节，并在每节完成后自动存草稿。
         </Text>
 
         {overselectedSections.length ? (
@@ -1546,7 +1512,7 @@ export function AIAssessmentView() {
                   type="primary"
                   loading={generating}
                   disabled={generating || !reportSections.length || !configured || !checkedIds.length}
-                  onClick={() => generateSections(reportSections.map((section) => section.id), { skipDone: true })}
+                  onClick={() => confirmReportPlan(true)}
                 >
                   生成未完成章节
                 </Button>
@@ -1585,12 +1551,17 @@ export function AIAssessmentView() {
         </div>
 
         {generating ? (
-          <Progress
-            style={{ marginTop: 12 }}
-            percent={genProgress.total ? Math.round((genProgress.done / genProgress.total) * 100) : 0}
-            status="active"
-            format={() => `第 ${genProgress.done}/${genProgress.total} 节`}
-          />
+          <div style={{ marginTop: 12 }}>
+            <Progress
+              percent={genProgress.total ? Math.round((genProgress.done / genProgress.total) * 100) : 0}
+              status="active"
+              format={() => `已完成 ${genProgress.done}/${genProgress.total} 节`}
+            />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              当前：{activeReportProgress.section || "准备下一章节"} · {activeReportProgress.stage || "处理中"}
+              {activeReportProgress.chars ? ` · 已接收 ${activeReportProgress.chars.toLocaleString()} 字符（待结构与证据校验）` : ""}
+            </Text>
+          </div>
         ) : null}
         {genTokens.prompt || genTokens.completion ? (
           <div>
@@ -1600,6 +1571,17 @@ export function AIAssessmentView() {
           </div>
         ) : null}
         {reportError ? <Alert style={{ marginTop: 12 }} type="warning" showIcon message={reportError} /> : null}
+        {reportAudit.length ? (
+          <Alert
+            style={{ marginTop: 12 }}
+            type="warning"
+            showIcon
+            message={`报告一致性检查发现 ${reportAudit.length} 项需人工复核`}
+            description={<ul style={{ margin: 0, paddingLeft: 18 }}>{reportAudit.map((issue, index) => <li key={index}>{issue}</li>)}</ul>}
+          />
+        ) : completedReportSections(reportSections, sectionStates) ? (
+          <Alert style={{ marginTop: 12 }} type="success" showIcon message="已完成章节的基础检查未发现重复段落、记录集错配或验收措辞告警；该检查不替代事实与业务语境复核。" />
+        ) : null}
         {draftSaveFailed ? (
           <Alert
             style={{ marginTop: 12 }}
@@ -1633,18 +1615,17 @@ export function AIAssessmentView() {
               type="primary"
               icon={<ThunderboltOutlined />}
               loading={analyzing}
-              disabled={!selected || !configured || diagBusy}
+              disabled={!selected || !configured}
               onClick={handleAnalyze}
             >
               {analyzing ? "分析中（约 30-90 秒）..." : "开始智能评估"}
             </Button>
             <Button
               icon={<SafetyCertificateOutlined />}
-              loading={diagBusy}
-              disabled={!selected || !configured || analyzing}
-              onClick={handleDiagStart}
+              disabled={!selected}
+              onClick={handoffToAgent}
             >
-              {diagBusy ? "排查进行中..." : "深度排查"}
+              交给 Agent 排查
             </Button>
           </>
         }
@@ -1878,24 +1859,15 @@ function ReportBlocksPreview({ blocks, figureSvg }: { blocks: ReportBlock[]; fig
   );
 }
 
-/** 受限并发地执行任务列表：用于互不依赖的章节；失败或取消只影响各自的 worker。 */
-async function runLimited(ids: string[], limit: number, signal: AbortSignal, worker: (id: string) => Promise<void>) {
-  let cursor = 0;
-  const runners = Array.from({ length: Math.max(1, Math.min(limit, ids.length)) }, async () => {
-    while (cursor < ids.length) {
-      if (signal.aborted) return;
-      const id = ids[cursor];
-      cursor += 1;
-      await worker(id);
-    }
-  });
-  await Promise.all(runners);
-}
-
 /** 摘要按章节在模板中的先后排序，保证总结类章节看到的是有先后的上下文。 */
 function sortPriors(prior: PriorSection[], sections: ReportSectionSpec[]): PriorSection[] {
   const order = new Map(sections.map((section, index) => [section.id, index]));
   return [...prior].sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+}
+
+function completedReportSections(sections: ReportSectionSpec[], states: Record<string, SectionState>): boolean {
+  const generated = sections.filter(isGeneratable);
+  return generated.length > 0 && generated.every((section) => states[section.id]?.status === "done");
 }
 
 /** Promise 化的 Modal.confirm：重新生成覆盖手工修改等场景要先等用户拍板。 */

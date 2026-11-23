@@ -25,7 +25,8 @@ import { AIAssessmentView } from "./AIAssessmentView";
 import { AIDiagnosticsView } from "./AIDiagnosticsView";
 import { LicenseView } from "./LicenseView";
 import { LicenseGate } from "./LicenseGate";
-import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
+import { AppUsageGuideView } from "./AppUsageGuideView";
+import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, ReadOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
 import { formatDispatchBytes, useDispatchProgress } from "./dispatchProgress";
 import { collectPendingStopTargets, summarizePendingTargets } from "./pendingTasks";
 import { BuildFreshnessBanner } from "./BuildFreshnessBanner";
@@ -1374,11 +1375,15 @@ export function AppShellJmxV5Layout() {
               trigger={["hover", "click"]}
               menu={{
                 items: [
+                  { key: "guide", label: "新手使用向导", icon: <ReadOutlined /> },
                   { key: "about", label: "关于本平台", icon: <QuestionCircleOutlined /> },
                   { type: "divider" },
                   { key: "license", label: "License授权", icon: <SafetyCertificateOutlined /> }
                 ],
                 onClick: ({ key }) => {
+                  if (key === "guide") {
+                    setView("guide");
+                  }
                   if (key === "about") {
                     Modal.info({
                       title: "关于SDP性能测试平台",
@@ -1397,7 +1402,7 @@ export function AppShellJmxV5Layout() {
                 size="middle"
                 type="text"
                 icon={<QuestionCircleOutlined style={{ fontSize: 18, color: "#8c8c8c" }} />}
-                aria-label="关于与License授权"
+                aria-label="帮助、使用向导与License授权"
               />
             </Dropdown>
           </Space>
@@ -1622,6 +1627,7 @@ export function AppShellJmxV5Layout() {
           {view === "aiAssessment" && <AIAssessmentView />}
           {view === "aiDiagnostics" && <AIDiagnosticsView />}
           {view === "license" && <LicenseView />}
+          {view === "guide" && <AppUsageGuideView />}
           <AppShellJmxV5ContentA />
           <AppShellJmxV5ContentB />
           <AppShellJmxV5ContentC />

@@ -1373,7 +1373,7 @@ export function AppShellJmxV5ContentB() {
                                     agentStatusTag(agent.status, agentsRefreshing)
                                   )}
                                   {agent.transport === "ssh_tunnel" ? <Tag color="geekblue">SSH托管</Tag> : null}
-                                  {agent.auth_token ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
+                                  {agent.auth_configured ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
                                 </Space>
                                 <Text type="secondary" ellipsis>{agent.base_url || "-"}</Text>
                                 <Text type="secondary" ellipsis>ID: {agent.id || "-"}</Text>
@@ -3727,7 +3727,7 @@ export function AppShellJmxV5ContentB() {
                             agentStatusTag(agent.status, agentsRefreshing)
                           )}
                           {agent.transport === "ssh_tunnel" ? <Tag color="geekblue">SSH托管</Tag> : null}
-                          {agent.auth_token ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
+                          {agent.auth_configured ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
                         </Space>
                         <Text type="secondary" ellipsis>{agent.base_url || "-"}</Text>
                         <Text type="secondary" ellipsis>ID: {agent.id || "-"}</Text>

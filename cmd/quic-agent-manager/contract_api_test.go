@@ -11,6 +11,15 @@ import (
 
 func TestContractEndpointServesTheGoContract(t *testing.T) {
 	server := newRunAPIServer(t)
+	// Load Agents are derived from the live registry; the endpoint must reflect
+	// whatever is online, not a compiled-in list.
+	server.mu.Lock()
+	server.agents = map[string]Agent{
+		"a1": {ID: "a1", Host: "10.19.240.28", Status: "online", BusinessLoader: true},
+		"a2": {ID: "a2", Host: "10.19.240.29", Status: "online", BusinessLoader: true},
+		"a3": {ID: "a3", Host: "10.19.240.30", Status: "online", BusinessLoader: true},
+	}
+	server.mu.Unlock()
 	recorder := httptest.NewRecorder()
 	server.handleContract(recorder, httptest.NewRequest(http.MethodGet, "/api/contract", nil))
 	if recorder.Code != http.StatusOK {

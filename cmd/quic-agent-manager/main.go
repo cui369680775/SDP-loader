@@ -344,6 +344,10 @@ func main() {
 	if abs, err := filepath.Abs(s.localRunWorkDir); err == nil {
 		s.localRunWorkDir = abs
 	}
+	// Deployment data must be applied before any handler reads the contract.
+	// An absent environments.json leaves both lists empty, which is the honest
+	// answer for a fresh install.
+	s.loadEnvironmentConfig()
 	// The event stream lives beside the run records so one directory holds
 	// everything needed to explain a run.
 	s.events = NewEventLog(s.runs.dir)
@@ -937,6 +941,7 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		Port     int    `json:"port"`
 		User     string `json:"user"`
 		Password string `json:"password"`
+		Listen   string `json:"listen"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		http.Error(w, err.Error(), 400)
@@ -945,13 +950,63 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	if req.Port == 0 {
 		req.Port = 22
 	}
+	// The listen address becomes part of the remote install command. Validate it
+	// here so a host with 18080 already taken (business nodes run cAdvisor on it)
+	// can be on-boarded on another port instead of failing in a restart loop.
+	listen, err := normalizeAgentListen(req.Listen)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	managerIP := r.Host
 	if !strings.Contains(managerIP, ":") {
 		managerIP = fmt.Sprintf("%s:18081", managerIP)
 	}
-	go s.deployAgent(req.Host, req.Port, req.User, req.Password, managerIP)
+	go s.deployAgent(req.Host, req.Port, req.User, req.Password, managerIP, listen)
 	writeJSON(w, map[string]string{"status": "deploying", "message": "Deployment started in background"})
+}
+
+var agentListenHostPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+
+// normalizeAgentListen validates an Agent listen-address override such as
+// ":18082" or "127.0.0.1:18082" and returns the normalized form. An empty value
+// means "keep the installer default" (:18080). Anything that is not a plain
+// host:port is rejected rather than quoted, because the value is appended to a
+// remote shell pipeline.
+func normalizeAgentListen(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", nil
+	}
+	host, port, err := net.SplitHostPort(value)
+	if err != nil {
+		return "", fmt.Errorf("监听地址需为 host:port 形式，例如 :18082（收到 %q）", value)
+	}
+	if host != "" && !agentListenHostPattern.MatchString(host) {
+		return "", fmt.Errorf("监听地址 %q 含非法字符", value)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", fmt.Errorf("监听端口 %q 无效，取值范围 1-65535", port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(portNumber)), nil
+}
+
+// agentInstallListenArgs renders the extra install.sh arguments for a custom
+// listen address; empty keeps the installer default.
+func agentInstallListenArgs(listen string) string {
+	if listen == "" {
+		return ""
+	}
+	return " -s -- --listen " + listen
+}
+
+func agentRemoteInstallCommand(managerIP, listen string) string {
+	return fmt.Sprintf(
+		"mkdir -p quic-agent && cd quic-agent && curl -fsSL http://%s/api/bundle/install.sh | bash%s",
+		managerIP, agentInstallListenArgs(listen),
+	)
 }
 
 type sshAgentRequest struct {
@@ -1491,12 +1546,43 @@ func (s *Server) handleBundleOneClickInstaller(w http.ResponseWriter, r *http.Re
 			// 按赋值行整体替换，保证“谁提供脚本，默认就连谁”。
 			content = replaceShellAssignment(content, "DEFAULT_MANAGER_URL", base)
 			content = replaceShellAssignment(content, "DEFAULT_TOKEN", token)
-			w.Header().Set("Content-Type", "text/x-shellscript")
-			_, _ = w.Write([]byte(content))
-			return
+			// An installer packaged by an ANSI-decoding build step is still
+			// valid UTF-8 after the damage, so a byte check cannot catch it.
+			// Serve it only when the human-readable markers survived; otherwise
+			// fall back to the generated online installer, which always parses.
+			if installerLooksIntact(content) {
+				w.Header().Set("Content-Type", "text/x-shellscript")
+				_, _ = w.Write([]byte(content))
+				return
+			}
+			log.Printf("[bundle] packaged install.sh is corrupted or incomplete; serving the generated installer instead")
 		}
 	}
 	s.handleInstallScript(w, r)
+}
+
+// installerLooksIntact rejects a shell script whose text was re-encoded by a
+// non-UTF-8 build step. The mojibake still decodes, but the Chinese markers
+// and the argument-parser function disappear, and bash then fails on a quote
+// before any diagnostic is printed.
+func installerLooksIntact(script string) bool {
+	if !strings.HasPrefix(script, "#!") {
+		return false
+	}
+	hasNonASCII := false
+	for _, char := range script {
+		if char > 127 {
+			hasNonASCII = true
+			break
+		}
+	}
+	// A purely ASCII script (custom or test stub) has nothing to mis-decode.
+	// A real bundle carries the Chinese banner; if the text is non-ASCII but
+	// that banner is gone, it was re-encoded and bash will fail on the quotes.
+	if !hasNonASCII {
+		return true
+	}
+	return strings.Contains(script, "SDP 性能压测 Agent 离线一键部署") && strings.Contains(script, "usage_cn")
 }
 
 // replaceShellAssignment rewrites one top-level shell assignment whatever value
@@ -1573,8 +1659,17 @@ func (s *Server) handleOpenBundleFolder(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 	applyCORS(w)
+	listen, err := normalizeAgentListen(r.URL.Query().Get("listen"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	base := s.managerPublicURL(r.Host)
 	manifest := s.bundleManifest()
+	// The manual shown in the GUI reuses this command verbatim. Carrying the
+	// listen override here keeps host:port knowledge in one place instead of
+	// letting the frontend rewrite the pipeline.
+	curlCommand := fmt.Sprintf("curl -fsSL %s/api/bundle/install.sh | sudo bash%s", base, agentInstallListenArgs(listen))
 	writeJSON(w, map[string]any{
 		"ok":                  true,
 		"bundle_version":      expectedLocalAgentVersion,
@@ -1594,17 +1689,11 @@ func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 		"samples_csv_bundled": s.bundleFileExists(filepath.Join("samples", "users_base_info.csv")),
 		"seed_loader_bundled": s.bundleFileExists("seed-loader"),
 		"iperf3_bundled":      s.bundleFileExists("iperf3"),
-		"curl_command": fmt.Sprintf(
-			"curl -fsSL %s/api/bundle/install.sh | sudo bash",
-			base,
-		),
-		"secure_curl_command": fmt.Sprintf(
-			"curl -fsSL %s/api/bundle/install.sh | sudo bash",
-			base,
-		),
-		"enrollment_token": s.enrollmentToken,
-		"bundle_dir":       s.bundleDir,
-		"bundle_manifest":  manifest,
+		"curl_command":        curlCommand,
+		"secure_curl_command": curlCommand,
+		"enrollment_token":    s.enrollmentToken,
+		"bundle_dir":          s.bundleDir,
+		"bundle_manifest":     manifest,
 	})
 }
 
@@ -2170,7 +2259,7 @@ func (s *Server) maybeFillStatusSummary(reqPath string, targetHost string, raw [
 	return raw
 }
 
-func (s *Server) deployAgent(host string, port int, user, password, managerIP string) {
+func (s *Server) deployAgent(host string, port int, user, password, managerIP, listen string) {
 	log.Printf("Starting deployment to %s (manager at %s)", host, managerIP)
 	config := &ssh.ClientConfig{
 		User: user,
@@ -2194,7 +2283,7 @@ func (s *Server) deployAgent(host string, port int, user, password, managerIP st
 	}
 	defer session.Close()
 
-	installCmd := fmt.Sprintf("mkdir -p quic-agent && cd quic-agent && curl -fsSL http://%s/api/bundle/install.sh | bash", managerIP)
+	installCmd := agentRemoteInstallCommand(managerIP, listen)
 	log.Printf("executing remote command: %s", installCmd)
 	_ = session.Run(installCmd)
 	log.Printf("deployment to %s finished", host)

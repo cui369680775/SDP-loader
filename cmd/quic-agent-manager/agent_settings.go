@@ -28,12 +28,18 @@ import (
 // Limits are deliberately generous but finite. The point of a budget is that a
 // looping model costs one turn, not an afternoon of API credit.
 const (
-	minStepBudget      = 1
-	maxStepBudget      = 60
-	minRetainDays      = 1
-	maxRetainDays      = 365
-	minRetainMegabytes = 32
-	maxRetainMegabytes = 4096
+	minStepBudget = 1
+	maxStepBudget = 60
+	// The shipped defaults used to be 8/18. The settings form saves every
+	// field on each visit, so a file holding exactly this pair was written by
+	// the form, not chosen by the operator. It is migrated once to the current
+	// defaults instead of shadowing them forever.
+	legacyConfirmBudget    = 8
+	legacyAutonomousBudget = 18
+	minRetainDays          = 1
+	maxRetainDays          = 365
+	minRetainMegabytes     = 32
+	maxRetainMegabytes     = 4096
 	// maxReplyInstructionRunes bounds the free-form prompt addition. It is
 	// long enough for a paragraph of house rules and short enough that it
 	// cannot silently eat the context window on every turn.
@@ -64,6 +70,11 @@ type AssistantSettings struct {
 	AttachmentMaxAgeDays int `json:"attachment_max_age_days,omitempty"`
 	// AttachmentMaxMegabytes caps the attachment directory.
 	AttachmentMaxMegabytes int `json:"attachment_max_megabytes,omitempty"`
+	// HideThinking hides the per-step narration in the chat bubble.
+	// The switch reads "hide", so a zero value keeps the current behaviour.
+	HideThinking bool `json:"hide_thinking"`
+	// HideToolCalls collapses the tool-call trace card entirely.
+	HideToolCalls bool `json:"hide_tool_calls"`
 	// ReplyStyle selects how much prose the model is allowed to produce.
 	// "" / "concise" keep the platform default (brief, conclusion first);
 	// "detailed" asks for reasoning and evidence; "verbatim" removes the
@@ -150,7 +161,7 @@ func mergeAssistantSettings(current, incoming AssistantSettings) AssistantSettin
 
 // replyStyleLabels is served to the GUI so the labels live in one place.
 var replyStyleLabels = map[string]string{
-	"concise":  "简练准确（默认）",
+	"concise":  "结论优先（默认）",
 	"detailed": "详细论证",
 	"verbatim": "只给结论，不复述过程",
 }
@@ -166,6 +177,8 @@ type assistantSettingsPatch struct {
 	StepBudgetAutonomous   int     `json:"step_budget_autonomous"`
 	AttachmentMaxAgeDays   int     `json:"attachment_max_age_days"`
 	AttachmentMaxMegabytes int     `json:"attachment_max_megabytes"`
+	HideThinking           *bool   `json:"hide_thinking"`
+	HideToolCalls          *bool   `json:"hide_tool_calls"`
 	ReplyStyle             *string `json:"reply_style"`
 	ReplyInstruction       *string `json:"reply_instruction"`
 }
@@ -180,6 +193,12 @@ func (p assistantSettingsPatch) apply(current AssistantSettings) AssistantSettin
 		AttachmentMaxMegabytes: p.AttachmentMaxMegabytes,
 	}
 	merged := mergeAssistantSettings(current, incoming)
+	if p.HideThinking != nil {
+		merged.HideThinking = *p.HideThinking
+	}
+	if p.HideToolCalls != nil {
+		merged.HideToolCalls = *p.HideToolCalls
+	}
 	if p.ReplyStyle != nil {
 		merged.ReplyStyle = *p.ReplyStyle
 	}
@@ -230,6 +249,15 @@ func (s *Server) loadAssistantSettings() AssistantSettings {
 		if raw, err := os.ReadFile(path); err == nil {
 			var stored AssistantSettings
 			if json.Unmarshal(raw, &stored) == nil {
+				if stored.StepBudgetConfirm == legacyConfirmBudget && stored.StepBudgetAutonomous == legacyAutonomousBudget {
+					stored.StepBudgetConfirm = chatMaxSteps
+					stored.StepBudgetAutonomous = chatAutonomousSteps
+					// Best effort: failing to rewrite only means the migration
+					// runs again next start, which is harmless.
+					if encoded, err := json.MarshalIndent(stored, "", "  "); err == nil {
+						_ = writeFileAtomic(path, encoded, 0o600)
+					}
+				}
 				settings = stored.withDefaults()
 			}
 		}
@@ -351,6 +379,8 @@ func sameSettings(a, b AssistantSettings) bool {
 		a.StepBudgetAutonomous == b.StepBudgetAutonomous &&
 		a.AttachmentMaxAgeDays == b.AttachmentMaxAgeDays &&
 		a.AttachmentMaxMegabytes == b.AttachmentMaxMegabytes &&
+		a.HideThinking == b.HideThinking &&
+		a.HideToolCalls == b.HideToolCalls &&
 		a.ReplyStyle == b.ReplyStyle &&
 		a.ReplyInstruction == b.ReplyInstruction
 }

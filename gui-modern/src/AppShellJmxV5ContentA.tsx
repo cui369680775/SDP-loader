@@ -1607,7 +1607,11 @@ export function AppShellJmxV5ContentA() {
                       <Select
                         style={{ width: 260 }}
                         value={selectedEnvironment.id}
-                        options={environmentList.map((item) => ({ value: item.id, label: item.name || item.id }))}
+                        options={environmentList.map((item) => ({
+                          value: item.id,
+                          // 契约只跟随生效环境，下拉里必须能一眼看出是哪一条。
+                          label: `${item.name || item.id}${item.id === model.activeEnvironmentId ? "（生效中）" : "（未生效）"}`
+                        }))}
                         onChange={(value) => setSelectedEnvironmentId(value)}
                       />
                       <Button onClick={addEnvironment}>新增环境</Button>

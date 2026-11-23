@@ -157,9 +157,15 @@ func TestContainerControlAuthorization(t *testing.T) {
 			wantCode: "CONFIG_INVALID",
 		},
 		{
-			name:     "container read on unmapped host",
-			payload:  map[string]any{"action": "container_list"},
-			agent:    Agent{ID: "agt-load", Host: "10.19.240.28"},
+			name:    "container read on any registered host",
+			payload: map[string]any{"action": "container_list"},
+			agent:   Agent{ID: "agt-load", Host: "192.168.91.201"},
+		},
+		{
+			name:     "container write on unmapped host",
+			writes:   true,
+			payload:  map[string]any{"action": "container_restart", "target": "nginx", "reason": "window", "expected_state": "running"},
+			agent:    Agent{ID: "agt-load", Host: "192.168.91.201"},
 			wantCode: "TARGET_UNRESOLVED",
 		},
 	}

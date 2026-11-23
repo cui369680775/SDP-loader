@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -146,5 +147,78 @@ func TestAssistantSettingsEndpointRoundTrip(t *testing.T) {
 	// reset to zero (which would then be clamped to the minimum).
 	if s.loadAssistantSettings().AttachmentMaxMegabytes != 512 {
 		t.Fatalf("retention reset by a budget-only save: %+v", s.loadAssistantSettings())
+	}
+}
+
+// The display toggles are booleans, so "absent" and "false" must stay
+// distinguishable: a budget-only save must not silently turn a hidden trace
+// back on. That is what the pointer fields in assistantSettingsPatch are for.
+func TestAssistantSettingsDisplayTogglesTriState(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{llmConfigPath: filepath.Join(dir, "llm-config.json")}
+
+	on := true
+	base := assistantSettingsPatch{HideThinking: &on, HideToolCalls: &on}.apply(defaultAssistantSettings())
+	saved, err := s.saveAssistantSettings(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !saved.HideThinking || !saved.HideToolCalls {
+		t.Fatalf("hide flags not saved: %+v", saved)
+	}
+	if got := s.loadAssistantSettings(); !got.HideThinking || !got.HideToolCalls {
+		t.Fatalf("hide flags not persisted: %+v", got)
+	}
+
+	// Omitted → unchanged.
+	if kept := (assistantSettingsPatch{StepBudgetConfirm: 30}).apply(saved); !kept.HideThinking || !kept.HideToolCalls {
+		t.Fatalf("omitted booleans reset: %+v", kept)
+	}
+
+	// Explicit false → cleared.
+	off := false
+	if cleared := (assistantSettingsPatch{HideThinking: &off, HideToolCalls: &off}).apply(saved); cleared.HideThinking || cleared.HideToolCalls {
+		t.Fatalf("explicit false ignored: %+v", cleared)
+	}
+}
+
+// The form used to save the compiled defaults (8/18) on every visit, so a
+// stored pair of exactly 8/18 is not a deliberate choice. Without this
+// migration the new 60-step default would never become visible on an existing
+// install.
+func TestAssistantSettingsMigratesLegacyBudgetDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "assistant-settings.json")
+	legacy := `{"step_budget_confirm":8,"step_budget_autonomous":18,"attachment_max_age_days":30,"attachment_max_megabytes":512,"reply_style":"concise"}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	got := s.loadAssistantSettings()
+	if got.StepBudgetConfirm != chatMaxSteps || got.StepBudgetAutonomous != chatAutonomousSteps {
+		t.Fatalf("legacy defaults not migrated: %+v", got)
+	}
+	// The rewrite must land on disk, otherwise the migration repeats forever.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"step_budget_confirm": 60`) {
+		t.Fatalf("settings file not rewritten: %s", raw)
+	}
+}
+
+// A value the operator actually chose must survive the migration.
+func TestAssistantSettingsKeepsCustomBudget(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "assistant-settings.json")
+	custom := `{"step_budget_confirm":20,"step_budget_autonomous":40}`
+	if err := os.WriteFile(path, []byte(custom), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{llmConfigPath: filepath.Join(dir, "llm-config.json")}
+	got := s.loadAssistantSettings()
+	if got.StepBudgetConfirm != 20 || got.StepBudgetAutonomous != 40 {
+		t.Fatalf("custom budget overwritten by migration: %+v", got)
 	}
 }

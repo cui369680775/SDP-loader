@@ -17,7 +17,7 @@ export interface Agent {
   update_available?: boolean;
   bundle_mismatch?: boolean;
   bundle_mismatch_reason?: string;
-  auth_token?: string;
+  auth_configured?: boolean;
   iperf3_available?: boolean;
   iperf3_version?: string;
   iperf3_path?: string;
@@ -475,8 +475,11 @@ export async function ensureLocalAgent(managerBase: string): Promise<{ base_url?
   return resp.json();
 }
 
-export async function fetchBundleInfo(managerBase: string): Promise<{ curl_command?: string; secure_curl_command?: string; enrollment_token?: string; archive_url?: string; bundle_dir?: string }> {
-  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/bundle/info`);
+export async function fetchBundleInfo(managerBase: string, listen?: string): Promise<{ curl_command?: string; secure_curl_command?: string; enrollment_token?: string; archive_url?: string; bundle_dir?: string }> {
+  // listen lets the GUI regenerate the manual for hosts where 18080 is already
+  // taken; the Manager appends the --listen override to the command.
+  const listenArg = listen && listen.trim() ? `?listen=${encodeURIComponent(listen.trim())}` : "";
+  const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/bundle/info${listenArg}`);
   if (!resp.ok) throw new Error(`安装命令获取失败: HTTP ${resp.status} | ${await resp.text()}`);
   return resp.json();
 }

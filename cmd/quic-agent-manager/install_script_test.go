@@ -75,6 +75,34 @@ func TestOneClickInstallerRebakesBundledManagerDefault(t *testing.T) {
 	}
 }
 
+// A bundle built by an ANSI-decoding step keeps valid UTF-8 bytes but loses
+// its Chinese text, and the resulting shell quoting error only surfaces as
+// "self update FAILED with exit code 2" on the node. Serve the generated
+// installer instead of a script bash cannot parse.
+func TestOneClickInstallerFallsBackWhenBundledScriptIsReencoded(t *testing.T) {
+	bundleDir := t.TempDir()
+	corrupted := "#!/usr/bin/env bash\n" +
+		"read -r -p \"璇疯緭鍏?Manager 鎺у埗涓績鍦板潃 (渚嬪 http://172.11.3.16:18081): \" input_url\n"
+	if err := os.WriteFile(filepath.Join(bundleDir, "install.sh"), []byte(corrupted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{bundleDir: bundleDir}
+	rec := httptest.NewRecorder()
+
+	server.handleBundleOneClickInstaller(rec, httptest.NewRequest(http.MethodGet, "http://manager.local:18081/api/bundle/install.sh", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d", rec.Code)
+	}
+	script := rec.Body.String()
+	if strings.Contains(script, "璇疯緭鍏") {
+		t.Fatalf("corrupted bundle script must not be served:\n%s", script)
+	}
+	if !strings.Contains(script, "MANAGER_URL='http://manager.local:18081'") {
+		t.Fatalf("expected the generated installer fallback:\n%s", script)
+	}
+}
+
 func TestOneClickInstallScriptBootstrapsWhenPiped(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
 	if err != nil {
@@ -174,7 +202,7 @@ func TestBundleRevisionTracksOnlyInstalledAgentRuntime(t *testing.T) {
 	}
 	script := string(data)
 	for _, want := range []string{
-		`$revisionFileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "agentctl", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")`,
+		`$revisionFileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "wireguard-go", "quic-remote-agent", "agentctl", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")`,
 		`$revisionFileNames += "iperf3"`,
 		`foreach ($name in ($revisionFileNames | Sort-Object))`,
 	} {
@@ -599,10 +627,11 @@ func TestTargetHasCategrafReleaseSkipsRedundantArchiveShipping(t *testing.T) {
 	}
 }
 
-func TestSanitizeAgentForResponseRemovesSSHSecrets(t *testing.T) {
+func TestSanitizeAgentForResponseRemovesCredentials(t *testing.T) {
 	agent := Agent{
 		ID:            "http://127.0.0.1:20080",
 		BaseURL:       "http://127.0.0.1:20080",
+		AuthToken:     "agent-token",
 		SSHPassword:   "secret-password",
 		SSHPrivateKey: "secret-key",
 		SSHHost:       "192.0.2.10",
@@ -611,8 +640,11 @@ func TestSanitizeAgentForResponseRemovesSSHSecrets(t *testing.T) {
 
 	got := sanitizeAgentForResponse(agent)
 
-	if got.SSHPassword != "" || got.SSHPrivateKey != "" {
-		t.Fatalf("expected SSH secrets to be removed from response, got password=%q private_key=%q", got.SSHPassword, got.SSHPrivateKey)
+	if got.AuthToken != "" || got.SSHPassword != "" || got.SSHPrivateKey != "" {
+		t.Fatalf("expected credentials to be removed from response, got auth_token=%q password=%q private_key=%q", got.AuthToken, got.SSHPassword, got.SSHPrivateKey)
+	}
+	if !got.AuthConfigured {
+		t.Fatal("expected auth_configured to remain true after removing the token")
 	}
 	if got.SSHHost != agent.SSHHost || got.SSHUser != agent.SSHUser {
 		t.Fatalf("expected non-sensitive SSH metadata to remain")

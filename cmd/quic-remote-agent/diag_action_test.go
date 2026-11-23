@@ -3,12 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"text/template"
 	"time"
 )
 
@@ -226,6 +228,70 @@ func TestBuildDiagActionStepsContainerReadIsAllowlisted(t *testing.T) {
 	}
 }
 
+func TestContainerReadAcceptsExactDockerExecForm(t *testing.T) {
+	cases := map[string]string{
+		"docker exec zts-sdp-ace cat /etc/hosts":          "hosts",
+		"docker exec -i zts-sdp-ace cat /etc/resolv.conf": "resolv",
+		"cat /proc/1/limits":                              "limits",
+		`docker exec zts-sdp-ace cat "/proc/net/route"`:   "net_route",
+		"docker exec zts-sdp-ace ss -lntup":               "ss_ports",
+	}
+	for input, want := range cases {
+		req := diagActionRequest{Action: "container_read", Target: "zts-sdp-ace", Command: input}
+		if err := normalizeDiagAction(&req); err != nil {
+			t.Fatalf("%q rejected: %v", input, err)
+		}
+		if req.Command != want {
+			t.Fatalf("%q normalized to %q, want %q", input, req.Command, want)
+		}
+		steps, err := buildDiagActionSteps(req)
+		if err != nil {
+			t.Fatalf("%q build failed: %v", input, err)
+		}
+		if len(steps) != 1 || steps[0].argv[2] != "zts-sdp-ace" {
+			t.Fatalf("%q produced unexpected argv: %v", input, steps)
+		}
+	}
+	for _, input := range []string{
+		"docker exec other-container cat /etc/hosts",
+		"docker exec zts-sdp-ace rm -rf /",
+		"cat /etc/shadow",
+	} {
+		req := diagActionRequest{Action: "container_read", Target: "zts-sdp-ace", Command: input}
+		if err := normalizeDiagAction(&req); err == nil {
+			t.Fatalf("%q must be rejected; only the fixed argv table is executable", input)
+		}
+	}
+}
+
+func TestHostReadIsBareMetalAndAllowlisted(t *testing.T) {
+	for _, command := range []string{"cpu", "mem", "disk", "loadavg", "ps", "net", "os"} {
+		req := diagActionRequest{Action: "host_read", Command: command}
+		if err := normalizeDiagAction(&req); err != nil {
+			t.Fatalf("host_read %s rejected: %v", command, err)
+		}
+		steps, err := buildDiagActionSteps(req)
+		if err != nil {
+			t.Fatalf("host_read %s failed: %v", command, err)
+		}
+		if len(steps) != 1 || steps[0].argv[0] == "docker" {
+			t.Fatalf("host_read %s must execute a fixed host command: %v", command, steps)
+		}
+	}
+	bad := diagActionRequest{Action: "host_read", Target: "jmeter-slave-201", Command: "cat /proc/meminfo"}
+	if err := normalizeDiagAction(&bad); err == nil {
+		t.Fatal("host_read must reject arbitrary commands")
+	}
+	badTarget := diagActionRequest{Action: "host_read", Target: "jmeter-slave-201", Command: "mem"}
+	if err := normalizeDiagAction(&badTarget); err == nil {
+		t.Fatal("host_read must reject Agent/container identity in target")
+	}
+	missingCommand := diagActionRequest{Action: "host_read"}
+	if err := normalizeDiagAction(&missingCommand); err == nil {
+		t.Fatal("host_read must require a fixed command")
+	}
+}
+
 func TestNormalizeDiagActionHTTPProbeInPayloadAllowlist(t *testing.T) {
 	req := diagActionRequest{Action: "http_probe_in", Target: "xd-sdp-controller", Port: 60041, Path: "/decision/v1/govern/gatewayInfo", Payload: "gateway", Method: "POST"}
 	if err := normalizeDiagAction(&req); err != nil {
@@ -288,6 +354,35 @@ func TestBuildDiagActionStepsContainerAliasesUseCanonicalDockerVerb(t *testing.T
 func TestContainerReadHasNoEnvironmentDump(t *testing.T) {
 	if _, ok := diagContainerReadCommands["env"]; ok {
 		t.Fatal("container_read must not expose /proc/1/environ")
+	}
+}
+
+// docker inspect executes the format against map[string]any. A container
+// without a healthcheck has no "Healthcheck" key at all, and dot access on a
+// missing map key is a template execution error (exit 1), not an empty value.
+func TestContainerInspectTemplatesTolerateMissingHealthFields(t *testing.T) {
+	data := map[string]any{
+		"HostConfig": map[string]any{
+			"CpuQuota": 0, "CpuPeriod": 0, "NanoCpus": 0, "CpusetCpus": "",
+			"Memory": 0, "MemoryReservation": 0, "PidsLimit": nil,
+			"NetworkMode": "bridge", "RestartPolicy": map[string]any{"Name": "always"},
+			"PidMode": "", "Privileged": false,
+		},
+		"Config":       map[string]any{},
+		"State":        map[string]any{"Status": "running", "ExitCode": 0, "StartedAt": "2026-11-11T00:00:00Z"},
+		"RestartCount": 3,
+	}
+	for name, format := range map[string]string{
+		"inspect": diagContainerInspectFormat,
+		"status":  diagContainerStatusFormat,
+	} {
+		tmpl, err := template.New(name).Parse(format)
+		if err != nil {
+			t.Fatalf("%s template does not parse: %v", name, err)
+		}
+		if err := tmpl.Execute(io.Discard, data); err != nil {
+			t.Fatalf("%s template must tolerate a container without health data: %v", name, err)
+		}
 	}
 }
 

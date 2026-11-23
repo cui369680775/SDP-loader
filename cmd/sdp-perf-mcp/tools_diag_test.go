@@ -111,6 +111,57 @@ func TestDiagActionRejectsUnknownAction(t *testing.T) {
 	}
 }
 
+func TestDiagActionRejectsAgentNameAsContainerReadTarget(t *testing.T) {
+	proxyCalls := 0
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agent/list":
+			_, _ = w.Write([]byte(`{"agents":[{"id":"agt-201","host":"192.0.2.201","name":"jmeter-slave-201","status":"online"}]}`))
+		case "/api/agent/proxy":
+			proxyCalls++
+			t.Fatal("Agent identity must not be forwarded as a container target")
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	isErr, payload := callTool(t, server, "diag.action", map[string]any{
+		"agent": "192.0.2.201", "action": "container_read",
+		"target": "jmeter-slave-201", "command": "loadavg",
+	})
+	if !isErr || payload["error"] != "INVALID_TARGET" {
+		t.Fatalf("expected targeted invalid-container error, got %v", payload)
+	}
+	if proxyCalls != 0 {
+		t.Fatalf("invalid target reached Agent proxy %d times", proxyCalls)
+	}
+}
+
+func TestDiagActionHostReadDoesNotRequireContainer(t *testing.T) {
+	var proxyBody map[string]any
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agent/list":
+			_, _ = w.Write([]byte(`{"agents":[{"id":"agt-201","host":"192.0.2.201","status":"online"}]}`))
+		case "/api/agent/proxy":
+			var envelope map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&envelope)
+			_ = json.Unmarshal([]byte(fmtAny(envelope["body"])), &proxyBody)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	isErr, payload := callTool(t, server, "diag.action", map[string]any{
+		"agent": "192.0.2.201", "action": "host_read", "command": "mem",
+	})
+	if isErr {
+		t.Fatalf("host_read must be accepted for a bare-metal Agent: %v", payload)
+	}
+	if proxyBody["action"] != "host_read" || proxyBody["command"] != "mem" || proxyBody["target"] != nil {
+		t.Fatalf("unexpected host_read payload: %#v", proxyBody)
+	}
+}
+
 // A bad diag.action argument has nothing to do with the environment contract.
 // Sending the caller to env.validate would waste a round trip and imply the
 // ports or the ladder are wrong, which is how a healthy host gets "fixed".
@@ -243,6 +294,64 @@ func TestDiagActionContainerWriteForwardsExpectedState(t *testing.T) {
 	}
 }
 
+func TestDiagActionReturnsAgentFailureOutputInsteadOfInvalidRequest(t *testing.T) {
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agent/list":
+			_, _ = w.Write([]byte(`{"agents":[{"id":"agt-28","host":"10.19.240.28","status":"online"}]}`))
+		case "/api/agent/proxy":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"action":"container_inspect","target":"coredns","command":"docker inspect --format container-config coredns","exit_code":1,"output":"Error: No such object: coredns"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	isErr, payload := callTool(t, server, "diag.action", map[string]any{
+		"agent":  "10.19.240.28",
+		"action": "container_inspect",
+		"target": "coredns",
+	})
+	if isErr {
+		t.Fatalf("an executed-but-failed diagnostic is data, not a contract error: %v", payload)
+	}
+	if payload["ok"] != false || payload["exit_code"] != float64(1) {
+		t.Fatalf("failure fields missing: %v", payload)
+	}
+	output := fmtAny(payload["output"])
+	if !strings.Contains(output, "No such object") {
+		t.Fatalf("docker error lost: %v", payload)
+	}
+}
+
+func TestDiagActionReportsOutdatedAgentInsteadOfRetryingUnknownAction(t *testing.T) {
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agent/list":
+			_, _ = w.Write([]byte(`{"agents":[{"id":"agt-28","host":"10.19.240.28","status":"online"}]}`))
+		case "/api/agent/proxy":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"未知动作 \"host_read\"，可用: container_list, container_status"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	isErr, payload := callTool(t, server, "diag.action", map[string]any{
+		"agent":   "10.19.240.28",
+		"action":  "host_read",
+		"command": "cpu",
+	})
+	if !isErr {
+		t.Fatalf("an outdated Agent must be a blocking error: %v", payload)
+	}
+	if payload["error"] != "AGENT_OUTDATED" {
+		t.Fatalf("error code = %v, want AGENT_OUTDATED", payload["error"])
+	}
+	joined := strings.Join(stringSlice(payload["next_actions"]), " | ")
+	if !strings.Contains(joined, "update") {
+		t.Fatalf("next_actions must tell the caller to update the Agent: %v", joined)
+	}
+}
+
 // The reverse channel is the only reachable path from outside the SUT network,
 // so the tool must dispatch on the Agent id, not on a direct host URL.
 func TestDiagActionDispatchesOverReverseChannel(t *testing.T) {
@@ -278,6 +387,27 @@ func TestResolveAgentRefAcceptsTerminalManagementBaseURL(t *testing.T) {
 	}
 	if id != "agt-demo" || host != "192.0.2.10" {
 		t.Fatalf("resolved (%s, %s), want (agt-demo, 192.0.2.10)", id, host)
+	}
+}
+
+func TestResolveAgentRefNumericAlias(t *testing.T) {
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"agents":[{"id":"agt-201","host":"192.0.2.201","status":"online"},{"id":"agt-other","host":"192.0.2.202","status":"online"}]}`))
+	})
+	id, host, err := server.resolveAgentRef(context.Background(), "201")
+	if err != nil || id != "agt-201" || host != "192.0.2.201" {
+		t.Fatalf("numeric alias resolved (%s, %s, %v)", id, host, err)
+	}
+}
+
+func TestResolveAgentRefRejectsAmbiguousNumericAlias(t *testing.T) {
+	server, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"agents":[{"id":"agt-a","host":"192.0.2.201","status":"online"},{"id":"agt-b","host":"198.51.100.201","status":"online"}]}`))
+	})
+	_, _, err := server.resolveAgentRef(context.Background(), "201")
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr.Code != "AMBIGUOUS_AGENT" {
+		t.Fatalf("expected ambiguous agent error, got %v", err)
 	}
 }
 

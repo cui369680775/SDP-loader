@@ -48,7 +48,7 @@ func storeRunWithEvidence(t *testing.T, store *RunStore, workDir, runID, environ
 		SpecHash:    "sha256:test",
 		ContractVer: contract.Version,
 		Environment: EnvRef{ID: env.ID, Host: env.Host, CPU: env.CPU, Mem: env.Mem},
-		Agents:      []AgentRef{{Host: contract.LoadAgents[0], Role: "load"}},
+		Agents:      []AgentRef{{Host: contract.LoadAgents()[0], Role: "load"}},
 		Specialty:   specialty,
 		Ports:       EvidencePorts{Iperf: contract.IperfPort, Mock: contract.MockPort},
 		Window:      EvidenceWindow{Start: time.Now().Add(-time.Minute), End: time.Now(), DurationSec: 60},

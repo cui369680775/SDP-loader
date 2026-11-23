@@ -36,8 +36,13 @@ import (
 type streamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Content string `json:"content"`
+			// Providers disagree on the name of the reasoning channel:
+			// DeepSeek/Qwen use reasoning_content, others use reasoning.
+			// Both feed the same callback so the UI needs one event.
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
 				Type     string `json:"type"`
@@ -69,6 +74,22 @@ func (c *Client) StreamWithTools(
 	tools []Tool,
 	onDelta func(string),
 ) (string, []ToolCall, Usage, error) {
+	return c.StreamWithToolsReasoning(ctx, messages, tools, onDelta, nil)
+}
+
+// StreamWithToolsReasoning is StreamWithTools plus the reasoning channel.
+//
+// onReasoning receives the model's reasoning fragments when the provider
+// exposes them; it may be nil, in which case they are discarded. Kept separate
+// from onDelta because the UI shows them in a different, collapsible block —
+// mixing them into the answer text is what made the old bubbles unreadable.
+func (c *Client) StreamWithToolsReasoning(
+	ctx context.Context,
+	messages []Message,
+	tools []Tool,
+	onDelta func(string),
+	onReasoning func(string),
+) (string, []ToolCall, Usage, error) {
 	if !c.cfg.Usable() {
 		return "", nil, Usage{}, fmt.Errorf("LLM 未配置：请先在 AI 智能评估页设置 base_url 与 model")
 	}
@@ -96,7 +117,7 @@ func (c *Client) StreamWithTools(
 				case <-time.After(time.Second):
 				}
 			}
-			content, calls, usage, retryable, wrongPath, err := c.streamOnce(ctx, url, payload, onDelta)
+			content, calls, usage, retryable, wrongPath, err := c.streamOnce(ctx, url, payload, onDelta, onReasoning)
 			if err == nil {
 				return content, calls, usage, nil
 			}
@@ -119,6 +140,7 @@ func (c *Client) streamOnce(
 	url string,
 	body []byte,
 	onDelta func(string),
+	onReasoning func(string),
 ) (string, []ToolCall, Usage, bool, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -170,6 +192,9 @@ func (c *Client) streamOnce(
 		if msg.Content != "" && onDelta != nil {
 			onDelta(msg.Content)
 		}
+		if msg.ReasoningContent != "" && onReasoning != nil {
+			onReasoning(msg.ReasoningContent)
+		}
 		return msg.Content, msg.ToolCalls, Usage{PromptTokens: parsed.Usage.PromptTokens, CompletionTokens: parsed.Usage.CompletionTokens}, false, false, nil
 	}
 
@@ -177,10 +202,10 @@ func (c *Client) streamOnce(
 		content strings.Builder
 		// Calls are accumulated by index: providers interleave them and only
 		// the first fragment of each carries an id.
-		calls   = map[int]*ToolCall{}
-		order   []int
-		usage   Usage
-		sawAny  bool
+		calls  = map[int]*ToolCall{}
+		order  []int
+		usage  Usage
+		sawAny bool
 	)
 	reader := bufio.NewReaderSize(resp.Body, 64<<10)
 	for {
@@ -212,6 +237,9 @@ func (c *Client) streamOnce(
 					usage = Usage{PromptTokens: chunk.Usage.PromptTokens, CompletionTokens: chunk.Usage.CompletionTokens}
 				}
 				for _, choice := range chunk.Choices {
+					if reasoning := choice.Delta.ReasoningContent + choice.Delta.Reasoning; reasoning != "" && onReasoning != nil {
+						onReasoning(reasoning)
+					}
 					if choice.Delta.Content != "" {
 						content.WriteString(choice.Delta.Content)
 						if onDelta != nil {

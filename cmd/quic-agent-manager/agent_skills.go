@@ -42,9 +42,9 @@ type Skill struct {
 var (
 	skillReadTools = []string{
 		"env_list", "env_validate", "agent_list", "run_status",
-		"run_watch", "evidence_get", "diag_collect", "matrix_status",
+		"run_watch", "evidence_get", "diag_collect", "matrix_status", "diag_action",
 	}
-	skillGeneralTools = append(append([]string{}, skillReadTools...), "diag_action")
+	skillGeneralTools = append([]string{}, skillReadTools...)
 	skillRunTools     = []string{
 		"plan_create", "run_apply", "run_stop", "run_finalize", "evidence_upsert",
 	}
@@ -80,7 +80,7 @@ func builtinSkills() []Skill {
 			SystemHint: "先取 diag_collect 和 run_status，判断问题属于 Agent 执行端、WireGuard 网关还是认证控制层。" +
 				"不要在没有证据时把失败归因为被测产品容量不足：Agent 的 CPU/内存/fd 耗尽同样会造成创建失败。" +
 				"每次只读动作可以直接执行；重启类动作必须先说明理由再请求批准。",
-			Tools:          append(append([]string{}, skillReadTools...), "diag_action"),
+			Tools:          append([]string{}, skillReadTools...),
 			OutputContract: "现象（可观测事实）→ 归因域与依据 → 已排除的可能 → 下一步动作（只读优先）。",
 		},
 		{

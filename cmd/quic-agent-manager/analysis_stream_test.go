@@ -61,6 +61,23 @@ func newStreamRecorder() *streamRecorder {
 	return &streamRecorder{ResponseRecorder: httptest.NewRecorder()}
 }
 
+func TestAnalysisProgressEventsUseSSEAndFlush(t *testing.T) {
+	rec := newStreamRecorder()
+	if !beginAnalysisStream(rec) {
+		t.Fatal("stream recorder should support flushing")
+	}
+	if !writeAnalysisEvent(rec, "progress", analysisProgress{Stage: "模型生成中", Chars: 17}) {
+		t.Fatal("progress event should be written")
+	}
+	if got := rec.Header().Get("Content-Type"); !strings.Contains(got, "text/event-stream") {
+		t.Fatalf("content type = %q", got)
+	}
+	events := parseSSE(t, rec.Body.String())
+	if len(events) != 1 || events[0][0] != "progress" || !strings.Contains(events[0][1], `"chars":17`) {
+		t.Fatalf("unexpected progress event: %#v", events)
+	}
+}
+
 // parseSSE turns the recorded body into ordered (event, data) pairs.
 func parseSSE(t *testing.T, body string) [][2]string {
 	t.Helper()
@@ -267,7 +284,7 @@ func TestComposeSystemPromptFollowsReplyStyle(t *testing.T) {
 	if !strings.Contains(prompt, "只给结论") {
 		t.Fatalf("verbatim style not applied: %s", prompt)
 	}
-	if strings.Contains(prompt, "最多 5 条依据") {
+	if strings.Contains(prompt, "最多 5 行依据") {
 		t.Fatal("the concise style must not also be present")
 	}
 }
@@ -282,7 +299,7 @@ func TestComposeSystemPromptAppendsCustomInstructionLast(t *testing.T) {
 		t.Fatalf("save: %v", err)
 	}
 	prompt := s.composeSystemPrompt("")
-	styleIdx := strings.Index(prompt, "回复风格：简练准确")
+	styleIdx := strings.Index(prompt, "回复风格：结论优先")
 	customIdx := strings.Index(prompt, "所有数值后面必须带单位")
 	if styleIdx < 0 || customIdx < 0 {
 		t.Fatalf("missing sections: %s", prompt)

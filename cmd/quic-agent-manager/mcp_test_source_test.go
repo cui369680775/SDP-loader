@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+
+	"quic-loader/internal/contract"
 )
 
 type mcpTestStub struct {
@@ -43,6 +45,13 @@ func (s mcpTestStub) RoundTrip(_ context.Context, request []byte, response any) 
 }
 
 func TestMain(m *testing.M) {
+	// Deployment data is injected at runtime in production (environments.json).
+	// Tests declare their own fixture instead of relying on compiled-in hosts.
+	contract.Configure([]contract.Environment{
+		{ID: "103", Host: "10.19.174.103", Port: 60001, WGEndpoint: "10.19.174.103:60002", CPU: "16C", Mem: "31.1 GB"},
+		{ID: "104", Host: "10.19.174.104", Port: 60001, WGEndpoint: "10.19.174.104:60002", CPU: "8C", Mem: "15.4 GB"},
+		{ID: "27", Host: "10.19.214.27", Port: 60001, WGEndpoint: "10.19.214.27:60002", CPU: "32C", Mem: "62.6 GB"},
+	}, []string{"10.19.240.28", "10.19.240.29", "10.19.240.30"})
 	tools := []string{
 		"plan_create", "run_apply", "run_status", "run_watch", "run_stop", "run_finalize",
 		"evidence_get", "evidence_upsert", "diag_collect", "diag_action", "report_build",

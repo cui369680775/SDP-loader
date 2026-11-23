@@ -26,7 +26,7 @@ func TestBuiltinSkillsContainNoDeploymentRefsAndExposeDiagAction(t *testing.T) {
 			t.Fatalf("%s still contains deployment alias %s", skill.Name, match)
 		}
 	}
-	for _, name := range []string{"general", "anomaly_triage"} {
+	for _, name := range []string{"general", "acceptance_probe", "anomaly_triage", "env_compare"} {
 		skill := defaultSkill()
 		if name != "general" {
 			skill = NewSkillLibrary(t.TempDir()).Get(name)

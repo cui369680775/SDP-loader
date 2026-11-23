@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -31,19 +33,23 @@ func (s *Server) registerDiagActionTool() {
 
 	s.register(ToolDef{
 		Name: "diag.action",
-		Description: "Run one whitelisted diagnostic/remediation action on a specific Agent (container_status, container_logs, container_inspect, port_probe, http_probe_in, container_read, etcd_status, container_restart, etcd_compact ...). " +
+		Description: "Run one whitelisted diagnostic/remediation action on a specific registered Agent. " +
+			"Always use container_list first for a container question, then copy an exact name from its output into target; never use host, system, a file path, or a guessed service label as target. " +
+			"container_status/container_logs/container_inspect/container_spec/service_status/service_logs require target=an existing Docker container name. " +
+			"container_read requires target plus command=one fixed container read command: toolchain, wget_gateway, ss_summary, ss_ports, ss_60041, nstat, hosts, resolv, limits, cgroup_cpu, cgroup_stat, cgroup_mem, cgroup_memcur, cgroup_pids, cgroup_pidsmax, net_iface, net_snmp, net_route, net_tcp, loadavg, vmstat, softnet, cmdline, threads, procstat, ps, ps_top, ss_all, proc_io, ace_schedstat, ace_errlog, ace_maps, ace_stat7, cg_quota, cg_period, cg_shares, cg_cpustat, cg_cpuset, cg_memlimit, ace_status7. An exact `docker exec <target> ...` string is accepted only when its argv equals one of these fixed commands; prefer the token. " +
+			"host_read is for a bare-metal Agent with no Docker container: omit target and use command=cpu, mem, disk, loadavg, ps, net, or os. " +
+			"http_probe_in requires target=an existing container name plus host, port, path, and an allowed payload; host is the probe destination inside that container, never the container name. " +
 			"Use agent_list first when the caller supplies a terminal-management address; the agent argument accepts the returned id, host, display_name, name, label, or base_url. " +
-			"Write actions (container_start/restart/stop, compose_up, etcd_compact/defrag/disarm) REQUIRE reason; container writes also REQUIRE expected_state. Legacy service_start/restart/stop remain callable aliases. " +
-			"Call diag.collect first; this tool changes host state and is not idempotent.",
+			"Read-only actions run immediately. Write actions (container_start/restart/stop, compose_up, etcd_compact/defrag/disarm) REQUIRE reason; container writes also REQUIRE expected_state. Legacy service_start/restart/stop remain callable aliases.",
 		InputSchema: objectSchema(map[string]any{
 			"agent":          map[string]any{"type": "string", "description": "Agent reference returned by agent_list: id, host, display_name, name, label, or base_url"},
 			"action":         map[string]any{"type": "string", "enum": actionNames, "description": "Whitelisted action name"},
-			"target":         map[string]any{"type": "string", "description": "Container/service name for container_* and service_* actions"},
-			"port":           map[string]any{"type": "integer", "description": "Port for port_probe / http_probe / tcp_probe"},
-			"host":           map[string]any{"type": "string", "description": "Probe host; http_probe accepts only a loopback host or localhost"},
-			"path":           map[string]any{"type": "string", "description": "HTTP path for http_probe / http_probe_in"},
+			"target":         map[string]any{"type": "string", "description": "Exact Docker container name copied from container_list output. Do not put host, system, a filesystem path, or a probe hostname here."},
+			"port":           map[string]any{"type": "integer", "description": "Port for port_probe / http_probe / http_probe_in / tcp_probe"},
+			"host":           map[string]any{"type": "string", "description": "Probe destination host inside the target container for http_probe_in, or loopback host for http_probe/tcp_probe; never use this field as target"},
+			"path":           map[string]any{"type": "string", "description": "HTTP path beginning with / for http_probe / http_probe_in"},
 			"method":         map[string]any{"type": "string", "description": "HTTP method for probes"},
-			"command":        map[string]any{"type": "string", "description": "Read-only sub-command for the toolchain/etcd actions that accept one"},
+			"command":        map[string]any{"type": "string", "description": "For container_read choose its fixed container command; for host_read choose cpu, mem, disk, loadavg, ps, net, or os. Never pass a shell command or filesystem path."},
 			"payload":        map[string]any{"type": "string", "description": "Optional request body for http_probe"},
 			"tail":           map[string]any{"type": "integer", "description": "Log lines for service_logs (default 200, max 2000)"},
 			"wait_sec":       map[string]any{"type": "integer", "description": "Post-action settle window (default 30, max 180)"},
@@ -65,6 +71,22 @@ func (s *Server) diagAction(ctx context.Context, args map[string]any) ToolResult
 				"pick action from the list in the message: it is the complete whitelist",
 				"read-only actions need no reason; the 7 write actions do",
 			})
+	}
+	var resolvedAgent map[string]any
+	if action == "container_read" {
+		var err error
+		resolvedAgent, err = s.resolveAgent(ctx, stringArg(args, "agent"))
+		if err != nil {
+			return apiErrorResult(err)
+		}
+		target := stringArg(args, "target")
+		for _, alias := range agentAliases(resolvedAgent) {
+			if normalizeAgentRef(alias) == normalizeAgentRef(target) {
+				return errorResultWith("INVALID_TARGET",
+					fmt.Sprintf("target %q is the Agent identity, not a Docker container name; call container_list first, then use an exact container name, or use host_read for bare-metal host metrics", target),
+					[]string{"call diag_action with action=container_list and the same agent", "if the container list is empty and host metrics are needed, use action=host_read without target"})
+			}
+		}
 	}
 	reason := stringArg(args, "reason")
 	if spec.Write && reason == "" {
@@ -97,9 +119,16 @@ func (s *Server) diagAction(ctx context.Context, args map[string]any) ToolResult
 		}
 	}
 
-	agentID, agentHost, err := s.resolveAgentRef(ctx, stringArg(args, "agent"))
-	if err != nil {
-		return apiErrorResult(err)
+	agentID, agentHost := "", ""
+	if resolvedAgent != nil {
+		agentID = strings.TrimSpace(fmt.Sprint(resolvedAgent["id"]))
+		agentHost = strings.TrimSpace(fmt.Sprint(resolvedAgent["host"]))
+	} else {
+		var err error
+		agentID, agentHost, err = s.resolveAgentRef(ctx, stringArg(args, "agent"))
+		if err != nil {
+			return apiErrorResult(err)
+		}
 	}
 
 	payload := map[string]any{
@@ -134,6 +163,27 @@ func (s *Server) diagAction(ctx context.Context, args map[string]any) ToolResult
 		"headers":    map[string]string{"Content-Type": "application/json"},
 		"body":       mustJSON(payload),
 	}, &response); err != nil {
+		// A diagnostic command that ran and failed (docker inspect on a missing
+		// object, a non-zero grep, ...) comes back as HTTP 502 with the Agent's
+		// structured result. Collapsing that into INVALID_REQUEST hides the
+		// actual error and makes the model retry the same arguments forever.
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest && strings.Contains(apiErr.Message, "未知动作") {
+			return errorResultWith("AGENT_OUTDATED", apiErr.Message, []string{
+				"this Agent build predates the action; update it from 终端管理 before retrying",
+				"read-only fallbacks: container_list/container_status for containers, or the older fixed actions",
+			})
+		}
+		if errors.As(err, &apiErr) && (apiErr.Status == 502 || apiErr.Status == 504) {
+			var failure map[string]any
+			if json.Unmarshal([]byte(apiErr.Body), &failure) == nil && failure["exit_code"] != nil {
+				failure["agent"] = agentHost
+				failure["action"] = action
+				failure["write"] = spec.Write
+				failure["ok"] = false
+				return textResult(failure)
+			}
+		}
 		return apiErrorResult(err)
 	}
 
@@ -162,15 +212,23 @@ func isContainerWrite(action string) bool {
 // needs. Accepting a host keeps the tool usable with the same strings a human
 // reads in the GUI, while the id is what the Manager actually dispatches on.
 func (s *Server) resolveAgentRef(ctx context.Context, ref string) (string, string, error) {
+	agent, err := s.resolveAgent(ctx, ref)
+	if err != nil {
+		return "", "", err
+	}
+	return strings.TrimSpace(fmt.Sprint(agent["id"])), strings.TrimSpace(fmt.Sprint(agent["host"])), nil
+}
+
+func (s *Server) resolveAgent(ctx context.Context, ref string) (map[string]any, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return "", "", &APIError{Status: 400, Code: "INVALID_REQUEST", Message: "agent is required"}
+		return nil, &APIError{Status: 400, Code: "INVALID_REQUEST", Message: "agent is required"}
 	}
 	var payload struct {
 		Agents []map[string]any `json:"agents"`
 	}
 	if err := s.client.Get(ctx, "/api/agent/list", nil, &payload); err != nil {
-		return "", "", err
+		return nil, err
 	}
 	matches := make([]map[string]any, 0, 1)
 	for _, agent := range payload.Agents {
@@ -178,19 +236,27 @@ func (s *Server) resolveAgentRef(ctx context.Context, ref string) (string, strin
 			matches = append(matches, agent)
 		}
 	}
+	if len(matches) == 0 && strings.Trim(ref, "0123456789") == "" {
+		for _, agent := range payload.Agents {
+			for _, alias := range agentAliases(agent) {
+				if alias == ref {
+					matches = append(matches, agent)
+					break
+				}
+			}
+		}
+	}
 	if len(matches) > 1 {
-		return "", "", &APIError{Status: 409, Code: "AMBIGUOUS_AGENT", Message: fmt.Sprintf("agent reference %q matches more than one registered Agent; use the exact id or base_url", ref)}
+		return nil, &APIError{Status: 409, Code: "AMBIGUOUS_AGENT", Message: fmt.Sprintf("agent reference %q matches more than one registered Agent; use the exact id or base_url", ref)}
 	}
 	if len(matches) == 1 {
 		agent := matches[0]
-		id := strings.TrimSpace(fmt.Sprint(agent["id"]))
-		host := strings.TrimSpace(fmt.Sprint(agent["host"]))
 		if status := strings.TrimSpace(fmt.Sprint(agent["status"])); status != "online" {
-			return "", "", &APIError{Status: 503, Code: "AGENT_UNAVAILABLE", Message: fmt.Sprintf("agent %s is %s", ref, status)}
+			return nil, &APIError{Status: 503, Code: "AGENT_UNAVAILABLE", Message: fmt.Sprintf("agent %s is %s", ref, status)}
 		}
-		return id, host, nil
+		return agent, nil
 	}
-	return "", "", &APIError{Status: 404, Code: "NOT_FOUND", Message: fmt.Sprintf("agent %q not registered with the Manager (match id, host, display_name, name, label, or base_url)", ref)}
+	return nil, &APIError{Status: 404, Code: "NOT_FOUND", Message: fmt.Sprintf("agent %q not registered with the Manager (match id, host, display_name, name, label, or base_url)", ref)}
 }
 
 func agentRefMatches(ref string, agent map[string]any) bool {

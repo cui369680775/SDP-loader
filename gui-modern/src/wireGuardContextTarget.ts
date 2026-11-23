@@ -35,7 +35,7 @@ export function pickWireGuardContextAgent(
     // 被测服务端经常同时被配置成 Categraf 监控节点（perftest-243 就是这种），
     // 在上游已经被 pressureTestAgents 过滤掉了；但它才是测试环境填写的控制器
     // 地址，控制层上下文任务必须发到它上面。之前只搜过滤后的候选池，匹配永远
-    // 落空、回退到排序第一个在线节点（本例漂到 10.19.240.28 / v0.6.7）。
+    // 落空、回退到排序第一个在线节点。
     const widePool = opts.allAgents && opts.allAgents.length ? opts.allAgents : agents;
     const onController = widePool.filter(isOnline).find((agent) => agentHost(agent) === ctrl);
     if (onController) return onController;

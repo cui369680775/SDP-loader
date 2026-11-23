@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -71,6 +74,15 @@ func (s *Server) dispatchRun(run Run) (Run, error) {
 	if err != nil {
 		return run, err
 	}
+	// The Agent refuses to start without a user pool, and it refuses a shard
+	// whose CSV window is smaller than that shard's peak concurrency. Both
+	// facts have to be resolved here, from the same split that is dispatched:
+	// letting the Agent discover them produced three instant failures with no
+	// load generated and a Run that still looked like it was running.
+	pool, poolErr := s.loadRunCSV(document, run.Plan.Shards)
+	if poolErr != nil {
+		return run, poolErr
+	}
 
 	jobs := make([]RunJob, 0, len(run.Plan.Shards))
 	var firstErr error
@@ -82,7 +94,7 @@ func (s *Server) dispatchRun(run Run) (Run, error) {
 			continue
 		}
 		sharded := shardPlanForRun(plan, shard, len(run.Plan.Shards))
-		request := buildRunShardRequest(document, sharded, shard, run)
+		request := buildRunShardRequest(document, sharded, shard, run, pool.forShard(shard.Index))
 		response, dispatchErr := s.callAgent(agent, "/api/mixed/start", request)
 		if dispatchErr != nil {
 			firstErr = dispatchErr
@@ -308,8 +320,17 @@ func shardPlanForRun(plan workload.Plan, shard runplan.Shard, total int) workloa
 	return result
 }
 
-func buildRunShardRequest(document testspec.Document, plan workload.Plan, shard runplan.Shard, run Run) map[string]any {
+func buildRunShardRequest(document testspec.Document, plan workload.Plan, shard runplan.Shard, run Run, pool runCSV) map[string]any {
 	durationSec := plan.Population.RampUpSec + plan.Population.HoldSec
+	agentShard := map[string]any{
+		"agent_id":    shard.AgentID,
+		"shard_index": shard.Index,
+		"shard_total": shard.Total,
+	}
+	if pool.Window {
+		agentShard["csv_start_row"] = pool.Start
+		agentShard["csv_end_row"] = pool.End
+	}
 	request := map[string]any{
 		// The run id doubles as the idempotency key, so a retried dispatch
 		// cannot start a second loader against the same target.
@@ -322,15 +343,129 @@ func buildRunShardRequest(document testspec.Document, plan workload.Plan, shard 
 		"control":       document.Spec.Control,
 		"business":      document.Spec.Business,
 		"real_business": map[string]any{"enabled": plan.Kind != workload.KindOnline, "observation_mode": "formal"},
-		"agent_shard":   map[string]any{"agent_id": shard.AgentID, "shard_index": shard.Index, "shard_total": shard.Total},
+		"agent_shard":   agentShard,
 		"run_id":        run.ID,
 		"environment":   run.Plan.Host,
 	}
-	if document.Spec.CSVContent != "" {
-		request["csv_content"] = document.Spec.CSVContent
-		request["csv_name"] = "users.csv"
+	if pool.Content != "" {
+		request["csv_content"] = pool.Content
+		request["csv_name"] = pool.Name
 	}
 	return request
+}
+
+// runCSV is one Agent's slice of the user pool: the whole CSV plus the data
+// rows that Agent owns. Both halves matter — the Agent needs the content to
+// start at all, and it needs a window at least as large as its peak
+// concurrency or it rejects the shard outright.
+type runCSV struct {
+	Content string
+	Name    string
+	Start   int
+	End     int
+	Window  bool
+}
+
+// runCSVSource is the pool plus the per-shard windows derived from the split.
+type runCSVSource struct {
+	content string
+	name    string
+	windows map[int][2]int
+}
+
+func (s runCSVSource) forShard(index int) runCSV {
+	pool := runCSV{Content: s.content, Name: s.name}
+	if window, ok := s.windows[index]; ok {
+		pool.Start, pool.End, pool.Window = window[0], window[1], true
+	}
+	return pool
+}
+
+// loadRunCSV resolves the user pool and refuses to dispatch a run the Agents
+// would reject: an empty pool, or a pool with fewer rows than the split needs.
+func (s *Server) loadRunCSV(document testspec.Document, shards []runplan.Shard) (runCSVSource, error) {
+	source := runCSVSource{content: document.Spec.CSVContent, name: "users.csv"}
+	if strings.TrimSpace(source.content) == "" {
+		path := strings.TrimSpace(document.Spec.CSVPath)
+		if path == "" {
+			return source, fmt.Errorf("the run has no user pool: set spec.csvContent or spec.csvPath")
+		}
+		data, err := os.ReadFile(resolveRunCSVPath(path))
+		if err != nil {
+			return source, fmt.Errorf("spec.csvPath %q cannot be read: %w", path, err)
+		}
+		source.content = string(data)
+		source.name = filepath.Base(path)
+	}
+	needed := 0
+	for _, shard := range shards {
+		if shard.Target > 0 {
+			needed += shard.Target
+		}
+	}
+	rows := countRunCSVRows(source.content)
+	if rows == 0 {
+		return source, fmt.Errorf("the user pool is empty: the split needs %d users", needed)
+	}
+	if needed > rows {
+		return source, fmt.Errorf("the user pool has %d data rows but the split needs %d users", rows, needed)
+	}
+	source.windows = shardCSVWindows(shards)
+	return source, nil
+}
+
+// shardCSVWindows hands each shard a disjoint run of rows in shard order, so
+// three Agents at 20/20/10 consume rows 0-19, 20-39 and 40-49 instead of all
+// logging in as the same 20 accounts.
+func shardCSVWindows(shards []runplan.Shard) map[int][2]int {
+	ordered := append([]runplan.Shard(nil), shards...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Index < ordered[j].Index })
+	windows := make(map[int][2]int, len(ordered))
+	next := 0
+	for _, shard := range ordered {
+		if shard.Target <= 0 {
+			continue
+		}
+		windows[shard.Index] = [2]int{next, next + shard.Target - 1}
+		next += shard.Target
+	}
+	return windows
+}
+
+// countRunCSVRows mirrors the Agent's own count: header excluded, blank lines
+// skipped. A mismatch here would only move the failure to the Agent.
+func countRunCSVRows(content string) int {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	if len(lines) <= 1 {
+		return 0
+	}
+	rows := 0
+	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) != "" {
+			rows++
+		}
+	}
+	return rows
+}
+
+// resolveRunCSVPath accepts an absolute path, or a path relative to the
+// Manager's working directory or its install directory (the GUI stores
+// "samples/users_base_info.csv" relative to the latter).
+func resolveRunCSVPath(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	candidates := []string{path}
+	if executable, err := os.Executable(); err == nil {
+		dir := filepath.Dir(executable)
+		candidates = append(candidates, filepath.Join(dir, path), filepath.Join(filepath.Dir(dir), path))
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return path
 }
 
 // callAgent performs one Manager->Agent request and decodes the JSON response.

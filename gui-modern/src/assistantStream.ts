@@ -12,6 +12,8 @@
 //
 // Kept free of React and fetch so the framing rules can be tested directly.
 
+import type { AssistantActivity } from "./assistantChat";
+
 export type AssistantStreamEvent = {
   event: string;
   data: any;
@@ -104,7 +106,9 @@ export async function readAssistantStream(
  */
 export type StreamAccumulator = {
   text: string;
+  reasoning: string;
   tools: string[];
+  activities: AssistantActivity[];
   step: string;
   actions: AssistantStreamAction[];
   status: string;
@@ -122,7 +126,7 @@ export type AssistantStreamAction = {
 };
 
 export function emptyAccumulator(): StreamAccumulator {
-  return { text: "", tools: [], step: "", actions: [], status: "", limit: 0, done: false, error: "" };
+  return { text: "", reasoning: "", tools: [], activities: [], step: "", actions: [], status: "", limit: 0, done: false, error: "" };
 }
 
 export function applyStreamEvent(state: StreamAccumulator, event: AssistantStreamEvent): StreamAccumulator {
@@ -132,15 +136,54 @@ export function applyStreamEvent(state: StreamAccumulator, event: AssistantStrea
       const max = Number(event.data?.max_steps) || 0;
       return { ...state, step: max > 0 ? `${step}/${max}` : String(step) };
     }
-    case "tool": {
+    case "tool_start": {
+      const id = String(event.data?.id || "").trim();
       const label = String(event.data?.label || "").trim();
       if (!label) return state;
-      return { ...state, tools: [...state.tools, label] };
+      const activityID = id || `${label}-${state.activities.length}`;
+      const activity: AssistantActivity = {
+        id: activityID,
+        label,
+        summary: String(event.data?.summary || "").trim(),
+        status: "running"
+      };
+      return { ...state, activities: [...state.activities, activity] };
+    }
+    case "tool": {
+      const id = String(event.data?.id || "").trim();
+      const label = String(event.data?.label || "").trim();
+      if (!label) return state;
+      const ok = event.data?.ok !== false;
+      const detail = String(event.data?.detail || "").trim();
+      const summary = String(event.data?.summary || "").trim();
+      let found = false;
+      const activities = state.activities.map((item) => {
+        if (!found && (item.id === id || (!id && item.label === label))) {
+          found = true;
+          return { ...item, summary: summary || item.summary, status: ok ? "done" as const : "error" as const, detail };
+        }
+        return item;
+      });
+      if (!found) {
+        activities.push({
+          id: id || `${label}-${activities.length}`,
+          label,
+          summary,
+          status: ok ? "done" : "error",
+          detail
+        });
+      }
+      return { ...state, tools: [...state.tools, label], activities };
     }
     case "delta": {
       const text = String(event.data?.text || "");
       if (!text) return state;
       return { ...state, text: state.text + text };
+    }
+    case "reasoning": {
+      const text = String(event.data?.text || "");
+      if (!text) return state;
+      return { ...state, reasoning: state.reasoning + text };
     }
     case "final": {
       // Prefer the authoritative reply, but never lose streamed text when the
@@ -153,6 +196,9 @@ export function applyStreamEvent(state: StreamAccumulator, event: AssistantStrea
         ...state,
         text: reply.trim() ? reply : state.text,
         tools: trace.length ? trace : state.tools,
+        activities: state.activities.map((item) =>
+          item.status === "running" ? { ...item, status: "done" as const } : item
+        ),
         actions,
         status: String(event.data?.status || ""),
         limit: Number(event.data?.limit) || 0,

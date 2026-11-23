@@ -207,10 +207,15 @@ func conclusionRows(runs []reportRun) [][]string {
 }
 
 func contractRows() [][]string {
+	loadAgents := contract.LoadAgents()
+	loadAgentText := strings.Join(loadAgents, ", ")
+	if loadAgentText == "" {
+		loadAgentText = "未配置"
+	}
 	return [][]string{
 		{"iperf3 端口", strconv.Itoa(contract.IperfPort)},
 		{"Mock 端口", strconv.Itoa(contract.MockPort)},
-		{"施压 Agent", strings.Join(contract.LoadAgents, ", ")},
+		{"施压 Agent", loadAgentText},
 		{"CPU 红线", fmt.Sprintf("%.0f%%", contract.DefaultRedline.CPUPct)},
 		{"内存红线", fmt.Sprintf("%.0f%%", contract.DefaultRedline.MemPct)},
 		{"磁盘 IO 红线", fmt.Sprintf("%.0f%%", contract.DefaultRedline.DiskIOPct)},

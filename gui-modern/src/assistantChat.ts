@@ -110,6 +110,10 @@ export type AssistantSettings = {
   step_budget_autonomous: number;
   attachment_max_age_days: number;
   attachment_max_megabytes: number;
+  /** Hide the per-step narration in the bubble (switch on = hidden). */
+  hide_thinking: boolean;
+  /** Hide the tool-call trace card entirely. */
+  hide_tool_calls: boolean;
   /** How much prose the model may produce. Server normalises unknown values. */
   reply_style?: string;
   /** Free-form addition to the system prompt; empty means "none". */
@@ -125,7 +129,7 @@ export type ReplyStyleOption = { value: string; label: string };
  * "concise" for anything it does not know.
  */
 export const REPLY_STYLE_OPTIONS: ReplyStyleOption[] = [
-  { value: "concise", label: "简练准确（默认）" },
+  { value: "concise", label: "结论优先（默认）" },
   { value: "detailed", label: "详细论证" },
   { value: "verbatim", label: "只给结论，不复述过程" }
 ];
@@ -136,6 +140,8 @@ export type AssistantSettingsPatch = {
   step_budget_autonomous?: number;
   attachment_max_age_days?: number;
   attachment_max_megabytes?: number;
+  hide_thinking?: boolean;
+  hide_tool_calls?: boolean;
   reply_style?: string;
   reply_instruction?: string;
 };
@@ -159,6 +165,14 @@ export type AssistantSettingsHistoryEntry = {
 
 export type Attachment = { id: string; kind: "image" | "text"; name: string; mime: string; dataUrl: string; text?: string };
 
+export type AssistantActivity = {
+  id: string;
+  label: string;
+  summary: string;
+  status: "running" | "done" | "error";
+  detail?: string;
+};
+
 export type ChatMessage = {
   role: "user" | "assistant";
   text: string;
@@ -174,6 +188,10 @@ export type ChatMessage = {
   streaming?: boolean;
   /** Tool labels seen during this reply, in order, while it is still running. */
   liveTools?: string[];
+  /** Visible execution trace, produced from tool_start/tool SSE events. */
+  activities?: AssistantActivity[];
+  /** Streamed model reasoning; empty when the provider exposes none. */
+  reasoning?: string;
   /** Which step of the loop produced the current text ("2/18"). */
   liveStep?: string;
 };

@@ -72,7 +72,15 @@ func (s *Server) diagCollect(ctx context.Context, args map[string]any) ToolResul
 	if err := s.client.Get(ctx, "/api/agent/list", nil, &agents); err != nil {
 		result["agent_error"] = err.Error()
 	} else {
-		result["agents"] = agents["agents"]
+		if raw, ok := agents["agents"].([]any); ok {
+			compactRaw := make([]map[string]any, 0, len(raw))
+			for _, item := range raw {
+				if agent, ok := item.(map[string]any); ok {
+					compactRaw = append(compactRaw, agent)
+				}
+			}
+			result["agents"] = compactAgentInventory(compactRaw)
+		}
 	}
 	return textResult(result)
 }

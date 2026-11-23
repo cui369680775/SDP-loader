@@ -163,6 +163,9 @@ func (s *Server) handleContract(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		return
 	}
+	// Load Agents are derived from the live registry, so refresh before serving:
+	// an Agent that just registered is a load generator immediately.
+	s.applyLiveContract(contract.Environments())
 	writeJSON(w, contract.Snapshot())
 }
 

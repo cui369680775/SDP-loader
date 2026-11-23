@@ -1,4 +1,4 @@
-param(
+﻿param(
   [switch]$CleanFrontend
 )
 
@@ -306,6 +306,8 @@ function Get-DirectoryInputHash {
   )
   $sha = [System.Security.Cryptography.SHA256]::Create()
   try {
+    $baseDirFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd("\", "/")
+    $baseDirPrefix = $baseDirFull + [System.IO.Path]::DirectorySeparatorChar
     $files = New-Object System.Collections.Generic.List[string]
     foreach ($relative in $RelativeInputs) {
       $path = Join-Path $BaseDir $relative
@@ -319,7 +321,10 @@ function Get-DirectoryInputHash {
     }
     $ordered = $files | Sort-Object
     foreach ($file in $ordered) {
-      $relativePath = [System.IO.Path]::GetRelativePath($BaseDir, $file).Replace("\", "/")
+      if (-not $file.StartsWith($baseDirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Input file is outside base directory: $file"
+      }
+      $relativePath = $file.Substring($baseDirPrefix.Length).Replace("\", "/")
       $pathBytes = [System.Text.Encoding]::UTF8.GetBytes($relativePath + "`n")
       [void]$sha.TransformBlock($pathBytes, 0, $pathBytes.Length, $null, 0)
       $bytes = [System.IO.File]::ReadAllBytes($file)
@@ -486,6 +491,47 @@ function Build-GoRuntime {
   }
 }
 
+# The documented MCP entry point is the repo-root copy (the GUI's接入指南
+# prints that path). If the build only refreshed dist\windows-amd64, an
+# external agent kept running whatever contract was compiled into the old
+# root binary — which is how retired 10.19.x hosts kept showing up.
+function Sync-RootMCPBinary {
+  param([string]$RootDir, [string]$RuntimeDir)
+
+  $src = Join-Path $RuntimeDir "sdp-perf-mcp.exe"
+  $dst = Join-Path $RootDir "sdp-perf-mcp.exe"
+  if (-not (Test-Path -LiteralPath $src)) {
+    return
+  }
+  if (Test-Path -LiteralPath $dst) {
+    try {
+      if ((Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash) {
+        Write-Host "[OK] Root MCP binary is up to date."
+        return
+      }
+    } catch {
+      # A locked file can fail the hash; fall through to the rename path.
+    }
+  }
+  $tmp = Join-Path $RootDir "sdp-perf-mcp.new.exe"
+  Copy-Item -LiteralPath $src -Destination $tmp -Force
+  if (Test-Path -LiteralPath $dst) {
+    $backup = Join-Path $RootDir ("sdp-perf-mcp.old-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".exe")
+    # Windows allows renaming a running image but not overwriting it, so the
+    # swap works even while an MCP client is connected.
+    try {
+      Move-Item -LiteralPath $dst -Destination $backup -Force
+    } catch {
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+      Write-Host "[WARN] Root MCP binary is in use and could not be replaced: $($_.Exception.Message)"
+      return
+    }
+    Write-Host "[INFO] Previous root MCP binary kept as $(Split-Path -Leaf $backup)"
+  }
+  Move-Item -LiteralPath $tmp -Destination $dst -Force
+  Write-Host "[INFO] Refreshed the repo-root MCP binary; running MCP clients pick it up on restart."
+}
+
 function Build-LinuxRemoteBundle {
   param([string]$RootDir)
 
@@ -500,7 +546,7 @@ function Build-LinuxRemoteBundle {
   }
   $bundleLeaf = "sdp-agent-v$releaseAgentVersion-amd64"
   $bundle = Join-Path $RootDir "dist\$bundleLeaf"
-  foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz", "assets\wireguard-compat\wireguard-linux-compat-1.0.20220627.tar.xz", "assets\wireguard-compat\build-wireguard-compat.sh", "assets\wireguard-compat\check-wireguard-build-env.sh", "assets\wireguard-compat\WIREGUARD-COMPAT.md")) {
+  foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "wireguard-go", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz", "assets\wireguard-compat\wireguard-linux-compat-1.0.20220627.tar.xz", "assets\wireguard-compat\build-wireguard-compat.sh", "assets\wireguard-compat\check-wireguard-build-env.sh", "assets\wireguard-compat\WIREGUARD-COMPAT.md")) {
     if (-not (Test-Path (Join-Path $bundle $required))) {
       throw "Linux remote bundle missing required file after build: $required"
     }
@@ -523,6 +569,7 @@ if ($CleanFrontend) {
 
 $runtimeDir = Join-Path $rootDir "dist\windows-amd64"
 Invoke-BuildStep "Build Go runtime binaries" { Build-GoRuntime -RootDir $rootDir -RuntimeDir $runtimeDir }
+Invoke-BuildStep "Sync root MCP binary" { Sync-RootMCPBinary -RootDir $rootDir -RuntimeDir $runtimeDir }
 Invoke-BuildStep "Build Linux remote bundle" { Build-LinuxRemoteBundle -RootDir $rootDir }
 Invoke-BuildStep "Frontend build" { Ensure-FrontendBuild -GuiDir $guiDir -Force:$CleanFrontend }
 
@@ -606,7 +653,7 @@ $sourceTarGz = Join-Path $rootDir "$portableBundleLeaf.tar.gz"
 if (Test-Path $sourceTarGz) {
   Copy-Item -LiteralPath $sourceTarGz -Destination (Join-Path (Split-Path $portableBundleDir -Parent) "$portableBundleLeaf.tar.gz") -Force
 }
-foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz", "assets\wireguard-compat\wireguard-linux-compat-1.0.20220627.tar.xz", "assets\wireguard-compat\build-wireguard-compat.sh", "assets\wireguard-compat\check-wireguard-build-env.sh", "assets\wireguard-compat\WIREGUARD-COMPAT.md")) {
+foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "wireguard-go", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz", "assets\wireguard-compat\wireguard-linux-compat-1.0.20220627.tar.xz", "assets\wireguard-compat\build-wireguard-compat.sh", "assets\wireguard-compat\check-wireguard-build-env.sh", "assets\wireguard-compat\WIREGUARD-COMPAT.md")) {
   if (-not (Test-Path (Join-Path $portableBundleDir $required))) {
     throw "Portable Linux remote bundle missing required file: $required"
   }
@@ -723,6 +770,7 @@ $manifestFiles = @(
   "dist\$portableBundleLeaf\business-loader",
   "dist\$portableBundleLeaf\seed-loader",
   "dist\$portableBundleLeaf\wg-loader",
+  "dist\$portableBundleLeaf\wireguard-go",
   "dist\$portableBundleLeaf\iperf3",
   "dist\$portableBundleLeaf\assets\categraf-v0.5.17-linux-amd64.tar.gz",
   "dist\$portableBundleLeaf\assets\categraf-v0.5.17-linux-arm64.tar.gz",

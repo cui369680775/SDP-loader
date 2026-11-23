@@ -111,11 +111,56 @@ describe("applyStreamEvent", () => {
     state = applyStreamEvent(state, { event: "tool", data: { label: "env_list" } });
     state = applyStreamEvent(state, { event: "tool", data: { label: "run_status:103" } });
     expect(state.tools).toEqual(["env_list", "run_status:103"]);
+    expect(state.activities.map((item) => item.status)).toEqual(["done", "done"]);
   });
 
   it("ignores a tool event with no label", () => {
     const state = applyStreamEvent(emptyAccumulator(), { event: "tool", data: {} });
     expect(state.tools).toEqual([]);
+  });
+
+  it("updates a running tool activity when the same call finishes", () => {
+    let state = applyStreamEvent(emptyAccumulator(), {
+      event: "tool_start",
+      data: { id: "call-1", label: "agent_list", summary: "读取终端管理中的 Agent 清单" }
+    });
+    expect(state.activities).toEqual([
+      {
+        id: "call-1",
+        label: "agent_list",
+        summary: "读取终端管理中的 Agent 清单",
+        status: "running"
+      }
+    ]);
+    state = applyStreamEvent(state, {
+      event: "tool",
+      data: {
+        id: "call-1",
+        label: "agent_list",
+        summary: "读取终端管理中的 Agent 清单",
+        ok: true,
+        detail: "6 个 Agent"
+      }
+    });
+    expect(state.activities).toEqual([
+      {
+        id: "call-1",
+        label: "agent_list",
+        summary: "读取终端管理中的 Agent 清单",
+        status: "done",
+        detail: "6 个 Agent"
+      }
+    ]);
+    expect(state.tools).toEqual(["agent_list"]);
+  });
+
+  it("marks an in-flight activity done when the stream finalizes early", () => {
+    let state = applyStreamEvent(emptyAccumulator(), {
+      event: "tool_start",
+      data: { id: "call-1", label: "diag_action:container_status" }
+    });
+    state = applyStreamEvent(state, { event: "final", data: { reply: "完成" } });
+    expect(state.activities[0].status).toBe("done");
   });
 
   it("prefers the final reply over streamed text", () => {
