@@ -5,15 +5,91 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	nsClientsMu sync.Mutex
+	nsClients   = map[string]*http.Client{}
+)
+
+// namespaceGoClient returns a pooled HTTP client whose every dial happens on a
+// dedicated OS thread that lives inside the client's network namespace. Keeping
+// the transport per namespace is what makes keep-alive possible: the previous
+// implementation forked one curl process per request, so every request paid a
+// namespace switch plus a TCP handshake.
+func namespaceGoClient(namespace, device string, insecureTLS bool, timeout time.Duration) (*http.Client, error) {
+	key := fmt.Sprintf("%s|%s|%t", namespace, device, insecureTLS)
+	nsClientsMu.Lock()
+	defer nsClientsMu.Unlock()
+	if c, ok := nsClients[key]; ok {
+		return c, nil
+	}
+	d, err := namespaceDialer(namespace, device)
+	if err != nil {
+		return nil, err
+	}
+	tr := &http.Transport{
+		DialContext:         d.DialContext,
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: insecureTLS}, //nolint:gosec
+		MaxIdleConns:        1024,
+		MaxIdleConnsPerHost: 256,
+		IdleConnTimeout:     120 * time.Second,
+	}
+	c := &http.Client{Transport: tr, Timeout: timeout}
+	nsClients[key] = c
+	return c, nil
+}
+
+func namespaceHTTPGoDo(namespace, device, method, target string, headers map[string]string, body []byte, insecureTLS bool, timeout time.Duration) ([]byte, int, http.Header, error) {
+	client, err := namespaceGoClient(namespace, device, insecureTLS, timeout)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, target, reader)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, readErr := io.ReadAll(resp.Body)
+	return data, resp.StatusCode, resp.Header, readErr
+}
+
+// namespaceHTTPDo prefers the pooled Go client and falls back to the historical
+// curl-per-request path when the namespace thread cannot be established.
+// SDP_NS_HTTP_CURL=1 forces the old behaviour for comparison.
+func namespaceHTTPDo(namespace, device, method, target string, headers map[string]string, body []byte, insecureTLS bool, timeout time.Duration) ([]byte, int, http.Header, error) {
+	if os.Getenv("SDP_NS_HTTP_CURL") != "1" {
+		resp, status, hdr, err := namespaceHTTPGoDo(namespace, device, method, target, headers, body, insecureTLS, timeout)
+		if err == nil {
+			return resp, status, hdr, nil
+		}
+		log.Printf("[warn] namespace %s pooled HTTP failed (%v), falling back to curl", namespace, err)
+	}
+	return namespaceHTTPDoCurl(namespace, device, method, target, headers, body, insecureTLS, timeout)
+}
 
 // namespaceHTTPPost sends an HTTP/1.1 or HTTP/2 request through the target
 // client's namespace. Control-plane refreshToken calls use namespaceQUICDo.
@@ -33,7 +109,7 @@ func namespaceHTTPPost(namespace, target string, body []byte, insecureTLS bool) 
 // guaranteed to remain on the thread that called setns. A child process keeps
 // every socket in the requested network namespace, and --interface prevents a
 // direct Agent host-network fallback.
-func namespaceHTTPDo(namespace, device, method, target string, headers map[string]string, body []byte, insecureTLS bool, timeout time.Duration) ([]byte, int, http.Header, error) {
+func namespaceHTTPDoCurl(namespace, device, method, target string, headers map[string]string, body []byte, insecureTLS bool, timeout time.Duration) ([]byte, int, http.Header, error) {
 	if strings.TrimSpace(namespace) == "" {
 		return nil, 0, nil, fmt.Errorf("business namespace is empty")
 	}
