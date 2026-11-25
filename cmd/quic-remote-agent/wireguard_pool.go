@@ -51,20 +51,20 @@ type WireGuardClientsStartRequest struct {
 	// CSVStartRow skips the already-consumed user rows when a streaming top-up
 	// reuses the CSV the Agent already holds (csv_path): the new clients must
 	// authenticate as users that are not already in the pool.
-	CSVStartRow            int     `json:"csv_start_row,omitempty"`
-	ControlHost            string  `json:"control_host,omitempty"`
-	ControlPort            int     `json:"control_port,omitempty"`
-	ControlPublicKey       string  `json:"control_public_key,omitempty"`
-	ControlPeerPublicKey   string  `json:"control_peer_public_key,omitempty"`
-	ControlEndpoint        string  `json:"control_endpoint,omitempty"`
-	ControlKeyStrategy     string  `json:"control_key_strategy,omitempty"`
-	ControlInsecureTLS     bool    `json:"control_insecure_tls,omitempty"`
-	ControlTimeoutSec      int     `json:"control_timeout_sec,omitempty"`
+	CSVStartRow          int    `json:"csv_start_row,omitempty"`
+	ControlHost          string `json:"control_host,omitempty"`
+	ControlPort          int    `json:"control_port,omitempty"`
+	ControlPublicKey     string `json:"control_public_key,omitempty"`
+	ControlPeerPublicKey string `json:"control_peer_public_key,omitempty"`
+	ControlEndpoint      string `json:"control_endpoint,omitempty"`
+	ControlKeyStrategy   string `json:"control_key_strategy,omitempty"`
+	ControlInsecureTLS   bool   `json:"control_insecure_tls,omitempty"`
+	ControlTimeoutSec    int    `json:"control_timeout_sec,omitempty"`
 	// ControlConcurrency bounds how many users authenticate in parallel while
 	// a pool is being built. It used to be hard-capped at 16, which made pool
 	// creation spend most of its time waiting on the control plane's login
 	// chain (accessPolicy p50 ~6.9s) instead of building namespaces.
-	ControlConcurrency int `json:"control_concurrency,omitempty"`
+	ControlConcurrency     int     `json:"control_concurrency,omitempty"`
 	CapacityInitialClients int     `json:"capacity_initial_clients,omitempty"`
 	CapacityStepClients    int     `json:"capacity_step_clients,omitempty"`
 	CapacityHoldSec        int     `json:"capacity_hold_sec,omitempty"`
@@ -479,7 +479,7 @@ func (s *Server) handleWireGuardClientsStart(w http.ResponseWriter, r *http.Requ
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 
-		runGuarded("wireguard-clients-job", func() { s.runWireGuardClientsJob(job, instances, req) })
+	runGuarded("wireguard-clients-job", func() { s.runWireGuardClientsJob(job, instances, req) })
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: command})
 }
 
@@ -1103,7 +1103,9 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 	if req.CapacityMode != "" || req.ConnectionMode == "hold_open" {
 		runGuarded("wireguard-business-job", func() { s.runWireGuardClientsBusinessJob(job, scenarioPath, instances[:limit], contexts[:limit], req) })
 	} else {
-		runGuarded("wireguard-business-job", func() { s.runNamespaceWorkerPoolBusinessJob(job, scenarioPath, instances[:limit], contexts[:limit], req) })
+		runGuarded("wireguard-business-job", func() {
+			s.runNamespaceWorkerPoolBusinessJob(job, scenarioPath, instances[:limit], contexts[:limit], req)
+		})
 	}
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: "running", Command: job.Command, StartedAt: job.StartedAt.Format(time.RFC3339Nano)})
 }
@@ -1236,7 +1238,7 @@ func (s *Server) handleWireGuardClientsObserveStart(w http.ResponseWriter, r *ht
 	s.order = append(s.order, jobID)
 	s.mu.Unlock()
 	baselineHealth := readWireGuardClientHealth(parent.OutputDir, limit)
-		runGuarded("wireguard-observe-job", func() { s.runWireGuardClientsObserveJob(job, instances[:limit], contexts[:limit], baselineHealth, req) })
+	runGuarded("wireguard-observe-job", func() { s.runWireGuardClientsObserveJob(job, instances[:limit], contexts[:limit], baselineHealth, req) })
 	writeJSON(w, http.StatusOK, StartResponse{JobID: jobID, Status: job.Status, Command: job.Command})
 }
 
@@ -1763,10 +1765,15 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 		"-wireguard-key-strategy", firstNonEmptyString(req.ControlKeyStrategy, "per_user"),
 		"-wireguard-peer-public-key", firstNonEmptyString(req.ControlPeerPublicKey, defaultWireGuardPeerPublicKey),
 		"-wireguard-endpoint", req.ControlEndpoint,
-		"-scenario-file", scenarioPath,
 		"-user-context-output", contextOut,
 		"-output", filepath.Join(outputDir, "control"),
 	}
+	// The business scenario is not a control scenario: quic-loader parses
+	// steps[].path in a scenario file and aborted the whole onboarding
+	// pipeline with "step <name> missing path" before any login. The control
+	// chain is already fixed by "-scenario full"; the business scenario is
+	// still handed to the business sub-job further down.
+	jobrunner.AppendJobLog(job, "[INFO] business scenario parked at "+scenarioPath)
 
 	jobrunner.AppendJobLog(job, fmt.Sprintf("starting streaming user authentication pipeline for %d clients (concurrency=%d ramp_up=%s)...", req.ClientCount, concurrency, controlDuration))
 
@@ -1797,7 +1804,19 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 
 	loaderDone := make(chan error, 1)
 	go func() {
-		loaderDone <- cmd.Wait()
+		waitErr := cmd.Wait()
+		if waitErr != nil {
+			// The onboarding pipeline's failure used to surface as a bare
+			// "exit status 2" with no cause, which made an API-driven pool
+			// impossible to diagnose without replaying the run from the GUI.
+			// The process has exited here, so the buffer is complete and safe
+			// to read; keep the tail only, a failing precheck can print a lot.
+			if output := strings.TrimSpace(loaderBuf.String()); output != "" {
+				jobrunner.AppendJobLog(job, "[ERR] quic-loader output (tail):\n"+tailRunes(output, 4000))
+			}
+			jobrunner.AppendJobLog(job, "[ERR] quic-loader args: "+strings.Join(args, " "))
+		}
+		loaderDone <- waitErr
 	}()
 
 	created := make([]WireGuardClientInstance, 0, req.ClientCount)
@@ -6080,4 +6099,17 @@ func wireGuardContextValue(wg map[string]string, keys ...string) string {
 // keys and CIDRs with special characters reach the command unchanged.
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
+}
+
+// tailRunes keeps the last limit runes of value, so a failing loader that
+// prints thousands of lines still leaves a usable diagnostic in the job log.
+func tailRunes(value string, limit int) string {
+	if limit <= 0 {
+		return value
+	}
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[len(runes)-limit:])
 }
