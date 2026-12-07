@@ -1608,3 +1608,19 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Reject a listen address outside the host:port character set before it is written into the config.
 - Normalize the bundle paths before syncing the portable copy; with a relative OutDir the old Substring dropped the first character of every entry, so the Manager could not find install-agent.sh and served the generated fallback instead.
 ---
+
+## 2026-12-07 :: 3d15777 :: feat(platform): Linux web mode with in-page license and login
+
+- Add a Manager web mode that serves the built GUI over same-origin HTTPS with a self-signed certificate, SPA fallback and a runtime marker for the frontend.
+- Add web login (account + secret, signed HttpOnly cookie, login lockout), in-page password change and logout, session-expiry recovery and optional -web-no-auth.
+- Move license import to the page: web mode starts in restricted mode, verifies the upload with the embedded public key and applies it without a restart; the desktop build keeps the fatal startup gate.
+- Persist the GUI model on the Manager host so a web deployment keeps one configuration across browsers.
+- Start the local Agent automatically in web mode, expose it as a selectable local load node and persist/rename its display name.
+- Advertise https:// in install commands when TLS is on, use curl -k, write insecure_skip_verify into agent.yaml and refresh credentials on reinstall so reverse Agents reconnect.
+- Restrict /api/agent/proxy for remote web callers to registered or local Agents; keep the manual-address fallback for loopback callers only.
+- Hide desktop-only actions in web mode and refuse server-side folder opening.
+- Move the Agent default listen port from 18080 to 60442 to avoid the cAdvisor conflict, and update agentctl, registration, installer, GUI defaults and docs.
+- Produce one windows-linux distribution zip containing the Linux web bundle and install-linux.sh, packed with bsdtar because Compress-Archive fails on this .NET layout.
+- Load the save dialog WinForms assembly from the .NET Framework path so exports work when a newer WindowsDesktop runtime shadows the GAC.
+- Add focused tests for web auth, license gating, local Agent naming, proxy targeting, install commands and the new port defaults.
+---
