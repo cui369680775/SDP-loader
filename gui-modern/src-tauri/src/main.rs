@@ -127,8 +127,8 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
     let manager_data_dir = persistent_manager_data_dir(&root);
     migrate_legacy_manager_data(&root, &manager_data_dir)?;
 
-    let mut manager_running = is_port_open("127.0.0.1:18081");
-    let mut agent_running = is_port_open("127.0.0.1:18080");
+    let mut manager_running = is_port_open("127.0.0.1:60443");
+    let mut agent_running = is_port_open("127.0.0.1:60442");
     let mut manager_started = false;
     let mut agent_started = false;
     let mut manager_attempt_ms = 0i64;
@@ -141,7 +141,7 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
         let mut cmd = Command::new(&manager_exe);
         cmd.current_dir(&root)
             .arg("-port")
-            .arg("18081")
+            .arg("60443")
             .arg("-work-dir")
             .arg(manager_data_dir.to_string_lossy().to_string())
             .arg("-store")
@@ -175,12 +175,12 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
         let pid = spawn_detached(cmd)?;
         write_runtime_pid(&root, "manager.pid", pid);
         manager_started = true;
-        manager_running = wait_port("127.0.0.1:18081", 50, 100);
+        manager_running = wait_port("127.0.0.1:60443", 50, 100);
     }
 
     if !manager_running {
         return Err(startup_failure(
-            "manager start failed on 18081",
+            "manager start failed on 60443",
             &manager_data_dir.join("manager.log"),
             manager_attempt_ms.saturating_sub(2000),
         ));
@@ -197,7 +197,7 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
             let mut cmd = Command::new(&agent_exe);
             cmd.current_dir(&root)
                 .arg("-listen")
-                .arg(":18080")
+                .arg(":60442")
                 .arg("-loader-bin")
                 .arg(loader_exe.to_string_lossy().to_string())
                 .arg("-business-loader-bin")
@@ -213,12 +213,12 @@ fn ensure_local_services() -> Result<EnsureServicesResp, String> {
         } else {
             agent_started = true;
         }
-        agent_running = wait_port("127.0.0.1:18080", 50, 100);
+        agent_running = wait_port("127.0.0.1:60442", 50, 100);
     }
 
     if !agent_running {
         return Err(startup_failure(
-            "agent start failed on 18080",
+            "agent start failed on 60442",
             &manager_data_dir.join("local-agent.log"),
             agent_attempt_ms.saturating_sub(2000),
         ));
@@ -273,8 +273,8 @@ fn migrate_legacy_manager_data(root: &Path, target_dir: &Path) -> Result<(), Str
 
 #[tauri::command]
 fn restart_local_services() -> Result<EnsureServicesResp, String> {
-    stop_process_by_listen_port(18080)?;
-    stop_process_by_listen_port(18081)?;
+    stop_process_by_listen_port(60442)?;
+    stop_process_by_listen_port(60443)?;
     // Wait a short moment for ports to be released.
     thread::sleep(Duration::from_millis(500));
     ensure_local_services()
@@ -283,8 +283,8 @@ fn restart_local_services() -> Result<EnsureServicesResp, String> {
 #[tauri::command]
 fn diagnose_local_services() -> Result<DiagnoseResp, String> {
     let root = resolve_workspace_root()?;
-    let manager_pid = get_listening_pid(18081)?;
-    let agent_pid = get_listening_pid(18080)?;
+    let manager_pid = get_listening_pid(60443)?;
+    let agent_pid = get_listening_pid(60442)?;
     let (version_mismatch, version_hint) = local_version_mismatch_hint(&root)?;
 
     Ok(DiagnoseResp {
@@ -359,11 +359,17 @@ fn prompt_save_path(filename: &str) -> Result<Option<PathBuf>, String> {
         })
         .collect::<String>();
     let script = format!(
-        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.SaveFileDialog; $dialog.FileName = '{}'; $dialog.OverwritePrompt = $true; if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dialog.FileName) }} else {{ [Console]::Out.Write('{}') }}",
+        // Load System.Windows.Forms from the .NET Framework directory by path.
+        // On machines with a newer .NET WindowsDesktop runtime, Add-Type/
+        // LoadWithPartialName resolves System.Windows.Forms 10.x, which cannot
+        // be loaded into the .NET Framework CLR that powers powershell.exe:
+        // Add-Type "succeeds" and every type lookup then fails with
+        // "Cannot find type [System.Windows.Forms.SaveFileDialog]".
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; $forms = Join-Path $env:SystemRoot 'Microsoft.NET\\Framework64\\v4.0.30319\\System.Windows.Forms.dll'; if (-not (Test-Path -LiteralPath $forms)) {{ $forms = Join-Path $env:SystemRoot 'Microsoft.NET\\Framework\\v4.0.30319\\System.Windows.Forms.dll' }}; if (Test-Path -LiteralPath $forms) {{ [void][System.Reflection.Assembly]::LoadFile($forms) }} else {{ Add-Type -AssemblyName System.Windows.Forms }}; $dialog = New-Object System.Windows.Forms.SaveFileDialog; $dialog.FileName = '{}'; $dialog.OverwritePrompt = $true; if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dialog.FileName) }} else {{ [Console]::Out.Write('{}') }}",
         safe_name.replace('\\', "_").replace('\'', "_"),
         SAVE_DIALOG_CANCELLED
     );
-    let mut command = Command::new("powershell");
+    let mut command = Command::new(windows_powershell_path());
     // 只加 CREATE_NO_WINDOW：不给这个控制台进程分配控制台窗口，导出时就不会闪一下黑框。
     // 不能用 apply_hidden_process（含 DETACHED_PROCESS），那会连带把 WinForms 保存窗口一起藏掉，
     // 也不能靠 -WindowStyle Hidden——那是进程起来之后再隐藏，闪屏已经发生了。
@@ -390,6 +396,29 @@ fn prompt_save_path(filename: &str) -> Result<Option<PathBuf>, String> {
         return Err("保存窗口没有返回结果，导出未完成".to_string());
     }
     Ok(Some(PathBuf::from(selected)))
+}
+
+/// Windows PowerShell 5.1 (the .NET Framework host). `powershell` may resolve
+/// to a PowerShell 7 shim on machines where both are installed, and the save
+/// dialog script depends on the .NET Framework build of WinForms.
+#[cfg(target_os = "windows")]
+fn windows_powershell_path() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let exe = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if exe.exists() {
+            return exe;
+        }
+    }
+    PathBuf::from("powershell")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_powershell_path() -> PathBuf {
+    PathBuf::from("powershell")
 }
 
 /// 用户在保存对话框里点了取消时 PowerShell 回传的标记，用来和「对话框根本没起来」区分开。
@@ -619,7 +648,7 @@ fn last_log_line_after(log_path: &Path, since_ms: i64) -> Option<String> {
 }
 
 fn call_manager_ensure() -> bool {
-    match http_status("127.0.0.1", 18081, "POST", "/api/local-agent/ensure") {
+    match http_status("127.0.0.1", 60443, "POST", "/api/local-agent/ensure") {
         Ok(code) => code >= 200 && code < 300,
         Err(_) => false,
     }
@@ -733,16 +762,16 @@ fn stop_local_runtime_on_exit() {
         return;
     };
 
-    if is_port_open("127.0.0.1:18081") {
-        let _ = http_post_status("127.0.0.1", 18081, "/api/local-runtime/stop");
+    if is_port_open("127.0.0.1:60443") {
+        let _ = http_post_status("127.0.0.1", 60443, "/api/local-runtime/stop");
         // The stop endpoint shuts down the Manager after replying. Keep the
         // fallback wait short so a slow/half-closed socket cannot hold the
         // desktop process open after its window has already been hidden.
-        let _ = wait_port_closed("127.0.0.1:18081", 8, 50);
+        let _ = wait_port_closed("127.0.0.1:60443", 8, 50);
     }
 
-    stop_runtime_pid_if_matches_port(&root, "agent.pid", 18080);
-    stop_runtime_pid_if_matches_port(&root, "manager.pid", 18081);
+    stop_runtime_pid_if_matches_port(&root, "agent.pid", 60442);
+    stop_runtime_pid_if_matches_port(&root, "manager.pid", 60443);
 }
 
 static EXIT_CLEANUP_STARTED: Once = Once::new();
@@ -826,7 +855,7 @@ fn stop_process_by_listen_port(port: u16) -> Result<(), String> {
 
 fn local_version_mismatch_hint(root: &Path) -> Result<(bool, String), String> {
     let _ = root;
-    if let Ok(body) = http_get_body("127.0.0.1", 18081, "/api/local-agent/version") {
+    if let Ok(body) = http_get_body("127.0.0.1", 60443, "/api/local-agent/version") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
             let mismatch = v.get("mismatch").and_then(|x| x.as_bool()).unwrap_or(false);
             if mismatch {

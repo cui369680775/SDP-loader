@@ -51,10 +51,17 @@ type BinaryConfig struct {
 	Categraf       string `json:"categraf,omitempty" yaml:"categraf,omitempty"`
 }
 
+// DefaultListenAddress is the Agent's local listener. In reverse mode the
+// Manager drives the Agent over the outbound session and this port only serves
+// the local health probe, so the value is about picking a port that is not
+// already taken by ordinary software: 18080 is claimed by cAdvisor on the SDP
+// business nodes, and by a long list of unrelated tools elsewhere.
+const DefaultListenAddress = ":60442"
+
 func Default() Config {
 	return Config{
 		SchemaVersion: SchemaVersionV1,
-		Listen:        ":18080",
+		Listen:        DefaultListenAddress,
 		WorkDir:       "./remote-jobs",
 		Manager: ManagerConfig{
 			Transport: TransportDirect,

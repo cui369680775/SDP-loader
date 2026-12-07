@@ -247,7 +247,7 @@ func localHealthURL(cfg agentconfig.Config) string {
 		if strings.HasPrefix(cfg.Listen, ":") {
 			return "http://127.0.0.1" + cfg.Listen + "/health"
 		}
-		return "http://127.0.0.1:18080/health"
+		return "http://127.0.0.1:60442/health"
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"

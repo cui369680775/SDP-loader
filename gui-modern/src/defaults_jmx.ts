@@ -1,6 +1,7 @@
 import type { AppModel, InterfaceTemplate, TestEnvironmentConfig } from "./types";
 import { DEFAULT_MONITORING_CONFIG } from "./monitoringTypes";
 import { DEFAULT_SPECIFICATION_CONFIG } from "./specification";
+import { defaultManagerBase } from "./webMode";
 
 const JSON_HEADER = { "Content-Type": "application/json" };
 
@@ -766,7 +767,7 @@ export const DEFAULT_MODEL: AppModel = {
     maxP95Ms: 3000,
     minSamplesForAutoStop: 100,
     remoteEnabled: false,
-    remoteUrl: "http://127.0.0.1:18081",
+    remoteUrl: defaultManagerBase(),
     remotePullSec: 5,
     selectedAgentIds: [],
     agentWeights: {}

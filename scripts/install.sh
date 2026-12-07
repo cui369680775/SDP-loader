@@ -10,8 +10,9 @@ echo "=================================================="
 echo "    SDP 性能压测 Agent 离线一键部署"
 echo "=================================================="
 
-# 默认控制中心地址（打包时自动注入当前主控机 IP:18081；执行时留空将自动使用此地址）
-DEFAULT_MANAGER_URL="http://172.11.3.16:18081"
+# 默认控制中心地址（打包时自动注入当前主控机 IP:60443；执行时留空将自动使用此地址）
+# Web 模式默认启用自签名 TLS，因此使用 https；Manager 以 -web-insecure 启动时请改 http。
+DEFAULT_MANAGER_URL="https://172.11.3.16:60443"
 
 # 默认预设安全 Token（Manager 与 Agent 约定一致，开箱即通，永不失效）
 DEFAULT_TOKEN="sdp-perf-token-2026"
@@ -38,13 +39,13 @@ SDP 性能压测 Agent 离线一键部署脚本
   sudo ./install.sh
 
   # 指定控制中心地址
-  sudo ./install.sh http://192.168.91.50:18081
+  sudo ./install.sh https://192.168.91.50:60443
 
   # 无 sudo 的个人账号（监控/mock 节点专用，装到家目录）
-  ./install.sh --manager-url http://172.11.3.16:18081 --user-mode --name srv-monitor-01
+  ./install.sh --manager-url https://172.11.3.16:60443 --user-mode --name srv-monitor-01
 
 可用参数:
-  --manager-url <地址>   控制中心地址，例如 http://172.11.3.16:18081
+  --manager-url <地址>   控制中心地址，例如 https://172.11.3.16:60443
                          也可用位置参数直接写地址。
   --token <凭证>         接入凭证。缺省用内置默认值 sdp-perf-token-2026，
                          也可用环境变量 SDP_AGENT_ENROLLMENT_TOKEN / SDP_AGENT_TOKEN 覆盖。
@@ -58,7 +59,7 @@ SDP 性能压测 Agent 离线一键部署脚本
                          用户态缺省 $HOME/quic-remote。
   --config <文件>        配置文件路径。sudo 模式缺省 /etc/sdp-perf-agent/agent.yaml；
                          用户态缺省 <安装目录>/agent.yaml。
-  --listen <地址>        Agent 监听地址，缺省 :18080。同一台机器装多个 Agent
+  --listen <地址>        Agent 监听地址，缺省 :60442。同一台机器装多个 Agent
                          时必须错开，例如 --listen 127.0.0.1:18081。
   --user-mode            用户态安装（免 sudo）：二进制与配置全部放在安装
                          目录内，用 nohup 后台运行代替 systemd，不做内核调优
@@ -114,7 +115,7 @@ if [ -z "$MANAGER_URL" ]; then
 fi
 
 if [ -z "$MANAGER_URL" ]; then
-  read -r -p "请输入 Manager 控制中心地址 (例如 http://172.11.3.16:18081): " input_url
+  read -r -p "请输入 Manager 控制中心地址 (例如 https://172.11.3.16:60443): " input_url
   MANAGER_URL="${input_url:-$DEFAULT_MANAGER_URL}"
 fi
 
@@ -154,7 +155,12 @@ if [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "$ROOT/install-agent.sh" ]; then
   BOOTSTRAP_DIR="$(mktemp -d)"
   trap 'rm -rf "$BOOTSTRAP_DIR"' EXIT
   echo ">> 当前目录没有离线包，正在按组件检查更新: $BOOTSTRAP_BASE"
-  if ! curl -fsSL "$BOOTSTRAP_BASE/api/bundle/bootstrap.sh" -o "$BOOTSTRAP_DIR/bootstrap.sh"; then
+  # Manager 默认使用自签名证书：https 下载必须带 -k，否则连 bootstrap.sh 都拉不下来。
+  CURL_TLS=()
+  case "$BOOTSTRAP_BASE" in
+    https://*) CURL_TLS=(-k) ;;
+  esac
+  if ! curl -fsSL "${CURL_TLS[@]}" "$BOOTSTRAP_BASE/api/bundle/bootstrap.sh" -o "$BOOTSTRAP_DIR/bootstrap.sh"; then
     echo "[错误] 拉取在线安装脚本失败: $BOOTSTRAP_BASE/api/bundle/bootstrap.sh" >&2
     exit 1
   fi

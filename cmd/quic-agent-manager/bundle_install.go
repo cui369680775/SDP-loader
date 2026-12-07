@@ -1,6 +1,14 @@
 package main
 
+import "strings"
+
 func onlineInstallScript(managerURL string) string {
+	// The built-in Manager certificate is self-signed, so https downloads need
+	// -k; a deployment with a trusted certificate can edit the generated script.
+	curlFlags := "-fL"
+	if strings.HasPrefix(strings.TrimSpace(managerURL), "https://") {
+		curlFlags = "-fLk"
+	}
 	return "#!/usr/bin/env bash\nset -euo pipefail\nMANAGER_URL=" + shellQuote(managerURL) + `
 INSTALL_ARGS=("$@")
 ORIGINAL_DIR="$PWD"
@@ -43,7 +51,7 @@ TMP_DIR="$(mktemp -d)"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
 cd "$TMP_DIR"
-CURL_FLAGS=(-fL --retry 6 --retry-delay 2 --connect-timeout 20 --speed-time 60 --speed-limit 1024)
+CURL_FLAGS=(` + curlFlags + ` --retry 6 --retry-delay 2 --connect-timeout 20 --speed-time 60 --speed-limit 1024)
 curl "${CURL_FLAGS[@]}" -C - "$MANAGER_URL/api/bundle/SHA256SUMS" -o SHA256SUMS
 bundle_checksum() {
   awk -v target="$1" '$2 == target || $2 == "*" target { print tolower($1); exit }' SHA256SUMS

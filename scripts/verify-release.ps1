@@ -303,12 +303,25 @@ function Assert-PortableDesktopPackage {
     "scripts",
     "config",
     "logs",
+    "install-linux.sh",
     "release-manifest.json"
   )
   foreach ($item in $required) {
     $path = Join-Path $portableDir $item
     if (-not (Test-Path $path)) {
       throw "portable desktop package missing: $path"
+    }
+  }
+  # One package carries both modes: the Linux web bundle must be inside it.
+  $linuxBundles = @(Get-ChildItem -LiteralPath (Join-Path $portableDir "dist") -Directory -Filter "sdp-agent-v*-amd64" -ErrorAction SilentlyContinue)
+  if (-not $linuxBundles.Count) {
+    throw "portable desktop package has no Linux bundle under dist (expected sdp-agent-v*-amd64)"
+  }
+  foreach ($bundle in $linuxBundles) {
+    foreach ($relative in @("install-manager.sh", "web\index.html", "manifest.json")) {
+      if (-not (Test-Path (Join-Path $bundle.FullName $relative))) {
+        throw "portable Linux bundle missing: $($bundle.Name)\$relative"
+      }
     }
   }
   $releaseManifest = Get-Content -Raw -LiteralPath (Join-Path $portableDir "release-manifest.json") | ConvertFrom-Json
@@ -414,6 +427,19 @@ Write-Host "[OK] Windows binaries compiled to $winOut"
 
 if (-not $SkipLinuxBundle) {
   Step "Linux remote bundle"
+  # The Linux bundle now embeds the web GUI; build it when this checkout has no
+  # frontend dist yet. An existing dist is reused so verification does not
+  # overwrite the web assets produced by the release build.
+  if (-not (Test-Path (Join-Path $gui "dist\index.html"))) {
+    Step "Frontend build for web bundle"
+    Push-Location $gui
+    try {
+      & npm run build
+      if ($LASTEXITCODE -ne 0) { throw "Frontend build failed with exit code $LASTEXITCODE" }
+    } finally {
+      Pop-Location
+    }
+  }
   & (Join-Path $root "build-linux-bundle.ps1") -GoExe $GoExe
   $bundleLeaf = "sdp-agent-v$expectedAgentVersion-amd64"
   $manifest = Join-Path $root "dist\$bundleLeaf\manifest.json"

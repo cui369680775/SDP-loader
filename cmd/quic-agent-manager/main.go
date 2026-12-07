@@ -117,6 +117,10 @@ type Agent struct {
 	Labels                map[string]string `json:"labels,omitempty"`
 	SessionID             string            `json:"session_id,omitempty"`
 	SessionGeneration     int64             `json:"session_generation,omitempty"`
+	// Local marks the synthetic entry for the Agent running on the Manager
+	// host itself. It is not in s.agents and cannot be deployed, updated or
+	// deleted; the GUI uses it to offer this node as a load generator.
+	Local bool `json:"local,omitempty"`
 }
 
 type SSHTunnel struct {
@@ -140,6 +144,12 @@ type SSHTunnel struct {
 
 const reverseSessionStaleAfter = 90 * time.Second
 const reverseStartupGracePeriod = 35 * time.Second
+
+// defaultManagerPort is the control-plane port. 18081 is claimed by other
+// daemons on hardened load hosts often enough that a failed bind looked like a
+// broken release, so the default moved to an uncommon high port. Every code
+// path that fills in a missing port must use this constant, not a literal.
+const defaultManagerPort = 60443
 
 type Server struct {
 	mu                     sync.Mutex
@@ -179,6 +189,27 @@ type Server struct {
 	enrollmentToken     string
 	iperfLeases         map[string]iperfLease
 	licensePath         string
+	licenseStatePath    string
+	// licenseGate marks a web deployment that starts without a valid license
+	// so the operator can upload one from the page. Desktop installs keep the
+	// fatal startup check.
+	licenseGate   bool
+	licenseMu     sync.RWMutex
+	licenseClaims *license.Claims
+	licenseErr    string
+	// webTLS is true when the Manager serves the web UI over its built-in
+	// self-signed certificate. Install commands and Agent URLs must then use
+	// https:// and tolerate that certificate, or Agents poll an HTTP address
+	// that only speaks TLS and never register.
+	webTLS bool
+	// webMode marks a headless web deployment. Desktop-only actions (opening
+	// the server's file manager, restarting local services) must not run.
+	webMode bool
+	// localName is the operator-assigned display name of the local Agent. The
+	// local Agent has no registration record, so the name is stored beside the
+	// Manager data instead of in the Agent store.
+	localNameMu sync.RWMutex
+	localName   string
 	// leases enforces one load run per environment (see lease.go).
 	leases *LeaseStore
 	// mcpService hosts the MCP endpoint used by external agents (see mcp_service.go).
@@ -224,12 +255,16 @@ func resolveLicensePath(configured string) string {
 // bad signature, out-of-window dates, backwards clock) terminates here, which
 // is what lets the GUI show a precise re-authorization prompt instead of a
 // generic bind failure.
-func requireLicense(path, statePath string) *license.Claims {
+func enforceLicense(path, statePath string) (*license.Claims, error) {
 	publicKey, err := license.EmbeddedPublicKey()
 	if err != nil {
-		log.Fatalf("license check failed: %v", err)
+		return nil, err
 	}
-	claims, err := license.Enforce(path, statePath, publicKey, time.Now())
+	return license.Enforce(path, statePath, publicKey, time.Now())
+}
+
+func requireLicense(path, statePath string) *license.Claims {
+	claims, err := enforceLicense(path, statePath)
 	if err != nil {
 		log.Fatalf("license check failed: %v", err)
 	}
@@ -239,35 +274,67 @@ func requireLicense(path, statePath string) *license.Claims {
 }
 
 func main() {
-	port := flag.Int("port", 18081, "manager listen port")
+	port := flag.Int("port", defaultManagerPort, "manager listen port")
+	bind := flag.String("bind", "", "listen address (empty = all interfaces; web deployments usually pass 0.0.0.0)")
 	workDir := flag.String("work-dir", "./manager-data", "directory for logs and results")
 	storePath := flag.String("store", "./manager-data/agents.json", "persistence store for agents")
-	localAgentBin := flag.String("local-agent-bin", "./quic-remote-agent.exe", "path to local quic-remote-agent binary")
-	localLoaderBin := flag.String("local-loader-bin", "./quic-loader.exe", "path to local quic-loader binary")
-	localBusinessLoaderBin := flag.String("local-business-loader-bin", "./business-loader.exe", "path to local business-loader binary")
-	localSeedLoaderBin := flag.String("local-seed-loader-bin", "./seed-loader.exe", "path to local seed-loader binary")
-	localAgentListen := flag.String("local-agent-listen", ":18080", "listen address for local quic-remote-agent")
-	localAgentURL := flag.String("local-agent-url", "http://127.0.0.1:18080", "base url for local quic-remote-agent")
+	localAgentBin := flag.String("local-agent-bin", "./quic-remote-agent"+exeSuffix(), "path to local quic-remote-agent binary")
+	localLoaderBin := flag.String("local-loader-bin", "./quic-loader"+exeSuffix(), "path to local quic-loader binary")
+	localBusinessLoaderBin := flag.String("local-business-loader-bin", "./business-loader"+exeSuffix(), "path to local business-loader binary")
+	localSeedLoaderBin := flag.String("local-seed-loader-bin", "./seed-loader"+exeSuffix(), "path to local seed-loader binary")
+	localAgentListen := flag.String("local-agent-listen", fmt.Sprintf(":%d", defaultLocalAgentPort), "listen address for local quic-remote-agent")
+	localAgentURL := flag.String("local-agent-url", fmt.Sprintf("http://127.0.0.1:%d", defaultLocalAgentPort), "base url for local quic-remote-agent")
 	localRunWorkDir := flag.String("local-work-dir", "./remote-jobs", "work dir for local quic-remote-agent")
 	bundleDir := flag.String("bundle-dir", "./dist/sdp-agent-v"+expectedLocalAgentVersion+"-"+runtime.GOARCH, "directory containing linux remote agent bundle binaries")
 	historyPath := flag.String("history-store", "./manager-data/run-history.json", "persistence store for run history records")
 	llmConfigFile := flag.String("llm-config", "", "persistence file for AI智能评估 LLM endpoint configuration (api key, 0600); empty = <work-dir>/llm-config.json")
 	knowledgeDirectory := flag.String("knowledge-dir", "", "directory of *.md knowledge documents for AI智能评估 (empty = built-in embedded knowledge)")
-	mcpBin := flag.String("mcp-bin", "./sdp-perf-mcp.exe", "path to the sdp-perf-mcp binary exposed on the AI 智能诊断 page")
+	mcpBin := flag.String("mcp-bin", "./sdp-perf-mcp"+exeSuffix(), "path to the sdp-perf-mcp binary exposed on the AI 智能诊断 page")
 	containerWrites := flag.Bool("allow-container-writes", false, "allow sdp-perf-mcp container start/stop/restart calls")
 	analysisRemote := flag.Bool("analysis-remote", false, "allow non-loopback callers to reach /api/analysis/* (default: loopback only, so an exposed Manager port cannot repoint the LLM endpoint or spend API credit)")
 	publicURL := flag.String("public-url", "", "stable public Manager URL advertised to Agents and install bundles")
 	enrollmentToken := flag.String("agent-enrollment-token", "", "shared enrollment token for first Agent registration; if empty, one is auto-generated and persisted next to -store")
 	licenseFile := flag.String("license", "", "license file path (default: license.dat next to the Agent config)")
+	webMode := flag.Bool("web", false, "serve the built GUI as a web app (Linux deployment); defaults -web-dir to ./web")
+	webDir := flag.String("web-dir", "", "directory holding the built GUI (index.html + assets/); implies -web")
+	webInsecure := flag.Bool("web-insecure", false, "serve web mode over plain HTTP instead of the built-in self-signed TLS certificate")
+	tlsCert := flag.String("tls-cert", "", "TLS certificate for web mode (default: self-signed in <work-dir>/tls, regenerated when local addresses change)")
+	tlsKey := flag.String("tls-key", "", "TLS private key for web mode")
+	webUser := flag.String("web-user", os.Getenv("SDP_WEB_USER"), "initial web login account (default admin, only used when <work-dir>/web-auth.json does not exist)")
+	webSecret := flag.String("web-secret", os.Getenv("SDP_WEB_SECRET"), "initial web login secret (only used when <work-dir>/web-auth.json does not exist; change it from the page afterwards)")
+	webNoAuth := flag.Bool("web-no-auth", false, "disable the web login gate (only for an isolated network)")
 	flag.Parse()
 
-	// Refuse to serve without a valid license: an expired deployment must not
-	// keep running, and the GUI surfaces this reason to the operator.
-	licenseStatePath := filepath.Join(*workDir, "license-state.json")
-	requireLicense(resolveLicensePath(*licenseFile), licenseStatePath)
+	// Web mode = the Manager itself hosts the GUI. The desktop shell keeps
+	// spawning the Manager without these flags, so nothing changes there.
+	webEnabled := *webMode || strings.TrimSpace(*webDir) != ""
+	if webEnabled && strings.TrimSpace(*webDir) == "" {
+		*webDir = "./web"
+	}
 
 	if err := os.MkdirAll(*workDir, 0o755); err != nil {
 		log.Fatalf("failed to create work dir: %v", err)
+	}
+
+	// Desktop installs refuse to run without a valid license. A web deployment
+	// starts in restricted mode instead, so the operator can log in and upload
+	// license.dat from the page instead of having it on the install shell.
+	licensePath := resolveLicensePath(*licenseFile)
+	licenseStatePath := filepath.Join(*workDir, "license-state.json")
+	var startupLicenseClaims *license.Claims
+	startupLicenseErr := ""
+	if webEnabled {
+		claims, licenseErr := enforceLicense(licensePath, licenseStatePath)
+		if licenseErr != nil {
+			startupLicenseErr = licenseErr.Error()
+			log.Printf("[web] 许可证无效：%v；登录后请在页面导入 license.dat", licenseErr)
+		} else {
+			startupLicenseClaims = claims
+			log.Printf("license ok id=%s customer=%s valid_until=%s (%d days left)",
+				claims.LicenseID, claims.Customer, claims.NotAfter, claims.DaysRemaining(time.Now()))
+		}
+	} else {
+		startupLicenseClaims = requireLicense(licensePath, licenseStatePath)
 	}
 
 	resolvedEnrollmentToken := strings.TrimSpace(*enrollmentToken)
@@ -308,26 +375,35 @@ func main() {
 		historyPath:            *historyPath,
 		llmConfigPath:          resolveLLMConfigPath(*llmConfigFile, *workDir),
 		knowledgeDir:           strings.TrimSpace(*knowledgeDirectory),
-		analysisRemote:         *analysisRemote,
-		mcpBinPath:             *mcpBin,
-		mcpControlToken:        processMCPManagerToken(),
-		containerWrites:        *containerWrites,
-		mcpHTTPTokenPath:       filepath.Join(*workDir, "mcp-http-token"),
-		listenAddr:             addrForPort(*port),
-		diagSessions:           map[string]*diagSession{},
-		sshTunnels:             make(map[string]*SSHTunnel),
-		categrafDeployments:    make(map[string]categrafDeployment),
-		reverseSessions:        make(map[string]*reverseSession),
-		reversePending:         make(map[string]chan agentgateway.CommandResult),
-		publicURL:              strings.TrimRight(strings.TrimSpace(*publicURL), "/"),
-		enrollmentToken:        resolvedEnrollmentToken,
-		iperfLeases:            make(map[string]iperfLease),
-		licensePath:            resolveLicensePath(*licenseFile),
-		leases:                 NewLeaseStore(filepath.Join(*workDir, "env-leases.json")),
-		runs:                   NewRunStore(*workDir),
-		matrices:               NewMatrixStore(*workDir),
-		memory:                 memory,
-		skills:                 skills,
+		// A web deployment is reached from another machine by definition, so
+		// the loopback-only AI policy would make those pages unusable. The
+		// credential itself is still served only by this Manager.
+		analysisRemote:      *analysisRemote || webEnabled,
+		mcpBinPath:          *mcpBin,
+		mcpControlToken:     processMCPManagerToken(),
+		containerWrites:     *containerWrites,
+		mcpHTTPTokenPath:    filepath.Join(*workDir, "mcp-http-token"),
+		listenAddr:          listenAddrFor(*bind, *port),
+		diagSessions:        map[string]*diagSession{},
+		sshTunnels:          make(map[string]*SSHTunnel),
+		categrafDeployments: make(map[string]categrafDeployment),
+		reverseSessions:     make(map[string]*reverseSession),
+		reversePending:      make(map[string]chan agentgateway.CommandResult),
+		publicURL:           strings.TrimRight(strings.TrimSpace(*publicURL), "/"),
+		enrollmentToken:     resolvedEnrollmentToken,
+		iperfLeases:         make(map[string]iperfLease),
+		licensePath:         licensePath,
+		licenseStatePath:    licenseStatePath,
+		licenseGate:         webEnabled,
+		licenseClaims:       startupLicenseClaims,
+		licenseErr:          startupLicenseErr,
+		webTLS:              webEnabled && !*webInsecure,
+		webMode:             webEnabled,
+		leases:              NewLeaseStore(filepath.Join(*workDir, "env-leases.json")),
+		runs:                NewRunStore(*workDir),
+		matrices:            NewMatrixStore(*workDir),
+		memory:              memory,
+		skills:              skills,
 	}
 	if abs, err := filepath.Abs(s.localAgentBin); err == nil {
 		s.localAgentBin = abs
@@ -366,6 +442,7 @@ func main() {
 			s.knowledgeDir = abs
 		}
 	}
+	s.loadLocalAgentName()
 	s.loadStore()
 	httpToken, httpTokenSource := s.resolveMCPHTTPToken()
 	mcpService := s.mcp()
@@ -384,12 +461,74 @@ func main() {
 	// focused file rather than this one (see routes_agent.go / routes_run.go /
 	// routes_analysis.go). Registered in one place so the full surface stays
 	// greppable.
+	var webAuthGate *webAuth
+	if webEnabled {
+		if *webNoAuth {
+			log.Printf("[web] 警告：登录已关闭（-web-no-auth），能访问该端口的人都能操作控制台")
+		} else {
+			credential, err := loadOrCreateWebCredential(*workDir, *webUser, *webSecret)
+			if err != nil {
+				log.Fatalf("failed to prepare web credential: %v", err)
+			}
+			sessionKey, err := loadOrCreateSessionKey(*workDir)
+			if err != nil {
+				log.Fatalf("failed to prepare web session key: %v", err)
+			}
+			webAuthGate = newWebAuth(credential, sessionKey, !*webInsecure, s.mcpControlToken)
+			logWebAuthStartup(credential)
+		}
+	}
 	s.registerAgentRoutes()
 	s.registerRunRoutes()
 	s.registerAnalysisRoutes()
 
-	addr := fmt.Sprintf(":%d", *port)
-	log.Printf("Manager listening on %s", addr)
+	if webEnabled {
+		ui, err := newWebUI(*webDir)
+		if err != nil {
+			log.Fatalf("web UI not found in %s (build gui-modern first): %v", *webDir, err)
+		}
+		// "/" is the fallback pattern: every /api route registered above is
+		// longer and keeps precedence, and everything else is the SPA.
+		http.Handle("/", ui)
+		s.registerWebRoutes(webAuthGate)
+		// Same-origin page: echoing "*" would let unrelated sites drive the
+		// control plane from the operator's browser.
+		sameOriginOnly = true
+		log.Printf("[web] serving GUI from %s", *webDir)
+		log.Printf("[web] AI 接口随 Web 会话开放（-analysis-remote 在 Web 模式下默认生效）")
+		// A web deployment has no desktop shell to start the local runtime.
+		// Start it here so a single-node install can immediately act as both
+		// the control node and a load node. Failure is not fatal: operators
+		// may only use remote Agents, and the reason is printed for them.
+		go func() {
+			if _, err := s.ensureLocalAgent(); err != nil {
+				log.Printf("[web] 本机压测节点未启动：%v", err)
+				return
+			}
+			log.Printf("[web] 本机压测节点已就绪：%s（压测/专项中显示为“本机”）", s.localAgentURL)
+		}()
+	}
+
+	certFile, keyFile := *tlsCert, *tlsKey
+	if webEnabled && !*webInsecure && (certFile == "" || keyFile == "") {
+		var err error
+		certFile, keyFile, err = loadOrCreateSelfSignedCert(filepath.Join(*workDir, "tls"))
+		if err != nil {
+			log.Fatalf("failed to prepare web TLS certificate: %v", err)
+		}
+		log.Printf("[web] using self-signed certificate %s (the browser warns once)", certFile)
+	}
+
+	addr := listenAddrFor(*bind, *port)
+	scheme := "http"
+	if webEnabled && !*webInsecure {
+		scheme = "https"
+	}
+	displayAddr := addr
+	if strings.HasPrefix(addr, ":") {
+		displayAddr = "0.0.0.0" + addr
+	}
+	log.Printf("Manager listening on %s (%s)", displayAddr, scheme)
 	// A bare http.ListenAndServe(addr, nil) has no read/write/header timeouts at
 	// all, so a client that opens a connection and trickles bytes (or never
 	// sends a body) can hold a handler goroutine and its buffers open
@@ -399,13 +538,27 @@ func main() {
 	// seconds while long-polling for a command (reverse_gateway.go). Body size
 	// is separately bounded per-handler via http.MaxBytesReader (decodeJSON,
 	// handleAgentProxy, handleReversePoll, handleReverseResult).
-	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second, Handler: managerHandler()}
-	if err := server.ListenAndServe(); err != nil {
+	handler := managerHandler()
+	if webAuthGate != nil {
+		handler = webAuthGate.middleware(handler)
+	}
+	// Auth wraps the license gate: an unauthenticated caller gets 401 before it
+	// can learn whether a license is installed, while login and the license
+	// upload itself stay reachable.
+	handler = s.licenseMiddleware(handler)
+	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second, Handler: handler}
+	var serveErr error
+	if webEnabled && !*webInsecure {
+		serveErr = server.ListenAndServeTLS(certFile, keyFile)
+	} else {
+		serveErr = server.ListenAndServe()
+	}
+	if serveErr != nil {
 		// log.Fatal skips defers, so release the MCP child explicitly here.
 		// The job object (process_windows.go) already covers hard kills, but a
 		// clean stop also frees 18089 immediately for an instant relaunch.
 		s.stopMCPOnShutdown()
-		log.Fatal(err)
+		log.Fatal(serveErr)
 	}
 }
 
@@ -448,44 +601,50 @@ func (s *Server) handleEnsureLocalAgent(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	info, err := s.ensureLocalAgent()
+	if err != nil {
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "timeout") {
+			status = http.StatusGatewayTimeout
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, info)
+}
 
+// ensureLocalAgent starts the Agent that runs on the Manager host. It is the
+// same work the desktop shell used to trigger through ensure_local_services;
+// web deployments have no shell, so the Manager calls it itself at startup.
+func (s *Server) ensureLocalAgent() (map[string]any, error) {
 	if s.localAgentHealthy() {
 		ver := s.localAgentVersionInfo()
 		if mismatch, _ := ver["mismatch"].(bool); !mismatch {
-			writeJSON(w, map[string]any{
+			return map[string]any{
 				"ok":       true,
 				"status":   "already_running",
 				"base_url": s.localAgentURL,
 				"version":  ver,
-			})
-			return
+			}, nil
 		}
 		if _, err := s.stopLocalAgentProcess(); err != nil {
-			http.Error(w, fmt.Sprintf("local agent version mismatch and restart failed: %v", err), http.StatusInternalServerError)
-			return
+			return nil, fmt.Errorf("local agent version mismatch and restart failed: %w", err)
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
 
-	if _, err := os.Stat(s.localAgentBin); err != nil {
-		http.Error(w, fmt.Sprintf("local-agent-bin not found: %v", err), http.StatusInternalServerError)
-		return
-	}
-	if _, err := os.Stat(s.localLoaderBin); err != nil {
-		http.Error(w, fmt.Sprintf("local-loader-bin not found: %v", err), http.StatusInternalServerError)
-		return
-	}
-	if _, err := os.Stat(s.localBusinessLoaderBin); err != nil {
-		http.Error(w, fmt.Sprintf("local-business-loader-bin not found: %v", err), http.StatusInternalServerError)
-		return
-	}
-	if _, err := os.Stat(s.localSeedLoaderBin); err != nil {
-		http.Error(w, fmt.Sprintf("local-seed-loader-bin not found: %v", err), http.StatusInternalServerError)
-		return
+	for _, bin := range []struct{ label, path string }{
+		{"local-agent-bin", s.localAgentBin},
+		{"local-loader-bin", s.localLoaderBin},
+		{"local-business-loader-bin", s.localBusinessLoaderBin},
+		{"local-seed-loader-bin", s.localSeedLoaderBin},
+	} {
+		if _, err := os.Stat(bin.path); err != nil {
+			return nil, fmt.Errorf("%s not found: %v", bin.label, err)
+		}
 	}
 	if err := os.MkdirAll(s.localRunWorkDir, 0o755); err != nil {
-		http.Error(w, fmt.Sprintf("mkdir local work dir failed: %v", err), http.StatusInternalServerError)
-		return
+		return nil, fmt.Errorf("mkdir local work dir failed: %v", err)
 	}
 
 	cmd := exec.Command(s.localAgentBin,
@@ -500,8 +659,7 @@ func (s *Server) handleEnsureLocalAgent(w http.ResponseWriter, r *http.Request) 
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
-		http.Error(w, fmt.Sprintf("failed to start local agent: %v", err), http.StatusInternalServerError)
-		return
+		return nil, fmt.Errorf("failed to start local agent: %v", err)
 	}
 	s.mu.Lock()
 	s.localAgentProcess = cmd.Process
@@ -510,18 +668,17 @@ func (s *Server) handleEnsureLocalAgent(w http.ResponseWriter, r *http.Request) 
 	for i := 0; i < 10; i++ {
 		time.Sleep(300 * time.Millisecond)
 		if s.localAgentHealthy() {
-			writeJSON(w, map[string]any{
+			return map[string]any{
 				"ok":       true,
 				"status":   "started",
 				"pid":      cmd.Process.Pid,
 				"base_url": s.localAgentURL,
 				"version":  s.localAgentVersionInfo(),
-			})
-			return
+			}, nil
 		}
 	}
 
-	http.Error(w, "local agent start timeout", http.StatusGatewayTimeout)
+	return nil, fmt.Errorf("local agent start timeout")
 }
 
 func (s *Server) handleStopLocalAgent(w http.ResponseWriter, r *http.Request) {
@@ -573,7 +730,7 @@ func (s *Server) stopLocalAgentProcess() (bool, error) {
 		}
 		return true, nil
 	}
-	pid, err := getListeningPID(18080)
+	pid, err := getListeningPID(defaultLocalAgentPort)
 	if err != nil || pid <= 0 {
 		return false, err
 	}
@@ -738,26 +895,31 @@ func (s *Server) localAgentVersionInfo() map[string]any {
 		"mismatch":         false,
 		"expected_version": expectedLocalAgentVersion,
 	}
-	pid, err := getListeningPID(18080)
-	if err != nil || pid <= 0 {
+	if !s.localAgentHealthy() {
 		info["reason"] = "not_running"
 		return info
 	}
 	info["running"] = true
-	info["pid"] = pid
+	// PID-based staleness checks are best effort: on Linux the Windows
+	// process-table probe is unavailable, and the health endpoint already
+	// proves the Agent is alive.
+	pid, _ := getListeningPID(localAgentPort(s.localAgentListen))
+	if pid > 0 {
+		info["pid"] = pid
+	}
 
-	startAt, err := getProcessStartTime(pid)
-	if err != nil {
-		info["reason"] = "start_time_unknown"
-		return info
+	var binStat os.FileInfo
+	var startAt time.Time
+	if pid > 0 {
+		if value, err := getProcessStartTime(pid); err == nil {
+			startAt = value
+			info["process_start"] = startAt.Format(time.RFC3339)
+		}
 	}
-	binStat, err := os.Stat(s.localAgentBin)
-	if err != nil {
-		info["reason"] = "local_bin_missing"
-		return info
+	if value, err := os.Stat(s.localAgentBin); err == nil {
+		binStat = value
+		info["local_bin_mtime"] = binStat.ModTime().Format(time.RFC3339)
 	}
-	info["process_start"] = startAt.Format(time.RFC3339)
-	info["local_bin_mtime"] = binStat.ModTime().Format(time.RFC3339)
 	if health := s.localAgentHealthInfo(); len(health) > 0 {
 		info["health"] = health
 		version := strings.TrimSpace(fmt.Sprintf("%v", health["version"]))
@@ -775,7 +937,7 @@ func (s *Server) localAgentVersionInfo() map[string]any {
 	}
 
 	// If local binary was rebuilt after process start, running process is old version.
-	if binStat.ModTime().After(startAt.Add(2 * time.Second)) {
+	if binStat != nil && !startAt.IsZero() && binStat.ModTime().After(startAt.Add(2*time.Second)) {
 		info["mismatch"] = true
 		info["reason"] = "binary_newer_than_process"
 		return info
@@ -888,6 +1050,22 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	startupGrace := !s.startedAt.IsZero() && time.Since(s.startedAt) <= reverseStartupGracePeriod
 	s.mu.Unlock()
+	// The local Agent never registers itself, so it would otherwise be
+	// invisible to the load-agent selectors even though it is running on this
+	// host. A real registration for the same endpoint wins over the synthetic
+	// entry, so a manually registered local Agent is not duplicated.
+	if local, ok := s.localAgentSummary(r.Host); ok {
+		duplicate := false
+		for _, existing := range list {
+			if strings.TrimSpace(existing.BaseURL) == strings.TrimSpace(local.BaseURL) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			list = append(list, sanitizeAgentForResponse(local))
+		}
+	}
 	writeJSON(w, map[string]any{"agents": list, "startup_grace": startupGrace})
 }
 
@@ -961,7 +1139,7 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 
 	managerIP := r.Host
 	if !strings.Contains(managerIP, ":") {
-		managerIP = fmt.Sprintf("%s:18081", managerIP)
+		managerIP = net.JoinHostPort(managerIP, strconv.Itoa(defaultManagerPort))
 	}
 	go s.deployAgent(req.Host, req.Port, req.User, req.Password, managerIP, listen)
 	writeJSON(w, map[string]string{"status": "deploying", "message": "Deployment started in background"})
@@ -971,7 +1149,7 @@ var agentListenHostPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 
 // normalizeAgentListen validates an Agent listen-address override such as
 // ":18082" or "127.0.0.1:18082" and returns the normalized form. An empty value
-// means "keep the installer default" (:18080). Anything that is not a plain
+// means "keep the installer default" (:60442). Anything that is not a plain
 // host:port is rejected rather than quoted, because the value is appended to a
 // remote shell pipeline.
 func normalizeAgentListen(raw string) (string, error) {
@@ -1002,10 +1180,14 @@ func agentInstallListenArgs(listen string) string {
 	return " -s -- --listen " + listen
 }
 
-func agentRemoteInstallCommand(managerIP, listen string) string {
+func (s *Server) agentRemoteInstallCommand(managerIP, listen string) string {
+	base := strings.TrimSpace(managerIP)
+	if !strings.Contains(base, "://") {
+		base = s.managerScheme() + "://" + base
+	}
 	return fmt.Sprintf(
-		"mkdir -p quic-agent && cd quic-agent && curl -fsSL http://%s/api/bundle/install.sh | bash%s",
-		managerIP, agentInstallListenArgs(listen),
+		"mkdir -p quic-agent && cd quic-agent && curl %s %s/api/bundle/install.sh | bash%s",
+		s.curlFlags(), base, agentInstallListenArgs(listen),
 	)
 }
 
@@ -1322,6 +1504,24 @@ func (s *Server) handleAgentRename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	displayName := strings.TrimSpace(req.DisplayName)
+	// The local Agent is synthetic (it never registers), so its display name is
+	// stored beside the Manager data instead of in the Agent store. Without
+	// this branch renaming the default node answered 404.
+	if strings.TrimSpace(req.ID) == LocalAgentID ||
+		(strings.TrimSpace(req.BaseURL) != "" &&
+			strings.TrimRight(strings.TrimSpace(req.BaseURL), "/") == strings.TrimRight(s.localAgentURL, "/")) {
+		if displayName == "" {
+			http.Error(w, "display_name is required", http.StatusBadRequest)
+			return
+		}
+		if err := s.setLocalAgentName(displayName); err != nil {
+			log.Printf("[web] rename local agent failed: %v", err)
+			http.Error(w, "failed to save display name", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "id": LocalAgentID, "display_name": displayName})
+		return
+	}
 	agent, ok := s.findAgentForUpdate(req.ID, req.BaseURL)
 	if !ok {
 		http.Error(w, "agent not found", http.StatusNotFound)
@@ -1647,6 +1847,12 @@ func (s *Server) handleOpenBundleFolder(w http.ResponseWriter, r *http.Request) 
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
+	if s.webMode {
+		// Headless deployment: the operator is on another machine, so opening
+		// the server's file manager is meaningless.
+		writeJSON(w, map[string]any{"ok": false, "path": dir, "error": "web 模式无法打开服务器目录"})
+		return
+	}
 	if runtime.GOOS == "windows" {
 		_ = exec.Command("explorer", dir).Start()
 	} else if runtime.GOOS == "darwin" {
@@ -1669,7 +1875,7 @@ func (s *Server) handleBundleInfo(w http.ResponseWriter, r *http.Request) {
 	// The manual shown in the GUI reuses this command verbatim. Carrying the
 	// listen override here keeps host:port knowledge in one place instead of
 	// letting the frontend rewrite the pipeline.
-	curlCommand := fmt.Sprintf("curl -fsSL %s/api/bundle/install.sh | sudo bash%s", base, agentInstallListenArgs(listen))
+	curlCommand := fmt.Sprintf("curl %s %s/api/bundle/install.sh | sudo bash%s", s.curlFlags(), base, agentInstallListenArgs(listen))
 	writeJSON(w, map[string]any{
 		"ok":                  true,
 		"bundle_version":      expectedLocalAgentVersion,
@@ -1789,7 +1995,7 @@ func managerPublicHost(requestHost string) string {
 	host, port, err := net.SplitHostPort(requestHost)
 	if err != nil {
 		host = requestHost
-		port = "18081"
+		port = strconv.Itoa(defaultManagerPort)
 	}
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "" {
 		if port == "" {
@@ -1830,11 +2036,28 @@ func managerPublicHost(requestHost string) string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
+func (s *Server) managerScheme() string {
+	if s.webTLS {
+		return "https"
+	}
+	return "http"
+}
+
+// curlFlags are the flags install commands use to fetch from this Manager.
+// The built-in certificate is self-signed, so https downloads need -k; a
+// deployment with a trusted certificate can edit the generated command.
+func (s *Server) curlFlags() string {
+	if s.webTLS {
+		return "-fsSLk"
+	}
+	return "-fsSL"
+}
+
 func (s *Server) managerPublicURL(requestHost string) string {
 	if strings.TrimSpace(s.publicURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(s.publicURL), "/")
 	}
-	return "http://" + managerPublicHost(requestHost)
+	return s.managerScheme() + "://" + managerPublicHost(requestHost)
 }
 
 // learnAgentManagerURL asks the Agent for the Manager URLs it actually polls
@@ -1909,9 +2132,9 @@ func (s *Server) managerPublicURLForAgent(agent Agent, requestHost string) strin
 	if source := localSourceIPv4ForHost(host); source != "" {
 		_, port, err := net.SplitHostPort(requestHost)
 		if err != nil || port == "" {
-			port = "18081"
+			port = strconv.Itoa(defaultManagerPort)
 		}
-		return "http://" + net.JoinHostPort(source, port)
+		return s.managerScheme() + "://" + net.JoinHostPort(source, port)
 	}
 	return s.managerPublicURL(requestHost)
 }
@@ -2106,9 +2329,13 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 	if isDiagAction && !s.authorizeMCPControl(w, r) {
 		return
 	}
-	agent, requestPath, found := s.findAgentByTarget(targetURL)
+	// Loopback callers (desktop shell, CLI, MCP child) may address a manually
+	// entered Agent. A remote web operator must target a registered Agent or the
+	// local Agent; otherwise this endpoint would forward arbitrary intranet
+	// requests on the operator's behalf.
+	agent, requestPath, found := s.findAgentByTarget(targetURL, isLoopbackPeer(r.RemoteAddr))
 	if !found {
-		http.Error(w, "target Agent not found", http.StatusNotFound)
+		http.Error(w, "target Agent not found or not allowed; register the Agent first", http.StatusNotFound)
 		return
 	}
 	requestBody := []byte(req.Body)
@@ -2283,7 +2510,7 @@ func (s *Server) deployAgent(host string, port int, user, password, managerIP, l
 	}
 	defer session.Close()
 
-	installCmd := agentRemoteInstallCommand(managerIP, listen)
+	installCmd := s.agentRemoteInstallCommand(managerIP, listen)
 	log.Printf("executing remote command: %s", installCmd)
 	_ = session.Run(installCmd)
 	log.Printf("deployment to %s finished", host)
@@ -2310,7 +2537,7 @@ func (s *Server) connectSSHManagedAgent(req sshAgentRequest) (Agent, *SSHTunnel,
 		req.RemoteAgentHost = "127.0.0.1"
 	}
 	if req.RemoteAgentPort <= 0 {
-		req.RemoteAgentPort = 18080
+		req.RemoteAgentPort = defaultLocalAgentPort
 	}
 	if strings.TrimSpace(req.InstallDir) == "" {
 		req.InstallDir = defaultSSHInstallDir(req.User)
@@ -2446,7 +2673,7 @@ func (s *Server) restoreSSHTunnels() {
 			Password:        agent.SSHPassword,
 			PrivateKey:      agent.SSHPrivateKey,
 			RemoteAgentHost: firstNonEmpty(agent.SSHRemoteHost, remoteHostFromURL(agent.RemoteAgentURL), "127.0.0.1"),
-			RemoteAgentPort: firstNonZero(agent.SSHRemotePort, remotePortFromURL(agent.RemoteAgentURL), 18080),
+			RemoteAgentPort: firstNonZero(agent.SSHRemotePort, remotePortFromURL(agent.RemoteAgentURL), defaultLocalAgentPort),
 			LocalPort:       firstNonZero(agent.SSHLocalPort, agent.AgentPort, 0),
 			InstallDir:      firstNonEmpty(agent.SSHInstallDir, defaultSSHInstallDir(agent.SSHUser)),
 			AuthToken:       agent.AuthToken,
@@ -3630,6 +3857,9 @@ func agentIdentityKey(a Agent) string {
 		// Older reverse registrations did not persist agent_port. Reverse
 		// Agents use the standard direct listener when they are also reachable
 		// through a direct address, so keep the legacy record mergeable.
+		// This is the port those historical records were installed with
+		// (18080), not the current default: current Agents report agent_port,
+		// so a new install never reaches this branch.
 		port = 18080
 	}
 	if host != "" && port > 0 {
@@ -3671,7 +3901,15 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
+// sameOriginOnly is set once, before the server starts, when the Manager hosts
+// the GUI itself. Every request then comes from the same origin, so answering
+// with a wildcard would only allow unrelated sites to drive the control plane.
+var sameOriginOnly bool
+
 func applyCORS(w http.ResponseWriter) {
+	if sameOriginOnly {
+		return
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS,PUT,DELETE")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Requested-With,Access-Control-Request-Private-Network")

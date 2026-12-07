@@ -119,7 +119,7 @@ func nextActions(code string) []string {
 		}
 	case "MANAGER_UNREACHABLE", "TRANSIENT_NET":
 		return []string{
-			"verify the Manager process and port 18081",
+			"verify the Manager process and port 60443",
 			"retry with backoff (3 attempts); if it still fails, report blocked rather than switching environment",
 		}
 	case "AGENT_UNAVAILABLE", "AGENT_OFFLINE":

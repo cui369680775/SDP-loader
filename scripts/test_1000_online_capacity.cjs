@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const MANAGER_URL = 'http://localhost:18081';
+const MANAGER_URL = 'http://localhost:60443';
 const AGENT_ID = 'agt-8402f3ae5203f6ec07c02bc3437b4455'; // 192.168.91.201
 const TARGET_AGENT_URL = `reverse://${AGENT_ID}`;
 

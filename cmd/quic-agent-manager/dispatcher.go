@@ -146,7 +146,12 @@ func dispatchDirectRequest(agent Agent, method, requestPath string, headers map[
 	return dispatchedAgentResponse{StatusCode: response.StatusCode, Headers: response.Header.Clone(), Body: data}, nil
 }
 
-func (s *Server) findAgentByTarget(targetURL string) (Agent, string, bool) {
+// findAgentByTarget resolves a proxy target. allowUnregisteredDirect controls
+// the address fallback: loopback callers (desktop shell, CLI, MCP) may address
+// a manually entered Agent, while a remote web operator must target an Agent
+// that is actually registered (or the local Agent), so the proxy cannot be
+// used as a generic intranet request forwarder.
+func (s *Server) findAgentByTarget(targetURL string, allowUnregisteredDirect bool) (Agent, string, bool) {
 	parsed, err := url.Parse(targetURL)
 	if err != nil {
 		return Agent{}, "", false
@@ -164,12 +169,21 @@ func (s *Server) findAgentByTarget(targetURL string) (Agent, string, bool) {
 			return agent, requestPath, true
 		}
 	}
+	// The Agent on the Manager host never registers itself; allow it explicitly
+	// so a single-node deployment can use it through the proxy.
+	if local := strings.TrimRight(strings.TrimSpace(s.localAgentURL), "/"); local != "" &&
+		(normalized == local || strings.HasPrefix(normalized, local+"/")) {
+		return Agent{ID: LocalAgentID, BaseURL: local, Name: "local", Transport: "local", Local: true}, requestPath, true
+	}
 	// A reverse target can only be served through a live command session, and a
 	// session exists only for an Agent the Manager still knows. Once an Agent is
 	// reinstalled its ID changes and the old base URL is gone from the inventory:
 	// fabricating an ID-less Agent here only produced a confusing
 	// "reverse Agent  is not connected" 502, so answer 404 with the real reason.
 	if strings.EqualFold(parsed.Scheme, "reverse") {
+		return Agent{}, "", false
+	}
+	if !allowUnregisteredDirect {
 		return Agent{}, "", false
 	}
 	return Agent{BaseURL: parsed.Scheme + "://" + parsed.Host}, requestPath, true

@@ -96,7 +96,7 @@ async function run() {
   console.log('UI 要素核查:', pageState);
 
   console.log('\n=== 4. 检查两端 Agent 在线状态 ===');
-  const managerBase = 'http://127.0.0.1:18081';
+  const managerBase = 'http://127.0.0.1:60443';
   const agentsList = await (await fetch(`${managerBase}/api/agent/list`)).json();
   const rawAgents = agentsList.agents || agentsList;
   const agent201 = rawAgents.find(a => a.host === '192.168.91.201');

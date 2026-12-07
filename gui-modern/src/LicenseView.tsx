@@ -16,6 +16,8 @@ import {
   readLicenseStartupFailure,
   restartLocalServices
 } from "./licenseBridge";
+import { WebLicensePanel } from "./WebLicensePanel";
+import { isWebMode } from "./webMode";
 
 const { Text, Paragraph } = Typography;
 
@@ -43,7 +45,14 @@ const RECORD_COLUMNS = [
   }
 ];
 
+// Web 模式下授权是服务端文件 + 页面导入，不能走 Tauri 的文件对话框；
+// 桌面壳仍使用原来的本地许可证页。
 export function LicenseView() {
+  if (isWebMode()) return <WebLicensePanel />;
+  return <DesktopLicenseView />;
+}
+
+function DesktopLicenseView() {
   const [path, setPath] = useState("");
   const [content, setContent] = useState<string | null>(null);
   const [startupFailure, setStartupFailure] = useState("");

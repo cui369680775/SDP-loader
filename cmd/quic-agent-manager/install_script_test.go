@@ -229,6 +229,18 @@ func TestAgentInstallerReinstallAppliesListenAndName(t *testing.T) {
 	}
 }
 
+// The shipped installer default must stay off 18080: cAdvisor publishes that
+// port on every SDP business node, so a default install there can never bind.
+func TestAgentInstallerDefaultListenAvoids18080(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `LISTEN=":60442"`) {
+		t.Fatalf("install-agent.sh default listen is not :60442")
+	}
+}
+
 func TestBundleRevisionTracksOnlyInstalledAgentRuntime(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "build-linux-bundle.ps1"))
 	if err != nil {

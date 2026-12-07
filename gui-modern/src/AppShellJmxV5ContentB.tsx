@@ -18,6 +18,7 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyReportDomain, RunDomain, ControlWorkStep, BusinessWorkStep, ClientWorkStep, TunnelWorkStep, CompositeWorkStep, AssetMode, BuildInfo, RemoteStartResponse, RemoteStatusResponse, RemoteJobFileResponse, DebugResult, BusinessDebugResult, BusinessLoadPhase, ReadinessRow, TunnelSampleRow, WireGuardClientHealthRow, DebugStepView, SSHAgentForm, RealBusinessAssetKind, RealBusinessFlowAssetOption, WireGuardContextStats, HistoryCompareRow, CsvShardInfo } from "./AppShellJmxV5Controller";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { RealBusinessFlowEditor } from "./RealBusinessFlowEditor";
+import { isWebMode } from "./webMode";
 
 function wireGuardModeMessage(agent: Agent): string {
   const capability = agent.capability_status?.wireguard_namespace;
@@ -1283,7 +1284,7 @@ export function AppShellJmxV5ContentB() {
                       >
                         <FieldGrid columns={3}>
                           <Field label="Agent 地址" required>
-                            <Input placeholder="http://192.168.91.201:18080" value={agentBaseUrl} onChange={(e) => setAgentBaseUrl(e.target.value)} />
+                            <Input placeholder="http://192.168.91.201:60442" value={agentBaseUrl} onChange={(e) => setAgentBaseUrl(e.target.value)} />
                           </Field>
                           <Field label="名称" hint="可选，便于在列表中识别节点">
                             <Input placeholder="可选" value={agentName} onChange={(e) => setAgentName(e.target.value)} />
@@ -1317,7 +1318,9 @@ export function AppShellJmxV5ContentB() {
                         <Button loading={runtimeCheckLoading} onClick={runRuntimeCheck}>环境自检</Button>
                         <Button onClick={showInstallCommand}>Agent 手册</Button>
                         <Button onClick={copyInstallCommand}>复制安装 / 更新命令</Button>
-                        <Button icon={<FolderOpenOutlined />} onClick={openOfflineBundleFolder}>打开离线安装包目录</Button>
+                        {isWebMode() ? null : (
+                          <Button icon={<FolderOpenOutlined />} onClick={openOfflineBundleFolder}>打开离线安装包目录</Button>
+                        )}
                       </Toolbar>
                       {!model.tunnel.reverse ? renderSSHManagedAgentPanel() : null}
                       <Table
@@ -1373,7 +1376,7 @@ export function AppShellJmxV5ContentB() {
                                     agentStatusTag(agent.status, agentsRefreshing)
                                   )}
                                   {agent.transport === "ssh_tunnel" ? <Tag color="geekblue">SSH托管</Tag> : null}
-                                  {agent.auth_configured ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
+                                  {agent.local ? <Tag color="green">本机</Tag> : agent.auth_configured ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
                                 </Space>
                                 <Text type="secondary" ellipsis>{agent.base_url || "-"}</Text>
                                 <Text type="secondary" ellipsis>ID: {agent.id || "-"}</Text>
@@ -1452,7 +1455,13 @@ export function AppShellJmxV5ContentB() {
                           actionCol({
                             title: "操作",
                             width: 112,
-                            render: (_: unknown, agent: Agent) => (
+                            render: (_: unknown, agent: Agent) => agent.local ? (
+                              <Space size={4}>
+                                <Tooltip title="本机节点随 Manager 安装，无需部署、更新或卸载">
+                                  <Button size="small" onClick={() => diagnoseAgent(agent)}>诊断</Button>
+                                </Tooltip>
+                              </Space>
+                            ) : (
                               <Space size={4}>
                                 {agent.status === "connecting" ? (
                                   <Tooltip title="Agent 正在等待反向心跳建立连接（预计数秒内自动连入），无需手动恢复">
@@ -1714,7 +1723,7 @@ export function AppShellJmxV5ContentB() {
                                 style={{ width: 280 }}
                                 value={model.run.remoteUrl}
                                 onChange={(event) => patchModel({ ...model, run: { ...model.run, remoteUrl: event.target.value } })}
-                                placeholder="http://127.0.0.1:18081"
+                                placeholder="http://127.0.0.1:60443"
                               />
                             </Toolbar>
                             {model.run.remoteEnabled ? (
@@ -2330,7 +2339,7 @@ export function AppShellJmxV5ContentB() {
                             style={{ width: 280 }}
                             value={model.run.remoteUrl}
                             onChange={(event) => patchModel({ ...model, run: { ...model.run, remoteUrl: event.target.value } })}
-                            placeholder="http://127.0.0.1:18081"
+                            placeholder="http://127.0.0.1:60443"
                           />
                           {!model.run.remoteEnabled ? <Text type="warning">WireGuard namespace 客户端池需要远程 Linux Agent。</Text> : null}
                         </Toolbar>
@@ -3664,7 +3673,7 @@ export function AppShellJmxV5ContentB() {
                 >
                   <FieldGrid columns={3}>
                     <Field label="Agent 地址" required>
-                      <Input placeholder="http://192.168.91.201:18080" value={agentBaseUrl} onChange={(e) => setAgentBaseUrl(e.target.value)} />
+                      <Input placeholder="http://192.168.91.201:60442" value={agentBaseUrl} onChange={(e) => setAgentBaseUrl(e.target.value)} />
                     </Field>
                     <Field label="名称" hint="可选，便于在列表中识别节点">
                       <Input placeholder="可选" value={agentName} onChange={(e) => setAgentName(e.target.value)} />
@@ -3727,7 +3736,7 @@ export function AppShellJmxV5ContentB() {
                             agentStatusTag(agent.status, agentsRefreshing)
                           )}
                           {agent.transport === "ssh_tunnel" ? <Tag color="geekblue">SSH托管</Tag> : null}
-                          {agent.auth_configured ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
+                          {agent.local ? <Tag color="green">本机</Tag> : agent.auth_configured ? <Tag color="blue">Token</Tag> : <Tag>无Token</Tag>}
                         </Space>
                         <Text type="secondary" ellipsis>{agent.base_url || "-"}</Text>
                         <Text type="secondary" ellipsis>ID: {agent.id || "-"}</Text>
@@ -3802,7 +3811,13 @@ export function AppShellJmxV5ContentB() {
                   actionCol({
                     title: "操作",
                     width: 112,
-                    render: (_: unknown, agent: Agent) => (
+                    render: (_: unknown, agent: Agent) => agent.local ? (
+                      <Space size={4}>
+                        <Tooltip title="本机节点随 Manager 安装，无需部署、更新或卸载">
+                          <Button size="small" onClick={() => diagnoseAgent(agent)}>诊断</Button>
+                        </Tooltip>
+                      </Space>
+                    ) : (
                       <Space size={4}>
                         {agent.status === "connecting" ? (
                           <Tooltip title="Agent 正在等待反向心跳建立连接（预计数秒内自动连入），无需操作">

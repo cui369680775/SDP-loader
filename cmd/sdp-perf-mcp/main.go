@@ -29,7 +29,7 @@ const Version = "0.1.0"
 func verifyManagerURL(raw string, argv []string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return fmt.Errorf("-manager is empty; expected something like http://127.0.0.1:18081")
+		return fmt.Errorf("-manager is empty; expected something like http://127.0.0.1:60443")
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
@@ -39,13 +39,13 @@ func verifyManagerURL(raw string, argv []string) error {
 		return fmt.Errorf("-manager %q must start with http:// or https://", trimmed)
 	}
 	if parsed.Host == "" {
-		return fmt.Errorf("-manager %q has no host:port; expected http://127.0.0.1:18081", trimmed)
+		return fmt.Errorf("-manager %q has no host:port; expected http://127.0.0.1:60443", trimmed)
 	}
 	for _, arg := range argv {
 		if strings.Contains(arg, " ") && strings.HasPrefix(strings.TrimSpace(arg), "-") {
 			return fmt.Errorf(
 				"argument %q contains spaces, which means the arguments were passed as one string; "+
-					"the host must split them (one argument per line), e.g. -manager then http://127.0.0.1:18081",
+					"the host must split them (one argument per line), e.g. -manager then http://127.0.0.1:60443",
 				arg)
 		}
 	}
@@ -53,7 +53,7 @@ func verifyManagerURL(raw string, argv []string) error {
 }
 
 func main() {
-	managerURL := flag.String("manager", "http://127.0.0.1:18081", "Manager base URL")
+	managerURL := flag.String("manager", "http://127.0.0.1:60443", "Manager base URL")
 	listen := flag.String("listen", "", "Serve MCP over HTTP on this address (e.g. 127.0.0.1:18089); empty means stdio")
 	toolStyle := flag.String("tool-name-style", "dotted", "Advertised tool names: dotted (diag.action) or underscore (diag_action)")
 	containerWrites := flag.Bool("allow-container-writes", false, "Enable state-changing container actions")

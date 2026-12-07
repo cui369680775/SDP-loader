@@ -1,5 +1,8 @@
 # sdp-perf-mcp 接入指南（给其他 Agent Harness 用）
 
+> 端口说明：Manager 默认端口已从 `18081` 调整为 `60443`。本文示例中的
+> `127.0.0.1:18081` 请按实际部署替换为 `127.0.0.1:60443`。
+
 本文回答一个问题：**除了 Codex，DeepSeek / Claude / 自研 Agent 怎么用上这套压测能力。**
 
 先记住结论：`sdp-perf-mcp.exe` 是一个标准 MCP Server，暴露 18 个工具。

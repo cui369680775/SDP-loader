@@ -157,11 +157,11 @@ if ($StartRuntime) {
   New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 
   try {
-    Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:18081/api/health" -TimeoutSec 2 | Out-Null
+    Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:60443/api/health" -TimeoutSec 2 | Out-Null
     Write-Host "[OK] manager already running"
   } catch {
     $args = @(
-      "-port", "18081",
+      "-port", "60443",
       "-local-agent-bin", $agent,
       "-local-loader-bin", $loader,
       "-local-business-loader-bin", $businessLoader,
@@ -175,13 +175,13 @@ if ($StartRuntime) {
 
   try {
     Step "Manager and local Agent health"
-    $health = Invoke-Json "http://127.0.0.1:18081/api/health"
+    $health = Invoke-Json "http://127.0.0.1:60443/api/health"
     if ($health.status -ne "ok") {
       throw "manager health failed: $($health | ConvertTo-Json -Compress)"
     }
     Write-Host "[OK] manager health"
 
-    $local = Invoke-Json "http://127.0.0.1:18081/api/local-agent/ensure" "POST"
+    $local = Invoke-Json "http://127.0.0.1:60443/api/local-agent/ensure" "POST"
     if (-not $local.base_url) {
       throw "local-agent ensure did not return base_url"
     }

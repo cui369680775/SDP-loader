@@ -16,7 +16,7 @@ Options:
   --label <key=value>    Agent label; may be repeated
   --install-dir <path>   Binary directory (default /opt/quic-remote)
   --config <path>        Config path (default /etc/sdp-perf-agent/agent.yaml)
-  --listen <addr>        Agent listen address (default :18080).
+  --listen <addr>        Agent listen address (default :60442).
                          User mode on a shared host should use a free port,
                          e.g. --listen 127.0.0.1:18081.
   --user-mode            Install without sudo: binaries + config under the
@@ -42,7 +42,7 @@ MODE="reverse"
 AGENT_NAME="$(hostname 2>/dev/null || echo sdp-agent)"
 INSTALL_DIR="/opt/quic-remote"
 CONFIG_PATH="/etc/sdp-perf-agent/agent.yaml"
-LISTEN=":18080"
+LISTEN=":60442"
 USER_MODE=0
 INSTALL_DIR_EXPLICIT=0
 CONFIG_PATH_EXPLICIT=0
@@ -520,6 +520,8 @@ if [ -f "$CONFIG_PATH" ]; then
   # failing to bind, and cloned machines kept one identical display name.
   # Only explicitly supplied values are rewritten; agent id, credentials,
   # roles and labels in the existing file are preserved.
+  TOKEN="${SDP_AGENT_TOKEN:-}"
+  ENROLLMENT_TOKEN="${SDP_AGENT_ENROLLMENT_TOKEN:-}"
   if [ "$LISTEN_EXPLICIT" = 1 ] || [ "$NAME_EXPLICIT" = 1 ]; then
     cfg_tmp="$CONFIG_PATH.tmp.$$"
     awk -v listen="$LISTEN" -v name="$AGENT_NAME" \
@@ -552,7 +554,81 @@ if [ -f "$CONFIG_PATH" ]; then
     fi
     rm -f "$cfg_tmp"
   fi
+  # Which Manager this Agent pointed at before the update decides whether the
+  # stored credential is still meaningful: the same Manager keeps honouring it,
+  # a different one has never seen it.
+  previous_manager="$(awk '
+    /^manager:/ { in_manager = 1; next }
+    in_manager && /^[[:space:]]*urls:/ { next }
+    in_manager && /^[[:space:]]*-/ {
+      line = $0
+      sub(/^[[:space:]]*-[[:space:]]*/, "", line)
+      gsub(/["\047]/, "", line)
+      print line
+      exit
+    }
+    in_manager && /^[^[:space:]]/ { exit }
+  ' "$CONFIG_PATH" 2>/dev/null || true)"
+  cfg_backup="$CONFIG_PATH.bak.$$"
+  cp -p "$CONFIG_PATH" "$cfg_backup" 2>/dev/null || true
+
   "$INSTALL_DIR/agentctl" -config "$CONFIG_PATH" manager set "$MANAGER_URL"
+  # Re-pointing an existing Agent at a Manager whose data directory is new
+  # leaves the old credential on disk; that Manager does not know it and
+  # rejects every poll. Refresh the tokens ONLY in that case: doing it on every
+  # re-install overwrites a perfectly good per-Agent credential with the shared
+  # enrollment token, and the Manager answers every poll with HTTP 401.
+  if [ -n "$TOKEN" ] || [ -n "$ENROLLMENT_TOKEN" ]; then
+    if [ "${previous_manager%/}" != "${MANAGER_URL%/}" ]; then
+      cfg_tmp="$CONFIG_PATH.tmp.$$"
+      if awk -v auth="$TOKEN" -v enroll="$ENROLLMENT_TOKEN" '
+        BEGIN { have_auth = (auth != ""); have_enroll = (enroll != "") }
+        /^[[:space:]]+auth_token:/ && have_auth {
+          match($0, /^[[:space:]]+/)
+          printf "%sauth_token: '\''%s'\''\n", substr($0, 1, RLENGTH), auth
+          next
+        }
+        /^[[:space:]]+enrollment_token:/ && have_enroll {
+          match($0, /^[[:space:]]+/)
+          printf "%senrollment_token: '\''%s'\''\n", substr($0, 1, RLENGTH), enroll
+          next
+        }
+        { print }
+      ' "$CONFIG_PATH" > "$cfg_tmp"; then
+        cat "$cfg_tmp" > "$CONFIG_PATH"
+        echo ">> Manager 已变更（${previous_manager:-未配置} -> $MANAGER_URL），接入凭据已更新"
+      fi
+      rm -f "$cfg_tmp"
+    else
+      echo ">> Manager 未变更，保留该 Agent 已有的凭据"
+    fi
+  fi
+  # Manager 使用内置自签名证书时必须跳过校验，否则反向会话会一直 TLS 失败。
+  if [ "${MANAGER_URL#https://}" != "$MANAGER_URL" ] && ! grep -q '^[[:space:]]*insecure_skip_verify:' "$CONFIG_PATH"; then
+    cfg_tmp="$CONFIG_PATH.tmp.$$"
+    if awk '
+      /^[[:space:]]+transport:/ {
+        print
+        match($0, /^[[:space:]]+/)
+        printf "%sinsecure_skip_verify: true\n", substr($0, 1, RLENGTH)
+        found = 1
+        next
+      }
+      { print }
+      END { if (!found) exit 3 }
+    ' "$CONFIG_PATH" > "$cfg_tmp"; then
+      cat "$cfg_tmp" > "$CONFIG_PATH"
+    fi
+    rm -f "$cfg_tmp"
+  fi
+  # A rewrite that produces unparsable YAML takes the Agent offline silently:
+  # systemd restarts it every 5s and the only symptom is a 401/timeout in the
+  # Manager. Validate here and fall back to the previous file instead.
+  if ! "$INSTALL_DIR/agentctl" -config "$CONFIG_PATH" config validate >/dev/null 2>&1; then
+    echo "[WARN] 重写后的 Agent 配置校验失败，已恢复原配置：$CONFIG_PATH" >&2
+    if [ -f "$cfg_backup" ]; then cat "$cfg_backup" > "$CONFIG_PATH"; fi
+  fi
+  rm -f "$cfg_backup"
 else
   TOKEN="${SDP_AGENT_TOKEN:-}"
   ENROLLMENT_TOKEN="${SDP_AGENT_ENROLLMENT_TOKEN:-}"
@@ -565,7 +641,11 @@ else
     printf 'listen: "%s"\n' "$LISTEN"
     printf 'public_url: ""\n'
     printf 'work_dir: "%s/remote-jobs"\n' "$INSTALL_DIR"
-    printf 'manager:\n  urls:\n    - "%s"\n  transport: "%s"\n  auth_token: '\''%s'\''\n  enrollment_token: '\''%s'\''\n' "$MANAGER_URL" "$MODE" "$TOKEN" "$ENROLLMENT_TOKEN"
+    printf 'manager:\n  urls:\n    - "%s"\n  transport: "%s"\n' "$MANAGER_URL" "$MODE"
+    if [ "${MANAGER_URL#https://}" != "$MANAGER_URL" ]; then
+      printf '  insecure_skip_verify: true\n'
+    fi
+    printf '  auth_token: '\''%s'\''\n  enrollment_token: '\''%s'\''\n' "$TOKEN" "$ENROLLMENT_TOKEN"
     printf 'binaries:\n  loader: "%s/quic-loader"\n  business_loader: "%s/business-loader"\n  seed_loader: "%s/seed-loader"\n  wg_loader: "%s/wg-loader"\n  wireguard_go: "%s/wireguard-go"\n  iperf3: "%s/iperf3"\n' "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR"
     printf 'allowed_roles:\n'
     for role in "${ROLES[@]}"; do printf '  - "%s"\n' "$role"; done

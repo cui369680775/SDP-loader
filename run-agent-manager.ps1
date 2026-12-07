@@ -91,4 +91,4 @@ if (-not $bundleDir) {
   Write-Host "[WARN] run build-linux-bundle.ps1 first"
 }
 
-& $bin -port 18081 -work-dir $dataDir -store (Join-Path $dataDir "agents.json") -bundle-dir $bundleDir -local-agent-bin $localAgent -local-loader-bin $localLoader -local-business-loader-bin $localBusinessLoader -local-seed-loader-bin $localSeedLoader -local-work-dir (Join-Path $root "remote-jobs") -local-agent-url "http://127.0.0.1:18080" -local-agent-listen ":18080"
+& $bin -port 60443 -work-dir $dataDir -store (Join-Path $dataDir "agents.json") -bundle-dir $bundleDir -local-agent-bin $localAgent -local-loader-bin $localLoader -local-business-loader-bin $localBusinessLoader -local-seed-loader-bin $localSeedLoader -local-work-dir (Join-Path $root "remote-jobs") -local-agent-url "http://127.0.0.1:60442" -local-agent-listen ":60442"

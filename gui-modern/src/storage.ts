@@ -3,8 +3,11 @@ import type { AppModel } from "./types";
 import { normalizeLoadModel, normalizeUnifiedLoadPlan } from "./loadModel";
 import { migrateLegacyWorkloadPlan, validateWorkloadPlan } from "./workloadPlan";
 import { deriveRealBusinessJourney, normalizeRealBusinessJourney } from "./realBusinessJourney";
+import { queueWebModelSave } from "./webModel";
+import { resolveManagerBase } from "./webMode";
 
 const KEY = "quic-loader-modern-model-v1";
+export const MODEL_STORAGE_KEY = KEY;
 
 function normalizeCsvPath(csvPath: unknown): string {
   const raw = String(csvPath || "").trim();
@@ -207,7 +210,9 @@ export function loadModel(): AppModel {
     const run = {
       ...DEFAULT_MODEL.run,
       ...(parsed.run || {}),
-      remoteUrl: (parsed.run?.remoteUrl || DEFAULT_MODEL.run.remoteUrl).replace(":18080", ":18081"),
+      // Web 模式下 Manager 就是页面源站：把历史配置里的回环地址换成源站，
+      // 输入框显示与实际请求保持一致。
+      remoteUrl: resolveManagerBase((parsed.run?.remoteUrl || DEFAULT_MODEL.run.remoteUrl).replace(":18080", ":60443")),
       selectedAgentIds: parsed.run?.selectedAgentIds || [],
       agentWeights: parsed.run?.agentWeights || {},
       agentTokens: parsed.run?.agentTokens || {}
@@ -383,17 +388,22 @@ function compactPersistedModel(model: AppModel): AppModel {
 
 export function saveModel(model: AppModel): void {
   const persisted = serializePersistedModel(model);
+  let payload = JSON.stringify(persisted);
   try {
-    localStorage.setItem(KEY, JSON.stringify(persisted));
+    localStorage.setItem(KEY, payload);
   } catch (error) {
     if (!(error instanceof DOMException) || error.name !== "QuotaExceededError") {
       console.warn("测试配置持久化失败", error);
+      queueWebModelSave(payload);
       return;
     }
     try {
-      localStorage.setItem(KEY, JSON.stringify(compactPersistedModel(model)));
+      payload = JSON.stringify(compactPersistedModel(model));
+      localStorage.setItem(KEY, payload);
     } catch (compactError) {
       console.warn("压缩后的测试配置仍无法持久化", compactError);
     }
   }
+  // Web 模式下再镜像一份到 Manager 主机；桌面版这里是空操作。
+  queueWebModelSave(payload);
 }

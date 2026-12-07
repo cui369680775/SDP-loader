@@ -54,8 +54,8 @@ set "ROOT=%~dp0"
 set "ROOT=%ROOT:~0,-1%"
 
 echo [2/3] Checking manager and local agent...
-call :ensure_service "QUIC-Agent-Manager" 18081 "quic-agent-manager.exe" "quic-agent-manager.exe -port 18081"
-call :ensure_service "QUIC-Remote-Agent" 18080 "quic-remote-agent.exe" "quic-remote-agent.exe -listen :18080 -loader-bin ./quic-loader.exe -business-loader-bin ./business-loader.exe -seed-loader-bin ./seed-loader.exe"
+call :ensure_service "QUIC-Agent-Manager" 60443 "quic-agent-manager.exe" "quic-agent-manager.exe -port 60443"
+call :ensure_service "QUIC-Remote-Agent" 60442 "quic-remote-agent.exe" "quic-remote-agent.exe -listen :60442 -loader-bin ./quic-loader.exe -business-loader-bin ./business-loader.exe -seed-loader-bin ./seed-loader.exe"
 
 echo [3/3] Starting frontend dev server...
 start "QUIC-Frontend" cmd /k "cd /d %~dp0gui-modern && npm run dev"
@@ -63,8 +63,8 @@ start "QUIC-Frontend" cmd /k "cd /d %~dp0gui-modern && npm run dev"
 echo.
 echo ========================================
 echo Services started:
-echo - Manager: http://127.0.0.1:18081
-echo - Local Agent: http://127.0.0.1:18080
+echo - Manager: http://127.0.0.1:60443
+echo - Local Agent: http://127.0.0.1:60442
 echo - Frontend: http://127.0.0.1:5178
 echo ========================================
 echo.

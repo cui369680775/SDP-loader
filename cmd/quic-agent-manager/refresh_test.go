@@ -66,3 +66,12 @@ func TestProbeAgentHealthReadsListenerPortWithoutReplacingSSHTunnelPort(t *testi
 		})
 	}
 }
+
+// The local Agent runs on the same machine as the Manager and of every tool the
+// operator already has installed; 18080 collided often enough that it must not
+// come back as the default.
+func TestDefaultLocalAgentPortAvoids18080(t *testing.T) {
+	if defaultLocalAgentPort != 60442 {
+		t.Fatalf("defaultLocalAgentPort = %d, want 60442", defaultLocalAgentPort)
+	}
+}

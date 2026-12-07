@@ -10,6 +10,8 @@ export interface Agent {
   base_url: string;
   status: string;
   last_seen: string;
+  /** Manager 自己托管的“本机”压测节点，不能部署/更新/删除。 */
+  local?: boolean;
   last_error?: string;
   version?: string;
   bundle_revision?: string;

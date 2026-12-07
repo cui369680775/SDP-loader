@@ -35,6 +35,7 @@ import { upsertManagerHistory } from "./managerClient";
 import { acceptanceServicePorts, agentResourceGate, assertAcceptanceServicePorts, capacityBannerVerdict, evaluateCapacityAcceptance, evaluateTunnelAcceptance, hasUdpReceiverProof, isReusableWireGuardPool, isStaleWireGuardPool, nextCapacityPeakProbe, nextTunnelPeakProbe, readyWireGuardNamespace, resolvePeakProbeBounds, runningTunnelServerJobIds, tunnelServerStatusMatchesPort, udpOfferMbps, wireGuardNamespaceFromStatus, type CapacityAcceptanceMetric } from "./acceptanceTask";
 import { allocateTunnelServerPorts, isWireGuardContextUsable, planWireGuardPoolAllocation, resolvePoolTargetClients, resolvePoolTopUpPlan, resolveWireGuardPoolStartMode, summarizeWireGuardContextContent, wireGuardPoolUsableClients, type WireGuardPoolStartMode } from "./appShellDataHelpers";
 import { PersistentHoverChart } from "./ui/PersistentHoverChart";
+import { resolveManagerBase } from "./webMode";
 import { checkIperfServerRbac, checkTargetRbac } from "./rbacCheck";
 import { RbacBlockModal } from "./RbacBlockModal";
 import { reconstructConnectionTimeline, concurrentConnectionsTrendOption, connectionRateAndQualityOption, newConnectionsRateTrendOption, onlineUsersTrendOption, type OnlineUsersPoint } from "./connectionMonitoring";
@@ -762,7 +763,7 @@ export function AcceptanceTaskView() {
 			if (historyId) {
 				const updated = updateRunHistory(historyId, { acceptanceVerdicts: getAcceptanceVerdicts().filter((verdict) => verdict.testRunId === historyId) });
 				if (updated) {
-					const base = (model?.run?.remoteUrl || "http://127.0.0.1:18081").replace(/\/+$/, "");
+					const base = resolveManagerBase(model?.run?.remoteUrl);
 					upsertManagerHistory(base, updated).catch(() => undefined);
 				}
 			}

@@ -268,7 +268,7 @@ $En = @{
   tip_skip_tls = "Skip TLS certificate verification (useful in test env/self-signed cert)."
   tip_enable_precheck = "Run authInfo precheck first to filter valid users."
   tip_remote_mode = "Run load test on Linux remote agent instead of local host."
-  tip_remote_url = "Remote agent URL, e.g. http://192.168.1.10:18080."
+  tip_remote_url = "Remote agent URL, e.g. http://192.168.1.10:60442."
   tip_pull_interval = "Polling interval for live metrics from remote agent."
   run = "Run"
   stop_local = "Stop Local"
@@ -452,7 +452,7 @@ $form.Controls.Add($cbRemoteMode)
 
 $lblRemoteUrl = New-Label "" 120 $y 85
 $form.Controls.Add($lblRemoteUrl)
-$tbRemoteUrl = New-TextBox "http://127.0.0.1:18080" 205 $y 260
+$tbRemoteUrl = New-TextBox "http://127.0.0.1:60442" 205 $y 260
 $form.Controls.Add($tbRemoteUrl)
 
 $lblPull = New-Label "" 470 $y 80

@@ -46,12 +46,21 @@ func TestNormalizeAgentListen(t *testing.T) {
 }
 
 func TestAgentRemoteInstallCommandListenOverride(t *testing.T) {
+	server := &Server{}
 	base := "mkdir -p quic-agent && cd quic-agent && curl -fsSL http://172.11.3.16:18081/api/bundle/install.sh | bash"
-	if got := agentRemoteInstallCommand("172.11.3.16:18081", ""); got != base {
+	if got := server.agentRemoteInstallCommand("172.11.3.16:18081", ""); got != base {
 		t.Fatalf("command without listen = %q, want %q", got, base)
 	}
-	if got, want := agentRemoteInstallCommand("172.11.3.16:18081", ":18082"), base+" -s -- --listen :18082"; got != want {
+	if got, want := server.agentRemoteInstallCommand("172.11.3.16:18081", ":18082"), base+" -s -- --listen :18082"; got != want {
 		t.Fatalf("command with listen = %q, want %q", got, want)
+	}
+
+	// A web Manager serves TLS with a self-signed certificate: the generated
+	// command must use https and tolerate that certificate.
+	tlsServer := &Server{webTLS: true}
+	tlsBase := "mkdir -p quic-agent && cd quic-agent && curl -fsSLk https://172.11.3.16:60443/api/bundle/install.sh | bash"
+	if got := tlsServer.agentRemoteInstallCommand("172.11.3.16:60443", ""); got != tlsBase {
+		t.Fatalf("tls command = %q, want %q", got, tlsBase)
 	}
 }
 

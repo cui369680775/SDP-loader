@@ -119,7 +119,7 @@ function Assert-PortFree {
 function Start-QuicManager {
   param([string]$RootDir)
 
-  $managerPort = 18081
+  $managerPort = 60443
   $healthUrl = "http://127.0.0.1:$managerPort/api/health"
   try {
     Invoke-WebRequest -UseBasicParsing $healthUrl -TimeoutSec 2 | Out-Null
@@ -147,7 +147,7 @@ function Start-QuicManager {
   }
 
   $args = @(
-    "-port", "18081",
+    "-port", "60443",
     "-work-dir", (Join-Path $RootDir "manager-data"),
     "-store", (Join-Path $RootDir "manager-data\agents.json"),
     "-history-store", (Join-Path $RootDir "manager-data\run-history.json"),
@@ -180,7 +180,7 @@ function Stop-QuicLocalRuntime {
     Write-Host "[INFO] quic-agent-manager was not started by this launcher; skip runtime shutdown."
     return
   }
-  $managerPort = 18081
+  $managerPort = 60443
   $stopUrl = "http://127.0.0.1:$managerPort/api/local-runtime/stop"
   try {
     Invoke-WebRequest -UseBasicParsing -Method Post $stopUrl -TimeoutSec 3 | Out-Null

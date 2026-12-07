@@ -26,10 +26,12 @@ import { AIDiagnosticsView } from "./AIDiagnosticsView";
 import { LicenseView } from "./LicenseView";
 import { LicenseGate } from "./LicenseGate";
 import { AppUsageGuideView } from "./AppUsageGuideView";
-import { FieldTimeOutlined, LinkOutlined, QuestionCircleOutlined, ReadOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
+import { FieldTimeOutlined, LinkOutlined, LockOutlined, LogoutOutlined, QuestionCircleOutlined, ReadOutlined, RobotOutlined, SafetyCertificateOutlined, SyncOutlined, TeamOutlined } from "@ant-design/icons";
 import { formatDispatchBytes, useDispatchProgress } from "./dispatchProgress";
 import { collectPendingStopTargets, summarizePendingTargets } from "./pendingTasks";
 import { BuildFreshnessBanner } from "./BuildFreshnessBanner";
+import { WebPasswordDialog } from "./WebPasswordDialog";
+import { isWebLoginRequired, logoutWeb } from "./webAuth";
 
 export function AppShellJmxV5Layout() {
   const dispatchProgress = useDispatchProgress();
@@ -1186,6 +1188,8 @@ export function AppShellJmxV5Layout() {
     setAcceptanceSubMetric,
   } = useAppShellJmxV5Context();
 
+  const [webPasswordOpen, setWebPasswordOpen] = useState(false);
+
   const onlineAgentCount = (pressureTestAgents || []).filter((agent) => agent.status === "online").length;
   const isAnyTestRunning = Boolean(tunnelRunning || running || wireGuardClientsRunning || businessRunning || compositeRunning);
 
@@ -1377,6 +1381,12 @@ export function AppShellJmxV5Layout() {
                 items: [
                   { key: "guide", label: "新手使用向导", icon: <ReadOutlined /> },
                   { key: "about", label: "关于本平台", icon: <QuestionCircleOutlined /> },
+                  ...(isWebLoginRequired()
+                    ? [
+                        { key: "change-secret", label: "修改密码", icon: <LockOutlined /> },
+                        { key: "logout", label: "退出登录", icon: <LogoutOutlined /> }
+                      ]
+                    : []),
                   { type: "divider" },
                   { key: "license", label: "License授权", icon: <SafetyCertificateOutlined /> }
                 ],
@@ -1395,6 +1405,12 @@ export function AppShellJmxV5Layout() {
                   if (key === "license") {
                     setView("license");
                   }
+                  if (key === "change-secret") {
+                    setWebPasswordOpen(true);
+                  }
+                  if (key === "logout") {
+                    void logoutWeb().finally(() => window.location.reload());
+                  }
                 }
               }}
             >
@@ -1408,6 +1424,7 @@ export function AppShellJmxV5Layout() {
           </Space>
         </div>
       </header>
+      <WebPasswordDialog open={webPasswordOpen} onClose={() => setWebPasswordOpen(false)} />
       <BuildFreshnessBanner buildInfo={buildInfo} />
       <Layout className="tree-layout">
         <Sider width={232} breakpoint="md" collapsedWidth={0} className="tree-sider">

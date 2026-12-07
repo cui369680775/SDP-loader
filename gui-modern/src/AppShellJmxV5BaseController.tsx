@@ -17,6 +17,7 @@ import { syncContractEnvironments, toContractEnvironments } from "./contractSync
 import { downloadText } from "./download";
 import { probeLicense, readLicenseStartupFailure } from "./licenseBridge";
 import { isLicenseBlocking } from "./licenseStatus";
+import { resolveManagerBase } from "./webMode";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, openBundleFolder, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
 import { buildCsvReport, buildHtmlReport, buildJsonReport, buildMarkdownReport, type BusinessReportData, type ControlTrendReportPoint, type ReportDomain, type ReportMeta, type ReportMetricMappingRow, type ReportScope, type WireGuardClientAuditReportRow, type WireGuardClientsReportData } from "./reportExport";
 import { combineMonitoringSnapshots, constrainMonitoringSnapshot, formatCategrafDeploymentFailures, mergeCategrafDeployments, mergeMonitoringSnapshot, newlyTerminalCategrafDeployments, pendingCategrafDeployments, troubledCategrafDeployments } from "./monitoringClient";
@@ -286,14 +287,15 @@ type AppShellJmxV5BaseFutureDependencies = {
   phaseFromAllJobs: (quicJobs: ExecutionJob[], tunnels: TunnelExecutionJob[]) => RunPhase;
 };
 
-// Agent 手册里允许改监听端口：业务节点上 18080 常被 cAdvisor 占用，
-// 安装脚本因此起不来。端口改动交给 Manager 重新生成命令，前端不改写命令文本。
+// Agent 手册里允许改监听端口：默认 60442 已经避开了 18080 这类常被占用的端口
+// （业务节点上 18080 是 cAdvisor 的 docker-proxy），个别机器还冲突时再手工指定。
+// 端口改动交给 Manager 重新生成命令，前端不改写命令文本。
 function AgentManualContent({ managerBase, initialCommand, enrollmentToken }: { managerBase: string; initialCommand: string; enrollmentToken: string }) {
   const [listenPort, setListenPort] = useState("");
   const [command, setCommand] = useState(initialCommand);
   const [commandError, setCommandError] = useState("");
   const port = listenPort.trim();
-  const healthPort = port || "18080";
+  const healthPort = port || "60442";
 
   useEffect(() => {
     if (!port) {
@@ -320,12 +322,12 @@ function AgentManualContent({ managerBase, initialCommand, enrollmentToken }: { 
       <Space size={8} wrap>
         <Input
           addonBefore="监听端口"
-          placeholder="默认 18080"
+          placeholder="默认 60442"
           value={listenPort}
           style={{ width: 220 }}
           onChange={(e) => setListenPort(e.target.value)}
         />
-        <Typography.Text type="secondary">18080 已被占用时（业务节点上的 cAdvisor 就监听 18080），改填 18082 再复制命令。</Typography.Text>
+        <Typography.Text type="secondary">留空即默认 60442；如果目标机上这个端口也被占用，再填一个空闲端口。</Typography.Text>
       </Space>
       {commandError ? <Typography.Text type="warning">{commandError}</Typography.Text> : null}
       <pre style={{ background: "#f5f5f5", padding: 12, borderRadius: 4, whiteSpace: "pre-wrap" }}>
@@ -334,7 +336,7 @@ function AgentManualContent({ managerBase, initialCommand, enrollmentToken }: { 
 # 如果列表中显示“旧版/未知/需升级”，请重新执行下面命令。
 # 安装脚本会自动检测并尝试安装 iproute2/iproute 与 wireguard-tools，用于多 WireGuard 客户端 namespace 验证。
 # 正式 systemd 服务名为 sdp-perf-agent.service；quic-remote-agent 是二进制名，不是服务名。
-# 监听端口: ${healthPort}${port ? "（18080 被占用时的替代端口）" : "（默认）"}
+# 监听端口: ${healthPort}${port ? "（自定义）" : "（默认）"}
 # Manager 已自动生成本机 enrollment token，下面命令已带上该 token，可直接复制执行；
 # 该 token 相当于 Agent 的入网凭证，请勿泄露给非授权人员。当前 token: ${enrollmentToken || "(获取中，可点击“复制安装/更新命令”重试)"}
 ${command}
@@ -743,7 +745,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   const wireGuardHoldMonitoringRef = useRef(false);
   const tunnelHoldMonitoringRef = useRef(false);
   const wireGuardPoolHistoryIdRef = useRef("");
-  const managerBase = (model.run.remoteUrl || "http://127.0.0.1:18081").replace(/\/+$/, "");
+  const managerBase = resolveManagerBase(model.run.remoteUrl);
   // 测试环境支持多套配置：model.environment 始终是「当前生效环境」（执行配置实际使用的），
   // model.environments 保存全部环境，model.activeEnvironmentId 指向生效的那条。
   const environmentList = useMemo(() => {
@@ -862,10 +864,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
     };
   };
   const isLocalAgentTarget = (baseUrl = "") => {
-    const host = safeUrlHostname(baseUrl || "http://127.0.0.1:18080").toLowerCase();
+    const host = safeUrlHostname(baseUrl || "http://127.0.0.1:60442").toLowerCase();
     return !host || host === "127.0.0.1" || host === "localhost" || host === "::1";
   };
-  const csvPathForAgentTarget = (csvPath: string, targetBaseUrl = "http://127.0.0.1:18080") => {
+  const csvPathForAgentTarget = (csvPath: string, targetBaseUrl = "http://127.0.0.1:60442") => {
     if ((csvContent || csvPathPreview?.content || "").trim()) return csvPath;
     if (isLocalAgentTarget(targetBaseUrl) && csvPathPreview?.path && !csvPathPreview.error) {
       return csvPathPreview.path;
@@ -1076,7 +1078,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       return target.base_url;
     }
     const ensured = await ensureManagedLocalAgent();
-    return ensured.base_url || "http://127.0.0.1:18080";
+    return ensured.base_url || "http://127.0.0.1:60442";
   };
 
   const stopSeedDataJob = async () => {
@@ -1601,7 +1603,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       }
       const receiverURL = resolvedCategrafReceiverUrl(targetAgent, "", [targetAgentID]);
       if (!receiverURL) {
-        return failMonitoringStart("系统无法确认 Categraf 采集端 " + agentDisplayName(targetAgent) + " 的实际监听端口；请刷新终端状态，确认 Agent 已上报监听端口。系统不会默认使用 18080。");
+        return failMonitoringStart("系统无法确认 Categraf 采集端 " + agentDisplayName(targetAgent) + " 的实际监听端口；请刷新终端状态，确认 Agent 已上报监听端口。系统不会默认使用 60442。");
       }
       categrafReceivers[targetAgentID] = receiverURL;
     }
@@ -2399,7 +2401,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
   };
 
   const showInstallCommand = async () => {
-    let command = "curl -fsSL http://<manager-ip>:18081/api/bundle/install.sh | sudo env SDP_AGENT_ENROLLMENT_TOKEN='<token>' bash";
+    let command = "curl -fsSLk https://<manager-ip>:60443/api/bundle/install.sh | sudo env SDP_AGENT_ENROLLMENT_TOKEN='<token>' bash";
     let enrollmentToken = "";
     try {
       const data = await fetchBundleInfo(managerBase);
@@ -2455,9 +2457,9 @@ tar -xzf sdp-agent-v<版本>-<架构>.tar.gz
 cd sdp-agent-v<版本>-<架构>
 
 # 3. 执行一键安装（内置标准凭证，免手动输入 Token）
-sudo ./install.sh http://<本机IP>:18081
+sudo ./install.sh https://<本机IP>:60443
 # 无 sudo 的监控/mock 节点：
-./install.sh --manager-url http://<本机IP>:18081 --user-mode --name srv-monitor-01`}
+./install.sh --manager-url https://<本机IP>:60443 --user-mode --name srv-monitor-01`}
               </pre>
             </Typography.Paragraph>
           </Space>
@@ -2577,7 +2579,7 @@ sudo ./install.sh http://<本机IP>:18081
         scenario_name: "scenario.debug.json"
       };
       const ensuredData = await ensureManagedLocalAgent();
-      const localBaseUrl = ensuredData.base_url || "http://127.0.0.1:18080";
+      const localBaseUrl = ensuredData.base_url || "http://127.0.0.1:60442";
       let parsed: any;
       try {
         parsed = await proxyAgent(localBaseUrl, "/api/run/start", "POST", payload);

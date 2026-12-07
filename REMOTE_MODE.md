@@ -2,7 +2,10 @@
 
 本文说明当前 SDP 压测工具的 Linux Agent 安装、服务管理、升级和排障方式。
 
-推荐使用 **reverse 反向连接模式**：Linux Agent 主动连接 Manager，GUI 通过 Manager 调度 Agent。这样不要求 Manager 能直接访问 Agent 的 `18080` 端口，适合跨网段和生产环境。
+> 端口说明：Manager 默认端口已从 `18081` 调整为 `60443`。本文后续命令中的
+> `18081` 均为历史示例，请按实际 Manager 端口替换；Agent 自身端口缺省为 `60442`（旧版本 `18080`）。
+
+推荐使用 **reverse 反向连接模式**：Linux Agent 主动连接 Manager，GUI 通过 Manager 调度 Agent。这样不要求 Manager 能直接访问 Agent 的 `60442` 端口，适合跨网段和生产环境。
 
 ## 1. 构建 Linux Agent 包
 
@@ -55,7 +58,7 @@ sudo env SDP_AGENT_ENROLLMENT_TOKEN='<token>' bash /tmp/sdp-agent-install.sh
 安装目录：/opt/quic-remote
 配置文件：/etc/sdp-perf-agent/agent.yaml
 systemd 服务：sdp-perf-agent.service
-本地健康端口：18080
+本地健康端口：60442
 ```
 
 首次安装默认使用 Linux 主机名作为显示名称。安装完成后可以在 GUI“终端管理”中修改显示名称；建议统一使用 `sdp-agent-xxx` 格式。
@@ -83,7 +86,7 @@ sudo journalctl -u sdp-perf-agent -f
 本机健康检查：
 
 ```bash
-curl -fsS http://127.0.0.1:18080/health
+curl -fsS http://127.0.0.1:60442/health
 ```
 
 查看 Agent 自检信息：
@@ -140,7 +143,7 @@ sudo systemctl status sdp-perf-agent
 ```bash
 sudo systemctl status sdp-perf-agent --no-pager
 sudo journalctl -u sdp-perf-agent -n 100 --no-pager
-curl -fsS http://127.0.0.1:18080/health
+curl -fsS http://127.0.0.1:60442/health
 ```
 
 如果本地健康正常但 Manager 仍显示离线，检查 Linux 节点到 Manager 的网络、防火墙和 DNS：
@@ -157,7 +160,7 @@ curl -fsS http://<manager-host>:18081/api/health
 curl -fsSL http://<manager-host>:18081/api/bundle/install.sh -o /tmp/sdp-agent-install.sh
 sudo env SDP_AGENT_ENROLLMENT_TOKEN='<token>' bash /tmp/sdp-agent-install.sh
 sudo systemctl status sdp-perf-agent --no-pager
-curl -fsS http://127.0.0.1:18080/health
+curl -fsS http://127.0.0.1:60442/health
 ```
 
 当前安装脚本会保留已有的 Agent ID、认证信息和显示名称；只要 `agent.yaml` 仍存在，提供的 enrollment token 会被忽略（不需要它）。旧进程停止后，若客户端池没有在 GUI 中完成清理，先查看遗留命名空间：
@@ -250,4 +253,4 @@ GUI 使用流程：
 
 ## 8. 旧的 direct 模式
 
-direct HTTP 模式仍可用于受控内网环境，但需要 Manager 或 GUI 能直接访问 Agent 的 `18080` 端口。新部署默认使用 reverse 模式；除非有明确的网络隔离要求，不建议新节点继续使用 direct 模式。
+direct HTTP 模式仍可用于受控内网环境，但需要 Manager 或 GUI 能直接访问 Agent 的 `60442` 端口。新部署默认使用 reverse 模式；除非有明确的网络隔离要求，不建议新节点继续使用 direct 模式。

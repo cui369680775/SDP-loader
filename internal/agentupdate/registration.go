@@ -53,7 +53,10 @@ func AgentPublicEndpoint(publicURL, listen string) (baseURL string, host string,
 	}
 	port = ListenPort(listen)
 	if port == 0 {
-		port = 18080
+		// Matches agentconfig.DefaultListenAddress. The old 18080 default is
+		// taken by cAdvisor on the SDP business nodes, so an Agent that never
+		// reported a port used to be advertised on someone else's listener.
+		port = 60442
 	}
 	host = FirstNonLoopbackIPv4()
 	if host == "" {

@@ -800,7 +800,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       return enrichedTargets;
     }
     const data = await ensureManagedLocalAgent();
-    return [{ id: "local", label: "本地执行端", baseUrl: data.base_url || "http://127.0.0.1:18080", host: "127.0.0.1", weight: 100 }];
+    return [{ id: "local", label: "本地执行端", baseUrl: data.base_url || "http://127.0.0.1:60442", host: "127.0.0.1", weight: 100 }];
   };
 
   const templateById = useMemo(() => new Map(model.templates.map((item) => [item.id, item])), [model.templates]);
@@ -935,7 +935,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
   };
 
   const copyInstallCommand = async () => {
-    let command = "curl -fsSL http://<manager-ip>:18081/api/bundle/install.sh | sudo env SDP_AGENT_ENROLLMENT_TOKEN='<token>' bash";
+    let command = "curl -fsSLk https://<manager-ip>:60443/api/bundle/install.sh | sudo env SDP_AGENT_ENROLLMENT_TOKEN='<token>' bash";
     try {
       const data = await fetchBundleInfo(managerBase);
       command = String(data?.curl_command || data?.secure_curl_command || command);
@@ -1299,7 +1299,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
     private_key: form.privateKey,
     local_port: Number(form.localPort) || 0,
     remote_agent_host: form.remoteAgentHost.trim() || "127.0.0.1",
-    remote_agent_port: Number(form.remoteAgentPort) || 18080,
+    remote_agent_port: Number(form.remoteAgentPort) || 60442,
     install_dir: form.installDir.trim() || "$HOME/quic-remote",
     auth_token: agentToken.trim(),
     ensure_agent: form.ensureAgent,
@@ -1520,7 +1520,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
           <Alert
             type="info"
             showIcon
-            message="GUI 会通过 SSH 建立本地端口转发，把远端 127.0.0.1:18080 映射为本机 127.0.0.1:本地端口。SSH 托管 Agent 本身可使用普通用户目录；WireGuard namespace、路由和 wg 操作仍需要 root 或 CAP_NET_ADMIN。"
+            message="GUI 会通过 SSH 建立本地端口转发，把远端 127.0.0.1:60442 映射为本机 127.0.0.1:本地端口。SSH 托管 Agent 本身可使用普通用户目录；WireGuard namespace、路由和 wg 操作仍需要 root 或 CAP_NET_ADMIN。"
           />
           {sshAgentForms.map((form, index) => (
             <Card
@@ -1540,7 +1540,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
                 <Space wrap>
                   <Input addonBefore="远端目录" placeholder="$HOME/quic-remote" value={form.installDir} style={{ width: 330 }} onChange={(e) => patchSSHAgentForm(form.key, { installDir: e.target.value })} />
                   <Input addonBefore="远端Agent" value={form.remoteAgentHost} style={{ width: 220 }} onChange={(e) => patchSSHAgentForm(form.key, { remoteAgentHost: e.target.value })} />
-                  <InputNumber addonBefore="远端端口" min={1} max={65535} value={form.remoteAgentPort} style={{ width: 170 }} onChange={(v) => patchSSHAgentForm(form.key, { remoteAgentPort: Number(v) || 18080 })} />
+                  <InputNumber addonBefore="远端端口" min={1} max={65535} value={form.remoteAgentPort} style={{ width: 170 }} onChange={(v) => patchSSHAgentForm(form.key, { remoteAgentPort: Number(v) || 60442 })} />
                   <InputNumber addonBefore="本地端口" placeholder="自动" min={0} max={65535} value={form.localPort || undefined} style={{ width: 170 }} onChange={(v) => patchSSHAgentForm(form.key, { localPort: Number(v) || 0 })} />
                   <Checkbox checked={form.uploadBundle} onChange={(e) => patchSSHAgentForm(form.key, { uploadBundle: e.target.checked })}>自动上传/更新运行文件</Checkbox>
                   <Checkbox checked={form.ensureAgent} onChange={(e) => patchSSHAgentForm(form.key, { ensureAgent: e.target.checked })}>连接前尝试启动远端 Agent</Checkbox>
@@ -1695,7 +1695,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       return;
     }
     if (agent.status !== "online" && agent.base_url.startsWith("reverse://")) {
-      let installCommand = "curl -fsSL http://<manager-ip>:18081/api/bundle/install.sh | sudo bash";
+      let installCommand = "curl -fsSLk https://<manager-ip>:60443/api/bundle/install.sh | sudo bash";
       try {
         const bundle = await fetchBundleInfo(managerBase);
         installCommand = String(bundle?.curl_command || installCommand);
@@ -2006,7 +2006,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     setBusinessContextGenerating(true);
     try {
       const local = await ensureManagedLocalAgent();
-      const localBaseUrl = local.base_url || "http://127.0.0.1:18080";
+      const localBaseUrl = local.base_url || "http://127.0.0.1:60442";
       const scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true }, { includePhases: false });
       const payload = {
         ...createRunPayload(scenarioContent, 1, { targetBaseUrl: localBaseUrl }),
@@ -2173,7 +2173,7 @@ const overrideCsv = String(options?.csvOverride || "").trim();
       if (model.run.remoteEnabled && !remoteContextAgent) {
         throw new Error("没有可用于生成客户端上下文的压测节点：被测服务端与纯监控节点不承载控制层任务，请在客户端池或执行端中选择一个在线节点");
       }
-      const executionBaseUrl = remoteContextAgent?.base_url || (await ensureManagedLocalAgent()).base_url || "http://127.0.0.1:18080";
+      const executionBaseUrl = remoteContextAgent?.base_url || (await ensureManagedLocalAgent()).base_url || "http://127.0.0.1:60442";
       const scenarioContent = buildScenarioContent(model, [scenario.id], { [scenario.id]: true }, { includePhases: false });
       const contextScenarioContent = (() => {
         try {
@@ -2614,7 +2614,7 @@ const overrideCsv = String(options?.csvOverride || "").trim();
         // 单接口调试允许使用执行器提供的匿名上下文。
       }
       const local = await ensureManagedLocalAgent();
-      const localBaseUrl = local.base_url || "http://127.0.0.1:18080";
+      const localBaseUrl = local.base_url || "http://127.0.0.1:60442";
       const orderedContextIds = businessDebugContextOptions.map((item) => item.value).filter((id) => contextIds.includes(id));
       const upstreamInterfaces = orderedContextIds
         .map((id) => model.business.interfaces.find((item) => item.id === id))

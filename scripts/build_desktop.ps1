@@ -83,7 +83,7 @@ function Stop-PortableRuntimeProcesses {
   param([string]$PackageDir)
 
   Write-Host "[INFO] Stopping old local runtime processes before refreshing portable directory..."
-  foreach ($port in @(18080, 18081)) {
+  foreach ($port in @(60442, 60443)) {
     try {
       $lines = netstat -ano | Select-String ":$port .*LISTENING"
       foreach ($line in $lines) {
@@ -126,7 +126,7 @@ function Stop-PortableRuntimeProcesses {
 
 # Force-stop any local runtime that belongs to THIS repository before the
 # heavy build steps run. A stray quic-agent-manager/quic-remote-agent left over
-# from a previous session keeps port 18080/18081 (and files under the portable
+# from a previous session keeps port 60442/60443 (and files under the portable
 # directory) locked, which used to abort the build half-way through with
 # "Cannot refresh portable directory" or make the Tauri link step flaky.
 function Stop-RepoLocalRuntime {
@@ -135,7 +135,7 @@ function Stop-RepoLocalRuntime {
   $repoRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd("\") + "\"
   $stopped = @{}
 
-  foreach ($port in @(18080, 18081)) {
+  foreach ($port in @(60442, 60443)) {
     try {
       $lines = netstat -ano | Select-String ":$port .*LISTENING"
       foreach ($line in $lines) {
@@ -570,8 +570,11 @@ if ($CleanFrontend) {
 $runtimeDir = Join-Path $rootDir "dist\windows-amd64"
 Invoke-BuildStep "Build Go runtime binaries" { Build-GoRuntime -RootDir $rootDir -RuntimeDir $runtimeDir }
 Invoke-BuildStep "Sync root MCP binary" { Sync-RootMCPBinary -RootDir $rootDir -RuntimeDir $runtimeDir }
-Invoke-BuildStep "Build Linux remote bundle" { Build-LinuxRemoteBundle -RootDir $rootDir }
 Invoke-BuildStep "Frontend build" { Ensure-FrontendBuild -GuiDir $guiDir -Force:$CleanFrontend }
+# The Linux bundle now carries the web GUI (gui-modern/dist), so the frontend
+# must exist before packaging it. Building it first also keeps the web assets
+# in the bundle consistent with the desktop build.
+Invoke-BuildStep "Build Linux remote bundle" { Build-LinuxRemoteBundle -RootDir $rootDir }
 
 Invoke-BuildStep "Tauri release build" { Ensure-TauriBuild -GuiDir $guiDir -Force:$CleanFrontend }
 
@@ -649,11 +652,10 @@ if (-not (Test-Path $sourceBundleDir)) {
 [void](New-Item -ItemType Directory -Path (Split-Path -Parent $portableBundleDir) -Force)
 [void](New-Item -ItemType Directory -Path $portableBundleDir -Force)
 Copy-Item -Path (Join-Path $sourceBundleDir "*") -Destination $portableBundleDir -Recurse -Force
-$sourceTarGz = Join-Path $rootDir "$portableBundleLeaf.tar.gz"
-if (Test-Path $sourceTarGz) {
-  Copy-Item -LiteralPath $sourceTarGz -Destination (Join-Path (Split-Path $portableBundleDir -Parent) "$portableBundleLeaf.tar.gz") -Force
-}
-foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "wireguard-go", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz", "assets\wireguard-compat\wireguard-linux-compat-1.0.20220627.tar.xz", "assets\wireguard-compat\build-wireguard-compat.sh", "assets\wireguard-compat\check-wireguard-build-env.sh", "assets\wireguard-compat\WIREGUARD-COMPAT.md")) {
+# 不再额外复制一份 tar.gz：解压后的目录已经是完整可用的 Linux 安装源，
+# 桌面版 Manager 也直接用它给 Agent 发脚本；再放一份 144MB 的压缩包只会让
+# 一体化发布包翻倍。需要单文件传输时，在 Linux 侧自行 tar 该目录即可。
+foreach ($required in @("quic-remote-agent", "agentctl", "install-agent.sh", "install-manager.sh", "web\index.html", "SHA256SUMS", "quic-loader", "business-loader", "seed-loader", "wg-loader", "wireguard-go", "manifest.json", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz", "assets\wireguard-compat\wireguard-linux-compat-1.0.20220627.tar.xz", "assets\wireguard-compat\build-wireguard-compat.sh", "assets\wireguard-compat\check-wireguard-build-env.sh", "assets\wireguard-compat\WIREGUARD-COMPAT.md")) {
   if (-not (Test-Path (Join-Path $portableBundleDir $required))) {
     throw "Portable Linux remote bundle missing required file: $required"
   }
@@ -672,8 +674,8 @@ $stopScript = @'
 @echo off
 setlocal
 chcp 65001 >nul
-for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":18080 .*LISTENING"') do taskkill /PID %%p /F >nul 2>nul
-for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":18081 .*LISTENING"') do taskkill /PID %%p /F >nul 2>nul
+for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":60442 .*LISTENING"') do taskkill /PID %%p /F >nul 2>nul
+for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":60443 .*LISTENING"') do taskkill /PID %%p /F >nul 2>nul
 echo local agent and manager stop requested.
 '@
 Set-Content -LiteralPath (Join-Path $scriptsDir "stop-local-runtime.bat") -Value $stopScript -Encoding UTF8
@@ -703,7 +705,15 @@ foreach ($docName in @("INTERNAL_ROLLOUT_CHECKLIST.md", "P1_P2_COMPLETION_NOTES.
 }
 
 $readme = @'
-SDP PerfLoad portable package
+SDP PerfLoad 一体化发布包（Windows 桌面 + Linux Web）
+
+一个包包含两种运行方式：
+  1) Windows 桌面模式：直接运行 sdp_perfload.exe
+  2) Linux Web 模式：把整个目录复制到 Linux，在根目录执行
+         sudo bash install-linux.sh
+     安装源是 dist\sdp-agent-v*-amd64\（含 web\ 与 install-manager.sh）。
+     需要单文件传输时，在 Linux 侧自行 tar 该目录即可。
+     默认访问 https://<主机IP>:60443/，首次登录后在「License授权」页面导入 license.dat。
 
 Run:
   sdp_perfload.exe
@@ -749,6 +759,45 @@ Notes:
 '@
 Set-Content -LiteralPath (Join-Path $portableDir "README.txt") -Value $readme -Encoding UTF8
 
+# One entry point for the Linux half of the package: users who copy the whole
+# release directory to a Linux host only need one command, and it reuses the
+# exact install-manager.sh shipped in the bundle.
+$installLinux = @'
+#!/usr/bin/env bash
+set -euo pipefail
+
+# SDP 性能测试平台 - Linux Web 模式安装入口
+# 在本发布包根目录执行：
+#   sudo bash install-linux.sh [install-manager.sh 的参数...]
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+ARCHIVE="$(ls -1 "$ROOT"/dist/sdp-agent-v*-amd64.tar.gz 2>/dev/null | head -n 1 || true)"
+WORK=""
+DIR=""
+cleanup() { if [ -n "$WORK" ]; then rm -rf "$WORK"; fi; }
+trap cleanup EXIT
+if [ -n "$ARCHIVE" ]; then
+  WORK="$(mktemp -d)"
+  tar -xzf "$ARCHIVE" -C "$WORK"
+  DIR="$(find "$WORK" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+else
+  # 发布包只带解压后的目录（桌面版 Manager 也用它发安装脚本），
+  # 没有 tar.gz 时直接在目录上安装。
+  DIR="$(ls -d "$ROOT"/dist/sdp-agent-v*-amd64 2>/dev/null | head -n 1 || true)"
+fi
+if [ -z "$DIR" ] || [ ! -f "$DIR/install-manager.sh" ]; then
+  echo "未找到 Linux 安装包：需要 dist/sdp-agent-v*-amd64/ 或对应的 tar.gz" >&2
+  exit 1
+fi
+bash "$DIR/install-manager.sh" "$@"
+'@
+$installLinux = $installLinux -replace "`r`n", "`n"
+[System.IO.File]::WriteAllText(
+  (Join-Path $portableDir "install-linux.sh"),
+  $installLinux,
+  [System.Text.UTF8Encoding]::new($false)
+)
+
 $expectedAgentVersion = $releaseAgentVersion
 $gitCommit = ""
 try {
@@ -765,6 +814,9 @@ $manifestFiles = @(
   "tools\seed-loader.exe",
   "tools\wg-loader.exe",
   "tools\iperf3.exe",
+  "install-linux.sh",
+  "dist\$portableBundleLeaf\install-manager.sh",
+  "dist\$portableBundleLeaf\web\index.html",
   "dist\$portableBundleLeaf\quic-remote-agent",
   "dist\$portableBundleLeaf\quic-loader",
   "dist\$portableBundleLeaf\business-loader",
@@ -802,9 +854,29 @@ $manifest = [ordered]@{
 }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $portableDir "release-manifest.json") -Encoding UTF8
 
+# One distributable file: the Windows desktop app plus the Linux web bundle
+# (dist\sdp-agent-*.tar.gz) and the install-linux.sh entry point.
+$zipPath = Join-Path $rootDir "dist\sdp-perf-v$releaseGuiVersion-agent$releaseAgentVersion-windows-linux.zip"
+if (Test-Path -LiteralPath $zipPath) {
+  Remove-Item -LiteralPath $zipPath -Force
+}
+Write-Host "[INFO] Packing single distribution archive: $zipPath"
+# Use bsdtar instead of Compress-Archive: on machines where a newer .NET
+# WindowsDesktop runtime shadows the GAC, Compress-Archive fails to resolve
+# [System.IO.Compression.ZipArchiveMode] the same way the save dialog failed to
+# resolve System.Windows.Forms. tar.exe -a derives zip from the extension.
+$tarExe = Join-Path $env:SystemRoot "System32\tar.exe"
+if (-not (Test-Path -LiteralPath $tarExe)) { $tarExe = "tar.exe" }
+& $tarExe -a -c -f $zipPath -C $portableDir .
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zipPath)) {
+  throw "Failed to create distribution archive: $zipPath"
+}
+Write-Host "[OK] Single distribution archive: $zipPath"
+
 Write-Host ""
 Write-Host "[OK] Release build complete."
 Write-Host "[INFO] Check output under:"
 Write-Host "       $(Join-Path $guiDir 'src-tauri\target\release')"
 Write-Host "       $(Join-Path $guiDir 'src-tauri\target\release\bundle')"
 Write-Host "       $portableDir"
+Write-Host "       $zipPath"

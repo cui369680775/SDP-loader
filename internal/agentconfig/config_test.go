@@ -26,6 +26,18 @@ func TestEnsureIdentityPersistsStableID(t *testing.T) {
 	}
 }
 
+// 18080 is claimed by cAdvisor on the SDP business nodes and by any number of
+// unrelated tools elsewhere, so the shipped default has to stay off it. A
+// silent revert here is what makes a fresh install crash-loop on bind.
+func TestDefaultListenAvoidsCommonPorts(t *testing.T) {
+	if got := Default().Listen; got != ":60442" {
+		t.Fatalf("default listen = %q, want :60442", got)
+	}
+	if DefaultListenAddress == ":18080" {
+		t.Fatal("default listen must not fall back to 18080")
+	}
+}
+
 func TestSaveIsPrivateAndNormalizesManagerURL(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent.yaml")
 	cfg := Default()

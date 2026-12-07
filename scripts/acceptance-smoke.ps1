@@ -1,5 +1,5 @@
 param(
-  [string]$ManagerUrl = "http://127.0.0.1:18081",
+  [string]$ManagerUrl = "http://127.0.0.1:60443",
   [string]$PackageDir = "",
   [switch]$SkipLocalAgent,
   [switch]$SkipLoginSmoke,
@@ -57,7 +57,7 @@ function Ensure-ManagerRunning($packageRoot, $base) {
   }
 
   $uri = [Uri]$base
-  $port = if ($uri.Port -gt 0) { $uri.Port } else { 18081 }
+  $port = if ($uri.Port -gt 0) { $uri.Port } else { 60443 }
   $manager = Join-Path $packageRoot "tools\quic-agent-manager.exe"
   $agent = Join-Path $packageRoot "tools\quic-remote-agent.exe"
   $loader = Join-Path $packageRoot "tools\quic-loader.exe"

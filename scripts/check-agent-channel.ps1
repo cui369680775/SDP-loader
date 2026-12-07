@@ -11,7 +11,7 @@
     先跑本脚本，可以直接把「Agent 坏了」和「通道断了」区分开。
 
 .PARAMETER ManagerUrl
-    Manager 地址，默认本机 18081。
+    Manager 地址，默认本机 60443。
 
 .PARAMETER RelayHost
     公网中转主机，默认 1.203.158.118。
@@ -26,7 +26,7 @@
     powershell -ExecutionPolicy Bypass -File .\scripts\check-agent-channel.ps1 -RelayHost 1.2.3.4 -RelayPort 10025
 #>
 param(
-    [string]$ManagerUrl = 'http://127.0.0.1:18081',
+    [string]$ManagerUrl = 'http://127.0.0.1:60443',
     [string]$RelayHost = '1.203.158.118',
     [int]$RelayPort = 10025,
     [int]$TimeoutMs = 4000

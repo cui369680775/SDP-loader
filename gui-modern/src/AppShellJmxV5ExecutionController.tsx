@@ -3802,7 +3802,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     return selectedBusinessScenarios;
   };
 
-  const createMixedJourneyPayload = (concurrency: number, csvShard?: CsvShardInfo, targetBaseUrl = "http://127.0.0.1:18080", agentPlan?: any) => {
+  const createMixedJourneyPayload = (concurrency: number, csvShard?: CsvShardInfo, targetBaseUrl = "http://127.0.0.1:60442", agentPlan?: any) => {
     const mixed = syncMixedScenarioFromRealBusiness(concurrency);
     const effectiveUnifiedPlan: UnifiedLoadPlan = agentPlan?.stages?.length ? { model: "staircase", stages: agentPlan.stages } : realBusinessUnifiedLoadPlan;
     const businessScenarios = selectedMixedBusinessScenarios();

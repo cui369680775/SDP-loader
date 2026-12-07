@@ -2,7 +2,10 @@
   [string]$GoExe = "D:\Program Files\Go\bin\go.exe",
   [string]$GoOS = "linux",
   [string]$GoArch = "amd64",
-  [string]$OutDir = ".\dist"
+  [string]$OutDir = ".\dist",
+  # The bundle is also used for agent-only installs; that path does not need
+  # the web GUI. Manager deployments must not skip it.
+  [switch]$SkipWeb
 )
 
 $ErrorActionPreference = "Stop"
@@ -76,6 +79,24 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "go build agentctl failed with exit code $LASTEXITCODE" }
   & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "sdp-perf") .\cmd\sdp-perf
   if ($LASTEXITCODE -ne 0) { throw "go build sdp-perf failed with exit code $LASTEXITCODE" }
+
+  # Web 模式的前端产物。Manager 用 -web-dir 指向这个目录，所以它必须和
+  # quic-agent-manager 一起发布；只发二进制会得到一个打不开的服务。
+  $webSource = Join-Path $root "gui-modern\dist"
+  $webDest = Join-Path $bundle "web"
+  if (Test-Path -LiteralPath $webDest) {
+    Remove-Item -LiteralPath $webDest -Recurse -Force
+  }
+  if ($SkipWeb) {
+    Write-Host "[SKIP] web GUI not bundled (-SkipWeb)"
+  } elseif (Test-Path -LiteralPath (Join-Path $webSource "index.html")) {
+    Copy-Item -LiteralPath $webSource -Destination $webDest -Recurse -Force
+    Write-Host "[OK] Bundled web GUI: $webDest"
+  } else {
+    throw "web GUI not built: $webSource. Run 'npm run build' in gui-modern, or pass -SkipWeb for an agent-only bundle."
+  }
+  # 旧版本把 systemd unit 静态放进包里；现在由 install-manager.sh 生成。
+  Remove-Item -LiteralPath (Join-Path $bundle "sdp-perf-manager.service") -Force -ErrorAction SilentlyContinue
 
   $iperfSource = Join-Path $root ("tools\iperf3\" + $GoOS + "-" + $GoArch + "\iperf3")
   $iperfBundled = $false
@@ -179,12 +200,18 @@ try {
   $manifest.samples = $sampleBundled
   $manifest.wireguard_compat = $wireguardCompatFiles | ForEach-Object { "assets\wireguard-compat\$_" }
   Write-LinuxShellFile -Source (Join-Path $root "scripts\install-agent.sh") -Destination (Join-Path $bundle "install-agent.sh")
+  if (-not (Test-Path (Join-Path $root "scripts\install-manager.sh"))) {
+    throw "manager installer missing: scripts\install-manager.sh"
+  }
+  Write-LinuxShellFile -Source (Join-Path $root "scripts\install-manager.sh") -Destination (Join-Path $bundle "install-manager.sh")
   $primaryLANIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and $_.InterfaceAlias -notmatch 'tap|vpn|vmnet|virtual|wsl|loopback' } | Select-Object -First 1 -ExpandProperty IPAddress)
   if (-not $primaryLANIP) {
     $primaryLANIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1 -ExpandProperty IPAddress)
   }
   if (-not $primaryLANIP) { $primaryLANIP = "172.11.3.16" }
-  $defaultManagerUrl = "http://$primaryLANIP`:18081"
+  # Web 模式默认启用 TLS（自签名证书），因此打包默认地址必须是 https。
+  # 使用 -web-insecure 的部署可在安装 Agent 时用 --manager-url 指定 http。
+  $defaultManagerUrl = "https://$primaryLANIP`:60443"
   if (Test-Path (Join-Path $root "scripts\install.sh")) {
     # Read as UTF-8 explicitly. Get-Content -Raw falls back to the system ANSI
     # code page under Windows PowerShell 5.1, which turns the Chinese help text
@@ -226,13 +253,33 @@ exec "$ROOT/quic-remote-agent" -config "$CONFIG"
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p "$ROOT/manager-data"
+PORT="${SDP_MANAGER_PORT:-60443}"
+BIND="${SDP_MANAGER_BIND:-0.0.0.0}"
+mkdir -p "$ROOT/manager-data" "$ROOT/remote-jobs"
   chmod +x "$ROOT/quic-agent-manager" "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/sdp-perf"
-  exec "$ROOT/quic-agent-manager" -port 18081 -bundle-dir "$ROOT" -work-dir "$ROOT/manager-data" -store "$ROOT/manager-data/agents.json"
+WEB_ARGS=()
+if [ -d "$ROOT/web" ]; then
+  WEB_ARGS=(-web -web-dir "$ROOT/web")
+fi
+if [ "${SDP_WEB_INSECURE:-0}" = "1" ]; then
+  WEB_ARGS+=(-web-insecure)
+fi
+exec "$ROOT/quic-agent-manager" \
+  -port "$PORT" -bind "$BIND" \
+  "${WEB_ARGS[@]}" \
+  -bundle-dir "$ROOT" \
+  -work-dir "$ROOT/manager-data" \
+  -store "$ROOT/manager-data/agents.json" \
+  -history-store "$ROOT/manager-data/run-history.json" \
+  -local-agent-bin "$ROOT/quic-remote-agent" \
+  -local-loader-bin "$ROOT/quic-loader" \
+  -local-business-loader-bin "$ROOT/business-loader" \
+  -local-seed-loader-bin "$ROOT/seed-loader" \
+  -local-work-dir "$ROOT/remote-jobs"
 '@
   Write-LinuxShellText -Text $runMgr -Destination (Join-Path $bundle "run-manager.sh")
 
-  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh", "install.sh", "uninstall.sh", "run-agent.sh", "run-manager.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
+  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh", "install-manager.sh", "install.sh", "uninstall.sh", "run-agent.sh", "run-manager.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
   if ($iperfBundled) {
     $fileNames += "iperf3"
   }
@@ -315,7 +362,7 @@ sdp-perf-agent.service
 Service status and logs:
 sudo systemctl status sdp-perf-agent --no-pager
 sudo journalctl -u sdp-perf-agent -n 100 --no-pager
-curl -fsS http://127.0.0.1:18080/health
+curl -fsS http://127.0.0.1:60442/health
 
 If an interrupted test left old SDP namespaces behind, list them before deletion:
 sudo ip netns list | awk '`$1 ~ /^sdp-client-/ {print `$1}'

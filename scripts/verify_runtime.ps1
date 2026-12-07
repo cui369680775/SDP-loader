@@ -1,5 +1,5 @@
 param(
-  [string]$Manager = "http://127.0.0.1:18081"
+  [string]$Manager = "http://127.0.0.1:60443"
 )
 
 $ErrorActionPreference = "Stop"

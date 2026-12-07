@@ -93,7 +93,7 @@ powershell -ExecutionPolicy Bypass -File .\run-agent-manager.ps1
 - `seed-loader.exe`
 - `wg-loader.exe`
 
-默认 Manager 端口为 `18081`，本地 Agent 端口为 `18080`。
+默认 Manager 端口为 `60443`，Agent 监听端口为 `60442`（旧版本分别是 18081 和 18080）。
 
 ## 构建 portable 桌面包
 
@@ -111,9 +111,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_desktop.ps1
 
 ```text
 dist/desktop-windows-amd64/
+dist/sdp-perf-v<GUI版本>-agent<Agent版本>-windows-linux.zip
 ```
 
-交付时复制整个 `dist/desktop-windows-amd64` 目录，不要只复制 `sdp_perfload.exe`。
+交付时只发 `windows-linux.zip` 一个文件：
+
+- Windows 解压后运行 `sdp_perfload.exe`（桌面模式）。
+- Linux 解压后在包根目录执行 `sudo bash install-linux.sh`（Web 模式），
+  安装源是包内的 `dist/sdp-agent-v<版本>-amd64/`（含 `web/` 与 `install-manager.sh`）。
+
+也可以直接复制整个 `dist/desktop-windows-amd64` 目录，内容与 zip 相同；
+不要只复制 `sdp_perfload.exe`。
 
 ## 验证
 
@@ -163,15 +171,15 @@ GUI 默认读取 `samples/users_base_info.csv`。打包脚本会把该文件复�
 
 ## 监控回传端口
 
-- `18080` 只是 Agent 安装时的默认监听端口，不是所有节点的固定端口。Categraf 同机回传使用该 Agent 实际上报的监听端口；例如安装时使用 `--listen :18082`，回传到 `127.0.0.1:18082`。其他节点仍按各自配置运行。
-- 旧 Agent 未上报端口时，可从完整 HTTP(S) 地址读取端口；反向 Agent 既未上报端口也无完整监听地址时，配置验证会明确报错，不会猜测 `18080`。SSH 托管使用远端监听地址的端口，而不是 Manager 电脑上的隧道转发端口。
+- `60442` 只是 Agent 安装时的默认监听端口，不是所有节点的固定端口。Categraf 同机回传使用该 Agent 实际上报的监听端口；例如安装时使用 `--listen :18082`，回传到 `127.0.0.1:18082`。其他节点仍按各自配置运行。
+- 旧 Agent 未上报端口时，可从完整 HTTP(S) 地址读取端口；反向 Agent 既未上报端口也无完整监听地址时，配置验证会明确报错，不会猜测 `60442`。SSH 托管使用远端监听地址的端口，而不是 Manager 电脑上的隧道转发端口。
 - 跨机回传使用所选接收 Agent 的可达地址和端口，仍要求采集端能访问该地址；改端口并不能让互相隔离的环境连通。
 
 ## SSH 托管 Agent
 
 当客户压测机只开放 SSH 端口时，可以在 GUI 的压测环境中开启 SSH 托管 Agent：
 
-- GUI 通过 SSH 建立本地端口转发，把远端 `127.0.0.1:18080` 映射为本机端口。
+- GUI 通过 SSH 建立本地端口转发，把远端 `127.0.0.1:60442` 映射为本机端口。
 - 非 root 用户默认远端目录为 `$HOME/quic-remote`。
 - Agent 进程可由普通用户启动。
 - 客户端专项涉及 WireGuard namespace、路由、`wg` 操作，仍需要 root 或 CAP_NET_ADMIN。

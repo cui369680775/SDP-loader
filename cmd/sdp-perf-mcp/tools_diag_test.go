@@ -431,7 +431,7 @@ func TestDiagActionRejectsOfflineAgent(t *testing.T) {
 func TestErrorsCarryNextActions(t *testing.T) {
 	cases := map[string]string{
 		"LEASE_HELD":          "run.status",
-		"MANAGER_UNREACHABLE": "18081",
+		"MANAGER_UNREACHABLE": "60443",
 		"INVALID_SPEC":        "env.validate",
 		"CLEANUP_INCOMPLETE":  "finalize",
 	}

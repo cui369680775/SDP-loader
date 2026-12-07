@@ -102,13 +102,13 @@ func TestMCPStartReportsMissingBinary(t *testing.T) {
 }
 
 // The MCP child must call the Manager on the port the Manager actually
-// listens on; a hard-coded 18081 breaks a Manager started with -port.
+// listens on; a hard-coded default breaks a Manager started with -port.
 func TestManagerPortFromListenAddr(t *testing.T) {
 	cases := map[string]string{
-		":18081":       "18081",
+		":60443":       "60443",
 		":19000":       "19000",
 		"0.0.0.0:8080": "8080",
-		"":             "18081",
+		"":             "60443",
 	}
 	for addr, want := range cases {
 		s := &Server{listenAddr: addr}

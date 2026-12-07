@@ -113,12 +113,12 @@ func (s *Server) localManagerURL() string {
 func (s *Server) managerPort() string {
 	addr := strings.TrimSpace(s.listenAddr)
 	if addr == "" {
-		return "18081"
+		return fmt.Sprintf("%d", defaultManagerPort)
 	}
 	if idx := strings.LastIndex(addr, ":"); idx >= 0 {
 		return strings.TrimSpace(addr[idx+1:])
 	}
-	return "18081"
+	return fmt.Sprintf("%d", defaultManagerPort)
 }
 
 // handleMCPStatus reports state and, with POST, starts/stops the service.

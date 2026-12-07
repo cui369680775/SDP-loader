@@ -479,7 +479,7 @@ export function ResizableHeaderCell({ width, onResize, ...props }: any) {
             </Space> : <Space direction="vertical" style={{ width: "100%" }} size={8}>
               <Alert type="info" showIcon message="临时部署使用发布包内置的 flashcatcloud/categraf 官方 v0.5.17 Linux amd64/arm64 Release，并核验固定 SHA-256；运行时不联网下载。短期 Remote Write 令牌不会显示或保存到 GUI。" />
               <Space wrap>
-                <Input addonBefore="协调 Agent 可达地址" placeholder="http://10.0.0.20:18080" style={{ width: 390 }} value={model.monitoring.categrafReceiverUrl} onChange={(event) => patchModel({ ...model, monitoring: { ...model.monitoring, categrafReceiverUrl: event.target.value } })} />
+                <Input addonBefore="协调 Agent 可达地址" placeholder="http://10.0.0.20:60442" style={{ width: 390 }} value={model.monitoring.categrafReceiverUrl} onChange={(event) => patchModel({ ...model, monitoring: { ...model.monitoring, categrafReceiverUrl: event.target.value } })} />
                 <Input addonBefore="远端目录" placeholder="默认 ~/.quic-remote/categraf-monitoring" style={{ width: 310 }} value={model.monitoring.categrafInstallDir} onChange={(event) => patchModel({ ...model, monitoring: { ...model.monitoring, categrafInstallDir: event.target.value } })} />
                 <Checkbox checked={model.monitoring.categrafCleanupOnStop} onChange={(event) => patchModel({ ...model, monitoring: { ...model.monitoring, categrafCleanupOnStop: event.target.checked } })}>停止后删除本次目录</Checkbox>
               </Space>
@@ -853,7 +853,7 @@ export async function ensureDesktopLocalServices(): Promise<void> {
     throw new Error(
       explained
         ? `本地运行时启动失败：${detail}`
-        : `本地运行时启动失败：${detail}。请确认复制的是完整发布目录，且 tools 下包含 quic-agent-manager.exe、quic-remote-agent.exe、quic-loader.exe、business-loader.exe，并且 18081/18080 端口未被其他程序占用。`
+        : `本地运行时启动失败：${detail}。请确认复制的是完整发布目录，且 tools 下包含 quic-agent-manager.exe、quic-remote-agent.exe、quic-loader.exe、business-loader.exe，并且 60443/60442 端口未被其他程序占用。`
     );
   }
 }
@@ -1275,7 +1275,7 @@ export function newSSHAgentForm(): SSHAgentForm {
     privateKey: "",
     localPort: 0,
     remoteAgentHost: "127.0.0.1",
-    remoteAgentPort: 18080,
+    remoteAgentPort: 60442,
     installDir: "$HOME/quic-remote",
     ensureAgent: true,
     uploadBundle: true,

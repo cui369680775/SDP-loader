@@ -161,7 +161,7 @@ func runTest(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := newFlagSet("sdp-perf run", stdout, stderr)
 	planPath := fs.String("test-plan", "", "TestSpec path")
 	fs.StringVar(planPath, "t", "", "TestSpec path")
-	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:18081"), "Manager URL")
+	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:60443"), "Manager URL")
 	agentsArg := fs.String("agents", "", "Agent IDs or key=value selector")
 	fs.StringVar(agentsArg, "R", "", "Agent IDs or key=value selector")
 	resultDir := fs.String("result", "", "result directory")
@@ -285,7 +285,7 @@ func runTest(args []string, stdout, stderr io.Writer) (int, error) {
 
 func runStatus(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := newFlagSet("sdp-perf status", stdout, stderr)
-	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:18081"), "Manager URL")
+	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:60443"), "Manager URL")
 	resultDir := fs.String("result", "", "result directory containing run.json")
 	if err := fs.Parse(args); err != nil {
 		return 4, err
@@ -308,7 +308,7 @@ func runStatus(args []string, stdout, stderr io.Writer) (int, error) {
 
 func runStop(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := newFlagSet("sdp-perf stop", stdout, stderr)
-	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:18081"), "Manager URL")
+	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:60443"), "Manager URL")
 	resultDir := fs.String("result", "", "result directory containing run.json")
 	if err := fs.Parse(args); err != nil {
 		return 4, err
@@ -378,7 +378,7 @@ func runAgents(args []string, stdout, stderr io.Writer) (int, error) {
 		return 4, errors.New("usage: sdp-perf agents list")
 	}
 	fs := newFlagSet("sdp-perf agents list", stdout, stderr)
-	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:18081"), "Manager URL")
+	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:60443"), "Manager URL")
 	fs.StringVar(manager, "m", *manager, "Manager URL")
 	selector := fs.String("selector", "", "label selector key=value")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -397,7 +397,7 @@ func runAgents(args []string, stdout, stderr io.Writer) (int, error) {
 
 func runDoctor(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := newFlagSet("sdp-perf doctor", stdout, stderr)
-	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:18081"), "Manager URL")
+	manager := fs.String("manager", envOr("SDP_MANAGER_URL", "http://127.0.0.1:60443"), "Manager URL")
 	fs.StringVar(manager, "m", *manager, "Manager URL")
 	if err := fs.Parse(args); err != nil {
 		return 4, err
