@@ -1624,3 +1624,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Load the save dialog WinForms assembly from the .NET Framework path so exports work when a newer WindowsDesktop runtime shadows the GAC.
 - Add focused tests for web auth, license gating, local Agent naming, proxy targeting, install commands and the new port defaults.
 ---
+
+## 2026-12-10 :: f6e42d3 :: fix(platform): repair self-signed Agent flows and unified uninstall
+
+- Inherit the configured Manager TLS policy for Categraf archive downloads, self-update probes, direct registration and Manager bundle checks; exempt the Agent archive route from browser login while keeping Agent token authentication.
+- Keep monitoring node table rows stable while editing node IDs so inputs retain focus, and preserve existing Agent/Manager data during in-place upgrades.
+- Stop the running Manager before replacing binaries, tighten installed file modes, and move Manager runtime configuration under /opt/sdp-perf/config.
+- Add a root uninstall-linux.sh plus Manager+Agent cleanup for services, install directories, environment files, firewall rules, kernel tuning and network namespaces.
+- Redact Agent tokens from installer output and update release packaging, verification scripts and Web deployment documentation.
