@@ -1644,3 +1644,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Treat execution-host CSV paths as informational rather than a warning so starting a run no longer opens a confirmation modal every time.
 - Use the packaged application favicon for the browser tab instead of the generic inline SVG.
 - Show trend sampling by default and order result detail tabs as trend sampling, interface details and stage statistics.
+
+## 2026-12-10 :: 5e0ae40 :: refactor(repo): organize source, docs, tools and local binaries
+
+- Move local Windows binaries into bin and update launch, build and Tauri runtime discovery to prefer that directory.
+- Move operator manuals into docs, the legacy GUI script into archive, the embedded knowledge package into internal/knowledge, and the license management app into cmd/license-tool.
+- Remove the tracked one-off deployment script containing hard-coded credentials and keep generated/local state out of the repository.
+- Preserve release assets, user-pool sample data, lockfiles and packaging inputs; go test and the full desktop/Linux package build pass after the move.
