@@ -135,6 +135,13 @@ describe("ControlResultView 失败样本跳转", () => {
   // antd Table/Tabs 在 jsdom 里首次挂载要 1s 以上，默认 5s 超时不够
   const TIMEOUT = 20000;
 
+  it("默认展示趋势采样，并按趋势、接口、阶段顺序排列", () => {
+    const el = render();
+    expect(el.querySelector(".ant-tabs-tab-active")?.textContent).toContain("趋势采样");
+    const labels = [...el.querySelectorAll(".ant-tabs-nav .ant-tabs-tab")].map((node) => node.textContent || "");
+    expect(labels.slice(0, 3).map((label) => label.trim())).toEqual(["趋势采样", "接口明细", "阶段统计"]);
+  }, TIMEOUT);
+
   it("点逐跳行的「样本」跳到失败样本页签并按步骤筛选", () => {
     const el = render();
     const accessRow = [...el.querySelectorAll(".cr-hop")].find((node) => node.textContent?.includes("拉取访问策略"));

@@ -1045,7 +1045,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
       } else if (csvInspection.mode !== "path" && csvInspection.missing.length) {
         add("block", "控制层", "CSV 字段", `CSV 缺少字段: ${csvInspection.missing.join(", ")}`, "重新上传包含必需字段的 CSV。");
       } else if (csvInspection.mode === "path") {
-        add("warn", "控制层", "CSV 字段", csvInspection.previewError ? `当前使用执行端路径，页面读取本机预览失败: ${csvInspection.previewError}` : "当前使用执行端路径，页面无法预检查远端文件表头。", "确认 Agent 机器可读取该路径文件。");
+        add("ok", "控制层", "CSV 路径", csvInspection.previewError ? `使用执行端路径，本机无法预览远端文件: ${csvInspection.previewError}` : "使用执行端路径，启动时由 Agent 读取并校验 CSV。", "无需处理；若 Agent 读取失败，任务日志会给出路径或字段错误。");
       } else {
         add("ok", "控制层", "CSV 字段", csvInspection.mode === "preview" ? `已读取本机 CSV 表头预览，估算 ${csvInspection.rowCount} 行数据。` : `已加载 CSV，${csvInspection.rowCount} 行数据。`);
       }

@@ -234,7 +234,7 @@ export function ControlResultView(props: Props) {
    * 明细页签受控：点链路逐跳/失败归因的行要能把人送到「失败样本」，
    * 否则最刺眼的 100% 失败步骤只能靠用户自己翻页签才找得到报文。
    */
-  const [activeTab, setActiveTab] = useState("interface");
+  const [activeTab, setActiveTab] = useState("trend");
   /** 从图表跳过来的样本筛选；null 表示没筛 */
   const [sampleFilter, setSampleFilter] = useState<SampleFilter | null>(null);
   /** 明细区锚点：跳转后滚到这里，而不是留在半屏之上 */
@@ -942,6 +942,53 @@ export function ControlResultView(props: Props) {
           }}
           items={[
             {
+              key: "trend",
+              label: "趋势采样",
+              children: (
+                <Stack gap="md">
+                  {showTrendCharts ? (
+                    <AutoGrid minWidth={420}>
+                      <div>
+                        <Text type="secondary">吞吐量与响应时间</Text>
+                        <ReactECharts style={{ height: 280 }} option={controlLatencyChartOption(trendPoints)} />
+                      </div>
+                      <div>
+                        <Text type="secondary">吞吐量与并发量</Text>
+                        <ReactECharts style={{ height: 280 }} option={controlThroughputChartOption(trendPoints)} />
+                      </div>
+                    </AutoGrid>
+                  ) : (
+                    <div className="cr-note">
+                      <span className="cr-note-icon" aria-hidden="true">
+                        i
+                      </span>
+                      <div>
+                        本次只采到 <strong>{trendCount}</strong> 个采样窗口
+                        {durationSec > 0 ? `（${int(durationSec)}s 单阶段）` : ""}，不足以画出趋势——
+                        少于 3 个点时折线只是把单点连成直线，看不出波动。采样窗口 ≥ 3 时这里会显示吞吐 / 延迟双轴曲线。
+                      </div>
+                    </div>
+                  )}
+                  <Table
+                    {...dataTable({
+                      scrollX: 940,
+                      emptyText: <span className="cr-empty">没有趋势采样数据</span>
+                    })}
+                    rowKey="at"
+                    dataSource={trendDisplayRows}
+                    columns={trendColumns}
+                    pagination={trendDisplayRows.length > 15 ? { pageSize: 10, size: "small" } : false}
+                  />
+                  {trendCount > trendDisplayRows.length ? (
+                    <p className="cr-tab-caption">
+                      长时间压测已压缩展示，仅显示最近 {trendDisplayRows.length} 个采样点；
+                      完整趋势保留在历史任务与导出数据中。
+                    </p>
+                  ) : null}
+                </Stack>
+              )
+            },
+            {
               key: "interface",
               label: "接口明细",
               children: (
@@ -1011,53 +1058,6 @@ export function ControlResultView(props: Props) {
                 </Stack>
               ) : (
                 <div className="cr-empty">本次执行没有阶段划分（单阶段压测不产生阶段表）。</div>
-              )
-            },
-            {
-              key: "trend",
-              label: "趋势采样",
-              children: (
-                <Stack gap="md">
-                  {showTrendCharts ? (
-                    <AutoGrid minWidth={420}>
-                      <div>
-                        <Text type="secondary">吞吐量与响应时间</Text>
-                        <ReactECharts style={{ height: 280 }} option={controlLatencyChartOption(trendPoints)} />
-                      </div>
-                      <div>
-                        <Text type="secondary">吞吐量与并发量</Text>
-                        <ReactECharts style={{ height: 280 }} option={controlThroughputChartOption(trendPoints)} />
-                      </div>
-                    </AutoGrid>
-                  ) : (
-                    <div className="cr-note">
-                      <span className="cr-note-icon" aria-hidden="true">
-                        i
-                      </span>
-                      <div>
-                        本次只采到 <strong>{trendCount}</strong> 个采样窗口
-                        {durationSec > 0 ? `（${int(durationSec)}s 单阶段）` : ""}，不足以画出趋势——
-                        少于 3 个点时折线只是把单点连成直线，看不出波动。采样窗口 ≥ 3 时这里会显示吞吐 / 延迟双轴曲线。
-                      </div>
-                    </div>
-                  )}
-                  <Table
-                    {...dataTable({
-                      scrollX: 940,
-                      emptyText: <span className="cr-empty">没有趋势采样数据</span>
-                    })}
-                    rowKey="at"
-                    dataSource={trendDisplayRows}
-                    columns={trendColumns}
-                    pagination={trendDisplayRows.length > 15 ? { pageSize: 10, size: "small" } : false}
-                  />
-                  {trendCount > trendDisplayRows.length ? (
-                    <p className="cr-tab-caption">
-                      长时间压测已压缩展示，仅显示最近 {trendDisplayRows.length} 个采样点；
-                      完整趋势保留在历史任务与导出数据中。
-                    </p>
-                  ) : null}
-                </Stack>
               )
             },
             ...(failureSamples.length
