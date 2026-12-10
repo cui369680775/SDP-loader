@@ -1632,3 +1632,9 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Stop the running Manager before replacing binaries, tighten installed file modes, and move Manager runtime configuration under /opt/sdp-perf/config.
 - Add a root uninstall-linux.sh plus Manager+Agent cleanup for services, install directories, environment files, firewall rules, kernel tuning and network namespaces.
 - Redact Agent tokens from installer output and update release packaging, verification scripts and Web deployment documentation.
+
+## 2026-12-10 :: 07af021 :: chore(repo): ignore local secrets and untrack redundant build artifacts
+
+- Add shared ignore rules for validation environments, runtime auth files, certificates, logs, editor state and generated output.
+- Stop tracking the stale root business-loader binary and the unreferenced duplicated legacy JavaScript bundle; both remain replaceable from source/build output.
+- Keep the user pool sample, Categraf archives, WireGuard/iperf3 assets, lockfiles, icons and release bundles so existing build and runtime workflows remain intact.
