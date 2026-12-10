@@ -17,7 +17,7 @@ if ([string]::IsNullOrWhiteSpace($LoaderExe)) {
   if (Test-Path $portableLoader) {
     $LoaderExe = $portableLoader
   } else {
-    $LoaderExe = Join-Path $root "quic-loader.exe"
+    $LoaderExe = Join-Path $root "bin\quic-loader.exe"
   }
 }
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {

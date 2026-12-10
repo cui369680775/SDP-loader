@@ -2,11 +2,15 @@ $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot
 $goExe = "D:\Program Files\Go\bin\go.exe"
-$bin = Join-Path $root "quic-agent-manager.exe"
-$localAgent = Join-Path $root "quic-remote-agent.exe"
-$localLoader = Join-Path $root "quic-loader.exe"
-$localBusinessLoader = Join-Path $root "business-loader.exe"
-$localSeedLoader = Join-Path $root "seed-loader.exe"
+$binDir = Join-Path $root "bin"
+if (-not (Test-Path $binDir)) {
+  [void](New-Item -ItemType Directory -Path $binDir -Force)
+}
+$bin = Join-Path $binDir "quic-agent-manager.exe"
+$localAgent = Join-Path $binDir "quic-remote-agent.exe"
+$localLoader = Join-Path $binDir "quic-loader.exe"
+$localBusinessLoader = Join-Path $binDir "business-loader.exe"
+$localSeedLoader = Join-Path $binDir "seed-loader.exe"
 
 if (-not (Test-Path $bin)) {
   if (-not (Test-Path $goExe)) {
@@ -88,7 +92,7 @@ foreach ($cand in $bundleCandidates) {
 if (-not $bundleDir) {
   $bundleDir = Join-Path $root "dist\quic-remote-bundle-linux-amd64"
   Write-Host "[WARN] bundle directory not found: $bundleDir"
-  Write-Host "[WARN] run build-linux-bundle.ps1 first"
+  Write-Host "[WARN] run scripts\build-linux-bundle.ps1 first"
 }
 
 & $bin -port 60443 -work-dir $dataDir -store (Join-Path $dataDir "agents.json") -bundle-dir $bundleDir -local-agent-bin $localAgent -local-loader-bin $localLoader -local-business-loader-bin $localBusinessLoader -local-seed-loader-bin $localSeedLoader -local-work-dir (Join-Path $root "remote-jobs") -local-agent-url "http://127.0.0.1:60442" -local-agent-listen ":60442"

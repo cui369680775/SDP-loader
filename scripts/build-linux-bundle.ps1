@@ -28,7 +28,7 @@ if (-not (Test-Path $GoExe)) {
   throw "go not found: $GoExe"
 }
 
-$root = $PSScriptRoot
+$root = Split-Path -Parent $PSScriptRoot
 $releaseVersionPath = Join-Path $root "release-version.json"
 if (-not (Test-Path $releaseVersionPath)) {
   throw "Release version source not found: $releaseVersionPath"

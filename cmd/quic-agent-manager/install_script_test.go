@@ -242,7 +242,7 @@ func TestAgentInstallerDefaultListenAvoids18080(t *testing.T) {
 }
 
 func TestBundleRevisionTracksOnlyInstalledAgentRuntime(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "build-linux-bundle.ps1"))
+	data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "build-linux-bundle.ps1"))
 	if err != nil {
 		t.Fatal(err)
 	}

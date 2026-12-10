@@ -491,52 +491,54 @@ function Build-GoRuntime {
   }
 }
 
-# The documented MCP entry point is the repo-root copy (the GUI's接入指南
+# The documented MCP entry point is the repo bin copy (the GUI's接入指南
 # prints that path). If the build only refreshed dist\windows-amd64, an
 # external agent kept running whatever contract was compiled into the old
-# root binary — which is how retired 10.19.x hosts kept showing up.
-function Sync-RootMCPBinary {
+# dev binary — which is how retired 10.19.x hosts kept showing up.
+function Sync-LocalMCPBinary {
   param([string]$RootDir, [string]$RuntimeDir)
 
   $src = Join-Path $RuntimeDir "sdp-perf-mcp.exe"
-  $dst = Join-Path $RootDir "sdp-perf-mcp.exe"
+  $localBinDir = Join-Path $RootDir "bin"
+  [void](New-Item -ItemType Directory -Path $localBinDir -Force)
+  $dst = Join-Path $localBinDir "sdp-perf-mcp.exe"
   if (-not (Test-Path -LiteralPath $src)) {
     return
   }
   if (Test-Path -LiteralPath $dst) {
     try {
       if ((Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash) {
-        Write-Host "[OK] Root MCP binary is up to date."
+        Write-Host "[OK] Local MCP binary is up to date."
         return
       }
     } catch {
       # A locked file can fail the hash; fall through to the rename path.
     }
   }
-  $tmp = Join-Path $RootDir "sdp-perf-mcp.new.exe"
+  $tmp = Join-Path $localBinDir "sdp-perf-mcp.new.exe"
   Copy-Item -LiteralPath $src -Destination $tmp -Force
   if (Test-Path -LiteralPath $dst) {
-    $backup = Join-Path $RootDir ("sdp-perf-mcp.old-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".exe")
+    $backup = Join-Path $localBinDir ("sdp-perf-mcp.old-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".exe")
     # Windows allows renaming a running image but not overwriting it, so the
     # swap works even while an MCP client is connected.
     try {
       Move-Item -LiteralPath $dst -Destination $backup -Force
     } catch {
       Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-      Write-Host "[WARN] Root MCP binary is in use and could not be replaced: $($_.Exception.Message)"
+      Write-Host "[WARN] Local MCP binary is in use and could not be replaced: $($_.Exception.Message)"
       return
     }
-    Write-Host "[INFO] Previous root MCP binary kept as $(Split-Path -Leaf $backup)"
+    Write-Host "[INFO] Previous local MCP binary kept as $(Split-Path -Leaf $backup)"
   }
   Move-Item -LiteralPath $tmp -Destination $dst -Force
-  Write-Host "[INFO] Refreshed the repo-root MCP binary; running MCP clients pick it up on restart."
+  Write-Host "[INFO] Refreshed the local MCP binary under bin; running MCP clients pick it up on restart."
 }
 
 function Build-LinuxRemoteBundle {
   param([string]$RootDir)
 
   $goExe = Resolve-GoExe
-  $script = Join-Path $RootDir "build-linux-bundle.ps1"
+  $script = Join-Path $RootDir "scripts\build-linux-bundle.ps1"
   if (-not (Test-Path $script)) {
     throw "Linux remote bundle script not found: $script"
   }
@@ -569,7 +571,7 @@ if ($CleanFrontend) {
 
 $runtimeDir = Join-Path $rootDir "dist\windows-amd64"
 Invoke-BuildStep "Build Go runtime binaries" { Build-GoRuntime -RootDir $rootDir -RuntimeDir $runtimeDir }
-Invoke-BuildStep "Sync root MCP binary" { Sync-RootMCPBinary -RootDir $rootDir -RuntimeDir $runtimeDir }
+Invoke-BuildStep "Sync local MCP binary" { Sync-LocalMCPBinary -RootDir $rootDir -RuntimeDir $runtimeDir }
 Invoke-BuildStep "Frontend build" { Ensure-FrontendBuild -GuiDir $guiDir -Force:$CleanFrontend }
 # The Linux bundle now carries the web GUI (gui-modern/dist), so the frontend
 # must exist before packaging it. Building it first also keeps the web assets

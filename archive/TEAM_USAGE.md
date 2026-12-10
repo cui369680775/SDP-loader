@@ -11,7 +11,7 @@ cd D:\性能脚本优化\quic-loader
 
 ```powershell
 cd D:\性能脚本优化\quic-loader
-powershell -ExecutionPolicy Bypass -File .\quic-loader-gui-v6.ps1
+powershell -ExecutionPolicy Bypass -File .\archive\quic-loader-gui-v6.ps1
 ```
 
 GUI 支持配置：

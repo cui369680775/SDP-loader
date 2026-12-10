@@ -7,7 +7,7 @@
 #   powershell -NoProfile -File scripts/e2e/run-all.ps1
 #
 # Optional:
-#   -ManagerBin <path>   Manager binary to exercise (default: repo root exe)
+#   -ManagerBin <path>   Manager binary to exercise (default: repo bin exe)
 #   -Keep                keep the temporary work-dirs for inspection
 #
 # Every script exits non-zero on failure, so this file's exit code is CI-ready.
@@ -21,7 +21,7 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if ([string]::IsNullOrWhiteSpace($ManagerBin)) {
-  $ManagerBin = Join-Path $repo "quic-agent-manager.exe"
+  $ManagerBin = Join-Path $repo "bin\quic-agent-manager.exe"
 }
 if (-not (Test-Path -LiteralPath $ManagerBin)) {
   throw "Manager binary not found: $ManagerBin (build it with: go build ./cmd/quic-agent-manager)"
@@ -29,7 +29,7 @@ if (-not (Test-Path -LiteralPath $ManagerBin)) {
 
 $env:E2E_MANAGER_BIN = $ManagerBin
 $env:E2E_TMP = $TmpRoot
-$env:E2E_MCP_BIN = Join-Path $repo "sdp-perf-mcp.exe"
+$env:E2E_MCP_BIN = Join-Path $repo "bin\sdp-perf-mcp.exe"
 $env:E2E_LICENSE = Join-Path $repo "dist\license.dat"
 
 $scripts = @(

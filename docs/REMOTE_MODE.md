@@ -13,7 +13,7 @@
 
 ```powershell
 cd D:\性能脚本优化\quic-loader
-powershell -ExecutionPolicy Bypass -File .\build-linux-bundle.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\build-linux-bundle.ps1
 ```
 
 输出目录：

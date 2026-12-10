@@ -31,7 +31,7 @@ import (
 	"quic-loader/internal/contract"
 	"quic-loader/internal/diagaction"
 	"quic-loader/internal/llmclient"
-	"quic-loader/knowledge"
+	"quic-loader/internal/knowledge"
 )
 
 const (

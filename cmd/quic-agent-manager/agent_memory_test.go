@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"quic-loader/internal/llmclient"
-	"quic-loader/knowledge"
+	"quic-loader/internal/knowledge"
 )
 
 func TestMemorySavesAndLoadsSession(t *testing.T) {

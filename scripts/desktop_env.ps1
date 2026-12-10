@@ -135,11 +135,11 @@ function Start-QuicManager {
   $loaderExe = Join-Path $winBinDir "quic-loader.exe"
   $businessLoaderExe = Join-Path $winBinDir "business-loader.exe"
   $seedLoaderExe = Join-Path $winBinDir "seed-loader.exe"
-  if (-not (Test-Path $managerExe)) { $managerExe = Join-Path $RootDir "quic-agent-manager.exe" }
-  if (-not (Test-Path $agentExe)) { $agentExe = Join-Path $RootDir "quic-remote-agent.exe" }
-  if (-not (Test-Path $loaderExe)) { $loaderExe = Join-Path $RootDir "quic-loader.exe" }
-  if (-not (Test-Path $businessLoaderExe)) { $businessLoaderExe = Join-Path $RootDir "business-loader.exe" }
-  if (-not (Test-Path $seedLoaderExe)) { $seedLoaderExe = Join-Path $RootDir "seed-loader.exe" }
+  if (-not (Test-Path $managerExe)) { $managerExe = Join-Path $RootDir "bin\quic-agent-manager.exe" }
+  if (-not (Test-Path $agentExe)) { $agentExe = Join-Path $RootDir "bin\quic-remote-agent.exe" }
+  if (-not (Test-Path $loaderExe)) { $loaderExe = Join-Path $RootDir "bin\quic-loader.exe" }
+  if (-not (Test-Path $businessLoaderExe)) { $businessLoaderExe = Join-Path $RootDir "bin\business-loader.exe" }
+  if (-not (Test-Path $seedLoaderExe)) { $seedLoaderExe = Join-Path $RootDir "bin\seed-loader.exe" }
   foreach ($required in @($managerExe, $agentExe, $loaderExe, $businessLoaderExe, $seedLoaderExe)) {
     if (-not (Test-Path $required)) {
       throw "Required binary not found: $required. Run build_desktop.bat or build the Go binaries first."

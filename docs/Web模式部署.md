@@ -26,7 +26,7 @@ Agent 调用都经由 Manager 的 `/api/agent/proxy`，所以浏览器只需要�
 分发只发这个 zip；Windows 解压后运行 `sdp_perfload.exe`，Linux 解压后运行
 `sudo bash install-linux.sh`。
 
-只做 Linux 包（或 Agent 包）时仍可单独执行 `.\build-linux-bundle.ps1`；
+只做 Linux 包（或 Agent 包）时仍可单独执行 `.\scripts\build-linux-bundle.ps1`；
 只要 Agent 包用 `-SkipWeb`。
 
 ## 安装

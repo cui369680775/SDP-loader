@@ -450,7 +450,7 @@ if (-not $SkipLinuxBundle) {
       Pop-Location
     }
   }
-  & (Join-Path $root "build-linux-bundle.ps1") -GoExe $GoExe
+  & (Join-Path $root "scripts\build-linux-bundle.ps1") -GoExe $GoExe
   $bundleLeaf = "sdp-agent-v$expectedAgentVersion-amd64"
   $manifest = Join-Path $root "dist\$bundleLeaf\manifest.json"
   if (-not (Test-Path $manifest)) {

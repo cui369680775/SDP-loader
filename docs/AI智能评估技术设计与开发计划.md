@@ -53,7 +53,7 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
 | `internal/analysis/prompt.go` | system prompt 硬规则（证据约束 / 数据质量 / 验收红线 / 至少 1 条 finding / 只输出 JSON）+ `BuildMessages` / `BuildRepairMessages` |
 | `internal/analysis/report.go` | `ParseReport`（去代码围栏、从首个 `{` 解码）、`SanitizeReport`（引用过滤、质量降级、超长裁剪，区分 warnings 与 structural） |
 | `cmd/quic-agent-manager/analysis.go` | `handleAnalysisLLM` / `handleAnalysisConfig` / `handleAnalysisTest` + llm-config 读写（`-llm-config` flag，默认 `./manager-data/llm-config.json`）+ 知识库加载（`-knowledge-dir` flag，默认内嵌） |
-| `knowledge/`（Go 包） | 内嵌 SDP 产品知识文档（`sdp-*.md`），`knowledge.Docs()` 供注入；维护规则见其 README |
+| `internal/knowledge/`（Go 包） | 内嵌 SDP 产品知识文档（`sdp-*.md`），`knowledge.Docs()` 供注入；维护规则见其 README |
 
 ### 前端 gui-modern
 
@@ -129,10 +129,10 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
 
 ## 7. Phase 5：产品知识库（已实现）
 
-- **文档位置**：仓库根 `knowledge/*.md`（文件名 `sdp-` 前缀），由 `knowledge/embed.go`
+- **文档位置**：`internal/knowledge/*.md`（文件名 `sdp-` 前缀），由 `internal/knowledge/embed.go`
   `//go:embed sdp-*.md` 编入 Manager 二进制，包含：
   产品架构组件矩阵、环境拓扑（243 单机 / 204-206 三节点 + 扫描现状与已知异常）、
-  日志与监控体系、压测验收口径与诊断规则。维护规则见 `knowledge/README.md`
+  日志与监控体系、压测验收口径与诊断规则。维护规则见 `internal/knowledge/README.md`
   （**严禁凭据入库**、环境信息注明扫描日期）。
 - **注入机制**：`analysis.BuildContextWithOptions(Options{Knowledge, IncludeKnowledge})`
   将文档作为 `knowledge` 章节（dropRank 110，预算压力下最后被剔除）写入上下文；
@@ -152,7 +152,7 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
    日志内嵌转义 JSON），覆盖 Authorization/Token/Password/API Key/JWT/密钥
    （含 WireGuard 44 位 base64）/devFp/Sdp-Device/userId/手机号/邮箱/身份证/长哈希；
    替换符不含引号，保证 payload 仍是合法 JSON；`evidence_keys` 不经过脱敏。
-   出站红线样例见 `knowledge/sdp-日志与监控.md`。
+   出站红线样例见 `internal/knowledge/sdp-日志与监控.md`。
 2. **出境开关（llm-config）**：`keep_sensitive=true` 关闭脱敏（仅建议内网自建端点）；
    `hide_logs=true` 日志章节与可疑点关联日志**完全不发送**（`ExcludeLogs`，
    `data.logs` 证据键同步移除）。附加说明 `extra_notes` 同样脱敏。
@@ -164,7 +164,7 @@ GUI「AI智能评估」页 (AIAssessmentView.tsx)
    `"[REDACTED]"`/`"[REDACTED-ID]"` 再序列化，保证送出去的永远是合法 JSON。
    敏感 key 白名单见 `sensitiveKeyRe` / `identityKeyRe`。
 
-知识库文档本身零凭据（`knowledge/README.md` 维护规则），随二进制内嵌分发。
+知识库文档本身零凭据（`internal/knowledge/README.md` 维护规则），随二进制内嵌分发。
 测试：`internal/analysis/redact_test.go`（规则用例 / JSON 保形 / 默认脱敏 /
 keep_sensitive / exclude_logs）、`cmd/quic-agent-manager` 出境策略端到端。
 

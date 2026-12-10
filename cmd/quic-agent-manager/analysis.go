@@ -16,7 +16,7 @@ import (
 
 	"quic-loader/internal/analysis"
 	"quic-loader/internal/llmclient"
-	"quic-loader/knowledge"
+	"quic-loader/internal/knowledge"
 )
 
 // analysisLLMRequest identifies one history record to diagnose. The record

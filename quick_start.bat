@@ -7,42 +7,44 @@ echo QUIC Loader Quick Start (Windows)
 echo ========================================
 
 set "GO_EXE=D:\Program Files\Go\bin\go.exe"
+set "BIN_DIR=%~dp0bin"
 if not exist "%GO_EXE%" (
   echo [ERROR] Go not found: %GO_EXE%
   pause
   exit /b 1
 )
+if not exist "%BIN_DIR%" mkdir "%BIN_DIR%"
 
 echo [1/3] Building binaries...
-"%GO_EXE%" build -o quic-loader.exe ./cmd/quic-loader
+"%GO_EXE%" build -o "%BIN_DIR%\quic-loader.exe" ./cmd/quic-loader
 if errorlevel 1 (
   echo [ERROR] Failed to build quic-loader.exe
   pause
   exit /b 1
 )
 
-"%GO_EXE%" build -o business-loader.exe ./cmd/business-loader
+"%GO_EXE%" build -o "%BIN_DIR%\business-loader.exe" ./cmd/business-loader
 if errorlevel 1 (
   echo [ERROR] Failed to build business-loader.exe
   pause
   exit /b 1
 )
 
-"%GO_EXE%" build -o seed-loader.exe ./cmd/seed-loader
+"%GO_EXE%" build -o "%BIN_DIR%\seed-loader.exe" ./cmd/seed-loader
 if errorlevel 1 (
   echo [ERROR] Failed to build seed-loader.exe
   pause
   exit /b 1
 )
 
-"%GO_EXE%" build -o quic-remote-agent.exe ./cmd/quic-remote-agent
+"%GO_EXE%" build -o "%BIN_DIR%\quic-remote-agent.exe" ./cmd/quic-remote-agent
 if errorlevel 1 (
   echo [ERROR] Failed to build quic-remote-agent.exe
   pause
   exit /b 1
 )
 
-"%GO_EXE%" build -o quic-agent-manager.exe ./cmd/quic-agent-manager
+"%GO_EXE%" build -o "%BIN_DIR%\quic-agent-manager.exe" ./cmd/quic-agent-manager
 if errorlevel 1 (
   echo [ERROR] Failed to build quic-agent-manager.exe
   pause
@@ -54,8 +56,8 @@ set "ROOT=%~dp0"
 set "ROOT=%ROOT:~0,-1%"
 
 echo [2/3] Checking manager and local agent...
-call :ensure_service "QUIC-Agent-Manager" 60443 "quic-agent-manager.exe" "quic-agent-manager.exe -port 60443"
-call :ensure_service "QUIC-Remote-Agent" 60442 "quic-remote-agent.exe" "quic-remote-agent.exe -listen :60442 -loader-bin ./quic-loader.exe -business-loader-bin ./business-loader.exe -seed-loader-bin ./seed-loader.exe"
+call :ensure_service "QUIC-Agent-Manager" 60443 "quic-agent-manager.exe" "bin\quic-agent-manager.exe -port 60443"
+call :ensure_service "QUIC-Remote-Agent" 60442 "quic-remote-agent.exe" "bin\quic-remote-agent.exe -listen :60442 -loader-bin ./bin/quic-loader.exe -business-loader-bin ./bin/business-loader.exe -seed-loader-bin ./bin/seed-loader.exe"
 
 echo [3/3] Starting frontend dev server...
 start "QUIC-Frontend" cmd /k "cd /d %~dp0gui-modern && npm run dev"
@@ -76,7 +78,7 @@ set "SVC_TITLE=%~1"
 set "SVC_PORT=%~2"
 set "SVC_EXE=%~3"
 set "SVC_CMD=%~4"
-set "SVC_LOCAL=%ROOT%\%SVC_EXE%"
+set "SVC_LOCAL=%ROOT%\bin\%SVC_EXE%"
 
 set "SVC_PID="
 for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command "$c=Get-NetTCPConnection -LocalPort %SVC_PORT% -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if($c){$c.OwningProcess}"`) do set "SVC_PID=%%p"

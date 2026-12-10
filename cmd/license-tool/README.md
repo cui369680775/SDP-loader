@@ -1,6 +1,6 @@
 # license-tool — License 授权管理工具（GUI）
 
-独立目录存放的授权签发与台账管理工具：Go 后端 + 内嵌 Web 前端，编译成**单个 exe**，双击即在本机浏览器打开界面，不依赖 Node/Rust，不访问外网，签名私钥不出本机。
+位于 `cmd/license-tool/` 的授权签发与台账管理工具：Go 后端 + 内嵌 Web 前端，编译成**单个 exe**，双击即在本机浏览器打开界面，不依赖 Node/Rust，不访问外网，签名私钥不出本机。
 
 与 `cmd/licensectl` 共用 `internal/license` 的签发与验签逻辑，签出的 `license.dat` 与 CLI 完全一致。
 
@@ -8,14 +8,14 @@
 
 ```powershell
 # 编译
-go build -o dist\license-tool.exe ./license-tool
+go build -o dist\license-tool.exe ./cmd/license-tool
 
 # 运行（默认监听 127.0.0.1:8790 并自动打开浏览器）
 .\dist\license-tool.exe
 
 # 常用参数
 .\dist\license-tool.exe -addr 127.0.0.1:8790 `
-  -key ..\license-private.key `
+  -key ..\..\license-private.key `
   -public license-public-key.txt `
   -store data\license-ledger.json `
   -out issued `
@@ -43,7 +43,7 @@ go build -o dist\license-tool.exe ./license-tool
 ## 目录结构
 
 ```
-license-tool/
+cmd/license-tool/
 ├── main.go            # 入口：参数解析、监听、启动浏览器
 ├── server.go          # HTTP API 与静态资源托管（go:embed）
 ├── store.go           # 授权台账读写（原子写、状态重算）

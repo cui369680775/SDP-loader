@@ -83,8 +83,8 @@ private/
 license-*.key
 
 # license-tool GUI local state: authorization ledger and issued license copies
-license-tool/data/
-license-tool/issued/
+cmd/license-tool/data/
+cmd/license-tool/issued/
 license-ledger.json
 
 # Agent skills: canonical copy is .agents/skills; .claude/skills are junctions

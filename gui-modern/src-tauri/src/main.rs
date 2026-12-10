@@ -550,6 +550,10 @@ fn runtime_bin(root: &Path, name: &str) -> PathBuf {
     if tools_path.exists() {
         return tools_path;
     }
+    let local_bin_path = root.join("bin").join(name);
+    if local_bin_path.exists() {
+        return local_bin_path;
+    }
     root.join(name)
 }
 

@@ -38,7 +38,7 @@ node scripts/e2e/e2e-settings.js
 - **不会碰生产实例**（18081）。每条脚本自己起一个 Manager，端口 182xx，
   work-dir 在 `D:\gotmp\e2e-*` 下，跑完删除。
 - 需要 license：默认取 `dist/license.dat`，可用 `E2E_LICENSE` 覆盖。
-- 需要 MCP 子进程：默认取仓库根的 `sdp-perf-mcp.exe`，可用 `E2E_MCP_BIN` 覆盖。
+- 需要 MCP 子进程：默认取仓库 `bin\sdp-perf-mcp.exe`，可用 `E2E_MCP_BIN` 覆盖。
   只有 `e2e-skill-delete.js` 和 `e2e-step-limit.js` 真正用到它。
 - 端口可用环境变量覆盖：`E2E_SETTINGS_PORT` / `E2E_SKILL_PORT` /
   `E2E_ATTACH_PORT` / `E2E_STEP_PORT` / `E2E_STUB_PORT`。

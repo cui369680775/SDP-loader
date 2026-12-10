@@ -5,7 +5,7 @@ import "regexp"
 // Egress redaction: the analysis context leaves this process for an LLM
 // endpoint which may be a public cloud API. SDP logs are known to carry
 // Authorization headers, device fingerprints, user ids and WireGuard key
-// material (see knowledge/sdp-日志与监控.md), so every record-derived string
+// material (see internal/knowledge/sdp-日志与监控.md), so every record-derived string
 // is scrubbed before it is serialized into the prompt.
 //
 // The key=value rules are written to survive all three shapes the context

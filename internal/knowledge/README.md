@@ -1,4 +1,4 @@
-# SDP 性能分析知识库（knowledge/）
+# SDP 性能分析知识库（internal/knowledge/）
 
 本目录存放「AI 智能评估」分析 LLM 使用的产品与环境背景知识。
 
@@ -14,7 +14,7 @@
 
 ## 注入机制
 
-- `knowledge/embed.go` 以 `//go:embed sdp-*.md` 将上述文档编入 Manager 二进制；
+- `internal/knowledge/embed.go` 以 `//go:embed sdp-*.md` 将上述文档编入 Manager 二进制；
   `internal/analysis` 将其作为 `knowledge` 章节注入分析上下文，每个文档对应
   证据键 `knowledge.<文件名>`，LLM 结论可直接引用。
 - Manager 可用 `-knowledge-dir <dir>` 指定外置目录（同名 `*.md`），**替代**内置文档，

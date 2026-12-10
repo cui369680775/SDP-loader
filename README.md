@@ -86,12 +86,12 @@ powershell -ExecutionPolicy Bypass -File .\run-agent-manager.ps1
 
 脚本会按需构建并启动：
 
-- `quic-agent-manager.exe`
-- `quic-remote-agent.exe`
-- `quic-loader.exe`
-- `business-loader.exe`
-- `seed-loader.exe`
-- `wg-loader.exe`
+- `bin\quic-agent-manager.exe`
+- `bin\quic-remote-agent.exe`
+- `bin\quic-loader.exe`
+- `bin\business-loader.exe`
+- `bin\seed-loader.exe`
+- `bin\wg-loader.exe`
 
 默认 Manager 端口为 `60443`，Agent 监听端口为 `60442`（旧版本分别是 18081 和 18080）。
 
@@ -188,7 +188,7 @@ GUI 默认读取 `samples/users_base_info.csv`。打包脚本会把该文件复�
 
 - [场景模型与重构总体计划](docs/SDP压测场景模型与重构计划.md)
 - [Agent 平台化架构与开发计划](docs/Agent平台化架构与开发计划.md)
-- [Agent 手册（Linux 远程 Agent）](REMOTE_MODE.md)
+- [Agent 手册（Linux 远程 Agent）](docs/REMOTE_MODE.md)
 - [客户端生命周期专项需求与开发计划](docs/客户端生命周期专项需求与开发计划.md)
 - [流程树编排改造计划](docs/流程树编排改造计划.md)
 - [资源监控集成技术设计](docs/资源监控集成技术设计.md)
@@ -238,14 +238,14 @@ GUI 右上角问号 → **License授权**：页面展示激活日期、生效日
 
 ### 授权管理工具（GUI）
 
-签发与授权记录管理有独立目录 [`license-tool/`](license-tool/)，是一个带浏览器界面的单文件工具（Go 后端 + 内嵌前端，无 Node 依赖），与 `cmd/licensectl` 共用同一套 `internal/license` 签发/验签逻辑：
+签发与授权记录管理有独立目录 [`cmd/license-tool/`](cmd/license-tool/)，是一个带浏览器界面的单文件工具（Go 后端 + 内嵌前端，无 Node 依赖），与 `cmd/licensectl` 共用同一套 `internal/license` 签发/验签逻辑：
 
 ```powershell
-go build -o dist\license-tool.exe ./license-tool
+go build -o dist\license-tool.exe ./cmd/license-tool
 .\dist\license-tool.exe            # 默认监听 127.0.0.1:8790 并自动打开浏览器
 ```
 
-四个页面：**签发授权**（填客户名/生效日/有效期即生成 `license.dat`，签完自动与程序内嵌公钥自校验并可直接下载）、**授权台账**（本地 `data/license-ledger.json` 持久化记录授权 ID、客户、有效期、剩余天数、状态、密钥指纹与备注，支持搜索、导出 CSV、撤销、移除、重新下载）、**校验报告**（粘贴授权内容给出签名与有效期报告）、**密钥状态**（私钥路径、公钥、是否与内嵌公钥一致、生成密钥对）。详见 [license-tool/README.md](license-tool/README.md)。
+四个页面：**签发授权**（填客户名/生效日/有效期即生成 `license.dat`，签完自动与程序内嵌公钥自校验并可直接下载）、**授权台账**（本地 `data/license-ledger.json` 持久化记录授权 ID、客户、有效期、剩余天数、状态、密钥指纹与备注，支持搜索、导出 CSV、撤销、移除、重新下载）、**校验报告**（粘贴授权内容给出签名与有效期报告）、**密钥状态**（私钥路径、公钥、是否与内嵌公钥一致、生成密钥对）。详见 [cmd/license-tool/README.md](cmd/license-tool/README.md)。
 
 ## 版本管理
 
