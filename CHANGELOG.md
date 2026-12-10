@@ -1638,3 +1638,9 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Add shared ignore rules for validation environments, runtime auth files, certificates, logs, editor state and generated output.
 - Stop tracking the stale root business-loader binary and the unreferenced duplicated legacy JavaScript bundle; both remain replaceable from source/build output.
 - Keep the user pool sample, Categraf archives, WireGuard/iperf3 assets, lockfiles, icons and release bundles so existing build and runtime workflows remain intact.
+
+## 2026-12-10 :: 3e2a990 :: fix(gui): streamline result details and restore Web favicon
+
+- Treat execution-host CSV paths as informational rather than a warning so starting a run no longer opens a confirmation modal every time.
+- Use the packaged application favicon for the browser tab instead of the generic inline SVG.
+- Show trend sampling by default and order result detail tabs as trend sampling, interface details and stage statistics.
