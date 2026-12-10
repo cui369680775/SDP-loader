@@ -1651,3 +1651,7 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Move operator manuals into docs, the legacy GUI script into archive, the embedded knowledge package into internal/knowledge, and the license management app into cmd/license-tool.
 - Remove the tracked one-off deployment script containing hard-coded credentials and keep generated/local state out of the repository.
 - Preserve release assets, user-pool sample data, lockfiles and packaging inputs; go test and the full desktop/Linux package build pass after the move.
+
+## 2026-12-10 :: b3ed9fc :: fix(dev): run desktop typecheck and Tauri from the GUI directory
+
+- Run npm commands from gui-modern after the runtime binaries were moved under bin, so start_desktop.bat continues to work from the repository root.
