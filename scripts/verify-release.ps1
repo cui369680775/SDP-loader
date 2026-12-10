@@ -121,9 +121,10 @@ function Assert-FrontendEntry {
 }
 
 function Assert-AgentSelfRegistration {
-  $agentMain = Join-Path $root "cmd\quic-remote-agent\main.go"
-  $agentStartup = Join-Path $root "cmd\quic-remote-agent\startup.go"
-  $agentSource = (Get-Content -Raw -LiteralPath $agentMain) + "`n" + (Get-Content -Raw -LiteralPath $agentStartup)
+  $agentSource = ""
+  foreach ($name in @("startup.go", "server.go", "selfupdate.go")) {
+    $agentSource += (Get-Content -Raw -LiteralPath (Join-Path $root "cmd\quic-remote-agent\$name")) + "`n"
+  }
   foreach ($marker in @(
     '"manager-url"',
     "startManagerRegistrationLoop",
@@ -135,14 +136,22 @@ function Assert-AgentSelfRegistration {
     }
   }
 
-  $managerMain = Join-Path $root "cmd\quic-agent-manager\main.go"
+  $managerSource = ""
+  foreach ($path in @(
+    (Join-Path $root "cmd\quic-agent-manager\main.go"),
+    (Join-Path $root "cmd\quic-agent-manager\routes_agent.go"),
+    (Join-Path $root "scripts\install-agent.sh"),
+    (Join-Path $root "scripts\install.sh")
+  )) {
+    $managerSource += (Get-Content -Raw -LiteralPath $path) + "`n"
+  }
   foreach ($marker in @(
     'install-agent.sh',
     'agentctl',
     'SDP_AGENT_MODE',
     '/api/agent/session/poll'
   )) {
-    if (-not (Select-String -LiteralPath $managerMain -SimpleMatch $marker -Quiet)) {
+    if (-not $managerSource.Contains($marker)) {
       throw "quic-agent-manager install script missing auto-register marker: $marker"
     }
   }
@@ -304,6 +313,7 @@ function Assert-PortableDesktopPackage {
     "config",
     "logs",
     "install-linux.sh",
+    "uninstall-linux.sh",
     "release-manifest.json"
   )
   foreach ($item in $required) {
@@ -318,7 +328,7 @@ function Assert-PortableDesktopPackage {
     throw "portable desktop package has no Linux bundle under dist (expected sdp-agent-v*-amd64)"
   }
   foreach ($bundle in $linuxBundles) {
-    foreach ($relative in @("install-manager.sh", "web\index.html", "manifest.json")) {
+    foreach ($relative in @("install-manager.sh", "uninstall.sh", "web\index.html", "manifest.json")) {
       if (-not (Test-Path (Join-Path $bundle.FullName $relative))) {
         throw "portable Linux bundle missing: $($bundle.Name)\$relative"
       }

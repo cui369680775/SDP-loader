@@ -70,6 +70,43 @@ sudo bash ./install-manager.sh \
 
 其他参数：`--no-auth`（关闭登录，仅限隔离网络）、`--no-firewall`（不自动放行端口）。
 
+## 卸载
+
+在发布包根目录执行：
+
+```bash
+sudo bash uninstall-linux.sh
+```
+
+默认同时清理 Linux Web Manager、包内本机 Agent、systemd 服务、Web 登录环境文件、
+安装目录、内核调优文件和 Manager 防火墙端口。常用选项：
+
+- `--manager`：只清理 Manager
+- `--agent`：只清理 Agent
+- `--keep-data`：保留 Manager 的 `manager-data`（许可证、历史、登录配置和证书）
+- `--keep-config`：保留 Agent 配置目录
+- `--keep-tuning`：保留内核调优文件
+
+`dist/sdp-agent-v*-amd64/uninstall.sh` 仍可直接使用；不带参数时保持旧的 Agent-only
+行为，传 `--all` 才同时清理 Manager。
+
+## 安装后的目录
+
+安装包只作为安装源使用，不应把包目录 `/root/SDP-perf-*` 当作长期运行目录。
+安装后的业务文件尽量集中在一个产品目录：
+
+| 位置 | 内容 |
+| --- | --- |
+| `/opt/sdp-perf/` | Manager、本机 Agent、Web、Categraf 资产、样本和运行脚本 |
+| `/opt/sdp-perf/config/manager.env` | Manager 监听参数和 Web 登录初始配置，0600 |
+| `/opt/sdp-perf/manager-data/` | 许可证、登录哈希、TLS 证书、终端清单、历史与 Web 配置 |
+| `/opt/sdp-perf/remote-jobs/` | 本机 Agent 运行任务和监控输出 |
+| `/etc/systemd/system/sdp-perf-manager.service` | systemd 必需的托管入口 |
+| `/etc/sysctl.d/`、`/etc/security/limits.d/` | Agent 使用的高并发内核调优；由卸载器回收 |
+
+远程 Agent 使用单独目录 `/opt/quic-remote` 和 `/etc/sdp-perf-agent`，用于有独立
+systemd 服务生命周期的节点；不要再手工混放 Manager 与远程 Agent 的二进制。
+
 ## 登录
 
 Manager 默认启用登录：账号 + 密码 + HMAC 签名 Cookie（12 小时，HttpOnly，
@@ -78,7 +115,7 @@ SameSite=Strict，TLS 下带 Secure）。
 - 默认账号 `admin`，默认密码 `Sdp@123456`；首次登录后请立即在右上角
   帮助菜单的「修改密码」里更换。
 - 安装时可用 `--user` / `--secret` 指定初始账号密码，写入
-  `/etc/sdp-perf-manager.env`（0600），首次启动时转存为
+  `/opt/sdp-perf/config/manager.env`（0600），首次启动时转存为
   `<work-dir>/web-auth.json`（只存密码哈希，0600）。
 - 之后以 `web-auth.json` 为准；页面改密码只更新这个文件，不再依赖环境变量。
 - 重装默认沿用 `web-auth.json` 里的密码；要用 `--secret` 强制重置时，安装脚本会

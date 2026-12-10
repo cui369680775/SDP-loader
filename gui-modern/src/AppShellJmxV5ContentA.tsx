@@ -1814,7 +1814,7 @@ export function AppShellJmxV5ContentA() {
                     </>
                   }
                 >
-                  <Table {...dataTable({ scrollX: 900, sticky: false, emptyText: "请添加被测服务节点，并为每行选择 Prometheus 或 Categraf。" })} rowKey="node_id" dataSource={model.monitoring.nodes} columns={[
+                  <Table {...dataTable({ scrollX: 900, sticky: false, emptyText: "请添加被测服务节点，并为每行选择 Prometheus 或 Categraf。" })} rowKey={(_, index) => index ?? 0} dataSource={model.monitoring.nodes} columns={[
                     { title: "节点", width: 260, render: (_, node: MonitoringNodeConfig, index: number) => <Stack gap="xs"><Input size="small" value={node.node_id} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, node_id: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /><Input size="small" allowClear placeholder={monitoringNodeSource(node, model.monitoring.source) === "categraf" ? "展示名，留空跟随采集端" : "展示名（可选）"} value={node.display_name} onChange={(event) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, display_name: event.target.value }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /></Stack> },
                     { title: "采集方式", width: 132, render: (_, node: MonitoringNodeConfig, index: number) => <Select size="small" style={{ width: "100%" }} value={monitoringNodeSource(node, model.monitoring.source)} options={[{ label: "Prometheus", value: "prometheus" }, { label: "Categraf", value: "categraf" }]} onChange={(source) => { const nodes = [...model.monitoring.nodes]; nodes[index] = { ...node, source }; patchModel({ ...model, monitoring: { ...model.monitoring, nodes } }); }} /> },
                     {

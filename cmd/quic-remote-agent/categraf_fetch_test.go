@@ -97,6 +97,33 @@ func TestDownloadCategrafArchiveFetchesAndAuthenticates(t *testing.T) {
 	}
 }
 
+func TestDownloadCategrafArchiveUsesConfiguredManagerTLSPolicy(t *testing.T) {
+	content := []byte("archive-bytes")
+	digest := sha256.Sum256(content)
+	manager := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/monitor/categraf/archive" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(content)
+	}))
+	t.Cleanup(manager.Close)
+	server := &Server{
+		managerURLs:               []string{manager.URL},
+		managerInsecureSkipVerify: true,
+		agentID:                   "agt-1",
+		authToken:                 "tok",
+	}
+
+	data, err := server.downloadCategrafArchive("/api/monitor/categraf/archive?arch=amd64", hex.EncodeToString(digest[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, content) {
+		t.Fatalf("downloaded %q, want %q", data, content)
+	}
+}
+
 // A corrupt answer from one Manager URL must fall through to the next instead
 // of failing the install with a wrong digest.
 func TestDownloadCategrafArchiveFallsBackAcrossManagerURLs(t *testing.T) {

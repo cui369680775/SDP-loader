@@ -83,7 +83,7 @@ func (s *Server) fetchCategrafArchive(target string) ([]byte, error) {
 	if token := s.currentAuthToken(); token != "" {
 		request.Header.Set("X-Agent-Token", token)
 	}
-	client := &http.Client{Timeout: categrafArchiveDownloadTimeout}
+	client := newManagerHTTPClient(categrafArchiveDownloadTimeout, s.managerInsecureSkipVerify)
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("download Categraf archive from %s: %w", target, err)

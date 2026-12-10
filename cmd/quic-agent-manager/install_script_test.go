@@ -482,6 +482,25 @@ func TestLearnAgentManagerURLSkipsBlankEntries(t *testing.T) {
 	}
 }
 
+func TestManagerURLServesCurrentBundleUsesBuiltInTLSTrust(t *testing.T) {
+	manager := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/bundle/manifest" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"bundle_revision": "release-revision"})
+	}))
+	defer manager.Close()
+
+	server := &Server{
+		webTLS:    true,
+		bundleDir: writeRevisionManifest(t, "release-revision"),
+	}
+	if !server.managerURLServesCurrentBundle(manager.URL) {
+		t.Fatal("the self-signed built-in Manager URL must be accepted when web TLS is enabled")
+	}
+}
+
 func TestAgentUpdateRejectsMissingRequiredBundleFiles(t *testing.T) {
 	chdirTemp(t)
 	server := &Server{

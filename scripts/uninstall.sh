@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# SDP 性能压测 Agent 卸载与清理脚本
+# SDP 性能压测平台卸载与清理脚本
 #
-# 同时支持两种安装形态（与 install-agent.sh 保持一致）：
+# Agent 支持两种安装形态（与 install-agent.sh 保持一致）：
 #   - root 安装     : /opt/quic-remote + /etc/sdp-perf-agent + systemd 服务
 #   - --user-mode 安装: $HOME/quic-remote（纯当前用户，无 systemd，无需管理员）
+# Linux Web Manager 默认安装为：/opt/sdp-perf（含 config/manager.env）+ systemd 服务。
 #
 # 非 root 运行时会自动清理当前用户的 user-mode 安装；只有系统级残留
-# （systemd 单元、root 安装目录、netns）才提示需要 sudo。
+# （systemd 单元、安装目录、环境文件、防火墙规则、netns）才提示需要 sudo。
 # ==============================================================================
 set -uo pipefail
 
@@ -15,33 +16,52 @@ usage() {
   cat <<'USAGE'
 用法: ./uninstall.sh [选项]
 
-  --user-mode          只清理当前用户的 user-mode 安装（$HOME/quic-remote）
-  --install-dir <dir>  清理指定安装目录（可重复传入）
+  --agent              只清理 Agent（默认）
+  --manager            只清理 Linux Web Manager
+  --all                同时清理 Manager 和 Agent（包根目录 uninstall-linux.sh 默认）
+  --user-mode          只清理当前用户的 Agent user-mode 安装（$HOME/quic-remote）
+  --install-dir <dir>  清理指定 Agent 安装目录（可重复传入）
+  --manager-dir <dir>  清理指定 Manager 安装目录（默认 /opt/sdp-perf，优先从 systemd 单元识别）
   --all-users          root 专用：清理 /home 下所有用户的 quic-remote 安装
-  --keep-config        保留 agent.yaml 配置目录
+  --keep-config        保留 Agent 配置目录
+  --keep-data          保留 Manager 的 manager-data（许可证、历史、登录配置和证书）
   --keep-tuning        保留内核调优文件（/etc/sysctl.d、limits.d）
   -h, --help           显示本帮助
 
-不带参数时会自动识别：清掉本机能找到的 root 安装和当前用户的 user-mode 安装。
+直接运行 dist 内脚本时，不带参数只清 Agent；sudo bash uninstall-linux.sh 会清 Manager 和 Agent。
 USAGE
 }
 
 ROOT_INSTALL_DIR="/opt/quic-remote"
 ROOT_CONFIG_DIR="/etc/sdp-perf-agent"
 SERVICE_UNIT="/etc/systemd/system/sdp-perf-agent.service"
+MANAGER_APP_NAME="sdp-perf-manager"
+MANAGER_INSTALL_DIR="/opt/sdp-perf"
+MANAGER_CONFIG_FILE="/opt/sdp-perf/config/manager.env"
+MANAGER_LEGACY_CONFIG_FILE="/etc/sdp-perf-manager.env"
+MANAGER_SERVICE_UNIT="/etc/systemd/system/sdp-perf-manager.service"
+AGENT_MODE=1
+MANAGER_MODE=0
+MANAGER_DIR_EXPLICIT=0
 USER_MODE=0
 ALL_USERS=0
 KEEP_CONFIG=0
+KEEP_DATA=0
 KEEP_TUNING=0
 declare -a TARGET_DIRS=()
 declare -a EXTRA_DIRS=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --agent) AGENT_MODE=1; MANAGER_MODE=0; shift ;;
+    --manager) AGENT_MODE=0; MANAGER_MODE=1; shift ;;
+    --all) AGENT_MODE=1; MANAGER_MODE=1; shift ;;
     --user-mode) USER_MODE=1; shift ;;
     --install-dir) EXTRA_DIRS+=("${2:-}"); shift 2 ;;
+    --manager-dir) MANAGER_INSTALL_DIR="${2:-}"; MANAGER_DIR_EXPLICIT=1; shift 2 ;;
     --all-users) ALL_USERS=1; shift ;;
     --keep-config) KEEP_CONFIG=1; shift ;;
+    --keep-data) KEEP_DATA=1; shift ;;
     --keep-tuning) KEEP_TUNING=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知选项: $1" >&2; usage >&2; exit 4 ;;
@@ -52,7 +72,7 @@ IS_ROOT=0
 [ "$(id -u)" -eq 0 ] && IS_ROOT=1
 
 echo "=================================================="
-echo "    SDP 性能压测 Agent 卸载与清理"
+echo "    SDP 性能压测平台卸载与清理"
 echo "=================================================="
 
 # 目录安全防护：拒绝删除关键系统目录和用户主目录本身
@@ -82,11 +102,89 @@ stop_agent_process() {
     fi
     rm -f "$dir/agent.pid"
   fi
-  # user-mode 是 nohup 起的，没有 systemd 兜底，按目录匹配收尾（含 iperf3/Categraf 等子进程）
-  # 先 SIGTERM，仍存活（忽略 TERM 的 iperf3 等）再补 SIGKILL，避免占端口的进程残留到下一轮。
-  pkill -f "${dir%/}/" 2>/dev/null || true
+  # user-mode 是 nohup 起的，没有 systemd 兜底，按目录匹配收尾（含 Categraf 等子进程）。
+  stop_processes_under_dir "$dir"
   sleep 1
-  pkill -9 -f "${dir%/}/" 2>/dev/null || true
+  stop_processes_under_dir "$dir" KILL
+}
+
+stop_processes_under_dir() {
+  local dir="$1"
+  local signal="${2:-TERM}"
+  local pid
+  local pids
+  pids="$(pgrep -f -- "${dir%/}/" 2>/dev/null || true)"
+  for pid in $pids; do
+    [ -n "$pid" ] || continue
+    [ "$pid" = "$$" ] && continue
+    [ "$pid" = "${PPID:-}" ] && continue
+    kill "-$signal" "$pid" 2>/dev/null || true
+  done
+}
+
+looks_like_manager_install_dir() {
+  [ -d "$1" ] || return 1
+  [ -f "$1/quic-agent-manager" ] || [ -f "$1/install-manager.sh" ] || [ -f "$1/web/index.html" ]
+}
+
+remove_manager_firewall_rule() {
+  local port="${SDP_MANAGER_PORT:-}"
+  if [ -f "$MANAGER_CONFIG_FILE" ]; then
+    local configured
+    configured="$(sed -n 's/^SDP_MANAGER_PORT=//p' "$MANAGER_CONFIG_FILE" | head -n 1)"
+    [ -n "$configured" ] && port="$configured"
+  fi
+  case "$port" in
+    ""|*[!0-9]*) return 0 ;;
+  esac
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+    firewall-cmd --permanent --remove-port="${port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    echo "   已移除 firewalld 端口规则: ${port}/tcp"
+  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
+    echo "   已移除 ufw 端口规则: ${port}/tcp"
+  fi
+}
+
+uninstall_manager() {
+  if [ "$MANAGER_DIR_EXPLICIT" = 0 ] && [ -f "$MANAGER_SERVICE_UNIT" ]; then
+    local manager_bin
+    manager_bin="$(sed -n 's/^ExecStart=\([^[:space:]]*\).*/\1/p' "$MANAGER_SERVICE_UNIT" | head -n 1)"
+    case "$manager_bin" in
+      *quic-agent-manager)
+        MANAGER_INSTALL_DIR="$(dirname "$manager_bin")"
+        ;;
+    esac
+  fi
+  MANAGER_CONFIG_FILE="$MANAGER_INSTALL_DIR/config/manager.env"
+  if ! is_safe_dir "$MANAGER_INSTALL_DIR"; then
+    echo "   [跳过] Manager 路径不安全: $MANAGER_INSTALL_DIR"
+    return 0
+  fi
+
+  echo ">> 正在停止并禁用 $MANAGER_APP_NAME 服务..."
+  systemctl stop "$MANAGER_APP_NAME" 2>/dev/null || true
+  systemctl disable "$MANAGER_APP_NAME" 2>/dev/null || true
+  stop_processes_under_dir "$MANAGER_INSTALL_DIR"
+  sleep 1
+  stop_processes_under_dir "$MANAGER_INSTALL_DIR" KILL
+
+  remove_manager_firewall_rule
+  rm -f "$MANAGER_SERVICE_UNIT" "$MANAGER_CONFIG_FILE" "$MANAGER_LEGACY_CONFIG_FILE"
+
+  if [ -d "$MANAGER_INSTALL_DIR" ] && looks_like_manager_install_dir "$MANAGER_INSTALL_DIR"; then
+    echo "   清理 Manager 安装目录: $MANAGER_INSTALL_DIR"
+    if [ "$KEEP_DATA" = 1 ] && [ -d "$MANAGER_INSTALL_DIR/manager-data" ]; then
+      find "$MANAGER_INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name 'manager-data' -exec rm -rf {} + 2>/dev/null || true
+      echo "   已保留 Manager 数据目录: $MANAGER_INSTALL_DIR/manager-data"
+    else
+      rm -rf "$MANAGER_INSTALL_DIR"
+    fi
+  else
+    echo "   [跳过] 不是 Manager 安装目录（不存在或已清理）: $MANAGER_INSTALL_DIR"
+  fi
+  systemctl daemon-reload 2>/dev/null || true
 }
 
 remove_install_dir() {
@@ -111,7 +209,7 @@ remove_install_dir() {
   rm -rf "$dir"
 }
 
-if [ "$USER_MODE" = 0 ]; then
+if [ "$AGENT_MODE" = 1 ] && [ "$USER_MODE" = 0 ]; then
   TARGET_DIRS+=("$ROOT_INSTALL_DIR")
   if [ "$IS_ROOT" = 1 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
     SUDO_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
@@ -119,7 +217,7 @@ if [ "$USER_MODE" = 0 ]; then
   fi
 fi
 TARGET_DIRS+=("$HOME/quic-remote")
-if [ "$ALL_USERS" = 1 ]; then
+if [ "$AGENT_MODE" = 1 ] && [ "$ALL_USERS" = 1 ]; then
   if [ "$IS_ROOT" = 1 ]; then
     for home in /home/*; do
       [ -d "$home" ] && TARGET_DIRS+=("$home/quic-remote")
@@ -132,10 +230,12 @@ for dir in "${EXTRA_DIRS[@]:-}"; do
   [ -n "$dir" ] && TARGET_DIRS+=("$dir")
 done
 
-echo ">> 正在清理 Agent 安装文件..."
-for dir in "${TARGET_DIRS[@]}"; do
-  [ -n "$dir" ] && remove_install_dir "$dir"
-done
+if [ "$AGENT_MODE" = 1 ]; then
+  echo ">> 正在清理 Agent 安装文件..."
+  for dir in "${TARGET_DIRS[@]}"; do
+    [ -n "$dir" ] && remove_install_dir "$dir"
+  done
+fi
 
 
 # ---------------------------------------------------------------------------
@@ -204,13 +304,19 @@ remove_kernel_tuning() {
 }
 
 if [ "$IS_ROOT" = 1 ]; then
-  echo ">> 正在停止并禁用 sdp-perf-agent 服务..."
-  systemctl stop sdp-perf-agent 2>/dev/null || true
-  systemctl disable sdp-perf-agent 2>/dev/null || true
-  rm -f "$SERVICE_UNIT"
-  systemctl daemon-reload 2>/dev/null || true
+  if [ "$MANAGER_MODE" = 1 ]; then
+    uninstall_manager
+  fi
 
-  if [ "$KEEP_CONFIG" = 0 ] && [ -d "$ROOT_CONFIG_DIR" ]; then
+  if [ "$AGENT_MODE" = 1 ]; then
+    echo ">> 正在停止并禁用 sdp-perf-agent 服务..."
+    systemctl stop sdp-perf-agent 2>/dev/null || true
+    systemctl disable sdp-perf-agent 2>/dev/null || true
+    rm -f "$SERVICE_UNIT"
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+
+  if [ "$AGENT_MODE" = 1 ] && [ "$KEEP_CONFIG" = 0 ] && [ -d "$ROOT_CONFIG_DIR" ]; then
     echo ">> 正在清理配置目录: $ROOT_CONFIG_DIR"
     rm -rf "$ROOT_CONFIG_DIR"
   fi
@@ -226,8 +332,8 @@ if [ "$IS_ROOT" = 1 ]; then
     done
   fi
 else
-  echo "[提示] 当前不是 root：系统级残留（systemd 服务、$ROOT_INSTALL_DIR、$ROOT_CONFIG_DIR、netns 命名空间、内核调优文件）未清理。"
-  if [ -e "$ROOT_INSTALL_DIR" ] || [ -e "$SERVICE_UNIT" ] || [ -d "$ROOT_CONFIG_DIR" ]; then
+  echo "[提示] 当前不是 root：系统级残留（systemd 服务、安装目录、环境文件、防火墙规则、netns 命名空间、内核调优文件）未清理。"
+  if [ -e "$ROOT_INSTALL_DIR" ] || [ -e "$SERVICE_UNIT" ] || [ -d "$ROOT_CONFIG_DIR" ] || [ -e "$MANAGER_INSTALL_DIR" ] || [ -e "$MANAGER_SERVICE_UNIT" ] || [ -e "$MANAGER_CONFIG_FILE" ] || [ -e "$MANAGER_LEGACY_CONFIG_FILE" ]; then
     echo "       检测到系统级安装痕迹，请改用: sudo ./uninstall.sh"
   else
     echo "       本次已清理当前用户（$(id -un)）的 user-mode 安装。"
@@ -236,5 +342,5 @@ fi
 
 echo ""
 echo "=================================================="
-echo "    [完成] SDP Agent 卸载清理结束"
+echo "    [完成] SDP 性能压测平台卸载清理结束"
 echo "=================================================="

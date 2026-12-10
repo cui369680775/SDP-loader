@@ -714,6 +714,10 @@ SDP PerfLoad 一体化发布包（Windows 桌面 + Linux Web）
      安装源是 dist\sdp-agent-v*-amd64\（含 web\ 与 install-manager.sh）。
      需要单文件传输时，在 Linux 侧自行 tar 该目录即可。
      默认访问 https://<主机IP>:60443/，首次登录后在「License授权」页面导入 license.dat。
+     卸载时在包根目录执行：
+         sudo bash uninstall-linux.sh
+     默认会清理 Linux Web Manager、包内本机 Agent、systemd 服务、配置、调优文件和防火墙端口。
+     可传 --manager 或 --agent 只清理其中一部分；--keep-data 可保留 manager-data。
 
 Run:
   sdp_perfload.exe
@@ -798,6 +802,43 @@ $installLinux = $installLinux -replace "`r`n", "`n"
   [System.Text.UTF8Encoding]::new($false)
 )
 
+$uninstallLinux = @'
+#!/usr/bin/env bash
+set -euo pipefail
+
+# SDP 性能测试平台 - Linux Web 模式卸载入口
+# 在本发布包根目录执行：
+#   sudo bash uninstall-linux.sh [--manager|--agent|--keep-data|...]
+#
+# 无额外参数时同时清理 Manager 和 Agent。显式传 --manager 或 --agent
+# 可只清理其中一部分；它们会覆盖这里默认追加的 --all。
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+ARCHIVE="$(ls -1 "$ROOT"/dist/sdp-agent-v*-amd64.tar.gz 2>/dev/null | head -n 1 || true)"
+WORK=""
+DIR=""
+cleanup() { if [ -n "$WORK" ]; then rm -rf "$WORK"; fi; }
+trap cleanup EXIT
+if [ -n "$ARCHIVE" ]; then
+  WORK="$(mktemp -d)"
+  tar -xzf "$ARCHIVE" -C "$WORK"
+  DIR="$(find "$WORK" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+else
+  DIR="$(ls -d "$ROOT"/dist/sdp-agent-v*-amd64 2>/dev/null | head -n 1 || true)"
+fi
+if [ -z "$DIR" ] || [ ! -f "$DIR/uninstall.sh" ]; then
+  echo "未找到 Linux 卸载脚本：需要 dist/sdp-agent-v*-amd64/ 或对应的 tar.gz" >&2
+  exit 1
+fi
+bash "$DIR/uninstall.sh" --all "$@"
+'@
+$uninstallLinux = $uninstallLinux -replace "`r`n", "`n"
+[System.IO.File]::WriteAllText(
+  (Join-Path $portableDir "uninstall-linux.sh"),
+  $uninstallLinux,
+  [System.Text.UTF8Encoding]::new($false)
+)
+
 $expectedAgentVersion = $releaseAgentVersion
 $gitCommit = ""
 try {
@@ -815,7 +856,9 @@ $manifestFiles = @(
   "tools\wg-loader.exe",
   "tools\iperf3.exe",
   "install-linux.sh",
+  "uninstall-linux.sh",
   "dist\$portableBundleLeaf\install-manager.sh",
+  "dist\$portableBundleLeaf\uninstall.sh",
   "dist\$portableBundleLeaf\web\index.html",
   "dist\$portableBundleLeaf\quic-remote-agent",
   "dist\$portableBundleLeaf\quic-loader",

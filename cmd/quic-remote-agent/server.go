@@ -52,6 +52,9 @@ type Server struct {
 	// runs in-process, so a second request must not start it again.
 	uninstalling atomic.Bool
 
+	// Manager TLS policy for direct downloads outside the reverse session.
+	managerInsecureSkipVerify bool
+
 	// Reverse polling must remain independent from workload and health handlers.
 	// The cache is refreshed asynchronously so a blocked health request cannot
 	// stop the control-plane heartbeat and make this Agent appear offline.
@@ -156,6 +159,7 @@ func main() {
 		runtimeJobs:       map[string]agentRuntimeSnapshot{},
 		categrafJobs:      map[string]*managedCategraf{},
 	}
+	s.managerInsecureSkipVerify = cfg.Manager.InsecureSkipVerify
 
 	probe := s.wireGuardCapability(true, true)
 	// Client creation resolves wireguard_mode=auto per instance; share this
@@ -182,7 +186,7 @@ func main() {
 		runGuarded("reverse-session", func() { s.startReverseSession(cfg.Manager.InsecureSkipVerify) })
 	} else {
 		runGuarded("manager-registration", func() {
-			startManagerRegistrationLoop(managerURL, cfg.PublicURL, cfg.Listen, cfg.DisplayName, s.currentAuthToken, cfg.AgentID, cfg.AllowedRoles, cfg.Labels, options.ConfigPath)
+			startManagerRegistrationLoop(managerURL, cfg.PublicURL, cfg.Listen, cfg.DisplayName, s.currentAuthToken, cfg.AgentID, cfg.AllowedRoles, cfg.Labels, options.ConfigPath, cfg.Manager.InsecureSkipVerify)
 		})
 	}
 	log.Fatal(http.ListenAndServe(cfg.Listen, mux))

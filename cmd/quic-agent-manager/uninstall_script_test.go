@@ -30,7 +30,7 @@ func TestOfflineUninstallScriptSupportsUserMode(t *testing.T) {
 		`TARGET_DIRS+=("$HOME/quic-remote")`,
 		"--user-mode",
 		"agent.pid",
-		`pkill -f "${dir%/}/"`,
+		"stop_processes_under_dir",
 		"is_safe_dir",
 	} {
 		if !strings.Contains(script, want) {
@@ -51,6 +51,68 @@ func TestOfflineUninstallScriptSupportsUserMode(t *testing.T) {
 	netns := strings.Index(script, "ip netns delete")
 	if rootGate < 0 || systemd < 0 || netns < 0 || rootGate > systemd || rootGate > netns {
 		t.Fatalf("system-level cleanup must live inside the root gate (gate=%d systemd=%d netns=%d)", rootGate, systemd, netns)
+	}
+}
+
+func TestOfflineUninstallScriptCoversManagerAndAgentModes(t *testing.T) {
+	script := readOfflineUninstallScript(t)
+	for _, want := range []string{
+		"--manager",
+		"--agent",
+		"--all",
+		`MANAGER_APP_NAME="sdp-perf-manager"`,
+		`MANAGER_INSTALL_DIR="/opt/sdp-perf"`,
+		`MANAGER_CONFIG_FILE="/opt/sdp-perf/config/manager.env"`,
+		`MANAGER_LEGACY_CONFIG_FILE="/etc/sdp-perf-manager.env"`,
+		`MANAGER_SERVICE_UNIT="/etc/systemd/system/sdp-perf-manager.service"`,
+		"remove_manager_firewall_rule",
+		"--keep-data",
+		"uninstall_manager",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("offline uninstall.sh missing %q", want)
+		}
+	}
+}
+
+func TestManagerInstallerKeepsRuntimeConfigUnderInstallDir(t *testing.T) {
+	path := filepath.Join("..", "..", "scripts", "install-manager.sh")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	script := string(data)
+	for _, want := range []string{
+		`CONFIG_DIR="$INSTALL_DIR/config"`,
+		`ENV_FILE="$CONFIG_DIR/manager.env"`,
+		`LEGACY_ENV_FILE="/etc/${APP_NAME}.env"`,
+		"EnvironmentFile=$ENV_FILE",
+		`rm -f "$LEGACY_ENV_FILE"`,
+		`chmod 0755 "$INSTALL_DIR/$executable"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("install-manager.sh missing runtime layout marker %q", want)
+		}
+	}
+	stopIndex := strings.Index(script, `systemctl stop "$APP_NAME"`)
+	copyIndex := strings.Index(script, `cp -a "$item" "$INSTALL_DIR/"`)
+	if stopIndex < 0 || copyIndex < 0 || stopIndex > copyIndex {
+		t.Fatalf("install-manager.sh must stop the running service before copying binaries (stop=%d copy=%d)", stopIndex, copyIndex)
+	}
+}
+
+func TestOnlineInstallerDoesNotPrintAgentToken(t *testing.T) {
+	path := filepath.Join("..", "..", "scripts", "install.sh")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	script := string(data)
+	if strings.Contains(script, `echo ">> 接入凭证: $TOKEN"`) {
+		t.Fatal("install.sh must not print the Agent token to stdout")
+	}
+	if !strings.Contains(script, `echo ">> 接入凭证: 已配置（值不输出）"`) {
+		t.Fatal("install.sh must explicitly report that the Agent credential is configured")
 	}
 }
 

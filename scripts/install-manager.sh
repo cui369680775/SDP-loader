@@ -22,7 +22,8 @@ APP_NAME="sdp-perf-manager"
 DEFAULT_PORT=60443
 DEFAULT_DIR="/opt/sdp-perf"
 SERVICE_FILE="/etc/systemd/system/${APP_NAME}.service"
-ENV_FILE="/etc/${APP_NAME}.env"
+LEGACY_ENV_FILE="/etc/${APP_NAME}.env"
+ENV_FILE=""
 
 PORT="${SDP_MANAGER_PORT:-$DEFAULT_PORT}"
 BIND="${SDP_MANAGER_BIND:-0.0.0.0}"
@@ -53,6 +54,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+CONFIG_DIR="$INSTALL_DIR/config"
+ENV_FILE="$CONFIG_DIR/manager.env"
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "请用 sudo 运行：sudo $0 $*" >&2
   exit 1
@@ -67,7 +71,23 @@ for required in quic-agent-manager web/index.html; do
   fi
 done
 
-mkdir -p "$INSTALL_DIR/manager-data" "$INSTALL_DIR/remote-jobs"
+# 先停旧服务并把本机 Agent 一并收走，再覆盖正在运行的二进制。Linux 对已执行
+# 文件做原地覆盖会返回 Text file busy；旧脚本先 cp 后 stop，现场升级必然失败。
+if systemctl is-active --quiet "$APP_NAME" 2>/dev/null; then
+  echo ">> 停止现有 $APP_NAME 服务以执行升级"
+  systemctl stop "$APP_NAME"
+  sleep 1
+fi
+if command -v ss >/dev/null 2>&1; then
+  if ss -H -ltn "sport = :$PORT" 2>/dev/null | grep -q .; then
+    echo "端口 $PORT 仍被占用，无法安全覆盖旧版本：" >&2
+    ss -H -ltnp "sport = :$PORT" >&2 || true
+    echo "请确认旧 Manager/本机 Agent 已停止，或改用 --port <其它端口>。" >&2
+    exit 1
+  fi
+fi
+
+mkdir -p "$INSTALL_DIR/manager-data" "$INSTALL_DIR/remote-jobs" "$CONFIG_DIR"
 
 # 1. 许可证：可选。Web 模式允许先启动，登录后在页面导入。
 LICENSE_PATH="$INSTALL_DIR/manager-data/license.dat"
@@ -90,35 +110,20 @@ if [ "$SRC" != "$INSTALL_DIR" ]; then
   shopt -u dotglob
 fi
 
-chmod +x \
-  "$INSTALL_DIR/quic-agent-manager" \
-  "$INSTALL_DIR/quic-remote-agent" \
-  "$INSTALL_DIR/quic-loader" \
-  "$INSTALL_DIR/business-loader" \
-  "$INSTALL_DIR/seed-loader" \
-  "$INSTALL_DIR/wg-loader" \
-  "$INSTALL_DIR/agentctl" \
-  "$INSTALL_DIR/sdp-perf" \
-  "$INSTALL_DIR/run-manager.sh" \
-  "$INSTALL_DIR/run-agent.sh" \
-  "$INSTALL_DIR/install.sh" \
-  "$INSTALL_DIR/install-agent.sh" 2>/dev/null || true
+for executable in \
+  quic-agent-manager quic-remote-agent quic-loader business-loader seed-loader \
+  wg-loader wireguard-go iperf3 agentctl sdp-perf \
+  run-manager.sh run-agent.sh install.sh install-agent.sh uninstall.sh; do
+  [ -f "$INSTALL_DIR/$executable" ] && chmod 0755 "$INSTALL_DIR/$executable"
+done
+for metadata in manifest.json SHA256SUMS VERSION.txt README-AGENT.txt; do
+  [ -f "$INSTALL_DIR/$metadata" ] && chmod 0644 "$INSTALL_DIR/$metadata"
+done
+for asset_dir in web assets samples wireguard-compat linux-rpms; do
+  [ -d "$INSTALL_DIR/$asset_dir" ] && chmod -R u=rwX,go=rX "$INSTALL_DIR/$asset_dir"
+done
 
-# 3. 端口占用检查：重装时先停掉自己的旧服务，再检查是否被别人占用。
-if systemctl is-active --quiet "$APP_NAME" 2>/dev/null; then
-  systemctl stop "$APP_NAME"
-  sleep 1
-fi
-if command -v ss >/dev/null 2>&1; then
-  if ss -H -ltn "sport = :$PORT" 2>/dev/null | grep -q .; then
-    echo "端口 $PORT 已被占用：" >&2
-    ss -H -ltn "sport = :$PORT" >&2 || true
-    echo "请用 --port <其它端口> 重新安装。" >&2
-    exit 1
-  fi
-fi
-
-# 4. 环境文件与 systemd 服务。
+# 3. 环境文件与 systemd 服务。
 CREDENTIAL_FILE="$INSTALL_DIR/manager-data/web-auth.json"
 # 凭证文件是登录密码的唯一真源；页面改过密码后，env 里的初始值已经过期。
 # 只有显式 --secret 才重置它，重装不会把页面改过的密码冲掉。
@@ -128,6 +133,9 @@ if [ "$WEB_SECRET_EXPLICIT" = "1" ]; then
 fi
 if [ -z "$WEB_SECRET" ] && [ -f "$ENV_FILE" ]; then
   WEB_SECRET="$(sed -n 's/^SDP_WEB_SECRET=//p' "$ENV_FILE" | head -n 1)"
+fi
+if [ -z "$WEB_SECRET" ] && [ -f "$LEGACY_ENV_FILE" ]; then
+  WEB_SECRET="$(sed -n 's/^SDP_WEB_SECRET=//p' "$LEGACY_ENV_FILE" | head -n 1)"
 fi
 if [ -z "$WEB_SECRET" ]; then
   WEB_SECRET="$(head -c 32 /dev/urandom | base64 | tr -d '=+/' | cut -c 1-20)"
@@ -183,7 +191,7 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
 
-# 5. 防火墙。
+# 4. 防火墙。
 if [ "$OPEN_FIREWALL" = "1" ]; then
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
     firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null
@@ -197,7 +205,7 @@ if [ "$OPEN_FIREWALL" = "1" ]; then
   fi
 fi
 
-# 6. 启动服务。
+# 5. 启动服务。
 systemctl daemon-reload
 systemctl enable "$APP_NAME" >/dev/null
 systemctl restart "$APP_NAME"
@@ -208,6 +216,7 @@ if ! systemctl is-active --quiet "$APP_NAME"; then
   journalctl -u "$APP_NAME" -n 40 --no-pager >&2 || true
   exit 1
 fi
+rm -f "$LEGACY_ENV_FILE"
 
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 [ -n "$IP" ] || IP="<本机IP>"

@@ -134,7 +134,7 @@ fi
 
 echo ">> 控制中心: $MANAGER_URL"
 echo ">> 连接模式: $MODE (反向连接无需目标机开入向端口)"
-echo ">> 接入凭证: $TOKEN"
+echo ">> 接入凭证: 已配置（值不输出）"
 echo ""
 
 export SDP_AGENT_ENROLLMENT_TOKEN="$TOKEN"

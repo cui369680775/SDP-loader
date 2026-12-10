@@ -213,6 +213,26 @@ func TestSelfUpdateInstallArgsTrimAndSkipEmptyValues(t *testing.T) {
 	}
 }
 
+func TestSelfUpdateScriptAddsInsecureCurlOnlyWhenConfigured(t *testing.T) {
+	trusted := selfUpdateScript("https://manager.example/api/bundle/install.sh", "/tmp/self-update.log", SelfUpdateInstall{
+		ManagerURL: "https://manager.example",
+	})
+	if strings.Contains(trusted, "curl -fsSLk") {
+		t.Fatalf("a trusted Manager certificate must keep curl verification:\n%s", trusted)
+	}
+	if !strings.Contains(trusted, "curl -fsSL 'https://manager.example/api/bundle/install.sh'") {
+		t.Fatalf("trusted self-update curl command missing:\n%s", trusted)
+	}
+
+	selfSigned := selfUpdateScript("https://192.168.91.208:60443/api/bundle/install.sh", "/tmp/self-update.log", SelfUpdateInstall{
+		ManagerURL:  "https://192.168.91.208:60443",
+		InsecureTLS: true,
+	})
+	if !strings.Contains(selfSigned, "curl -fsSLk 'https://192.168.91.208:60443/api/bundle/install.sh'") {
+		t.Fatalf("self-signed self-update must skip certificate verification:\n%s", selfSigned)
+	}
+}
+
 // user-mode 路径不返回 unit 名，验证阶段就不能去查一个根本不存在的 systemd unit。
 func TestVerifyDetachedSelfUpdateStartWithoutUnitSkipsSystemctl(t *testing.T) {
 	job := &jobrunner.Job{ID: "self-update-user-mode", Status: "done", ExitCode: 0, LogMode: "debug", LogLines: []string{}}

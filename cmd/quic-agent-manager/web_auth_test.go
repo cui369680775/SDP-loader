@@ -51,6 +51,7 @@ func TestWebAuthMiddleware(t *testing.T) {
 		{name: "health is public", path: "/api/health", remoteAddr: "10.0.0.5:1234", want: http.StatusNoContent},
 		{name: "bundle installer is public", path: "/api/bundle/install.sh", remoteAddr: "10.0.0.5:1234", want: http.StatusNoContent},
 		{name: "agent poll is public", path: "/api/agent/session/poll", remoteAddr: "10.0.0.5:1234", want: http.StatusNoContent},
+		{name: "categraf archive uses agent token auth", path: "/api/monitor/categraf/archive", remoteAddr: "10.0.0.5:1234", want: http.StatusNoContent},
 		{
 			name: "session cookie", path: "/api/agent/list", remoteAddr: "10.0.0.5:1234", want: http.StatusNoContent,
 			setup: func(r *http.Request) {

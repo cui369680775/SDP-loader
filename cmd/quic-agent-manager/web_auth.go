@@ -386,7 +386,8 @@ func webAuthExempt(path string) bool {
 	}
 	switch path {
 	case "/api/health", "/api/web/session", "/api/web/login", "/api/web/logout",
-		"/api/agent/register", "/api/agent/session/poll", "/api/agent/session/result":
+		"/api/agent/register", "/api/agent/session/poll", "/api/agent/session/result",
+		"/api/monitor/categraf/archive":
 		return true
 	}
 	return strings.HasPrefix(path, "/api/bundle/")

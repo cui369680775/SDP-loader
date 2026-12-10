@@ -68,6 +68,7 @@ func (s *Server) selfUpdateInstall(managerURL string) agentupdate.SelfUpdateInst
 		InstallDir:  runningAgentDir(),
 		Listen:      s.listen,
 		UserMode:    !agentupdate.RunningUnderSystemd(),
+		InsecureTLS: s.managerInsecureSkipVerify,
 	}
 }
 
@@ -115,7 +116,7 @@ func (s *Server) handleSelfUpdatePreflight(w http.ResponseWriter, r *http.Reques
 	var failureStatus int
 	var failure map[string]any
 	for _, base := range candidates {
-		status, payload, unreachable := probeBundleReachability(base)
+		status, payload, unreachable := probeBundleReachability(base, s.managerInsecureSkipVerify)
 		if !unreachable {
 			writeJSON(w, status, payload)
 			return
@@ -166,8 +167,8 @@ func managerURLCandidates(preferred string, fallbacks []string) []string {
 // (connection refused, reset, timeout — no HTTP response at all) reports
 // unreachable=true, which is the signal to fall back to the next candidate; a
 // server that answered is authoritative for this Agent, whatever its status.
-func probeBundleReachability(baseURL string) (int, map[string]any, bool) {
-	client := &http.Client{Timeout: 8 * time.Second}
+func probeBundleReachability(baseURL string, insecureSkipVerify bool) (int, map[string]any, bool) {
+	client := newManagerHTTPClient(8*time.Second, insecureSkipVerify)
 	resp, err := client.Get(baseURL + "/api/bundle/info")
 	if err != nil {
 		return http.StatusBadGateway, map[string]any{"reachable": false, "manager_url": baseURL, "error": err.Error()}, true
@@ -204,7 +205,7 @@ func (s *Server) resolveReachableManagerURL(preferred string) (string, error) {
 	}
 	var lastError any
 	for _, base := range candidates {
-		_, payload, unreachable := probeBundleReachability(base)
+		_, payload, unreachable := probeBundleReachability(base, s.managerInsecureSkipVerify)
 		if !unreachable {
 			return base, nil
 		}
@@ -266,7 +267,7 @@ func resolveOptionalBin(configured string) (string, error) {
 	return "", err
 }
 
-func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName string, authToken func() string, agentID string, allowedRoles []string, labels map[string]string, configPath string) {
+func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName string, authToken func() string, agentID string, allowedRoles []string, labels map[string]string, configPath string, insecureSkipVerify bool) {
 	managerURL = strings.TrimRight(strings.TrimSpace(managerURL), "/")
 	if managerURL == "" {
 		return
@@ -287,7 +288,7 @@ func startManagerRegistrationLoop(managerURL, publicURL, listen, agentName strin
 		}
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := newManagerHTTPClient(5*time.Second, insecureSkipVerify)
 	registerURL := managerURL + "/api/agent/register"
 	refreshURL := managerURL + "/api/agent/refresh"
 	payload := map[string]any{

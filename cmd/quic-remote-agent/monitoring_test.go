@@ -279,6 +279,30 @@ func TestSelfUpdatePreflightVerifiesManagerBundleReachability(t *testing.T) {
 	}
 }
 
+func TestSelfUpdatePreflightUsesConfiguredManagerTLSPolicy(t *testing.T) {
+	manager := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/bundle/info" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"bundle_ready":    true,
+			"bundle_version":  agentVersion,
+			"bundle_manifest": map[string]any{"bundle_revision": "release-revision"},
+		})
+	}))
+	defer manager.Close()
+
+	server := &Server{managerInsecureSkipVerify: true}
+	req := httptest.NewRequest(http.MethodPost, "/api/self/update/preflight", strings.NewReader(`{"manager_url":"`+manager.URL+`"}`))
+	rec := httptest.NewRecorder()
+	server.handleSelfUpdatePreflight(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 from self-signed Manager, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 func newBundleInfoManager(t *testing.T) *httptest.Server {
 	t.Helper()
 	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

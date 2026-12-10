@@ -67,6 +67,7 @@ type SelfUpdateInstall struct {
 	InstallDir  string
 	Listen      string
 	UserMode    bool
+	InsecureTLS bool
 }
 
 func RunSelfUpdateJob(job *jobrunner.Job, workDir string, install SelfUpdateInstall) {
@@ -117,10 +118,15 @@ func RunSelfUpdateJob(job *jobrunner.Job, workDir string, install SelfUpdateInst
 		return
 	}
 	shell := "sh"
-	args := []string{"-c", fmt.Sprintf("curl -fsSL %s | bash", ShellQuote(installURL))}
+	curlFlags := selfUpdateCurlFlags(install.InsecureTLS)
+	args := []string{"-c", fmt.Sprintf("curl %s %s | bash", curlFlags, ShellQuote(installURL))}
 	if runtime.GOOS == "windows" {
 		shell = "powershell"
-		args = []string{"-NoProfile", "-Command", fmt.Sprintf("iwr -UseBasicParsing '%s' | iex", strings.ReplaceAll(installURL, "'", "''"))}
+		download := fmt.Sprintf("iwr -UseBasicParsing '%s' | iex", strings.ReplaceAll(installURL, "'", "''"))
+		if install.InsecureTLS {
+			download = "[System.Net.ServicePointManager]::ServerCertificateValidationCallback={$true}; " + download
+		}
+		args = []string{"-NoProfile", "-Command", download}
 	}
 	cmd := exec.Command(shell, args...)
 	applyHiddenProcess(cmd)
@@ -144,6 +150,13 @@ func RunSelfUpdateJob(job *jobrunner.Job, workDir string, install SelfUpdateInst
 		job.ExitCode = 0
 	}
 	job.Mu.Unlock()
+}
+
+func selfUpdateCurlFlags(insecureSkipVerify bool) string {
+	if insecureSkipVerify {
+		return "-fsSLk"
+	}
+	return "-fsSL"
 }
 
 // selfUpdateInstallArgs renders the installer flags that pin the re-install to
@@ -191,6 +204,7 @@ func selfUpdateInstallArgs(install SelfUpdateInstall) string {
 // so rewording them changes the protocol, not just the wording.
 func selfUpdateScript(installURL, logPath string, install SelfUpdateInstall) string {
 	installArgs := selfUpdateInstallArgs(install)
+	curlFlags := selfUpdateCurlFlags(install.InsecureTLS)
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 rc=0
@@ -198,7 +212,7 @@ rc=0
   echo "self update started at $(date -Is)"
   echo "install url: %s"
   echo "install args: %s"
-  curl -fsSL %s | bash -s -- %s || rc=$?
+  curl %s %s | bash -s -- %s || rc=$?
   if [ "$rc" -eq 0 ]; then
     echo "self update finished at $(date -Is)"
   else
@@ -206,7 +220,7 @@ rc=0
   fi
 } >> %s 2>&1
 exit "$rc"
-`, installURL, installArgs, ShellQuote(installURL), installArgs, ShellQuote(logPath))
+`, installURL, installArgs, curlFlags, ShellQuote(installURL), installArgs, ShellQuote(logPath))
 }
 
 // systemdRunArgs builds the systemd-run invocation for the detached update
@@ -232,7 +246,7 @@ func ScheduleLinuxSelfUpdate(job *jobrunner.Job, installURL, outputDir string, i
 		return scheduleUserModeSelfUpdate(job, scriptPath, logPath)
 	}
 	if _, err := exec.LookPath("systemd-run"); err != nil {
-		return "", fmt.Errorf("systemd-run not found; self update must run outside quic-remote-agent service, please run manually: curl -fsSL %s | sudo bash", installURL)
+		return "", fmt.Errorf("systemd-run not found; self update must run outside quic-remote-agent service, please run manually: curl %s %s | sudo bash", selfUpdateCurlFlags(install.InsecureTLS), ShellQuote(installURL))
 	}
 	unit := strings.NewReplacer(":", "-", ".", "-", "_", "-").Replace(job.ID)
 	jobrunner.AppendJobLog(job, "scheduling detached systemd update unit: "+unit)

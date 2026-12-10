@@ -2104,7 +2104,13 @@ func (s *Server) managerURLServesCurrentBundle(base string) bool {
 	if err != nil {
 		return false
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := http.DefaultClient
+	if s.webTLS && strings.HasPrefix(strings.ToLower(base), "https://") {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // The built-in Manager certificate is self-signed.
+		client = &http.Client{Transport: transport}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
