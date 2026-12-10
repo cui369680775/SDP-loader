@@ -7,6 +7,7 @@ output/
 remote-jobs/
 manager-data/
 manager-data-*/
+.container-control-validation/
 exports/
 .superpowers/
 .worktrees/
@@ -52,6 +53,31 @@ enrollment-token.txt
 /*.docx
 *.docx.bak
 
+# Generic secrets and local auth/config
+.env
+.env.*
+!.env.example
+secrets/
+private/
+**/web-auth.json
+**/agents.json
+**/run-history.json
+**/enrollment-token.txt
+**/license-state.json
+**/license.dat
+**/tls/
+**/*.pem
+**/*.key
+**/*.crt
+**/*.cer
+**/*.pfx
+**/*.p12
+**/*.kdbx
+
+# Test fixtures may carry intentionally fake certificates.
+!testdata/**/*.crt
+!testdata/**/*.key
+
 # License signing key: only license-public-key.txt may be committed.
 # Regenerate both halves with `licensectl keygen` if this key is lost or leaked.
 license-*.key
@@ -70,6 +96,18 @@ cmd/quic-remote-agent/token_keepalive_runtime.json
 real_*.png
 stderr.log
 stdout.log
+logs/
+**/*.log
+playwright-report/
+test-results/
+coverage/
+
+# Editor/OS state
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
 
 # Vitest/Vite caches can appear in nested src dirs when the runner is
 # started from a subfolder; they are not source.
@@ -83,3 +121,9 @@ node_modules/
 # Stray build scratch and timestamped binary backups.
 .tmp_stage/
 *.exe.bak-*
+
+# Legacy compiled asset superseded by index-Bg0tE3pA.js.
+gui-modern/public/legacy/assets/index-Bg0tE3pA-p1.js
+
+# Root Linux binary is rebuilt from cmd/business-loader.
+/business-loader
