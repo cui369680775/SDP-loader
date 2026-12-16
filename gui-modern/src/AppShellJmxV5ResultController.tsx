@@ -1411,7 +1411,8 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
       successRate: Number(currentOverview.successRate || 0),
       rps: Number(currentOverview.rps || 0),
       uploadMbps: Number(currentOverview.uploadMbps || 0),
-      downloadMbps: Number(currentOverview.downloadMbps || 0)
+      downloadMbps: Number(currentOverview.downloadMbps || 0),
+      failure_samples: Array.isArray(currentSummary?.failure_samples) ? currentSummary.failure_samples : []
     };
   }, [directBusinessJobs, liveClockTick]);
 	const wireGuardBusinessJobs = useMemo(() => businessJobs.filter((job) => job.strategy === "wireguard_namespace"), [businessJobs]);
@@ -1505,7 +1506,8 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 			activeClients, completedClients, scheduledClients, requestedParallelism, actualWorkers, queueDepth, queueDelayCount, queueDelayAvgMs, queueDelayMaxMs, runtimeLimitations,
 			pendingClients: Math.max(0, scheduledClients - activeClients - completedClients),
 			total: Number(overview.total || 0), success: Number(overview.success || 0), fail: Number(overview.fail || 0),
-			successRate: Number(overview.successRate || 0), rps: Number(overview.rps || 0)
+			successRate: Number(overview.successRate || 0), rps: Number(overview.rps || 0),
+			failure_samples: Array.isArray(summary?.failure_samples) ? summary.failure_samples : []
 		};
 	}, [clientBusinessParallelism, wireGuardBusinessConfiguredPlanSec, wireGuardBusinessJobs, wireGuardElapsedTick]);
 	const wireGuardBusinessTimingText = useMemo(() => {
@@ -1956,6 +1958,10 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
       metric_model: { user_states: liveUserStates, action_metrics: liveActionMetrics },
       action_metrics: liveActionMetrics,
       step_results: liveActionMetrics,
+      failure_samples: compactMixedFailureSamples(liveSummaries.flatMap((item: any) => [
+        ...(Array.isArray(item?.failure_samples) ? item.failure_samples : []),
+        ...(Array.isArray(item?.business?.failure_samples) ? item.business.failure_samples : [])
+      ]), 100),
       stages: {
         login: aggregateStage("login"),
         policy: aggregateStage("policy"),
@@ -2084,6 +2090,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
       actionMetricRows,
       selectedScenarioNames: Array.isArray(sourceSummary.real_business_selected_scenario_names) ? sourceSummary.real_business_selected_scenario_names : [],
       stageRows,
+      failure_samples: Array.isArray(sourceSummary.failure_samples) ? sourceSummary.failure_samples : [],
       jobRows: mixedJobs.map((job) => ({
         key: job.jobId || job.label,
         agent: job.label || job.agentId || "-",

@@ -34,7 +34,7 @@ func runBusinessDebug(cfg BusinessConfig, file BusinessScenarioFile, contexts []
 	summary.DebugScenarioID = scenario.ID
 
 	ifaces := interfaceIndex(file)
-	stats := &runtimeStats{failureLimit: cfg.FailureSampleLimit, failureSamples: make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit))}
+	stats := newRuntimeStats(cfg.FailureSampleLimit)
 	client := newBusinessHTTPClient(cfg, stats)
 
 	for _, step := range scenario.Steps {

@@ -34,7 +34,7 @@ type runtimeStats struct {
 	connectionBuckets map[int64]int64
 	newConnPeakPerSec int64
 	failureLimit      int
-	failureSamples    chan BusinessFailureSample
+	failures          *failureBuffer
 }
 
 func newBusinessHTTPClient(cfg BusinessConfig, stats *runtimeStats) *businessHTTPClient {
@@ -373,10 +373,7 @@ func (c *businessHTTPClient) recordFailure(metric BusinessMetric, request, respo
 		Response:    trimLong(response, 4000),
 		MissingVars: missing,
 	}
-	select {
-	case c.stats.failureSamples <- sample:
-	default:
-	}
+	c.stats.recordFailureSample(sample)
 }
 
 func requestPreview(method, url string, headers map[string]string, body string) string {

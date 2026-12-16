@@ -68,10 +68,7 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 	if err != nil {
 		result.timelineErr = err
 	}
-	stats := &runtimeStats{
-		failureLimit:   cfg.FailureSampleLimit,
-		failureSamples: make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),
-	}
+	stats := newRuntimeStats(cfg.FailureSampleLimit)
 	metricsCh := make(chan BusinessMetric, 4096)
 	var collector sync.WaitGroup
 	collector.Add(1)
@@ -93,7 +90,6 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 		if closeErr := timelineWriter.close(); result.timelineErr == nil {
 			result.timelineErr = closeErr
 		}
-		close(stats.failureSamples)
 		result.WGStatsError = "no enabled business scenario"
 		return result
 	}
@@ -153,6 +149,7 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 			liveResult := BusinessRunResult{
 				metricState:     result.metricState,
 				RuntimeTimeline: timeline,
+				FailureSample:   stats.failureSamples(),
 				Capacity: BusinessCapacitySummary{
 					MaxVirtualUsers:                     int64(plan.PeakConcurrency()),
 					MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),
@@ -178,12 +175,7 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 	if err := timelineWriter.close(); result.timelineErr == nil {
 		result.timelineErr = err
 	}
-	close(stats.failureSamples)
-	for sample := range stats.failureSamples {
-		if len(result.FailureSample) < cfg.FailureSampleLimit {
-			result.FailureSample = append(result.FailureSample, sample)
-		}
-	}
+	result.FailureSample = stats.failureSamples()
 	result.RuntimeTimeline = schedulerResult.Snapshots
 	result.Capacity = BusinessCapacitySummary{
 		MaxVirtualUsers:                     int64(plan.PeakConcurrency()),

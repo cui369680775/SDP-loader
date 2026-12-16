@@ -730,6 +730,11 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       remainingSec: Math.max(0, plannedSecValue - elapsedSecValue),
       currentStage: currentStage?.name || "",
       currentStageId: currentStage?.id || "",
+      failure_samples: Array.isArray(currentSummary?.failure_samples)
+        ? currentSummary.failure_samples
+        : Array.isArray(continuousSummary?.failure_samples)
+          ? continuousSummary.failure_samples
+          : Array.isArray((summaryRaw as any)?.failure_samples) ? (summaryRaw as any).failure_samples : [],
       stageRows,
       jobRows: currentJobs.map((job) => ({
         key: job.jobId || job.label,

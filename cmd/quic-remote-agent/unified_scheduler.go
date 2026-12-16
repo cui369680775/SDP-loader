@@ -199,7 +199,7 @@ func unifiedMixedFailureSampleKey(sample map[string]any) string {
 }
 
 func (m *unifiedMixedBusinessMetric) recordFailureSamples(raw any) {
-	if m == nil || len(m.FailureSamples) >= unifiedMixedFailureSampleLimit {
+	if m == nil {
 		return
 	}
 	if m.FailureSeen == nil {
@@ -210,11 +210,15 @@ func (m *unifiedMixedBusinessMetric) recordFailureSamples(raw any) {
 		if _, exists := m.FailureSeen[key]; exists {
 			continue
 		}
+		// Keep the newest bounded window so a multi-day run still reflects
+		// current failures instead of freezing on the first batch.
+		for len(m.FailureSamples) >= unifiedMixedFailureSampleLimit {
+			oldest := m.FailureSamples[0]
+			delete(m.FailureSeen, unifiedMixedFailureSampleKey(oldest))
+			m.FailureSamples = m.FailureSamples[1:]
+		}
 		m.FailureSeen[key] = struct{}{}
 		m.FailureSamples = append(m.FailureSamples, cloneAnyMap(sample))
-		if len(m.FailureSamples) >= unifiedMixedFailureSampleLimit {
-			return
-		}
 	}
 }
 

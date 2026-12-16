@@ -252,8 +252,12 @@ func TestUnifiedMixedMetricsRetainBoundedBusinessFailureSamples(t *testing.T) {
 		t.Fatalf("failure samples=%d want %d", len(got), unifiedMixedFailureSampleLimit)
 	}
 	first := mapFromAny(got[0])
-	if stringFromAny(first["user"]) != "user-000" || stringFromAny(first["error_msg"]) != "context deadline exceeded" {
-		t.Fatalf("failure sample fields were not retained: %+v", first)
+	if stringFromAny(first["user"]) != "user-003" || stringFromAny(first["error_msg"]) != "context deadline exceeded" {
+		t.Fatalf("latest failure window was not retained: %+v", first)
+	}
+	last := mapFromAny(got[len(got)-1])
+	if stringFromAny(last["user"]) != "user-000" {
+		t.Fatalf("newest duplicate failure sample was not retained: %+v", last)
 	}
 }
 

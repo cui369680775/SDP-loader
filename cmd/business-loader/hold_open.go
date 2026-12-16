@@ -24,15 +24,10 @@ func runBusinessHoldOpen(cfg BusinessConfig, scenarioFile BusinessScenarioFile, 
 			result.WGStatsError = err.Error()
 		}
 	}
-	stats := &runtimeStats{
-		failureLimit:      cfg.FailureSampleLimit,
-		failureSamples:    make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),
-		connectionBuckets: make(map[int64]int64),
-	}
+	stats := newRuntimeStats(cfg.FailureSampleLimit)
 	target, err := firstHoldOpenTarget(scenarioFile)
 	if err != nil {
 		result.WGStatsError = err.Error()
-		close(stats.failureSamples)
 		return result
 	}
 	if cfg.Duration <= 0 {
@@ -149,10 +144,7 @@ func runBusinessHoldOpen(cfg BusinessConfig, scenarioFile BusinessScenarioFile, 
 			Connections:     int64(len(connections)),
 		}}
 	}
-	close(stats.failureSamples)
-	for sample := range stats.failureSamples {
-		result.FailureSample = append(result.FailureSample, sample)
-	}
+	result.FailureSample = stats.failureSamples()
 	return result
 }
 
@@ -200,8 +192,5 @@ func (s *runtimeStats) recordHoldOpenFailure(user, target string, err error) {
 		return
 	}
 	sample := BusinessFailureSample{At: time.Now(), User: user, Scenario: "hold_open", Interface: target, ErrorType: "transport", ErrorMsg: err.Error()}
-	select {
-	case s.failureSamples <- sample:
-	default:
-	}
+	s.recordFailureSample(sample)
 }

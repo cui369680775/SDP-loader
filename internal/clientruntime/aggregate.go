@@ -58,19 +58,27 @@ type Snapshot struct {
 }
 
 type Aggregator struct {
-	mu           sync.Mutex
-	total        int64
-	success      int64
-	fail         int64
-	groups       map[string]*GroupSnapshot
+	mu      sync.Mutex
+	total   int64
+	success int64
+	fail    int64
+	groups  map[string]*GroupSnapshot
 	// 失败样本按 Group（步骤/接口）分桶保存，Snapshot 时再轮询混合。
 	// 原来的实现是一个全局先到先得的列表，配额被「先落库」的失败占满。
 	// 快失败会挤掉慢失败：accessPolicy 返回 HTTP 200 + 业务错误码，立即落库；
 	// authInfo 的超时要等满 timeout_ms 才落库。真实数据里 20 条配额全被
 	// accessPolicy 占掉，2160 次超时的 authInfo 一条报文都没留下。
-	failures     map[string][]map[string]any
+	failures     map[string]*failureBucket
 	failureOrder []string
 	failureLimit int
+}
+
+// failureBucket 是容量固定的环形缓冲，保留该步骤最近 failureLimit 条失败。
+// 长时间压测里持续失败时内存上界不变，同时页面能看到最新失败而不是最早一批。
+type failureBucket struct {
+	items []map[string]any
+	next  int
+	count int
 }
 
 func NewAggregator(failureLimit int) *Aggregator {
@@ -79,7 +87,7 @@ func NewAggregator(failureLimit int) *Aggregator {
 	}
 	return &Aggregator{
 		groups:       map[string]*GroupSnapshot{},
-		failures:     map[string][]map[string]any{},
+		failures:     map[string]*failureBucket{},
 		failureLimit: failureLimit,
 	}
 }
@@ -96,12 +104,16 @@ func (a *Aggregator) Add(metric Metric) {
 		// 分桶缓存保证「步骤数 × limit」这个内存上界（步骤数来自场景定义，通常个位数），
 		// 也不会因为某个步骤刷得太快而把别人的样本挤掉。
 		if metric.Failure != nil && a.failureLimit > 0 {
-			bucket := a.failures[metric.Group]
-			if len(bucket) < a.failureLimit {
-				if _, seen := a.failures[metric.Group]; !seen {
-					a.failureOrder = append(a.failureOrder, metric.Group)
-				}
-				a.failures[metric.Group] = append(bucket, cloneMap(metric.Failure))
+			bucket, seen := a.failures[metric.Group]
+			if !seen {
+				bucket = &failureBucket{items: make([]map[string]any, a.failureLimit)}
+				a.failures[metric.Group] = bucket
+				a.failureOrder = append(a.failureOrder, metric.Group)
+			}
+			bucket.items[bucket.next] = cloneMap(metric.Failure)
+			bucket.next = (bucket.next + 1) % a.failureLimit
+			if bucket.count < a.failureLimit {
+				bucket.count++
 			}
 		}
 	}
@@ -145,7 +157,9 @@ func (a *Aggregator) interleaveFailures() []map[string]any {
 	limit := a.failureLimit
 	total := 0
 	for _, group := range a.failureOrder {
-		total += len(a.failures[group])
+		if bucket := a.failures[group]; bucket != nil {
+			total += bucket.count
+		}
 	}
 	if total < limit {
 		limit = total
@@ -155,11 +169,13 @@ func (a *Aggregator) interleaveFailures() []map[string]any {
 		progressed := false
 		for _, group := range a.failureOrder {
 			bucket := a.failures[group]
-			if cursor >= len(bucket) {
+			if bucket == nil || cursor >= bucket.count {
 				continue
 			}
 			progressed = true
-			out = append(out, cloneMap(bucket[cursor]))
+			start := (bucket.next - bucket.count + len(bucket.items)) % len(bucket.items)
+			item := bucket.items[(start+cursor)%len(bucket.items)]
+			out = append(out, cloneMap(item))
 			if len(out) >= limit {
 				break
 			}

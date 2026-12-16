@@ -5693,6 +5693,9 @@ func mergeWireGuardClientBusinessSummaries(summaries []map[string]any) map[strin
 		mergeCountMap(mapFromAny(merged["error_counter"]), mapFromAny(summary["error_counter"]))
 		merged["failure_samples"] = append(merged["failure_samples"].([]any), sliceFromAny(summary["failure_samples"])...)
 	}
+	if samples, ok := merged["failure_samples"].([]any); ok {
+		merged["failure_samples"] = latestAnySlice(samples, 100)
+	}
 	merged["elapsed_sec"] = maxElapsed
 	// 多命名空间汇总时保留真实的运行起止时间包络。前端要用它给"实测 0 连接"
 	// 的并发验收画出带真实时间轴的 0 曲线；丢了这个包络就只能显示"暂无采样"。

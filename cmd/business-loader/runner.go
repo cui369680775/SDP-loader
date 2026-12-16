@@ -22,10 +22,7 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 		}
 		return runUnifiedBusinessLoad(cfg, plan, scenarioFile, contexts)
 	}
-	stats := &runtimeStats{
-		failureLimit:   cfg.FailureSampleLimit,
-		failureSamples: make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),
-	}
+	stats := newRuntimeStats(cfg.FailureSampleLimit)
 	result := BusinessRunResult{metricState: newBusinessMetricAccumulator()}
 	timeline, err := newBusinessTimelineWriter(cfg.OutputDir, cfg.Duration)
 	if err != nil {
@@ -136,12 +133,7 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 			result.WGStatsError = err.Error()
 		}
 	}
-	close(stats.failureSamples)
-	for sample := range stats.failureSamples {
-		if len(result.FailureSample) < cfg.FailureSampleLimit {
-			result.FailureSample = append(result.FailureSample, sample)
-		}
-	}
+	result.FailureSample = stats.failureSamples()
 	result.Capacity = BusinessCapacitySummary{
 		MaxVirtualUsers:                     int64(cfg.Concurrency),
 		MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),
@@ -162,10 +154,11 @@ func writeLiveBusinessSummary(cfg BusinessConfig, base BusinessRunResult, metric
 		return
 	}
 	snapshot := BusinessRunResult{
-		metricState:  metrics,
-		WGStart:      base.WGStart,
-		WGEnd:        base.WGEnd,
-		WGStatsError: base.WGStatsError,
+		metricState:   metrics,
+		FailureSample: stats.failureSamples(),
+		WGStart:       base.WGStart,
+		WGEnd:         base.WGEnd,
+		WGStatsError:  base.WGStatsError,
 		Capacity: BusinessCapacitySummary{
 			MaxVirtualUsers:                     int64(cfg.Concurrency),
 			MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),

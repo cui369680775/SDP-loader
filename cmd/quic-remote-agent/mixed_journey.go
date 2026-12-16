@@ -4043,7 +4043,11 @@ func uniqueMixedFailureSamples(samples []any, limit int) []any {
 	}
 	seen := map[string]bool{}
 	out := make([]any, 0, minInt(limit, len(samples)))
-	for _, raw := range samples {
+	// Summaries are appended through the run; scan from the newest end so the
+	// window keeps current failures during long runs, then restore chronological
+	// order for the existing list contract.
+	for i := len(samples) - 1; i >= 0; i-- {
+		raw := samples[i]
 		item := mapFromAny(raw)
 		key := strings.Join([]string{
 			stringFromAny(item["stage"]),
@@ -4063,7 +4067,20 @@ func uniqueMixedFailureSamples(samples []any, limit int) []any {
 			break
 		}
 	}
+	for left, right := 0, len(out)-1; left < right; left, right = left+1, right-1 {
+		out[left], out[right] = out[right], out[left]
+	}
 	return out
+}
+
+func latestAnySlice(values []any, limit int) []any {
+	if limit <= 0 || len(values) == 0 {
+		return nil
+	}
+	if len(values) <= limit {
+		return append([]any(nil), values...)
+	}
+	return append([]any(nil), values[len(values)-limit:]...)
 }
 
 func extractMixedControlFailure(path string) string {

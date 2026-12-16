@@ -18,6 +18,7 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyReportDomain, RunDomain, ControlWorkStep, BusinessWorkStep, ClientWorkStep, TunnelWorkStep, CompositeWorkStep, AssetMode, BuildInfo, RemoteStartResponse, RemoteStatusResponse, RemoteJobFileResponse, DebugResult, BusinessDebugResult, BusinessLoadPhase, ReadinessRow, TunnelSampleRow, WireGuardClientHealthRow, DebugStepView, SSHAgentForm, RealBusinessAssetKind, RealBusinessFlowAssetOption, WireGuardContextStats, HistoryCompareRow, CsvShardInfo } from "./AppShellJmxV5Controller";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { RealBusinessFlowEditor } from "./RealBusinessFlowEditor";
+import { RuntimeFailureSamples } from "./RuntimeFailureSamples";
 import { isWebMode } from "./webMode";
 
 function wireGuardModeMessage(agent: Agent): string {
@@ -1949,6 +1950,11 @@ export function AppShellJmxV5ContentB() {
                                   <Text type="secondary">{mixedLogDetailMode ? "详细" : "简洁"}</Text>
                                 </Toolbar>
                                 <Progress percent={(realBusinessLiveObservation?.plannedSec || 0) > 0 ? Math.min(100, Number((((realBusinessLiveObservation?.elapsedSec || 0) / (realBusinessLiveObservation?.plannedSec || 1) * 100).toFixed(1)))) : 0} status={(realBusinessLiveObservation?.failedJourneys || 0) > 0 ? "exception" : "active"} />
+                                <RuntimeFailureSamples
+                                  samples={realBusinessLiveObservation?.failure_samples}
+                                  totalFailures={realBusinessLiveObservation?.failedJourneys || 0}
+                                  totalLabel="失败用户"
+                                />
                                 {realBusinessLiveObservation?.userStateRows?.length ? <Table
                                   {...dataTable()}
                                   rowKey="key"
@@ -2301,6 +2307,11 @@ export function AppShellJmxV5ContentB() {
                                   )}
                                 </MetricGrid>
                                 <Progress percent={wireGuardBusinessLiveObservation.scheduledClients > 0 ? Math.min(100, Math.round(wireGuardBusinessLiveObservation.completedClients / wireGuardBusinessLiveObservation.scheduledClients * 100)) : (wireGuardBusinessJobs.length && !wireGuardBusinessLiveObservation.active ? 100 : 0)} status={wireGuardBusinessPhase === "failed" ? "exception" : wireGuardBusinessLiveObservation.active ? "active" : wireGuardBusinessJobs.length ? "success" : "normal"} />
+                                <RuntimeFailureSamples
+                                  samples={wireGuardBusinessLiveObservation.failure_samples}
+                                  totalFailures={wireGuardBusinessLiveObservation.fail}
+                                  totalLabel="失败请求"
+                                />
                               </Stack>
                             </Section>
                             <Table
@@ -3255,6 +3266,11 @@ export function AppShellJmxV5ContentB() {
                               <MetricTile label="请求体上传" value={fixedNumber(businessLiveObservation.uploadMbps, 3)} suffix="Mbps" />
                             </MetricGrid>
                             {businessLiveObservation.plannedSec > 0 ? <Progress percent={Math.min(100, Number((businessLiveObservation.elapsedSec / businessLiveObservation.plannedSec * 100).toFixed(1)))} status={directBusinessPhase === "failed" ? "exception" : directBusinessRunning ? "active" : "normal"} /> : null}
+                            <RuntimeFailureSamples
+                              samples={businessLiveObservation.failure_samples}
+                              totalFailures={businessLiveObservation.fail}
+                              totalLabel="失败请求"
+                            />
                             <Table
                               {...dataTable({ scrollX: 980 })}
                               rowKey="jobId"
@@ -3582,6 +3598,11 @@ export function AppShellJmxV5ContentB() {
                           />
                         </MetricGrid>
                       {(controlLiveObservation?.plannedSec || 0) > 0 ? <Progress percent={Math.min(100, Number(((Number(controlLiveObservation?.elapsedSec || 0) / Number(controlLiveObservation?.plannedSec || 1) * 100).toFixed(1))))} status={runPhase === "failed" ? "exception" : running ? "active" : "normal"} /> : null}
+                      <RuntimeFailureSamples
+                        samples={controlLiveObservation?.failure_samples}
+                        totalFailures={Number(controlLiveObservation?.stageRows.find((row) => row.key === controlLiveObservation.currentStageId)?.fail || 0)}
+                        totalLabel="当前阶段失败"
+                      />
                       {controlLiveObservation?.stageRows?.length ? <Table
                         {...dataTable()}
                         rowKey="key"

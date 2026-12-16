@@ -6755,3 +6755,105 @@ body,
     width: 100%;
   }
 }
+
+.runtime-failure-panel {
+  border: 1px solid #e6eaf0;
+  border-radius: 8px;
+  background: #fafbfd;
+  padding: 10px 12px 12px;
+}
+
+.runtime-failure-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 14px;
+  margin-bottom: 8px;
+}
+
+.runtime-failure-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.runtime-failure-note {
+  font-size: 12px;
+}
+
+.runtime-failure-table .ant-table-thead > tr > th {
+  background: #fff;
+}
+
+.runtime-failure-ident,
+.runtime-failure-reason {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.runtime-failure-ident .ant-typography,
+.runtime-failure-reason .ant-typography {
+  max-width: 100%;
+}
+
+.runtime-failure-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.runtime-failure-tags .ant-tag {
+  margin-inline-end: 0;
+}
+
+.runtime-failure-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.runtime-failure-empty {
+  color: #8c95a3;
+  font-size: 13px;
+  padding: 10px 2px 4px;
+}
+
+.runtime-failure-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.runtime-failure-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.runtime-failure-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.runtime-failure-detail-block {
+  min-width: 0;
+}
+
+.runtime-failure-detail-block pre {
+  margin: 4px 0 0;
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid #e6eaf0;
+  border-radius: 6px;
+  background: #fff;
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

@@ -89,6 +89,22 @@ func TestAggregatorInterleavesGroupsBeforeFillingOne(t *testing.T) {
 	}
 }
 
+func TestAggregatorRetainsLatestFailureSamples(t *testing.T) {
+	aggregator := NewAggregator(3)
+	for i := 0; i < 10; i++ {
+		aggregator.Add(Metric{Group: "flow", Success: false, Failure: map[string]any{"index": i}})
+	}
+	snapshot := aggregator.Snapshot()
+	if len(snapshot.FailureSamples) != 3 {
+		t.Fatalf("failure samples=%d want 3", len(snapshot.FailureSamples))
+	}
+	for i, sample := range snapshot.FailureSamples {
+		if got := sample["index"].(int); got != i+7 {
+			t.Fatalf("sample %d index=%d want %d", i, got, i+7)
+		}
+	}
+}
+
 func TestPercentileMsUsesNearestRank(t *testing.T) {
 	group := GroupSnapshot{Count: 3, Histogram: map[string]int64{"10": 1, "25": 1, "30000": 1}}
 	if got := PercentileMs(group, .95); got != 30000 {
