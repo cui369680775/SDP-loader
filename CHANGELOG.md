@@ -1697,3 +1697,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Add RuntimeFailureSamples to control, business, WireGuard business and real-business observation cards with newest-first ordering, total failure counts, expandable request/response detail and bounded rendering
 - Cap failure sample windows before writing live summaries to keep polling payloads and frontend DOM size stable during multi-day runs
 - Add tests for latest-sample retention, live business failure samples, mixed sample window behavior and frontend normalization
+
+## 2026-12-16 :: ab7c2ff :: fix(report): restructure HTML performance report
+
+- Replace the flat screenshot stream with vector resource charts grouped by node and a normalized offline screenshot fallback
+- Add a report header, KPI overview cards, anomaly alerting, control-layer trend charts, and a clearer section hierarchy before resource evidence
+- Split monitoring evidence into cross-node comparison and per-node detail sections, with consistent unit scaling and configurable node labels
+- Flag unmatched-scenario failures and missing failure-detail data instead of claiming no obvious control-layer anomaly
+- Update report tests for vector charts, node grouping, control trends, KPI cards, screenshot fallback, and anomaly messaging
