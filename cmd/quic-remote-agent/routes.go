@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"log"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"quic-loader/internal/agentconfig"
+	"quic-loader/internal/apierr"
 )
 
 func buildAgentMux(s *Server) *http.ServeMux {
@@ -69,9 +71,13 @@ func requireAgentToken(token string, next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		if r.Header.Get("X-Agent-Token") != token {
-			applyCORS(w)
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "agent token required or invalid"})
+		presented := strings.TrimSpace(r.Header.Get("X-Agent-Token"))
+		if presented == "" {
+			writeAgentAuthError(w, r, "AUTH_TOKEN_MISSING", "请求头 X-Agent-Token 缺失或为空")
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(presented), []byte(token)) != 1 {
+			writeAgentAuthError(w, r, "AUTH_TOKEN_INVALID", "X-Agent-Token 与当前 Agent Token 不匹配")
 			return
 		}
 		next(w, r)
@@ -80,14 +86,7 @@ func requireAgentToken(token string, next http.HandlerFunc) http.HandlerFunc {
 
 func requireAgentTokenDynamic(server *Server, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := server.currentAuthToken()
-		if token == "" || r.Method == http.MethodOptions {
-			next(w, r)
-			return
-		}
-		if r.Header.Get("X-Agent-Token") != token {
-			applyCORS(w)
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "agent token required or invalid"})
+		if agentTokenRejected(w, r, server) {
 			return
 		}
 		next(w, r)
@@ -108,19 +107,26 @@ func (s *Server) updateAuthToken(value string) {
 
 func (s *Server) handleAuthTokenUpdate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeAgentMethodNotAllowed(w, r, http.MethodPost)
 		return
 	}
 	var req struct {
 		AuthToken string `json:"auth_token"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeAgentAPIError(w, r, apierr.New(http.StatusBadRequest, "VALIDATION_JSON_SYNTAX", "validation", "请求体不是合法 JSON").
+			WithCause(err.Error()).
+			WithHint("请求体应为 {\"auth_token\":\"<新 Token>\"}").
+			WithDetails(map[string]any{"field": "auth_token"}))
 		return
 	}
 	token := strings.TrimSpace(req.AuthToken)
 	if token == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "auth_token is required"})
+		writeAgentAPIError(w, r, apierr.New(http.StatusBadRequest, "VALIDATION_REQUIRED", "validation", "auth_token 不能为空").
+			WithWhere(apierr.Where{Field: "auth_token"}).
+			WithCause("请求体中的 auth_token 缺失或仅包含空白字符").
+			WithHint("在请求体中提供非空的 auth_token 字段").
+			WithDetails(map[string]any{"field": "auth_token"}))
 		return
 	}
 	s.updateAuthToken(token)

@@ -27,11 +27,11 @@ func (s *Server) handleTunnelIperfStart(w http.ResponseWriter, r *http.Request) 
 
 	var req jobrunner.TunnelStartRequest
 	if err := decodeJSON(r.Body, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeAgentJSONSyntaxError(w, r, "tunnel.iperf3_start", err)
 		return
 	}
 	if err := validateTunnelStart(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeAgentInputValidationError(w, r, "tunnel.iperf3_start", err)
 		return
 	}
 

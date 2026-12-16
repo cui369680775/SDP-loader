@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"quic-loader/internal/agentconfig"
+	"quic-loader/internal/apierr"
 	"quic-loader/internal/jobrunner"
 	"quic-loader/internal/license"
 	"strings"
@@ -173,7 +174,7 @@ func main() {
 	mux := buildAgentMux(s)
 	// Wrapped once here so both the real listener and the reverse channel's
 	// direct handler calls (reverse_session.go) are covered.
-	s.handler = recoverHandler("agent", mux)
+	s.handler = recoverHandler("agent", apierr.RequestIDMiddleware(mux))
 	s.startWireGuardPoolSweeper()
 	s.startCategrafSweeper()
 	s.startTunnelServerIdleSweeper()

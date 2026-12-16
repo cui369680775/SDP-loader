@@ -30,6 +30,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"quic-loader/internal/agentgateway"
+	"quic-loader/internal/apierr"
 	"quic-loader/internal/assessment"
 	"quic-loader/internal/license"
 )
@@ -165,6 +166,8 @@ type Server struct {
 	localAgentURL          string
 	localRunWorkDir        string
 	localAgentProcess      *os.Process
+	localAgentTokenMu      sync.RWMutex
+	localAgentToken        string
 	bundleDir              string
 	historyPath            string
 	llmConfigPath          string
@@ -598,16 +601,20 @@ func (s *Server) handleEnsureLocalAgent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		writeManagerMethodNotAllowed(w, r, http.MethodPost)
 		return
 	}
 	info, err := s.ensureLocalAgent()
 	if err != nil {
-		status := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "timeout") {
-			status = http.StatusGatewayTimeout
+		var apiErr *apierr.Error
+		if errors.As(err, &apiErr) {
+			writeManagerAPIError(w, r, apiErr)
+			return
 		}
-		http.Error(w, err.Error(), status)
+		writeManagerAPIError(w, r, apierr.New(http.StatusInternalServerError, "LOCAL_AGENT_START_FAILED", "internal", "启动本机 Agent 失败").
+			WithWhere(apierr.Where{Component: "local_agent.start", Target: s.localAgentURL}).
+			WithCause(err.Error()).
+			WithHint("查看 Manager 日志中的 local-agent 输出，确认端口、二进制路径与配置权限"))
 		return
 	}
 	writeJSON(w, info)
@@ -617,20 +624,47 @@ func (s *Server) handleEnsureLocalAgent(w http.ResponseWriter, r *http.Request) 
 // same work the desktop shell used to trigger through ensure_local_services;
 // web deployments have no shell, so the Manager calls it itself at startup.
 func (s *Server) ensureLocalAgent() (map[string]any, error) {
+	configPath, token, configErr := s.ensureLocalAgentConfig("")
+	if configErr != nil {
+		return nil, apierr.New(http.StatusInternalServerError, "LOCAL_AGENT_CONFIG_FAILED", "internal", "准备本机 Agent 配置失败").
+			WithWhere(apierr.Where{Component: "local_agent.config", Target: s.localAgentConfigPath()}).
+			WithCause(configErr.Error()).
+			WithHint("检查 Manager 数据目录是否可写", "确认 local-agent.yaml 文件权限正常且未被其他进程锁定").
+			WithDetails(map[string]any{"config_path": s.localAgentConfigPath()})
+	}
 	if s.localAgentHealthy() {
 		ver := s.localAgentVersionInfo()
 		if mismatch, _ := ver["mismatch"].(bool); !mismatch {
-			return map[string]any{
-				"ok":       true,
-				"status":   "already_running",
-				"base_url": s.localAgentURL,
-				"version":  ver,
-			}, nil
+			if !s.localAgentTokenRejected(token) {
+				return map[string]any{
+					"ok":              true,
+					"status":          "already_running",
+					"base_url":        s.localAgentURL,
+					"version":         ver,
+					"auth_configured": strings.TrimSpace(token) != "",
+				}, nil
+			}
+			// Another Agent instance is answering on the local port with a
+			// different token (often a stale process from an older launch).
+			// Replace it with the Manager-managed instance.
+			if _, err := s.stopLocalAgentProcess(); err != nil {
+				return nil, apierr.New(http.StatusInternalServerError, "LOCAL_AGENT_RESTART_FAILED", "internal", "发现本机 Agent Token 不一致，但停止旧进程失败").
+					WithWhere(apierr.Where{Component: "local_agent.restart", Target: s.localAgentURL}).
+					WithCause(err.Error()).
+					WithHint("确认本机 60442 端口进程是旧 quic-remote-agent 后手动结束该进程，再重启 Manager").
+					WithDetails(map[string]any{"port": localAgentPort(s.localAgentListen), "config_path": configPath})
+			}
+			s.waitLocalAgentStopped()
+		} else {
+			if _, err := s.stopLocalAgentProcess(); err != nil {
+				return nil, apierr.New(http.StatusInternalServerError, "LOCAL_AGENT_RESTART_FAILED", "internal", "本机 Agent 版本不匹配，但停止旧进程失败").
+					WithWhere(apierr.Where{Component: "local_agent.restart", Target: s.localAgentURL}).
+					WithCause(err.Error()).
+					WithHint("检查本机 60442 端口占用进程，结束旧 quic-remote-agent 后重启 Manager").
+					WithDetails(map[string]any{"port": localAgentPort(s.localAgentListen)})
+			}
+			s.waitLocalAgentStopped()
 		}
-		if _, err := s.stopLocalAgentProcess(); err != nil {
-			return nil, fmt.Errorf("local agent version mismatch and restart failed: %w", err)
-		}
-		time.Sleep(300 * time.Millisecond)
 	}
 
 	for _, bin := range []struct{ label, path string }{
@@ -640,14 +674,23 @@ func (s *Server) ensureLocalAgent() (map[string]any, error) {
 		{"local-seed-loader-bin", s.localSeedLoaderBin},
 	} {
 		if _, err := os.Stat(bin.path); err != nil {
-			return nil, fmt.Errorf("%s not found: %v", bin.label, err)
+			return nil, apierr.New(http.StatusInternalServerError, "LOCAL_AGENT_BINARY_MISSING", "dependency", "本机 Agent 运行所需文件缺失").
+				WithWhere(apierr.Where{Component: "local_agent.binary", Target: bin.path}).
+				WithCause(fmt.Sprintf("%s 不存在或不可访问：%v", bin.label, err)).
+				WithHint("确认复制的是完整发布目录：tools 下应包含 quic-agent-manager、quic-remote-agent、quic-loader、business-loader、seed-loader", "重新解压完整发布包后重启 Manager").
+				WithDetails(map[string]any{"binary": bin.label, "path": bin.path})
 		}
 	}
 	if err := os.MkdirAll(s.localRunWorkDir, 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir local work dir failed: %v", err)
+		return nil, apierr.New(http.StatusInternalServerError, "LOCAL_AGENT_WORKDIR_FAILED", "resource", "创建本机 Agent 工作目录失败").
+			WithWhere(apierr.Where{Component: "local_agent.workdir", Target: s.localRunWorkDir}).
+			WithCause(err.Error()).
+			WithHint("检查目录路径是否存在非法字符、当前用户是否有写权限，以及磁盘空间是否充足").
+			WithDetails(map[string]any{"work_dir": s.localRunWorkDir})
 	}
 
 	cmd := exec.Command(s.localAgentBin,
+		"-config", configPath,
 		"-listen", s.localAgentListen,
 		"-loader-bin", s.localLoaderBin,
 		"-business-loader-bin", s.localBusinessLoaderBin,
@@ -659,7 +702,11 @@ func (s *Server) ensureLocalAgent() (map[string]any, error) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start local agent: %v", err)
+		return nil, apierr.New(http.StatusInternalServerError, "LOCAL_AGENT_START_FAILED", "dependency", "启动本机 Agent 进程失败").
+			WithWhere(apierr.Where{Component: "local_agent.start", Target: s.localAgentBin}).
+			WithCause(err.Error()).
+			WithHint("确认 quic-remote-agent 二进制存在且有执行权限", "检查端口是否被其他进程占用，或改用 -local-agent-listen 指定空闲端口").
+			WithDetails(map[string]any{"binary": s.localAgentBin, "port": localAgentPort(s.localAgentListen), "config_path": configPath})
 	}
 	s.mu.Lock()
 	s.localAgentProcess = cmd.Process
@@ -669,16 +716,25 @@ func (s *Server) ensureLocalAgent() (map[string]any, error) {
 		time.Sleep(300 * time.Millisecond)
 		if s.localAgentHealthy() {
 			return map[string]any{
-				"ok":       true,
-				"status":   "started",
-				"pid":      cmd.Process.Pid,
-				"base_url": s.localAgentURL,
-				"version":  s.localAgentVersionInfo(),
+				"ok":              true,
+				"status":          "started",
+				"pid":             cmd.Process.Pid,
+				"base_url":        s.localAgentURL,
+				"version":         s.localAgentVersionInfo(),
+				"auth_configured": strings.TrimSpace(token) != "",
 			}, nil
 		}
 	}
 
-	return nil, fmt.Errorf("local agent start timeout")
+	return nil, apierr.New(http.StatusGatewayTimeout, "LOCAL_AGENT_START_TIMEOUT", "internal", "本机 Agent 启动超时").
+		WithWhere(apierr.Where{Component: "local_agent.start", Target: s.localAgentURL}).
+		WithCause(fmt.Sprintf("Agent 未在约 3 秒内响应 %s/health", strings.TrimRight(s.localAgentURL, "/"))).
+		WithHint(
+			"确认端口 "+strconv.Itoa(localAgentPort(s.localAgentListen))+" 未被其他进程占用",
+			"查看 Manager 日志中的 local-agent 子进程输出，确认配置和二进制是否正常",
+			"如端口被占用，结束旧进程或使用 -local-agent-listen 指定空闲端口后重启 Manager",
+		).
+		WithDetails(map[string]any{"port": localAgentPort(s.localAgentListen), "binary": s.localAgentBin, "config_path": configPath})
 }
 
 func (s *Server) handleStopLocalAgent(w http.ResponseWriter, r *http.Request) {
@@ -730,7 +786,7 @@ func (s *Server) stopLocalAgentProcess() (bool, error) {
 		}
 		return true, nil
 	}
-	pid, err := getListeningPID(defaultLocalAgentPort)
+	pid, err := getListeningPID(localAgentPort(s.localAgentListen))
 	if err != nil || pid <= 0 {
 		return false, err
 	}
@@ -1004,11 +1060,22 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	var a Agent
 	if err := decodeJSON(w, r, &a); err != nil {
-		http.Error(w, err.Error(), 400)
+		writeManagerValidationError(w, r, "VALIDATION_JSON_SYNTAX", "body", "Agent 注册请求体不是合法 JSON", err.Error(), "请求体需为 Agent JSON，至少包含 id、base_url，以及注册或已有 Agent 的 auth_token")
 		return
 	}
 	if a.ID == "" || a.BaseURL == "" {
-		http.Error(w, "missing id or base_url", 400)
+		missing := make([]string, 0, 2)
+		if strings.TrimSpace(a.ID) == "" {
+			missing = append(missing, "id")
+		}
+		if strings.TrimSpace(a.BaseURL) == "" {
+			missing = append(missing, "base_url")
+		}
+		writeManagerAPIError(w, r, apierr.New(http.StatusBadRequest, "VALIDATION_REQUIRED", "validation", "Agent 注册信息不完整").
+			WithWhere(apierr.Where{Component: "agent.register", Field: strings.Join(missing, "/")}).
+			WithCause("缺少必填字段："+strings.Join(missing, "、")).
+			WithHint("在注册请求体中提供 Agent id 与 base_url（例如 http://192.168.1.10:60442）").
+			WithDetails(map[string]any{"missing_fields": missing}))
 		return
 	}
 	s.mu.Lock()
@@ -1017,11 +1084,19 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	presentedToken := strings.TrimSpace(a.AuthToken)
 	if exists && strings.TrimSpace(existing.AuthToken) != "" && presentedToken != strings.TrimSpace(existing.AuthToken) {
-		http.Error(w, "invalid Agent credential", http.StatusUnauthorized)
+		writeManagerAPIError(w, r, apierr.New(http.StatusUnauthorized, "AUTH_TOKEN_INVALID", "auth", "Agent 凭据校验失败").
+			WithWhere(apierr.Where{Component: "agent.register", Target: a.BaseURL}).
+			WithCause("该 Agent 已注册，但请求携带的 auth_token 与 Manager 保存的 Token 不一致").
+			WithHint("在 Agent 端确认当前 auth_token，并在终端管理使用「更多 → 修改 Token」同步", "如 Agent 已重装，请重新注册并从安装命令获取最新 Token").
+			WithDetails(map[string]any{"agent_id": a.ID}))
 		return
 	}
 	if !exists && strings.TrimSpace(enrollmentToken) != "" && !matchesEnrollmentToken(presentedToken, enrollmentToken) {
-		http.Error(w, "enrollment token required", http.StatusUnauthorized)
+		writeManagerAPIError(w, r, apierr.New(http.StatusUnauthorized, "AUTH_ENROLLMENT_REQUIRED", "auth", "首次注册 Agent 需要有效的注册 Token").
+			WithWhere(apierr.Where{Component: "agent.register", Target: a.BaseURL}).
+			WithCause("该 Agent 尚未在 Manager 注册，且请求未提供与 Manager 一致的 enrollment token").
+			WithHint("使用终端管理生成的安装命令部署 Agent（命令中已包含注册 Token）", "确认 Agent 配置的 enrollment_token / auth_token 与 Manager 当前 enrollment-token 一致后重试").
+			WithDetails(map[string]any{"agent_id": a.ID}))
 		return
 	}
 	a.LastSeen = time.Now()
@@ -1419,7 +1494,7 @@ func (s *Server) handleAgentAuthTokenUpdate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		writeManagerMethodNotAllowed(w, r, http.MethodPost)
 		return
 	}
 	var req struct {
@@ -1428,23 +1503,41 @@ func (s *Server) handleAgentAuthTokenUpdate(w http.ResponseWriter, r *http.Reque
 		AuthToken string `json:"auth_token"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeManagerValidationError(w, r, "VALIDATION_JSON_SYNTAX", "body", "Agent Token 更新请求体不是合法 JSON", err.Error(), "请求体应为 {\"id\":\"<agent id>\",\"base_url\":\"<agent url>\",\"auth_token\":\"<new token>\"}")
 		return
 	}
 	token := strings.TrimSpace(req.AuthToken)
 	if token == "" {
-		http.Error(w, "auth_token is required", http.StatusBadRequest)
+		writeManagerValidationError(w, r, "VALIDATION_REQUIRED", "auth_token", "auth_token 不能为空", "请求体中的 auth_token 缺失或仅包含空白字符", "在请求体中提供非空的 auth_token 字段")
 		return
 	}
 	agent, ok := s.findAgentForUpdate(req.ID, req.BaseURL)
 	if !ok {
-		http.Error(w, "agent not found", http.StatusNotFound)
+		writeManagerAPIError(w, r, apierr.New(http.StatusNotFound, "AGENT_NOT_FOUND", "not_found", "未找到要修改 Token 的 Agent").
+			WithWhere(apierr.Where{Component: "agent.auth_token", Target: strings.TrimSpace(req.BaseURL)}).
+			WithCause("Manager 注册表中不存在 id/base_url 对应的 Agent，且目标也不是 Manager 托管的本机 Agent").
+			WithHint("刷新终端列表后重试", "远程节点请确认已注册且 base_url 一致", "本机节点请确认目标地址为当前 Manager 的 -local-agent-url（默认 http://127.0.0.1:60442）").
+			WithDetails(map[string]any{"id": strings.TrimSpace(req.ID), "base_url": strings.TrimSpace(req.BaseURL)}))
 		return
 	}
 	data, status, err := s.postAgentJSONWithTimeout(agent, "/api/self/auth-token", map[string]any{"auth_token": token}, 15*time.Second)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Agent Token 更新失败：%v", err), http.StatusBadGateway)
+		writeManagerAPIError(w, r, apierr.New(http.StatusBadGateway, "AGENT_TOKEN_UPDATE_FAILED", "upstream", "Agent Token 更新失败").
+			WithWhere(apierr.Where{Component: "agent.auth_token", Target: agent.BaseURL}).
+			WithCause(err.Error()).
+			WithHint("确认目标 Agent 在线且当前 Token 与 Manager 保存的一致", "如为本机节点，检查 60442 端口进程是否由当前 Manager 拉起", "必要时重启该 Agent / 本机运行时后再重试").
+			WithDetails(map[string]any{"agent_id": agent.ID, "base_url": agent.BaseURL, "upstream_status": status, "retryable": true}))
 		return
+	}
+	if agent.ID == LocalAgentID || agent.Local {
+		if saveErr := s.saveLocalAgentToken(token); saveErr != nil {
+			writeManagerAPIError(w, r, apierr.New(http.StatusInternalServerError, "LOCAL_AGENT_CONFIG_SAVE_FAILED", "internal", "本机 Agent Token 已更新，但写入 Manager 配置失败").
+				WithWhere(apierr.Where{Component: "local_agent.config", Target: s.localAgentConfigPath()}).
+				WithCause(saveErr.Error()).
+				WithHint("检查 Manager 数据目录写权限与磁盘空间，确认 local-agent.yaml 未被其他进程锁定", "修复后重启 Manager 并重新同步本机 Agent Token").
+				WithDetails(map[string]any{"config_path": s.localAgentConfigPath()}))
+			return
+		}
 	}
 	s.mu.Lock()
 	if current, exists := s.agents[agent.ID]; exists {
@@ -1649,18 +1742,31 @@ func (s *Server) findAgentForUpdate(id, baseURL string) (Agent, bool) {
 	id = strings.TrimSpace(id)
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if id != "" {
 		if agent, ok := s.agents[id]; ok {
+			s.mu.Unlock()
 			return agent, true
 		}
 	}
 	if baseURL != "" {
 		for _, agent := range s.agents {
 			if strings.TrimRight(agent.BaseURL, "/") == baseURL {
+				s.mu.Unlock()
 				return agent, true
 			}
 		}
+	}
+	localURL := strings.TrimRight(strings.TrimSpace(s.localAgentURL), "/")
+	s.mu.Unlock()
+	if strings.EqualFold(id, LocalAgentID) || (baseURL != "" && localURL != "" && strings.EqualFold(baseURL, localURL)) {
+		return Agent{
+			ID:        LocalAgentID,
+			BaseURL:   localURL,
+			Name:      "local",
+			Transport: "local",
+			Local:     true,
+			AuthToken: s.localAgentAuthTokenValue(),
+		}, true
 	}
 	return Agent{}, false
 }
@@ -2311,23 +2417,38 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 	// be made arbitrarily large.
 	const agentProxyMaxBytes = 128 << 20
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, agentProxyMaxBytes)).Decode(&req); err != nil {
-		http.Error(w, "invalid proxy payload", 400)
+		writeManagerAPIError(w, r, apierr.New(http.StatusBadRequest, "PROXY_PAYLOAD_INVALID", "validation", "Manager 代理请求体格式错误").
+			WithWhere(apierr.Where{Component: "agent.proxy", Field: "body"}).
+			WithCause(err.Error()).
+			WithHint("请求体应为 JSON，包含 target_url、method、headers、body 字段", "target_url 指向要调用的 Agent 完整接口地址，例如 http://127.0.0.1:60442/api/seed/start").
+			WithDetails(map[string]any{"max_bytes": agentProxyMaxBytes}))
 		return
 	}
 
-	targetURL := req.TargetURL
+	targetURL := strings.TrimSpace(req.TargetURL)
 	if targetURL == "" {
-		http.Error(w, "missing target_url", 400)
+		writeManagerValidationError(w, r, "VALIDATION_REQUIRED", "target_url", "缺少代理目标地址 target_url", "请求体中的 target_url 为空", "在请求体提供目标 Agent 的完整 URL，例如 http://127.0.0.1:60442/api/seed/start")
 		return
 	}
 
 	u, err := url.Parse(targetURL)
-	if err != nil {
-		http.Error(w, err.Error(), 400)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		cause := "target_url 不是合法的绝对 URL"
+		if err != nil {
+			cause = err.Error()
+		}
+		writeManagerAPIError(w, r, apierr.New(http.StatusBadRequest, "VALIDATION_FORMAT", "validation", "代理目标地址 target_url 格式不正确").
+			WithWhere(apierr.Where{Component: "agent.proxy", Field: "target_url", Target: targetURL}).
+			WithCause(cause).
+			WithHint("target_url 需包含协议、主机和端口，例如 http://127.0.0.1:60442/api/seed/start").
+			WithDetails(map[string]any{"field": "target_url", "target_url": targetURL}))
 		return
 	}
 	if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/categraf-config") {
-		http.Error(w, "deployment configuration is only available to the manager deployment path", http.StatusForbidden)
+		writeManagerAPIError(w, r, apierr.New(http.StatusForbidden, "ENDPOINT_RESTRICTED", "auth", "该接口只能由 Manager 部署流程调用").
+			WithWhere(apierr.Where{Component: "agent.proxy", Target: targetURL}).
+			WithCause("/categraf-config 会下发改写后的采集端配置，禁止通过通用代理转发").
+			WithHint("请使用 Manager 的资源监控部署流程，而不是直接代理该接口"))
 		return
 	}
 
@@ -2341,8 +2462,20 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 	// requests on the operator's behalf.
 	agent, requestPath, found := s.findAgentByTarget(targetURL, isLoopbackPeer(r.RemoteAddr))
 	if !found {
-		http.Error(w, "target Agent not found or not allowed; register the Agent first", http.StatusNotFound)
+		writeManagerAPIError(w, r, apierr.New(http.StatusNotFound, "AGENT_NOT_FOUND", "not_found", "未找到目标 Agent，或当前来源不允许代理该地址").
+			WithWhere(apierr.Where{Component: "agent.proxy", Target: targetURL}).
+			WithCause("target_url 未匹配任何已注册 Agent，也不是当前 Manager 托管的本机 Agent；非本机来源不允许访问未注册的直连地址").
+			WithHint("刷新终端列表，确认目标 Agent 已注册且 base_url 与请求一致", "如为远程 Web 访问，请先在终端管理注册该 Agent", "如为本机节点，请确认请求地址与 Manager 的 -local-agent-url 一致（默认 http://127.0.0.1:60442）").
+			WithDetails(map[string]any{"target_url": targetURL, "allow_unregistered_direct": isLoopbackPeer(r.RemoteAddr)}))
 		return
+	}
+	if req.Headers == nil {
+		req.Headers = map[string]string{}
+	}
+	if strings.TrimSpace(req.Headers[requestIDHeader]) == "" {
+		if id := apierr.RequestIDFrom(r); id != "" {
+			req.Headers[requestIDHeader] = id
+		}
 	}
 	requestBody := []byte(req.Body)
 	if isDiagAction {
@@ -2350,7 +2483,10 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 			if writeContainerControlError(w, err) {
 				return
 			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeManagerAPIError(w, r, apierr.New(http.StatusForbidden, "CONTAINER_CONTROL_DENIED", "auth", "容器诊断操作未通过 Manager 授权").
+				WithWhere(apierr.Where{Component: "agent.proxy", Target: targetURL}).
+				WithCause(err.Error()).
+				WithHint("确认目标节点与容器属于允许的控制范围，且未违反只读/保护规则"))
 			return
 		}
 		requestBody = enrichDiagControlBody(agent, requestBody)
@@ -2361,7 +2497,10 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	requestBody, lease, leaseErr := s.prepareIperfRequest(agent, requestPath, requestBody)
 	if leaseErr != nil {
-		http.Error(w, leaseErr.Error(), http.StatusConflict)
+		writeManagerAPIError(w, r, apierr.New(http.StatusConflict, "IPERF_LEASE_CONFLICT", "conflict", "iperf3 端口租约冲突").
+			WithWhere(apierr.Where{Component: "agent.proxy", Target: targetURL}).
+			WithCause(leaseErr.Error()).
+			WithHint("检查该 Agent 上是否已有 iperf3 服务端/客户端任务占用同一端口", "等待旧任务结束或停止旧任务后重试"))
 		return
 	}
 	if strings.HasSuffix(strings.TrimSuffix(requestPath, "?"), "/stop") {
@@ -2381,10 +2520,12 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !reserveStartKey(agent.ID, requestID) {
-			writeJSON(w, map[string]any{
-				"error":      "identical start already in flight",
-				"request_id": requestID,
-			})
+			writeManagerAPIError(w, r, apierr.New(http.StatusConflict, "START_IN_FLIGHT", "conflict", "相同幂等键的启动请求正在处理中").
+				WithWhere(apierr.Where{Component: "agent.proxy", Target: targetURL}).
+				WithCause("请求头 X-Request-Id 与正在进行的启动请求重复："+requestID).
+				WithHint("等待当前启动请求返回结果", "如确认需要重新发起，请更换新的 X-Request-Id").
+				WithDetails(map[string]any{"request_id": requestID, "agent_id": agent.ID}).
+				WithRetryable(true))
 			if lease != nil {
 				s.releaseIperfLease(*lease)
 			}
@@ -2400,7 +2541,7 @@ func (s *Server) handleAgentProxy(w http.ResponseWriter, r *http.Request) {
 			releaseStartKey(agent.ID, requestID)
 		}
 		log.Printf("[error] proxy failed for %s: %v", targetURL, err)
-		http.Error(w, err.Error(), 502)
+		writeManagerAPIError(w, r, agentDispatchError(r, agent, targetURL, err))
 		return
 	}
 	if isStart && requestID != "" {

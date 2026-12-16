@@ -419,6 +419,17 @@ func main() {
 		}
 		fmt.Printf("precheck: %d/%d users valid\n", len(filtered), len(users))
 		users = filtered
+		// A fixed-iteration (client pool) run needs one distinct account per
+		// iteration. precheck-target used to cap the valid list at a default of
+		// 500 while -iterations stayed at the requested client count, so the
+		// iteration loop wrapped around the shorter list and re-emitted an
+		// identity already in the pool. The Agent then rejected the pool with
+		// "duplicates private_key". Degrade to the accounts we actually have and
+		// say so loudly instead of producing a pool that cannot be built.
+		if cfg.Iterations > 0 && len(users) < cfg.Iterations {
+			fmt.Fprintf(os.Stderr, "[WARN] requested %d clients but only %d distinct valid users are available; reducing iterations to %d\n", cfg.Iterations, len(users), len(users))
+			cfg.Iterations = len(users)
+		}
 	}
 
 	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {

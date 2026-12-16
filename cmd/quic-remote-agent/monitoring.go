@@ -2075,8 +2075,7 @@ func (s *Server) handleMonitoringRun(w http.ResponseWriter, r *http.Request) {
 		s.handleMonitoringRemoteWrite(w, r, id)
 		return
 	}
-	if token := s.currentAuthToken(); token != "" && r.Header.Get("X-Agent-Token") != token {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "agent token required or invalid"})
+	if agentTokenRejected(w, r, s) {
 		return
 	}
 	run, err := s.monitoring.get(id)

@@ -24,7 +24,7 @@ func (s *Server) dispatchAgentRequest(agent Agent, method, requestPath string, h
 	if strings.EqualFold(agent.Transport, "reverse") || strings.HasPrefix(strings.ToLower(agent.BaseURL), "reverse://") {
 		return s.dispatchReverseRequest(agent, method, requestPath, headers, body, timeout)
 	}
-	return dispatchDirectRequest(agent, method, requestPath, headers, body, timeout)
+	return s.dispatchDirectRequest(agent, method, requestPath, headers, body, timeout)
 }
 
 func (s *Server) dispatchReverseRequest(agent Agent, method, requestPath string, headers map[string]string, body []byte, timeout time.Duration) (dispatchedAgentResponse, error) {
@@ -107,7 +107,7 @@ var directAgentTransport = &http.Transport{
 	MaxIdleConns:      0,
 }
 
-func dispatchDirectRequest(agent Agent, method, requestPath string, headers map[string]string, body []byte, timeout time.Duration) (dispatchedAgentResponse, error) {
+func (s *Server) dispatchDirectRequest(agent Agent, method, requestPath string, headers map[string]string, body []byte, timeout time.Duration) (dispatchedAgentResponse, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -122,8 +122,15 @@ func dispatchDirectRequest(agent Agent, method, requestPath string, headers map[
 		}
 		request.Header.Set(key, value)
 	}
-	if strings.TrimSpace(agent.AuthToken) != "" {
-		request.Header.Set("X-Agent-Token", strings.TrimSpace(agent.AuthToken))
+	token := strings.TrimSpace(agent.AuthToken)
+	if token == "" {
+		// Restore the token lookup dropped during the dispatcher refactor:
+		// loopback/local targets and unregistered direct targets are not in
+		// s.agents, so their synthetic Agent has no AuthToken field.
+		token = strings.TrimSpace(s.agentTokenForTarget(target))
+	}
+	if token != "" {
+		request.Header.Set("X-Agent-Token", token)
 	}
 	client := &http.Client{Timeout: timeout, Transport: directAgentTransport}
 	response, err := client.Do(request)
@@ -140,7 +147,7 @@ func dispatchDirectRequest(agent Agent, method, requestPath string, headers map[
 		if parseErr == nil {
 			parsed.Scheme = "https"
 			agent.BaseURL = strings.TrimSuffix(parsed.String(), requestPath)
-			return dispatchDirectRequest(agent, method, requestPath, headers, body, timeout)
+			return s.dispatchDirectRequest(agent, method, requestPath, headers, body, timeout)
 		}
 	}
 	return dispatchedAgentResponse{StatusCode: response.StatusCode, Headers: response.Header.Clone(), Body: data}, nil
@@ -162,18 +169,26 @@ func (s *Server) findAgentByTarget(targetURL string, allowUnregisteredDirect boo
 	}
 	normalized := strings.TrimRight(targetURL, "/")
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, agent := range s.agents {
 		baseURL := strings.TrimRight(agent.BaseURL, "/")
 		if normalized == baseURL || strings.HasPrefix(normalized, baseURL+"/") {
+			s.mu.Unlock()
 			return agent, requestPath, true
 		}
 	}
+	s.mu.Unlock()
 	// The Agent on the Manager host never registers itself; allow it explicitly
 	// so a single-node deployment can use it through the proxy.
 	if local := strings.TrimRight(strings.TrimSpace(s.localAgentURL), "/"); local != "" &&
 		(normalized == local || strings.HasPrefix(normalized, local+"/")) {
-		return Agent{ID: LocalAgentID, BaseURL: local, Name: "local", Transport: "local", Local: true}, requestPath, true
+		return Agent{
+			ID:        LocalAgentID,
+			BaseURL:   local,
+			Name:      "local",
+			Transport: "local",
+			Local:     true,
+			AuthToken: s.localAgentAuthTokenValue(),
+		}, requestPath, true
 	}
 	// A reverse target can only be served through a live command session, and a
 	// session exists only for an Agent the Manager still knows. Once an Agent is
@@ -186,5 +201,6 @@ func (s *Server) findAgentByTarget(targetURL string, allowUnregisteredDirect boo
 	if !allowUnregisteredDirect {
 		return Agent{}, "", false
 	}
-	return Agent{BaseURL: parsed.Scheme + "://" + parsed.Host}, requestPath, true
+	baseURL := parsed.Scheme + "://" + parsed.Host
+	return Agent{BaseURL: baseURL, AuthToken: s.agentTokenForTarget(baseURL)}, requestPath, true
 }

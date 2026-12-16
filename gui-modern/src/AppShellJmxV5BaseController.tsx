@@ -1059,7 +1059,9 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       if (status.status === "done") {
         message.success(status.summary?.config?.cleanup_only ? "铺底资产清理完成" : "铺底数据创建完成");
       } else {
-        message.error(status.error || "铺底数据创建失败，请查看日志和 summary");
+        message.error(status.error
+          ? `铺底任务执行失败（${baseUrl}）：${status.error}。请展开下方日志查看失败步骤，修正后重试。`
+          : `铺底数据创建失败（${baseUrl}）：未返回具体错误。请展开下方日志和 summary 查看失败步骤。`);
       }
     } else {
       setSeedPhase("running");
@@ -1279,8 +1281,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
             stopSeedPolling();
             setSeedRunning(false);
             setSeedPhase("failed");
-            setSeedError((error as Error).message);
-            setSeedLog((prev) => [...prev, `轮询铺底任务失败: ${(error as Error).message}`].slice(-240));
+            const detail = explainAgentProxyError(error);
+            setSeedError(detail);
+            setSeedLog((prev) => [...prev, `轮询铺底任务失败: ${detail}`].slice(-240));
+            message.error(detail);
           });
         }, 1000);
       }
@@ -1288,9 +1292,10 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
       stopSeedPolling();
       setSeedRunning(false);
       setSeedPhase("failed");
-      setSeedError((error as Error).message);
-      setSeedLog((prev) => [...prev, `启动铺底任务失败: ${(error as Error).message}`].slice(-240));
-      message.error(`启动铺底任务失败: ${(error as Error).message}`);
+      const detail = explainAgentProxyError(error);
+      setSeedError(detail);
+      setSeedLog((prev) => [...prev, `启动铺底任务失败: ${detail}`].slice(-240));
+      message.error(detail);
     }
   };
 
@@ -2252,10 +2257,7 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
 
   const formatAgentRequestError = (messageText: string, targetLabel?: string) => {
     const prefix = targetLabel ? `${targetLabel}: ` : "";
-    if (messageText.includes("iperf3 unavailable") || messageText.includes("exec: \"iperf3\"") || messageText.includes("executable file not found")) {
-      return `${prefix}执行端未找到可用 iperf3。请确认 Agent 安装包已内置 iperf3，或系统 PATH 中存在 iperf3；生产压测建议使用已更新的远程 Linux Agent。原始错误: ${messageText}`;
-    }
-    return `${prefix}${messageText}`;
+    return `${prefix}${explainAgentProxyError(messageText)}`;
   };
 
   const fetchAgentHealth = async (baseUrl: string): Promise<Record<string, any>> => {

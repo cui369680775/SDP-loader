@@ -1277,12 +1277,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       await fetchAgents();
       message.success("Agent 已保存并加入列表");
     } catch (e) {
-      const raw = (e as Error).message || String(e);
-      // 反向代理会直接把后端英文错误透出来，给出可操作的中文提示。
-      const friendly = /enrollment token|token required|invalid token|unauthorized|401/i.test(raw)
-        ? `注册 Token 无效或不匹配：${raw}。请确认 Agent 安装命令中的 Token 与这里填写的一致（Token 需与安全安装命令保持相同）。`
-        : `保存 Agent 失败：${raw}。请检查 Agent 地址、端口与网络连通性。`;
-      message.error(friendly);
+      message.error(explainAgentProxyError(e));
     }
   };
 

@@ -1,14 +1,19 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"quic-loader/internal/agentconfig"
 )
 
 // LocalAgentID is the stable id of the Agent running on the Manager host.
@@ -70,6 +75,10 @@ func (s *Server) localAgentSummary(hostHint string) (Agent, bool) {
 	agent.UpdateAvailable = false
 	agent.BundleMismatch = false
 	agent.BundleMismatchReason = ""
+	// The local Agent is managed by this Manager, so its token comes from the
+	// Manager-owned local-agent.yaml rather than /health. sanitizeAgentForResponse
+	// converts this into auth_configured=true and strips the raw token.
+	agent.AuthToken = s.localAgentAuthTokenValue()
 	return agent, true
 }
 
@@ -163,6 +172,149 @@ func localAgentPort(listen string) int {
 
 func (s *Server) localAgentMetaPath() string {
 	return filepath.Join(s.localWorkDir, "local-agent.json")
+}
+
+func (s *Server) localAgentConfigPath() string {
+	base := strings.TrimSpace(s.localWorkDir)
+	if base == "" && strings.TrimSpace(s.storePath) != "" {
+		base = filepath.Dir(s.storePath)
+	}
+	if base == "" {
+		base = "."
+	}
+	return filepath.Join(base, "local-agent.yaml")
+}
+
+func newLocalAgentToken() (string, error) {
+	value := make([]byte, 24)
+	if _, err := rand.Read(value); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(value), nil
+}
+
+func (s *Server) setLocalAgentToken(token string) {
+	s.localAgentTokenMu.Lock()
+	s.localAgentToken = strings.TrimSpace(token)
+	s.localAgentTokenMu.Unlock()
+}
+
+func (s *Server) localAgentAuthTokenValue() string {
+	s.localAgentTokenMu.RLock()
+	token := strings.TrimSpace(s.localAgentToken)
+	s.localAgentTokenMu.RUnlock()
+	if token != "" {
+		return token
+	}
+	cfg, found, err := agentconfig.Load(s.localAgentConfigPath())
+	if err == nil && found {
+		token = strings.TrimSpace(cfg.Manager.AuthToken)
+		if token != "" {
+			s.setLocalAgentToken(token)
+		}
+	}
+	return token
+}
+
+// localAgentTokenRejected probes a protected Agent endpoint with the
+// Manager-managed token. A 401 means the process listening on the local port
+// is using a different token (usually an older Agent process, or one started
+// with an unrelated /etc/sdp-perf-agent/agent.yaml), so the Manager should
+// replace it instead of treating /health as proof of ownership.
+func (s *Server) localAgentTokenRejected(token string) bool {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false
+	}
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(s.localAgentURL, "/")+"/api/run/list", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("X-Agent-Token", token)
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusUnauthorized
+}
+
+func (s *Server) waitLocalAgentStopped() {
+	for i := 0; i < 20; i++ {
+		if !s.localAgentHealthy() {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// ensureLocalAgentConfig keeps the local Agent on a Manager-owned config file.
+// Reusing the machine-wide /etc/sdp-perf-agent/agent.yaml (or ProgramData on
+// Windows) made a locally started Agent inherit an unrelated auth/enrollment
+// token, which then required X-Agent-Token on loopback calls.
+func (s *Server) ensureLocalAgentConfig(overrideToken string) (string, string, error) {
+	path := s.localAgentConfigPath()
+	cfg, found, err := agentconfig.Load(path)
+	if err != nil {
+		return "", "", fmt.Errorf("load local Agent config %s: %w", path, err)
+	}
+	if !found {
+		cfg = agentconfig.Default()
+	}
+	cfg.SchemaVersion = agentconfig.SchemaVersionV1
+	if listen := strings.TrimSpace(s.localAgentListen); listen != "" {
+		cfg.Listen = listen
+	} else if strings.TrimSpace(cfg.Listen) == "" {
+		cfg.Listen = fmt.Sprintf(":%d", defaultLocalAgentPort)
+	}
+	if workDir := strings.TrimSpace(s.localRunWorkDir); workDir != "" {
+		cfg.WorkDir = workDir
+	} else if strings.TrimSpace(cfg.WorkDir) == "" {
+		cfg.WorkDir = "./remote-jobs"
+	}
+	cfg.Manager.Transport = agentconfig.TransportDirect
+	cfg.Manager.URLs = nil
+	// The local Agent never polls a Manager for enrollment; keeping an old
+	// enrollment token here would turn it into the loopback API credential.
+	cfg.Manager.EnrollmentToken = ""
+	if value := strings.TrimSpace(s.localLoaderBin); value != "" {
+		cfg.Binaries.Loader = value
+	}
+	if value := strings.TrimSpace(s.localBusinessLoaderBin); value != "" {
+		cfg.Binaries.BusinessLoader = value
+	}
+	if value := strings.TrimSpace(s.localSeedLoaderBin); value != "" {
+		cfg.Binaries.SeedLoader = value
+	}
+	if strings.TrimSpace(cfg.DisplayName) == "" {
+		cfg.DisplayName = "sdp-agent-local"
+	}
+	if token := strings.TrimSpace(overrideToken); token != "" {
+		cfg.Manager.AuthToken = token
+	}
+	if strings.TrimSpace(cfg.Manager.AuthToken) == "" {
+		token, tokenErr := newLocalAgentToken()
+		if tokenErr != nil {
+			return "", "", fmt.Errorf("generate local Agent token: %w", tokenErr)
+		}
+		cfg.Manager.AuthToken = token
+	}
+	if strings.TrimSpace(cfg.AgentID) == "" {
+		if err := agentconfig.EnsureIdentity(path, &cfg); err != nil {
+			return "", "", fmt.Errorf("persist local Agent identity: %w", err)
+		}
+	}
+	if err := agentconfig.Save(path, cfg); err != nil {
+		return "", "", fmt.Errorf("save local Agent config %s: %w", path, err)
+	}
+	s.setLocalAgentToken(cfg.Manager.AuthToken)
+	return path, strings.TrimSpace(cfg.Manager.AuthToken), nil
+}
+
+func (s *Server) saveLocalAgentToken(token string) error {
+	_, _, err := s.ensureLocalAgentConfig(token)
+	return err
 }
 
 func (s *Server) loadLocalAgentName() {

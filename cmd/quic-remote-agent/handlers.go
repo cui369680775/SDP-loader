@@ -13,6 +13,7 @@ import (
 	"quic-loader/internal/agentcapacity"
 	"quic-loader/internal/agentconfig"
 	"quic-loader/internal/agentupdate"
+	"quic-loader/internal/apierr"
 	"quic-loader/internal/iperf3"
 	"quic-loader/internal/jobrunner"
 	"runtime"
@@ -62,6 +63,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"agent_id":                 s.agentID,
 		"display_name":             s.displayName,
 		"transport":                s.transport,
+		"auth_configured":          strings.TrimSpace(s.currentAuthToken()) != "",
 		"agent_port":               agentupdate.ListenPort(s.listen),
 		"manager_urls":             append([]string(nil), s.managerURLs...),
 		"capabilities":             capabilities,
@@ -174,12 +176,12 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeAgentMethodNotAllowed(w, r, http.MethodPost)
 		return
 	}
 	var req agentcapacity.Request
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeAgentJSONSyntaxError(w, r, "agent.preflight", err)
 		return
 	}
 	assessment := s.assessAgentCapacity(req)
@@ -293,11 +295,11 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 
 	var req StartRequest
 	if err := decodeJSON(r.Body, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeAgentJSONSyntaxError(w, r, "run.start", err)
 		return
 	}
 	if err := validateStart(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeAgentInputValidationError(w, r, "run.start", err)
 		return
 	}
 
@@ -602,16 +604,28 @@ func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeAgentMethodNotAllowed(w, r, http.MethodPost)
 		return
 	}
 	if strings.TrimSpace(s.seedLoaderBin) == "" {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "seed-loader unavailable"})
+		writeAgentAPIError(w, r, apierr.New(http.StatusServiceUnavailable, "SEED_LOADER_UNAVAILABLE", "dependency", "Agent 未配置铺底数据生成程序 seed-loader").
+			WithWhere(apierr.Where{Component: "seed.start", Target: r.Host}).
+			WithCause("Agent 启动时未解析到可用的 -seed-loader-bin 路径，或该文件不存在").
+			WithHint(
+				"确认 Agent 安装目录存在 tools/seed-loader.exe（Linux 为 tools/seed-loader）且有执行权限",
+				"检查 Agent 启动参数 -seed-loader-bin 是否指向正确路径",
+				"补齐二进制或修正参数后重启 Agent 再重试",
+			).
+			WithDetails(map[string]any{"configured_path": s.seedLoaderBin}))
 		return
 	}
 	var req SeedStartRequest
 	if err := decodeJSON(r.Body, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeAgentAPIError(w, r, apierr.New(http.StatusBadRequest, "VALIDATION_JSON_SYNTAX", "validation", "铺底任务请求体不是合法 JSON").
+			WithWhere(apierr.Where{Component: "seed.start", Field: "body"}).
+			WithCause(err.Error()).
+			WithHint("请求体需为合法 JSON，并至少提供 config_content 或 config_path 之一").
+			WithDetails(map[string]any{"field": "body"}))
 		return
 	}
 	jobID, handled := s.beginRequestScopedStart(w, r, "seed-", "seed-"+time.Now().Format("20060102-150405")+fmt.Sprintf("-%d", time.Now().UnixNano()%100000))
@@ -621,12 +635,16 @@ func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
 	defer s.releaseStartReservation(jobID)
 	jobDir := filepath.Join(s.workDir, jobID)
 	if err := os.MkdirAll(jobDir, 0o755); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeAgentAPIError(w, r, apierr.New(http.StatusInternalServerError, "RESOURCE_DIR_CREATE_FAILED", "internal", "创建铺底任务工作目录失败").
+			WithWhere(apierr.Where{Component: "seed.start", Target: jobDir}).
+			WithCause(err.Error()).
+			WithHint("检查 Agent 的 -work-dir 是否存在且当前用户有写权限，或磁盘空间是否充足").
+			WithDetails(map[string]any{"job_id": jobID, "job_dir": jobDir}))
 		return
 	}
 	configPath, err := materializeJobInput(jobDir, req.ConfigName, "seed-config.json", req.ConfigContent, req.ConfigPath)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "config input failed: " + err.Error()})
+		writeSeedConfigInputError(w, r, req, err)
 		return
 	}
 	outputDir := filepath.Join(jobDir, "output")
@@ -636,12 +654,20 @@ func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
 	applyHiddenProcess(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeAgentAPIError(w, r, apierr.New(http.StatusInternalServerError, "SEED_LOADER_START_FAILED", "dependency", "创建 seed-loader 输出管道失败").
+			WithWhere(apierr.Where{Component: "seed.start", Target: s.seedLoaderBin}).
+			WithCause(err.Error()).
+			WithHint("检查 seed-loader 二进制是否可执行，以及 Agent 所在宿主机的进程/管道资源是否正常").
+			WithDetails(map[string]any{"job_id": jobID, "binary": s.seedLoaderBin}))
 		return
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeAgentAPIError(w, r, apierr.New(http.StatusInternalServerError, "SEED_LOADER_START_FAILED", "dependency", "创建 seed-loader 错误输出管道失败").
+			WithWhere(apierr.Where{Component: "seed.start", Target: s.seedLoaderBin}).
+			WithCause(err.Error()).
+			WithHint("检查 seed-loader 二进制是否可执行，以及 Agent 所在宿主机的进程/管道资源是否正常").
+			WithDetails(map[string]any{"job_id": jobID, "binary": s.seedLoaderBin}))
 		return
 	}
 	job := &jobrunner.Job{
@@ -667,7 +693,11 @@ func (s *Server) handleSeedStart(w http.ResponseWriter, r *http.Request) {
 		job.ExitCode = 1
 		job.FinishedAt = time.Now()
 		job.Mu.Unlock()
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeAgentAPIError(w, r, apierr.New(http.StatusInternalServerError, "SEED_LOADER_START_FAILED", "dependency", "启动 seed-loader 进程失败").
+			WithWhere(apierr.Where{Component: "seed.start", Target: s.seedLoaderBin}).
+			WithCause(err.Error()).
+			WithHint("确认 seed-loader 二进制存在、有执行权限且与 Agent 操作系统/架构匹配", "查看 Agent 日志确认是否存在权限、路径或工作目录问题").
+			WithDetails(map[string]any{"job_id": jobID, "binary": s.seedLoaderBin, "config_path": configPath}))
 		return
 	}
 	job.Mu.Lock()
@@ -699,11 +729,11 @@ func (s *Server) handleBusinessStart(w http.ResponseWriter, r *http.Request) {
 
 	var req BusinessStartRequest
 	if err := decodeJSON(r.Body, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeAgentJSONSyntaxError(w, r, "business.start", err)
 		return
 	}
 	if err := validateBusinessStart(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeAgentInputValidationError(w, r, "business.start", err)
 		return
 	}
 
@@ -841,12 +871,12 @@ func (s *Server) handleMixedStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeAgentMethodNotAllowed(w, r, http.MethodPost)
 		return
 	}
 	var req MixedStartRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeAgentJSONSyntaxError(w, r, "mixed.start", err)
 		return
 	}
 	if req.Concurrency <= 0 {

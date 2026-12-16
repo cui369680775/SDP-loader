@@ -69,6 +69,55 @@ export interface Agent {
   session_generation?: number;
 }
 
+export type ApiErrorWhere = {
+  service?: string;
+  component?: string;
+  endpoint?: string;
+  target?: string;
+  field?: string;
+};
+
+export type ApiErrorPayload = {
+  error?: string;
+  code?: string;
+  category?: string;
+  where?: ApiErrorWhere;
+  cause?: string;
+  hint?: string[];
+  request_id?: string;
+  retryable?: boolean;
+  details?: Record<string, unknown>;
+};
+
+export class ApiError extends Error {
+  status: number;
+  payload: ApiErrorPayload;
+  target?: string;
+  endpoint?: string;
+
+  constructor(message: string, options: { status?: number; payload?: ApiErrorPayload; target?: string; endpoint?: string } = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = options.status ?? 0;
+    this.payload = options.payload ?? {};
+    this.target = options.target;
+    this.endpoint = options.endpoint;
+  }
+}
+
+function parseApiErrorPayload(text: string): ApiErrorPayload {
+  if (!text.trim()) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as ApiErrorPayload;
+    }
+  } catch {
+    // Keep raw text for legacy plain-text HTTP errors.
+  }
+  return { error: text.trim() };
+}
+
 export interface AgentUpdateResponse {
   job_id?: string;
   status?: string;
@@ -134,10 +183,33 @@ async function fetchWithContext(url: string, init: RequestInit = {}, timeoutMs =
   try {
     return await fetch(url, controller ? { ...init, signal: controller.signal } : init);
   } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error);
     if (controller?.signal.aborted) {
-      throw new Error(`网络请求超时（${Math.round(timeoutMs / 1000)} 秒）：${url}`);
+      const message = `网络请求超时（${Math.round(timeoutMs / 1000)} 秒）：${url}`;
+      throw new ApiError(message, {
+        endpoint: url,
+        payload: {
+          code: "NETWORK_TIMEOUT",
+          error: message,
+          cause: `请求超过 ${Math.round(timeoutMs / 1000)} 秒未返回`,
+          where: { endpoint: url },
+          hint: ["确认 Manager / Agent 服务已启动且网络可达", "检查目标地址、端口与防火墙后重试"],
+          retryable: true,
+        },
+      });
     }
-    throw new Error(`网络请求失败：${url}。请确认 quic-agent-manager 已启动，且当前桌面端可访问。原始错误：${(error as Error).message}`);
+    const message = `网络请求失败：${url}。请确认 quic-agent-manager 已启动，且当前桌面端可访问。原始错误：${raw}`;
+    throw new ApiError(message, {
+      endpoint: url,
+      payload: {
+        code: "NETWORK_UNREACHABLE",
+        error: message,
+        cause: raw,
+        where: { endpoint: url },
+        hint: ["确认 quic-agent-manager 已启动并监听正确端口", "检查当前桌面端到 Manager 的网络与代理设置"],
+        retryable: true,
+      },
+    });
   } finally {
     if (timeout) globalThis.clearTimeout(timeout);
   }
@@ -159,14 +231,22 @@ export function normalizeAgents(agents: Agent[]): Agent[] {
 export async function listAgents(managerBase: string): Promise<Agent[]> {
   const url = `${trimBaseUrl(managerBase)}/api/agent/list`;
   const resp = await fetchWithContext(url);
-  if (!resp.ok) throw new Error(`Agent 列表获取失败: HTTP ${resp.status} | ${await resp.text()}`);
+  if (!resp.ok) {
+    const text = await resp.text();
+    const payload = parseApiErrorPayload(text);
+    throw new ApiError(`Agent 列表获取失败: HTTP ${resp.status} | ${payload.error || text}`, { status: resp.status, payload: { ...payload, where: { ...(payload.where || {}), endpoint: "GET /api/agent/list", target: managerBase } } });
+  }
   const data = await resp.json();
   return normalizeAgents(data.agents || []);
 }
 
 export async function refreshAgents(managerBase: string): Promise<void> {
   const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/agent/refresh`);
-  if (!resp.ok) throw new Error(`Agent 状态刷新失败: HTTP ${resp.status} | ${await resp.text()}`);
+  if (!resp.ok) {
+    const text = await resp.text();
+    const payload = parseApiErrorPayload(text);
+    throw new ApiError(`Agent 状态刷新失败: HTTP ${resp.status} | ${payload.error || text}`, { status: resp.status, payload: { ...payload, where: { ...(payload.where || {}), endpoint: "GET /api/agent/refresh" } } });
+  }
 }
 
 // 反向隧道带宽有限，几 MB 的任务包下发要十几秒。给出可感知的"正在下发 X，
@@ -221,19 +301,135 @@ export async function proxyAgentRequest(managerBase: string, baseUrl: string, pa
     // Keep raw text for non-JSON errors.
   }
   if (!resp.ok) {
-    const detail = typeof parsed === "string" ? parsed : JSON.stringify(parsed);
-    throw new Error(`节点请求失败：${target}，HTTP ${resp.status}，${detail}`);
+    const payload: ApiErrorPayload = typeof parsed === "string"
+      ? { error: parsed }
+      : (parsed && typeof parsed === "object" ? parsed as ApiErrorPayload : { error: String(parsed) });
+    const summary = payload.error || `HTTP ${resp.status}`;
+    const endpoint = `${method} ${path}`;
+    throw new ApiError(`节点请求失败：${target}，HTTP ${resp.status}，${summary}`, {
+      status: resp.status,
+      target,
+      endpoint,
+      payload: {
+        ...payload,
+        where: {
+          ...(payload.where || {}),
+          target: payload.where?.target || target,
+          endpoint: payload.where?.endpoint || endpoint,
+        },
+      },
+    });
   }
   return parsed;
 }
 
+function isLocalAgentTarget(target?: string): boolean {
+  return Boolean(target && /(^|\/\/)(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(target));
+}
+
+function targetFromLegacyDetail(detail: string): string {
+  const match = detail.match(/(?:https?|reverse):\/\/[A-Za-z0-9._:\[\]-]+(?::\d+)?/i);
+  return match ? match[0] : "";
+}
+
+function formatAgentErrorWWF(where: string, cause: string, hints: string[], requestId?: string): string {
+  const lines = [`位置：${where}`, `原因：${cause}`];
+  if (hints.length) {
+    lines.push("解决步骤：");
+    hints.forEach((hint, index) => lines.push(`${index + 1}. ${hint}`));
+  }
+  if (requestId) lines.push(`请求追踪：${requestId}`);
+  return lines.join("\n");
+}
+
 export function explainAgentProxyError(error: unknown): string {
   const detail = error instanceof Error ? error.message : String(error || "未知错误");
-  if (/HTTP 401|agent token required or invalid/i.test(detail)) {
-    return "Agent Token 校验失败：Manager 保存的 Token 与节点当前 Token 不一致。请在该节点“更多 -> 修改 Token”中录入当前 Token 后重试。";
+  const api = error instanceof ApiError ? error : undefined;
+  const payload = api?.payload;
+  const code = payload?.code || "";
+  const target = payload?.where?.target || api?.target || targetFromLegacyDetail(detail);
+  const localTarget = isLocalAgentTarget(target) || isLocalAgentTarget(detail);
+  const requestId = payload?.request_id;
+
+  if (code === "AUTH_TOKEN_MISSING" || code === "AUTH_TOKEN_INVALID" || (!code && /HTTP 401|agent token required or invalid/i.test(detail))) {
+    const where = localTarget
+      ? `Manager → 本机 Agent（${target || "127.0.0.1:60442"}）`
+      : `Manager → 节点（${target || "远程 Agent"}）`;
+    const cause = payload?.cause || (code === "AUTH_TOKEN_MISSING"
+      ? "Agent 已启用 Token 校验，但请求未携带 X-Agent-Token"
+      : "Manager 保存的 Token 与 Agent 当前 Token 不一致（常见于节点重装、修改 Token 未保存，或本机 60442 被旧进程占用）");
+    const hints = payload?.hint?.length ? payload.hint : localTarget ? [
+      "检查 60442 端口是否被旧 quic-remote-agent 占用（PowerShell：Get-NetTCPConnection -LocalPort 60442 -State Listen）；如有，结束旧进程后重启 Manager",
+      "检查 Manager 数据目录的 local-agent.yaml 与 Agent 的 agent.yaml 中 auth_token / enrollment_token 是否一致",
+      "直接调用本机 Agent 时，请求头必须使用 X-Agent-Token；不要使用 Authorization: Bearer、query 或 body 传递 Token",
+    ] : [
+      "在终端管理确认该节点在线，并使用「更多 → 修改 Token」同步 Manager 与节点当前 Token",
+      "确认调用方使用请求头 X-Agent-Token（不要使用 Authorization: Bearer）",
+      "如节点刚重装或恢复过连接，请重新注册/恢复后再重试",
+    ];
+    return formatAgentErrorWWF(where, cause, hints, requestId);
+  }
+  if (code === "SEED_LOADER_UNAVAILABLE" || (!code && /seed-loader unavailable/i.test(detail))) {
+    return formatAgentErrorWWF(
+      target ? `Agent ${target} · POST /api/seed/start` : "Agent · POST /api/seed/start",
+      payload?.cause || "Agent 未找到可用的铺底数据生成程序 seed-loader",
+      payload?.hint?.length ? payload.hint : [
+        "确认 Agent 安装目录存在 tools/seed-loader.exe（Linux 为 tools/seed-loader）并具备执行权限",
+        "检查 Agent 启动参数 -seed-loader-bin 是否指向正确路径",
+        "修正后重启 Agent / Manager 再重试",
+      ],
+      requestId,
+    );
+  }
+  if (code === "LOCAL_AGENT_PORT_IN_USE" || /bind:.*address already in use|only one usage of each socket address/i.test(detail)) {
+    return formatAgentErrorWWF(
+      `Manager 本机 Agent（127.0.0.1:60442）`,
+      payload?.cause || "本机 Agent 启动失败：端口被其他进程占用",
+      payload?.hint?.length ? payload.hint : [
+        "用 Get-NetTCPConnection -LocalPort 60442 -State Listen 找到占用 PID 并确认是否为旧 quic-remote-agent",
+        "结束确认过的旧进程后重启 Manager，让 Manager 重新拉起本机 Agent",
+        "或使用 -local-agent-listen 指定空闲端口",
+      ],
+      requestId,
+    );
+  }
+  if (code === "AGENT_NOT_FOUND" || (!code && /agent not found|target Agent not found or not allowed/i.test(detail))) {
+    return formatAgentErrorWWF(
+      target ? `Manager → ${target}` : "Manager Agent 代理/管理接口",
+      payload?.cause || "目标 Agent 不存在、未注册，或当前请求来源不允许访问未注册直连地址",
+      payload?.hint?.length ? payload.hint : [
+        "刷新终端列表，确认目标 Agent 已注册且地址一致",
+        "远程 Web 访问请先在终端管理注册该 Agent",
+        "本机节点请确认目标地址与 Manager 的 -local-agent-url（默认 http://127.0.0.1:60442）一致",
+      ],
+      requestId,
+    );
+  }
+  if (code === "IPERF3_UNAVAILABLE" || (!code && /iperf3 unavailable|exec: "iperf3"|executable file not found/i.test(detail))) {
+    return formatAgentErrorWWF(
+      target ? `Agent ${target} · iperf3 任务` : "Agent · iperf3 任务",
+      payload?.cause || "Agent 未找到可用 iperf3（安装包未内置，且系统 PATH 中也没有）",
+      payload?.hint?.length ? payload.hint : [
+        "确认 Agent 安装包已内置 iperf3，或系统 PATH 中可执行 iperf3",
+        "生产压测建议使用已更新的远程 Linux Agent",
+      ],
+      requestId,
+    );
   }
   if (/\/api\/wireguard\/clients\/start/i.test(detail) && /context input failed:\s*empty input/i.test(detail)) {
     return `${detail}（执行端过旧：该 Agent 不识别新版流式流水上线字段 scenario_content/csv_content，且未收到 context_content/context_path。请在终端管理将该 Agent 更新到最新版本后重试。）`;
+  }
+  if (payload?.code || payload?.cause || payload?.hint?.length) {
+    const service = payload?.where?.service || "服务";
+    const component = payload?.where?.component ? ` · ${payload.where.component}` : "";
+    const endpoint = payload?.where?.endpoint ? ` · ${payload.where.endpoint}` : "";
+    const where = target ? `${service}${component}${endpoint} · ${target}` : `${service}${component}${endpoint}`;
+    return formatAgentErrorWWF(
+      where,
+      payload.cause || payload.error || detail,
+      payload.hint || [],
+      requestId,
+    );
   }
   return detail;
 }
@@ -256,7 +452,23 @@ export async function registerAgent(managerBase: string, baseUrl: string, name: 
       auth_token: authToken.trim()
     })
   });
-  if (!resp.ok) throw new Error(await resp.text());
+  if (!resp.ok) {
+    const text = await resp.text();
+    const payload = parseApiErrorPayload(text);
+    throw new ApiError(`Agent 注册失败: HTTP ${resp.status} | ${payload.error || text}`, {
+      status: resp.status,
+      target: normalized,
+      endpoint: "POST /api/agent/register",
+      payload: {
+        ...payload,
+        where: {
+          ...(payload.where || {}),
+          target: normalized,
+          endpoint: "POST /api/agent/register",
+        },
+      },
+    });
+  }
 }
 
 export async function deleteAgentById(managerBase: string, id: string): Promise<void> {
@@ -337,7 +549,15 @@ export async function updateAgentAuthToken(managerBase: string, agent: Pick<Agen
     body: JSON.stringify({ id: agent.id, base_url: agent.base_url, auth_token: authToken.trim() })
   });
   const text = await resp.text();
-  if (!resp.ok) throw new Error(`Agent Token 更新失败: HTTP ${resp.status} | ${text}`);
+  if (!resp.ok) {
+    const payload = parseApiErrorPayload(text);
+    throw new ApiError(`Agent Token 更新失败: HTTP ${resp.status} | ${payload.error || text}`, {
+      status: resp.status,
+      target: agent.base_url,
+      endpoint: "POST /api/agent/auth-token",
+      payload: { ...payload, where: { ...(payload.where || {}), target: agent.base_url, endpoint: "POST /api/agent/auth-token" } },
+    });
+  }
   try {
     return JSON.parse(text) as { ok?: boolean; message?: string };
   } catch {

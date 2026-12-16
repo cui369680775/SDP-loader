@@ -4,6 +4,8 @@ import (
 	"log"
 	"net/http"
 	"runtime/debug"
+
+	"quic-loader/internal/apierr"
 )
 
 // managerHandler is the Manager's top-level HTTP handler. Every route is
@@ -13,7 +15,7 @@ import (
 // dispatch) still takes the whole process down, and that process owns every
 // Agent registry, SSH tunnel and in-flight command result.
 func managerHandler() http.Handler {
-	return recoverManagerHandler("manager", http.DefaultServeMux)
+	return recoverManagerHandler("manager", apierr.RequestIDMiddleware(http.DefaultServeMux))
 }
 
 func recoverManagerHandler(component string, next http.Handler) http.Handler {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { explainAgentProxyError, listAgents, proxyAgentRequest, updateAgentAuthToken } from "./managerClient";
+import { ApiError, explainAgentProxyError, listAgents, proxyAgentRequest, updateAgentAuthToken } from "./managerClient";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -44,10 +44,55 @@ describe("manager client request lifecycle", () => {
   });
 
   it("explains Agent token mismatch without exposing the token", () => {
-    expect(explainAgentProxyError(new Error("节点请求失败：http://agent.test:18080/api/run/list，HTTP 401，{\"error\":\"agent token required or invalid\"}")))
-      .toBe("Agent Token 校验失败：Manager 保存的 Token 与节点当前 Token 不一致。请在该节点“更多 -> 修改 Token”中录入当前 Token 后重试。");
+    const remote = explainAgentProxyError(new Error("节点请求失败：http://agent.test:18080/api/run/list，HTTP 401，{\"error\":\"agent token required or invalid\"}"));
+    expect(remote).toContain("位置：Manager → 节点（http://agent.test:18080）");
+    expect(remote).toContain("原因：");
+    expect(remote).toContain("更多 → 修改 Token");
+
+    const local = explainAgentProxyError(new ApiError("节点请求失败：http://127.0.0.1:60442/api/seed/start，HTTP 401", {
+      status: 401,
+      target: "http://127.0.0.1:60442",
+      payload: {
+        error: "Agent 身份校验失败",
+        code: "AUTH_TOKEN_MISSING",
+        where: { target: "http://127.0.0.1:60442", endpoint: "POST /api/seed/start" },
+        cause: "请求头 X-Agent-Token 缺失或为空",
+        hint: ["检查 60442 端口进程", "请求头使用 X-Agent-Token"],
+        request_id: "req-local-1"
+      }
+    }));
+    expect(local).toContain("位置：Manager → 本机 Agent（http://127.0.0.1:60442）");
+    expect(local).toContain("原因：请求头 X-Agent-Token 缺失或为空");
+    expect(local).toContain("检查 60442 端口进程");
+    expect(local).toContain("请求追踪：req-local-1");
+    expect(local).not.toContain("更多 → 修改 Token");
+
     expect(explainAgentProxyError(new Error("网络请求超时（120 秒）：http://agent.test:18080/health")))
       .toBe("网络请求超时（120 秒）：http://agent.test:18080/health");
+  });
+
+  it("surfaces structured backend errors through proxyAgentRequest", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      error: "Agent 身份校验失败",
+      code: "AUTH_TOKEN_MISSING",
+      where: { service: "quic-remote-agent", component: "agent.token_guard", endpoint: "POST /api/seed/start", target: "http://127.0.0.1:60442" },
+      cause: "请求头 X-Agent-Token 缺失或为空",
+      hint: ["请求头加入 X-Agent-Token"],
+      request_id: "req-401"
+    }), { status: 401, headers: { "Content-Type": "application/json" } })));
+
+    let caught: unknown;
+    try {
+      await proxyAgentRequest("http://manager.test", "http://127.0.0.1:60442", "/api/seed/start", "POST", {});
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ApiError);
+    const apiError = caught as ApiError;
+    expect(apiError.status).toBe(401);
+    expect(apiError.payload.code).toBe("AUTH_TOKEN_MISSING");
+    expect(apiError.payload.where?.target).toBe("http://127.0.0.1:60442");
+    expect(explainAgentProxyError(apiError)).toContain("请求头加入 X-Agent-Token");
   });
 
   it("explains stale Agent for wireguard streaming empty input", () => {

@@ -250,11 +250,11 @@ func (s *Server) handleWGLoadStart(w http.ResponseWriter, r *http.Request) {
 
 	var req WGLoadStartRequest
 	if err := decodeJSON(r.Body, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeAgentJSONSyntaxError(w, r, "wireguard.load_start", err)
 		return
 	}
 	if err := validateWGLoadStart(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeAgentInputValidationError(w, r, "wireguard.load_start", err)
 		return
 	}
 
@@ -1022,11 +1022,11 @@ func (s *Server) handleWireGuardClientsBusinessStart(w http.ResponseWriter, r *h
 	}
 	var req WireGuardClientsBusinessStartRequest
 	if err := decodeJSON(r.Body, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeAgentJSONSyntaxError(w, r, "wireguard.clients_business_start", err)
 		return
 	}
 	if err := validateWireGuardClientsBusinessStart(&req.BusinessStartRequest); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeAgentInputValidationError(w, r, "wireguard.clients_business_start", err)
 		return
 	}
 	if meta, metaErr := readWireGuardPoolMeta(parent.OutputDir); metaErr == nil && meta != nil {
@@ -1758,6 +1758,11 @@ func (s *Server) runStreamingWireGuardClientsPipeline(job *jobrunner.Job, req Wi
 		"-duration", controlDuration,
 		"-iterations", fmt.Sprintf("%d", req.ClientCount),
 		"-concurrency", fmt.Sprintf("%d", concurrency),
+		// precheck-target must cover the whole request: the loader's default of
+		// 500 truncates the valid-user list, and the iteration loop then wraps
+		// around it and reuses identities, which the pool rejects as
+		// "duplicates private_key".
+		"-precheck-target", fmt.Sprintf("%d", maxInt(1, req.ClientCount)),
 		"-timeout", fmt.Sprintf("%ds", maxInt(5, req.ControlTimeoutSec)),
 		"-mode", "reuse_connection",
 		"-scenario", "full",

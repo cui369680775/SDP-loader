@@ -38,9 +38,12 @@ func TestFindAgentByTargetKeepsDirectFallback(t *testing.T) {
 }
 
 func TestFindAgentByTargetAllowsLocalAgent(t *testing.T) {
-	server := &Server{agents: map[string]Agent{}, localAgentURL: "http://127.0.0.1:18080"}
+	server := &Server{agents: map[string]Agent{}, localAgentURL: "http://127.0.0.1:18080", localAgentToken: "local-token"}
 	agent, path, found := server.findAgentByTarget("http://127.0.0.1:18080/api/run/x/status", false)
 	if !found || agent.ID != LocalAgentID || path != "/api/run/x/status" {
 		t.Fatalf("local Agent target must resolve, got found=%v agent=%q path=%q", found, agent.ID, path)
+	}
+	if agent.AuthToken != "local-token" {
+		t.Fatalf("local Agent target must carry the Manager-managed token, got %q", agent.AuthToken)
 	}
 }
