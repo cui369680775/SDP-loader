@@ -1449,63 +1449,81 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
 
   const renderAgentAssignmentCard = (title = "Agent 压测分配") => (
     <Card size="small" title={<SectionTitle title={title} help="按权重把本专项压测任务分配到已选择的远程 Agent；权重合计需要为 100%。" />}>
-      {model.run.remoteEnabled ? (
-        <Space direction="vertical" style={{ width: "100%" }} size={8}>
-          <Table
-            {...dataTable({ scrollX: 760 })}
-            rowKey="id"
-            dataSource={pressureTestAgents}
-            columns={[
-              {
-                title: "选择",
-                width: 72,
-                render: (_, agent: Agent) => (
-                  <Checkbox
-                    checked={selectedVisibleAgentIds.includes(agent.id)}
-                    onChange={(e) => {
-                      const nextIds = e.target.checked
-                        ? Array.from(new Set([...selectedVisibleAgentIds, agent.id]))
-                        : selectedVisibleAgentIds.filter((id) => id !== agent.id);
-                      updateSelectedAgentIds(nextIds);
-                    }}
-                  />
-                )
-              },
-              {
-                title: "Agent",
-                width: 260,
-                render: (_, agent: Agent) => (
-                  <Space size={4} wrap>
-                    <Text>{agentDisplayName(agent)}</Text>
-                    {configuredCategrafAgentIds.has(agent.id) ? <Tag color="gold">采集端</Tag> : null}
-                  </Space>
-                )
-              },
-              { title: "地址", dataIndex: "base_url" },
-              { title: "状态", width: 100, render: (_, agent: Agent) => agent.status === "online" ? <Tag color="green">在线</Tag> : <Tag color="orange">{agent.status || "未知"}</Tag> },
-              {
-                title: "分压权重",
-                width: 160,
-                render: (_, agent: Agent) => (
-                  <InputNumber
-                    min={0}
-                    max={100}
-                    addonAfter="%"
-                    disabled={!selectedVisibleAgentIds.includes(agent.id)}
-                    value={clampPercent(agentWeights[agent.id] || 0)}
-                    onChange={(v) => patchAgentWeight(agent.id, Number(v) || 0)}
-                  />
-                )
-              }
-            ]}
+      <Space direction="vertical" style={{ width: "100%" }} size={8}>
+        <Toolbar dense>
+          <Text strong>执行模式</Text>
+          <Switch
+            checked={model.run.remoteEnabled}
+            checkedChildren="远程"
+            unCheckedChildren="本地"
+            onChange={(remoteEnabled) => patchModel({ ...model, run: { ...model.run, remoteEnabled } })}
           />
-          <Text type={selectedWeightTotal === 100 ? "secondary" : "danger"}>
-            Agent 分压总和: {selectedWeightTotal}%{selectedWeightTotal < 100 ? `，剩余 ${100 - selectedWeightTotal}%` : selectedWeightTotal > 100 ? `，超出 ${selectedWeightTotal - 100}%` : ""}
-          </Text>
-        </Space>
-      ) : (
-        <Alert type="info" showIcon message="当前为本地执行；开启远程执行后可在这里选择多 Agent 并配置分压权重。" />
-      )}
+          <Input
+            addonBefore="Manager"
+            style={{ width: 280 }}
+            value={model.run.remoteUrl}
+            onChange={(event) => patchModel({ ...model, run: { ...model.run, remoteUrl: event.target.value } })}
+            placeholder="http://127.0.0.1:60443"
+          />
+        </Toolbar>
+        {model.run.remoteEnabled ? (
+          <Space direction="vertical" style={{ width: "100%" }} size={8}>
+            <Table
+              {...dataTable({ scrollX: 760 })}
+              rowKey="id"
+              dataSource={pressureTestAgents}
+              columns={[
+                {
+                  title: "选择",
+                  width: 72,
+                  render: (_, agent: Agent) => (
+                    <Checkbox
+                      checked={selectedVisibleAgentIds.includes(agent.id)}
+                      onChange={(e) => {
+                        const nextIds = e.target.checked
+                          ? Array.from(new Set([...selectedVisibleAgentIds, agent.id]))
+                          : selectedVisibleAgentIds.filter((id) => id !== agent.id);
+                        updateSelectedAgentIds(nextIds);
+                      }}
+                    />
+                  )
+                },
+                {
+                  title: "Agent",
+                  width: 260,
+                  render: (_, agent: Agent) => (
+                    <Space size={4} wrap>
+                      <Text>{agentDisplayName(agent)}</Text>
+                      {configuredCategrafAgentIds.has(agent.id) ? <Tag color="gold">采集端</Tag> : null}
+                    </Space>
+                  )
+                },
+                { title: "地址", dataIndex: "base_url" },
+                { title: "状态", width: 100, render: (_, agent: Agent) => agent.status === "online" ? <Tag color="green">在线</Tag> : <Tag color="orange">{agent.status || "未知"}</Tag> },
+                {
+                  title: "分压权重",
+                  width: 160,
+                  render: (_, agent: Agent) => (
+                    <InputNumber
+                      min={0}
+                      max={100}
+                      addonAfter="%"
+                      disabled={!selectedVisibleAgentIds.includes(agent.id)}
+                      value={clampPercent(agentWeights[agent.id] || 0)}
+                      onChange={(v) => patchAgentWeight(agent.id, Number(v) || 0)}
+                    />
+                  )
+                }
+              ]}
+            />
+            <Text type={selectedWeightTotal === 100 ? "secondary" : "danger"}>
+              Agent 分压总和: {selectedWeightTotal}%{selectedWeightTotal < 100 ? `，剩余 ${100 - selectedWeightTotal}%` : selectedWeightTotal > 100 ? `，超出 ${selectedWeightTotal - 100}%` : ""}
+            </Text>
+          </Space>
+        ) : (
+          <Alert type="info" showIcon message="当前为本地执行；开启远程执行后可在这里选择多 Agent 并配置分压权重。" />
+        )}
+      </Space>
     </Card>
   );
 
