@@ -28,7 +28,7 @@ describe("resource monitoring report data", () => {
     expect(tooltipHtml).not.toContain("154517504.0%");
   });
 
-  it("embeds monitoring screenshots and downloadable raw samples without redrawing charts", () => {
+  it("renders monitoring trend charts from samples and keeps downloadable raw samples", () => {
     const html = buildHtmlReport([], [], {
       jobId: "task-1",
       monitoringScreenshots: [{ testRunId: "task-1", nodeId: "node-1", title: "CPU 使用率", dataUrl: "data:image/png;base64,aGVsbG8=" }],
@@ -42,9 +42,10 @@ describe("resource monitoring report data", () => {
         ] }]
       }
     });
-    expect(html).toContain("资源监控截图");
-    expect(html).toContain("data:image/png;base64,aGVsbG8=");
-    expect(html).not.toContain("<svg");
+    expect(html).toContain("资源监控趋势");
+    expect(html).toContain("<svg");
+    expect(html).toContain("核心指标概览");
+    expect(html).not.toContain("data:image/png;base64,aGVsbG8=");
     expect(html).toContain("资源监控证据");
     expect(html).toContain("采样点");
     expect(html).toContain("最新");
@@ -53,6 +54,21 @@ describe("resource monitoring report data", () => {
     const jsonDownload = /download="monitoring.json" href="data:application\/json;charset=utf-8,([^"]+)"/.exec(html);
     expect(JSON.parse(decodeURIComponent(jsonDownload![1])).series[0].points).toHaveLength(2);
     expect(html).toContain('download="monitoring.csv"');
+  });
+
+  it("falls back to node-grouped screenshots when no monitoring series are available", () => {
+    const html = buildHtmlReport([], [], {
+      jobId: "task-1",
+      monitoringScreenshots: [
+        { testRunId: "task-1", nodeId: "node-1", title: "CPU 使用率", dataUrl: "data:image/png;base64,aGVsbG8=" },
+        { testRunId: "task-1", nodeId: "node-2", title: "系统负载", dataUrl: "data:image/png;base64,d29ybGQ=" }
+      ]
+    });
+    expect(html).toContain("资源监控截图（兼容回退）");
+    expect(html).toContain("节点：node-1");
+    expect(html).toContain("节点：node-2");
+    expect(html).toContain('class="chart-grid"');
+    expect(html).toContain("data:image/png;base64,aGVsbG8=");
   });
 
   it("keeps raw monitoring samples in CSV instead of the report body", () => {
@@ -83,8 +99,30 @@ describe("resource monitoring report data", () => {
         series: metrics.map((metric) => ({ metric, points: [{ at: "2026-01-01T00:00:00Z", value: 1 }] }))
       }
     });
-    expect(html).not.toContain("<svg");
+    expect(html).toContain("<svg");
     for (const metric of metrics) expect(html).toContain(`<td>${metric}</td>`);
+  });
+
+  it("separates multi-node evidence into comparison and node sections", () => {
+    const html = buildHtmlReport([], [], {
+      monitoring: {
+        coverage: { expected: 2, reporting: 2 },
+        nodes: [
+          { node_id: "node-1", display_name: "10.144.243.101" },
+          { node_id: "node-2", display_name: "10.144.243.102" }
+        ],
+        series: [
+          { node_id: "node-1", metric: "cpu_usage_pct", unit: "percent", points: [{ at: "2026-01-01T00:00:00Z", value: 40 }, { at: "2026-01-01T00:00:05Z", value: 80 }] },
+          { node_id: "node-2", metric: "cpu_usage_pct", unit: "percent", points: [{ at: "2026-01-01T00:00:00Z", value: 20 }, { at: "2026-01-01T00:00:05Z", value: 30 }] }
+        ]
+      }
+    });
+    expect(html).toContain("跨节点核心指标对比");
+    expect(html).toContain("各节点指标明细");
+    expect(html).toContain("节点：10.144.243.101（node-1）");
+    expect(html).toContain("节点：10.144.243.102（node-2）");
+    expect(html.match(/monitoring-node-section/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(html).toContain("峰值 80.00%");
   });
 
   it("summarizes configuration metadata instead of dumping nested JSON", () => {

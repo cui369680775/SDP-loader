@@ -441,6 +441,24 @@ function monitoringSeriesStats(monitoring: unknown): MonitoringSeriesStat[] {
   });
 }
 
+function formatMonitoringValue(value: number | null | undefined, unit: string): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "-";
+  switch (unit) {
+    case "percent":
+      return `${fixed(value)}%`;
+    case "bytes":
+      return scaledUnit(value, "bytes", "");
+    case "bps":
+      return scaledUnit(value, "bps", "");
+    case "count":
+      return fixed(value);
+    case "ms":
+      return `${fixed(value)} ms`;
+    default:
+      return `${fixed(value)}${unit && unit !== "-" ? ` ${unit}` : ""}`;
+  }
+}
+
 function monitoringSamples(monitoring: unknown): Array<{ at: string; node: string; metric: string; unit: string; value: number | null }> {
   const snapshot = monitoring as { series?: Array<{ node_id?: string; metric?: string; unit?: string; points?: Array<{ at: string; value: number | null }> }> } | undefined;
   return (snapshot?.series || [])
@@ -678,6 +696,15 @@ function controlDiagnostics(rows: LayeredResultRow[], failures: FailureDetail[])
   const errorRate = samples > 0 ? (fail / samples) * 100 : 0;
   if (errorRate > 5) out.push(`控制层错误率 ${fixed(errorRate)}%，超过 5%，建议先处理主要失败接口后再扩大并发。`);
   if (!overall.latencyPercentilesHidden && fail <= 0 && Number(overall.p95 || 0) > 3000) out.push(`控制层 P95 ${overall.p95}ms，超过 3s，建议使用阶梯加压定位劣化并发点。`);
+  const unmatched = rows.find((row) => /未匹配场景|unmatched/i.test(`${row.label || ""} ${row.scenarioName || ""}`) && Number(row.fail || 0) > 0);
+  if (unmatched) {
+    out.push(`检测到未匹配场景失败 ${unmatched.fail}/${unmatched.samples}（异常率 ${fixed(Number(unmatched.fail || 0) / Math.max(1, Number(unmatched.samples || 0)) * 100)}%）：需核对控件场景步骤与报告归因映射，不能将本结果判为“未发现明显异常”。`);
+  }
+  const failedRows = rows.filter((row) => Number(row.fail || 0) > 0);
+  if (!failures.length && failedRows.length) {
+    const detailFailCount = Math.max(0, ...failedRows.map((row) => Number(row.fail || 0)));
+    out.push(`明细中最多有 ${detailFailCount} 条失败（按单行峰值口径，避免父子/场景汇总行重复计数），但报告未收到错误类型/错误消息明细；请补充失败样本后再做最终结论。`);
+  }
   if (failures.some((item) => /token|preTicket|session/i.test(`${item.errorType} ${item.errorMsg}`))) out.push("失败中包含 token/preTicket/session 相关信息，建议检查登录链路变量提取和步骤绑定。");
   if (failures.some((item) => /timeout|deadline|connection|http/i.test(`${item.errorType} ${item.errorMsg}`))) out.push("失败中包含 timeout/connection/http 类信息，建议同步检查 Agent 资源、控制器负载和网络链路。");
   if (!out.length) out.push("控制层未发现明显异常，可继续提高并发、延长稳态时间或切换阶梯加压模型。");
@@ -1103,25 +1130,60 @@ function resourceCharts(monitoring: unknown): string {
   const groups = resourceFigureGroups(monitoring);
   if (!groups.length) return "";
   const sections = groups.map((group) => {
-    const heading = group.nodeCount > 1 ? `<h3>节点：${htmlCell(group.label)}</h3>` : "";
+    const label = group.label && group.label !== group.nodeId ? `${group.label}（${group.nodeId}）` : group.label || group.nodeId;
+    const heading = group.nodeCount > 1 ? `<h3>节点：${htmlCell(label)}</h3>` : "";
     return `${heading}<div class="chart-grid">${group.figures.map((figure) => figure.svg).join("")}</div>`;
   }).join("");
-  return sections ? `<h2>资源监控趋势</h2><p>正文仅展示关键资源趋势；资源指标表达与性能结果的时间相关性，不自动判定根因。监控快照单序列上限 720 点，JSON/CSV 与本报告同源；全量原始采样在 Agent 输出目录 resource_summary.json。</p>${sections}` : "";
+  return sections ? `<h2>资源监控趋势</h2><p class="report-note">正文仅展示关键资源趋势；资源指标表达与性能结果的时间相关性，不自动判定根因。监控快照单序列上限 720 点，JSON/CSV 与本报告同源；全量原始采样在 Agent 输出目录 resource_summary.json。</p>${sections}` : "";
 }
 
 function monitoringEvidence(monitoring: unknown): string {
-  const snapshot = monitoring as { source?: string; state?: string; started_at?: string; finished_at?: string; coverage?: { expected?: number; reporting?: number } } | undefined;
+  const snapshot = monitoring as { source?: string; state?: string; started_at?: string; finished_at?: string; coverage?: { expected?: number; reporting?: number }; nodes?: Array<{ node_id?: string; display_name?: string }> } | undefined;
   if (!snapshot) return "";
   const stats = monitoringSeriesStats(monitoring);
   const samples = monitoringSamples(monitoring);
   const csv = ["time,node,metric,unit,value", ...samples.map((sample) => [sample.at, sample.node, sample.metric, sample.unit, sample.value ?? ""].map(csvCell).join(","))].join("\n");
   const downloads = `<p><a download="monitoring.json" href="data:application/json;charset=utf-8,${htmlCell(encodeURIComponent(JSON.stringify(monitoring, null, 2)))}">下载本任务监控原始数据（JSON）</a> · <a download="monitoring.csv" href="data:text/csv;charset=utf-8,${htmlCell(encodeURIComponent(`\uFEFF${csv}`))}">下载本任务全部监控采样（CSV）</a></p>`;
-  const metricRows = stats.map((stat) =>
-    `<tr><td>${htmlCell(stat.node)}</td><td>${htmlCell(stat.metric)}</td><td>${stat.count}</td><td>${statValue(stat.latest)}</td><td>${statValue(stat.average)}</td><td>${statValue(stat.min)}</td><td>${statValue(stat.max)}</td><td>${htmlCell(stat.unit)}</td></tr>`
-  ).join("");
   const pointCount = monitoringSeriesStats(monitoring).reduce((sum, stat) => sum + stat.count, 0);
-  const nodeCount = new Set(stats.map((stat) => stat.node)).size;
+  const nodeIds = [...new Set(stats.map((stat) => stat.node))];
+  const nodeLabel = (nodeId: string) => {
+    const display = snapshot.nodes?.find((node) => (node.node_id || "-") === nodeId)?.display_name;
+    return display && display !== nodeId ? `${display}（${nodeId}）` : nodeId;
+  };
+  const nodeCount = nodeIds.length;
   const seriesCount = stats.length;
+  const summaryMetrics: Array<[string, string]> = [
+    ["cpu_usage_pct", "CPU 使用率"],
+    ["memory_used_pct", "内存使用率"],
+    ["load_1", "Load1"],
+    ["disk_io_util_pct", "磁盘利用率"],
+    ["disk_write_iops", "磁盘写 IOPS"],
+    ["network_tx_bps", "网络 TX"],
+    ["network_rx_bps", "网络 RX"],
+    ["nf_conntrack_count", "连接跟踪表"]
+  ];
+  const comparisonRows = nodeCount > 1
+    ? summaryMetrics.map(([metric, label]) => {
+      const cells = nodeIds.map((node) => {
+        const stat = stats.find((item) => item.node === node && item.metric === metric);
+        if (!stat) return "<td>-</td>";
+        const average = formatMonitoringValue(stat.average, stat.unit);
+        const peak = formatMonitoringValue(stat.max, stat.unit);
+        return `<td><span class="monitor-value-main">${htmlCell(average)}</span><span class="monitor-value-sub">峰值 ${htmlCell(peak)}</span></td>`;
+      }).join("");
+      return `<tr><td>${htmlCell(label)}</td>${cells}</tr>`;
+    }).join("")
+    : "";
+  const perNodeTables = nodeIds.map((node) => {
+    const nodeStats = stats.filter((stat) => stat.node === node);
+    const rows = nodeStats.map((stat) =>
+      `<tr><td>${htmlCell(stat.metric)}</td><td>${stat.count}</td><td>${htmlCell(formatMonitoringValue(stat.latest, stat.unit))}</td><td>${htmlCell(formatMonitoringValue(stat.average, stat.unit))}</td><td>${htmlCell(formatMonitoringValue(stat.min, stat.unit))}</td><td>${htmlCell(formatMonitoringValue(stat.max, stat.unit))}</td><td>${htmlCell(stat.unit)}</td></tr>`
+    ).join("");
+    return `<section class="monitoring-node-section">
+      <h3>节点：${htmlCell(nodeLabel(node))}</h3>
+      <div class="table-scroll">${table(["指标", "采样点", "最新", "平均", "最小", "最大", "单位"], rows, "monitoring-summary")}</div>
+    </section>`;
+  }).join("");
   return `<h2>资源监控证据</h2>
     <div class="monitoring-overview">
       <div><strong>状态</strong><span>${htmlCell(snapshot?.state || "-")}</span></div>
@@ -1132,7 +1194,9 @@ function monitoringEvidence(monitoring: unknown): string {
       <div><strong>告警 / 缺口</strong><span>${(snapshot as { alerts?: unknown[] } | undefined)?.alerts?.length ?? 0} / ${(snapshot as { gaps?: unknown[] } | undefined)?.gaps?.length ?? 0}</span></div>
     </div>
     <p class="report-note">采集源：${htmlCell(snapshot?.source || "-")}；采样时段：${htmlCell(snapshot?.started_at || "-")} 至 ${htmlCell(snapshot?.finished_at || "-")}。随报告附带本任务快照中的全部采样点（含空值）、告警与缺口；若 Agent 已截断采样，全量原始数据以 Agent 输出目录 resource_summary.json 为准。</p>${downloads}
-    <div class="table-scroll">${table(["节点", "指标", "采样点", "最新", "平均", "最小", "最大", "单位"], metricRows, "monitoring-summary")}</div>`;
+    ${comparisonRows ? `<h3>跨节点核心指标对比</h3><p class="report-note">单元格格式为“均值 / 峰值”，同一指标使用同一单位换算。</p><div class="table-scroll">${table(["指标", ...nodeIds.map(nodeLabel)], comparisonRows, "monitoring-comparison")}</div>` : ""}
+    <h3>各节点指标明细</h3>
+    ${perNodeTables}`;
 }
 
 // trendReportFigures renders the trend charts as individually addressable
@@ -1350,7 +1414,68 @@ export function buildReportFigures(rows: LayeredResultRow[], tunnels: TunnelRepo
 function monitoringScreenshotHtml(meta: ReportMeta): string {
   const images = (meta.monitoringScreenshots || []).filter((image) => /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(image.dataUrl));
   if (!images.length) return "";
-  return `<h2>资源监控截图</h2><p>截图直接取自本任务的监控图表，未重新绘制或裁减指标。原始采样数据随报告附带。</p>${images.map((image, index) => `<figure><figcaption>${htmlCell(image.nodeId)} · ${htmlCell(image.title)}</figcaption><a download="monitoring-${index + 1}.png" href="${image.dataUrl}"><img style="width:100%;height:auto" alt="${htmlCell(image.title)}" src="${image.dataUrl}" /></a></figure>`).join("")}`;
+  const byNode = new Map<string, MonitoringScreenshot[]>();
+  images.forEach((image) => {
+    const nodeId = image.nodeId || "未标识节点";
+    byNode.set(nodeId, [...(byNode.get(nodeId) || []), image]);
+  });
+  const sections = [...byNode.entries()].map(([nodeId, nodeImages]) => `<section class="monitoring-node-section">
+    <h3>节点：${htmlCell(nodeId)}</h3>
+    <div class="chart-grid">${nodeImages.map((image, index) => `<figure class="chart-card"><figcaption>${htmlCell(image.title)}</figcaption><a download="monitoring-${nodeId}-${index + 1}.png" href="${image.dataUrl}"><img alt="${htmlCell(image.title)}" src="${image.dataUrl}" /></a></figure>`).join("")}</div>
+  </section>`).join("");
+  return `<h2>资源监控截图（兼容回退）</h2><p class="report-note">当前报告没有可重绘的监控序列，以下按节点展示本任务截图；建议优先使用同源的监控趋势数据生成矢量图。</p>${sections}`;
+}
+
+function reportOverviewKpis(rows: LayeredResultRow[], meta: ReportMeta): string {
+  const overall = rows.find((row) => row.level === "overall") || rows[0];
+  const monitoring = meta.monitoring as { coverage?: { expected?: number; reporting?: number }; alerts?: unknown[]; gaps?: unknown[] } | undefined;
+  const cards: string[] = [];
+  const add = (label: string, value: string, note = "", tone = "") => {
+    cards.push(`<div class="kpi-card${tone ? ` ${tone}` : ""}"><span>${htmlCell(label)}</span><strong>${htmlCell(value)}</strong>${note ? `<small>${htmlCell(note)}</small>` : ""}</div>`);
+  };
+  if (overall) {
+    const samples = Number(overall.samples || 0);
+    const success = Number(overall.success || 0);
+    const fail = Number(overall.fail || 0);
+    const successRate = samples > 0 ? (success / samples) * 100 : 0;
+    const errorRate = samples > 0 ? (fail / samples) * 100 : 0;
+    add("样本总数", String(samples), `成功 ${success} · 失败 ${fail}`);
+    add("成功率", `${fixed(successRate)}%`, "", successRate >= 99 ? "positive" : successRate >= 95 ? "warning" : "negative");
+    add("异常率", `${fixed(errorRate)}%`, "", errorRate > 0 ? "negative" : "positive");
+    add("TPS", fixed(overall.tps), "平均每秒事务数");
+    add("平均响应", `${fixed(overall.avgMs)} ms`);
+    add("P95 响应", overall.latencyPercentilesHidden ? "-" : `${fixed(overall.p95)} ms`, overall.latencyPercentilesHidden ? "成功样本不足" : "");
+    add("P99 响应", overall.latencyPercentilesHidden ? "-" : `${fixed(overall.p99)} ms`, overall.latencyPercentilesHidden ? "成功样本不足" : "");
+  }
+  if (meta.concurrency !== undefined) add("配置并发", String(meta.concurrency), meta.durationSec !== undefined ? `时长 ${meta.durationSec}s` : "");
+  if (monitoring?.coverage) {
+    const reporting = Number(monitoring.coverage.reporting || 0);
+    const expected = Number(monitoring.coverage.expected || 0);
+    add("监控覆盖", `${reporting}/${expected}`, "节点采集就绪率", expected > 0 && reporting >= expected ? "positive" : expected > 0 ? "warning" : "");
+    const alerts = Array.isArray(monitoring.alerts) ? monitoring.alerts.length : 0;
+    const gaps = Array.isArray(monitoring.gaps) ? monitoring.gaps.length : 0;
+    add("监控告警 / 缺口", `${alerts} / ${gaps}`, "告警数 / 采样缺口数", alerts > 0 || gaps > 0 ? "warning" : "positive");
+  }
+  return cards.length ? `<h2>核心指标概览</h2><div class="kpi-grid">${cards.join("")}</div>` : "";
+}
+
+function reportAnomalyHtml(rows: LayeredResultRow[], failures: FailureDetail[]): string {
+  const items: string[] = [];
+  const unmatched = rows.find((row) => /未匹配场景|unmatched/i.test(`${row.label || ""} ${row.scenarioName || ""}`) && Number(row.fail || 0) > 0);
+  if (unmatched) {
+    const samples = Math.max(1, Number(unmatched.samples || 0));
+    items.push(`未匹配场景失败：${unmatched.fail}/${samples}（${fixed(Number(unmatched.fail || 0) / samples * 100)}%），需核对场景步骤与结果归因。`);
+  }
+  const otherFailures = unmatched ? [] : rows.filter((row) => Number(row.fail || 0) > 0);
+  if (otherFailures.length) {
+    const totalFail = otherFailures.reduce((sum, row) => sum + Number(row.fail || 0), 0);
+    items.push(`其余失败 ${totalFail} 条，集中在 ${otherFailures.slice(0, 3).map((row) => row.label || row.key || "-").join("、")}${otherFailures.length > 3 ? " 等" : ""}。`);
+  }
+  if (!failures.length && items.length) {
+    items.push("当前报告尚未附带错误类型/错误消息明细，需补充失败样本后再做最终异常归因。");
+  }
+  if (!items.length) return "";
+  return `<div class="alert-box warning"><strong>异常提示</strong><ul>${items.map((item) => `<li>${htmlCell(item)}</li>`).join("")}</ul></div>`;
 }
 
 function table(headers: string[], body: string, className = ""): string {
@@ -2152,6 +2277,15 @@ export function buildHtmlReport(
     60,
     (row) => `<tr><td>${htmlCell(row.final ? "最终汇总" : row.sampledAt || "-")}</td><td>${htmlCell(row.status || (row.final ? "done" : "-"))}</td><td>${htmlCell(row.agent)}</td><td>${htmlCell(row.server)}:${row.port}</td><td>${fixed(row.sentMbps)}</td><td>${row.receivedMbps === undefined ? "-" : fixed(row.receivedMbps)}</td><td>${row.lossPercent === undefined ? "-" : fixed(row.lossPercent, 3)}</td><td>${row.jitterMs === undefined ? "-" : fixed(row.jitterMs, 3)}</td><td>${row.retransmits ?? "-"}</td><td>${htmlCell(row.error || "完成")}</td></tr>`
   );
+  const overviewHtml = reportOverviewKpis(rows, meta);
+  const anomalyHtml = reportAnomalyHtml(rows, failures);
+  const controlTrendFigures = includeControl ? trendReportFigures(controlTrend) : [];
+  const controlTrendHtml = controlTrendFigures.length
+    ? `<h2>控制层性能趋势</h2><p class="report-note">趋势图直接基于本任务状态轮询结果生成，时间轴与压测阶段保持一致；资源曲线见后续监控章节。</p><div class="chart-grid">${controlTrendFigures.map((figure) => figure.svg).join("")}</div>`
+    : includeControl
+      ? `<h2>控制层性能趋势</h2><p class="report-note">当前报告输入未包含 controlTrend 时间序列，无法绘制吞吐、并发和响应时间趋势；请从执行任务结果页导出，或在历史记录中保存逐时间桶采样。</p>`
+      : "";
+  const monitoringChartsHtml = resourceCharts(meta.monitoring) || monitoringScreenshotHtml(meta);
 
   return `<!doctype html>
 <html>
@@ -2161,25 +2295,58 @@ export function buildHtmlReport(
   <style>
     @page{size:A4;margin:14mm}
     *{box-sizing:border-box}
-    body{font-family:Arial,"Microsoft YaHei",sans-serif;margin:0;padding:24px;color:#172033;background:#eef2f6;line-height:1.5}
-    .report{max-width:1120px;margin:0 auto;padding:28px 32px;background:#fff}
-    h1{font-size:24px;line-height:1.25;margin:0 0 8px;color:#101828} h2{font-size:18px;line-height:1.3;margin:28px 0 10px;padding-bottom:6px;border-bottom:2px solid #e4e7ec;break-after:avoid;page-break-after:avoid} h3{font-size:14px;line-height:1.35;margin:0 0 10px;break-after:avoid;page-break-after:avoid}
-    .meta{color:#667085;margin-bottom:16px}.conclusion{background:#f8fafc;border:1px solid #dde3ea;border-radius:6px;padding:12px 16px;margin:0 0 12px}
-    table{border-collapse:collapse;width:100%;font-size:13px;margin:0 0 18px;table-layout:auto} th,td{border:1px solid #dde3ea;padding:7px 8px;text-align:left;vertical-align:top;overflow-wrap:anywhere} th{background:#f5f7fa;font-weight:600;white-space:nowrap} thead{display:table-header-group} tr{break-inside:avoid;page-break-inside:avoid}
-    .table-scroll{width:100%;overflow-x:auto}.monitoring-summary{min-width:640px}.monitoring-summary td:nth-child(2){white-space:nowrap;overflow-wrap:normal}
-    pre{white-space:pre-wrap;max-width:420px;margin:0;font-family:Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
+    :root{--ink:#172033;--muted:#667085;--line:#dbe3ee;--soft:#f6f8fb;--blue:#2563eb;--green:#15803d;--red:#b42318;--amber:#b45309}
+    body{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",Arial,sans-serif;margin:0;padding:28px 18px;color:var(--ink);background:#e9eef5;line-height:1.6;font-size:14px}
+    .report{max-width:1120px;margin:0 auto;padding:36px 44px 48px;background:#fff;border-radius:6px;box-shadow:0 12px 30px rgba(15,23,42,.08)}
+    .report-header{padding:4px 0 22px;margin-bottom:4px;border-bottom:3px solid #172033}
+    .report-eyebrow{color:var(--blue);font-size:11px;font-weight:700;letter-spacing:.12em;margin-bottom:8px}
+    h1{font-size:28px;line-height:1.25;margin:0 0 10px;color:#101828;letter-spacing:-.01em}
+    .report-meta-line{display:flex;flex-wrap:wrap;gap:6px 16px;color:var(--muted);font-size:12px}
+    .status-badge{display:inline-block;padding:1px 8px;border-radius:999px;background:#ecfdf3;color:var(--green);font-weight:600}
+    h2{font-size:20px;line-height:1.3;margin:34px 0 14px;padding-bottom:8px;border-bottom:2px solid #e4e7ec;color:#101828;break-after:avoid;page-break-after:avoid}
+    h3{font-size:15px;line-height:1.4;margin:22px 0 10px;color:#344054;break-after:avoid;page-break-after:avoid}
+    .meta{color:var(--muted);margin-bottom:16px}
+    .conclusion{background:#f8fafc;border:1px solid var(--line);border-left:4px solid var(--blue);border-radius:8px;padding:14px 18px;margin:0 0 18px}
+    .conclusion li{margin:4px 0}
+    .alert-box{border:1px solid #fedf89;border-left:4px solid #f79009;border-radius:8px;background:#fffaeb;padding:12px 16px;margin:0 0 18px}
+    .alert-box strong{display:block;margin-bottom:4px;color:#93370d}.alert-box ul{margin:0;padding-left:18px}
+    .kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 20px}
+    .kpi-card{min-width:0;padding:13px 14px;border:1px solid var(--line);border-top:3px solid #98a2b3;border-radius:8px;background:#fff}
+    .kpi-card span,.kpi-card small{display:block;color:var(--muted);font-size:12px}.kpi-card strong{display:block;margin:4px 0;color:#101828;font-size:22px;line-height:1.2;font-variant-numeric:tabular-nums}
+    .kpi-card.positive{border-top-color:#12b76a}.kpi-card.warning{border-top-color:#f79009}.kpi-card.negative{border-top-color:#f04438}
+    table{border-collapse:collapse;width:100%;font-size:13px;margin:0 0 20px;table-layout:auto}
+    th,td{border:1px solid var(--line);padding:8px 9px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+    th{background:#eef3f9;font-weight:600;white-space:nowrap;color:#344054}
+    tbody tr:nth-child(even){background:#fbfcfe}
     tr.overall{font-weight:700;background:#eef6ff} tr.scenario{font-weight:700;background:#f7fafc}
-    .chart-grid{display:block;font-size:0;margin:0 0 2px}.chart-card{display:inline-block;width:calc(50% - 10px);margin:0 16px 16px 0;padding:12px;border:1px solid #dde3ea;border-radius:6px;background:#fbfcfe;vertical-align:top;font-size:13px;break-inside:avoid;page-break-inside:avoid}.chart-card:nth-child(even){margin-right:0}
-    .monitoring-overview{display:block;margin:0 0 10px;font-size:0}.monitoring-overview>div{display:inline-block;width:calc(33.333% - 8px);margin:0 12px 10px 0;padding:9px 10px;border:1px solid #e4e7ec;border-radius:6px;background:#f8fafc;font-size:12px;vertical-align:top}.monitoring-overview>div:nth-child(3n){margin-right:0}.monitoring-overview strong,.monitoring-overview span{display:block}.monitoring-overview strong{color:#667085;font-size:11px;font-weight:500}.monitoring-overview span{margin-top:2px;font-size:15px;font-weight:600;color:#101828}.report-note,.preview-note{color:#667085;font-size:12px;margin:0 0 12px}.preview-note{padding:7px 10px;background:#f8fafc;border-left:3px solid #98a2b3}
-    svg{width:100%;height:auto}.axis{stroke:#94a3b8;stroke-width:1} text{font-size:11px;fill:#64748b}
-    @media print{body{padding:0;background:#fff}.report{max-width:none;padding:0}.chart-card{background:#fff}a{color:inherit;text-decoration:none}}
-    @media screen and (max-width:760px){body{padding:12px}.report{padding:20px 16px}.chart-card{display:block;width:100%;margin-right:0}.monitoring-overview>div{width:calc(50% - 6px)}.monitoring-overview>div:nth-child(3n){margin-right:12px}.monitoring-overview>div:nth-child(2n){margin-right:0}.table-scroll{margin-bottom:2px}}
+    thead{display:table-header-group} tr{break-inside:avoid;page-break-inside:avoid}
+    .table-scroll{width:100%;overflow-x:auto}.monitoring-summary{min-width:640px}.monitoring-summary td:nth-child(2){white-space:nowrap;overflow-wrap:normal}
+    .monitoring-overview{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0 0 12px}
+    .monitoring-overview>div{padding:10px 12px;border:1px solid #e4e7ec;border-radius:8px;background:#f8fafc;font-size:12px}
+    .monitoring-overview strong,.monitoring-overview span{display:block}.monitoring-overview strong{color:var(--muted);font-size:11px;font-weight:500}.monitoring-overview span{margin-top:3px;font-size:16px;font-weight:600;color:#101828}
+    .monitoring-node-section{margin:0 0 24px}.monitoring-node-section h3{margin-top:18px}
+    .monitoring-comparison td .monitor-value-main{display:block;font-weight:600;color:#101828}.monitoring-comparison td .monitor-value-sub{display:block;color:var(--muted);font-size:12px}
+    .report-note,.preview-note{color:var(--muted);font-size:12px;margin:0 0 12px}.preview-note{padding:8px 10px;background:#f8fafc;border-left:3px solid #98a2b3}
+    pre{white-space:pre-wrap;max-width:420px;margin:0;font-family:Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
+    figure{margin:0}.chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:0 0 20px}
+    .chart-card{min-width:0;margin:0;padding:12px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px;break-inside:avoid;page-break-inside:avoid}
+    .chart-card h3{font-size:14px;margin:0 0 8px;color:#101828}.chart-card figcaption{font-size:13px;font-weight:600;margin-bottom:8px;color:#344054}
+    .chart-card img{display:block;width:auto;max-width:100%;max-height:420px;height:auto;margin:0 auto}
+    .chart-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:#475467}
+    svg{display:block;width:100%;height:auto}.axis{stroke:#94a3b8;stroke-width:1} text{font-size:12px;fill:#475467}
+    @media print{body{padding:0;background:#fff}.report{max-width:none;padding:0;box-shadow:none}.chart-grid{grid-template-columns:1fr}.chart-card{background:#fff;break-inside:avoid;page-break-inside:avoid}figure{break-inside:avoid;page-break-inside:avoid}a{color:inherit;text-decoration:none}h2,h3{break-after:avoid;page-break-after:avoid}}
+    @media screen and (max-width:820px){body{padding:12px}.report{padding:24px 18px}.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.monitoring-overview{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-grid{grid-template-columns:1fr}}
   </style>
 </head>
 <body>
 <main class="report">
-  <h1>${htmlCell(meta.scope === "composite" ? "SDP 综合性能评估报告" : `SDP ${meta.domainLabel || "专项"}性能报告`)}</h1>
-  <div class="meta">报告生成时间：${htmlCell(meta.generatedAt || new Date().toLocaleString())}</div>
+  <header class="report-header">
+    <div class="report-eyebrow">SDP PERFORMANCE REPORT · ${htmlCell(meta.domainLabel || meta.domain || "专项")}</div>
+    <h1>${htmlCell(meta.scope === "composite" ? "SDP 综合性能评估报告" : `SDP ${meta.domainLabel || "专项"}性能报告`)}</h1>
+    <div class="report-meta-line"><span>报告生成时间：${htmlCell(meta.generatedAt || new Date().toLocaleString())}</span><span>任务 ID：${htmlCell(meta.jobId || "-")}</span><span class="status-badge">状态：${htmlCell(meta.status || "-")}</span></div>
+  </header>
+  ${overviewHtml}
+  ${anomalyHtml}
   <h2>容量结论</h2>
   <ul class="conclusion">${conclusionRows}</ul>
   ${acceptanceVerdicts.length ? `<h2>验收目标对照</h2><table><thead><tr><th>验收项</th><th>目标</th><th>实测</th><th>结论</th><th>达成率</th><th>判定说明</th></tr></thead><tbody>${acceptanceOverviewRows}</tbody></table>${acceptanceDetailHtml}` : ""}
@@ -2196,9 +2363,9 @@ export function buildHtmlReport(
   ${includeRealBusinessDetails && realBusinessAgentRows ? `<h2>真实业务Agent贡献</h2>${table(["Agent", "状态", "分配并发", "完成/总用户", "Ready", "Ready率", "失败", "业务RPS", "业务P95", "错误"], realBusinessAgentRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessAttributionRows ? `<h2>真实业务失败归因样本</h2>${table(["归因域", "阶段", "原因", "次数", "样本用户", "Namespace", "URL", "样本错误"], realBusinessAttributionRows)}` : ""}
   ${metricRows ? `<details style="margin: 16px 0; border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px 14px; background: #fafafa;"><summary style="cursor: pointer; font-weight: 600; color: #374151;">📖 性能指标口径与来源映射（参考定义）</summary><div style="margin-top: 10px;">${table(["层级", "指标", "当前值", "口径", "数据来源", "解释", "口径限制"], metricRows)}</div></details>` : ""}
-  ${monitoringScreenshotHtml(meta)}
+  ${includeControl ? `<h2>控制层结果</h2>${controlRows ? table(["层级", "场景", "接口", "样本", "成功", "失败", "异常率", "TPS", "平均(ms)", "P95(ms)", "P99(ms)"], controlRows) : "<p>当前报告没有控制层压测结果。</p>"}${controlTrendHtml}${rankingRows ? `<h2>控制层错误排行榜</h2>${table(["维度", "内容", "次数"], rankingRows)}` : ""}${controlFailureRows ? `<h2>控制层失败明细</h2>${table(["失败接口", "错误类型", "错误信息", "次数"], controlFailureRows)}` : ""}` : ""}
+  ${monitoringChartsHtml}
   ${monitoringEvidence(meta.monitoring)}
-  ${includeControl ? `<h2>控制层结果</h2>${controlRows ? table(["层级", "场景", "接口", "样本", "成功", "失败", "异常率", "TPS", "平均(ms)", "P95(ms)", "P99(ms)"], controlRows) : "<p>当前报告没有控制层压测结果。</p>"}${rankingRows ? `<h2>控制层错误排行榜</h2>${table(["维度", "内容", "次数"], rankingRows)}` : ""}${controlFailureRows ? `<h2>控制层失败明细</h2>${table(["失败接口", "错误类型", "错误信息", "次数"], controlFailureRows)}` : ""}` : ""}
   ${includeBusiness ? `${businessAgentRows ? `<h2>业务层 Agent 统计</h2>${table(["Agent", "状态", "并发", "请求数", "成功", "失败", "成功率", "RPS", "平均(ms)", "P95(ms)", "下载Mbps", "连接峰值", "错误"], businessAgentRows)}` : ""}${businessRows ? `<h2>业务层场景与接口结果</h2>${table(["类型", "名称", "请求数", "成功", "失败", "RPS", "P50(ms)", "平均(ms)", "P95(ms)", "P99(ms)", "上传Mbps", "下载Mbps"], businessRows)}` : ""}${businessRankingRows ? `<h2>业务层错误排行榜</h2>${table(["维度", "内容", "次数"], businessRankingRows)}` : ""}${businessFailureTable ? `<h2>业务层失败样本</h2>${businessFailureTable}` : ""}` : ""}
   ${includeWireguard && wireGuardTable ? `<h2>WireGuard 客户端池健康验收</h2>${wireGuardTable}` : ""}
   ${includeWireguard && wireguard.auditRecords?.length && wireGuardAuditTable ? `<h2>客户端策略合规与连通验收明细</h2>${wireGuardAuditTable}` : ""}

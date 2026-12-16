@@ -79,14 +79,57 @@ describe("assessment report export", () => {
     expect(buildMarkdownReport([], [], realBusiness)).toContain("真实业务场景业务链路诊断建议");
   });
 
-  it("keeps trend data without drawing replacement charts in HTML", () => {
+  it("renders control trend charts in HTML and preserves controlTrend in JSON", () => {
     const controlTrend = [
       { at: "2026-08-04T00:00:00Z", samples: 10, success: 10, fail: 0, tps: 100, avgMs: 15, p95: 25, p99: 30, concurrency: 50 },
       { at: "2026-08-04T00:00:10Z", samples: 20, success: 20, fail: 0, tps: 200, avgMs: 20, p95: 35, p99: 45, concurrency: 100 }
     ];
     const html = buildHtmlReport([], [], meta, [], {}, undefined, controlTrend);
-    expect(html).not.toContain("<svg");
+    expect(html).toContain("控制层性能趋势");
+    expect(html).toContain("控制器吞吐量与响应时间趋势");
+    expect(html).toContain("<svg");
     expect(JSON.parse(buildJsonReport([], [], meta, [], {}, undefined, controlTrend)).controlTrend).toEqual(controlTrend);
+  });
+
+  it("shows KPI cards and flags unmatched-scenario failures in the overview", () => {
+    const rows = [{
+      key: "scenario-1",
+      label: "完整登录链路",
+      level: "scenario",
+      samples: 4422,
+      success: 4411,
+      fail: 11,
+      avgMs: 275.14,
+      tps: 71.84,
+      p95: 918.92,
+      p99: 2410.26,
+      errorRate: 0.25
+    }, {
+      key: "unmatched",
+      label: "未匹配场景",
+      level: "scenario",
+      samples: 11,
+      success: 0,
+      fail: 11,
+      avgMs: 0,
+      tps: 0.18,
+      p95: 0,
+      p99: 0,
+      errorRate: 100
+    }] as any;
+    const html = buildHtmlReport(rows, [], {
+      scope: "specialty",
+      domain: "control",
+      domainLabel: "控制层",
+      concurrency: 20,
+      durationSec: 60
+    });
+    expect(html).toContain("核心指标概览");
+    expect(html).toContain("样本总数");
+    expect(html).toContain("异常提示");
+    expect(html).toContain("未匹配场景失败：11/11（100.00%）");
+    expect(html).toContain("控制层诊断建议");
+    expect(html).toContain("不能将本结果判为“未发现明显异常”");
   });
 
   it("includes client business evidence and audit records in a client specialty report", () => {
