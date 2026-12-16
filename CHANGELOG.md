@@ -1689,3 +1689,11 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Retain Agent job metadata and clean old job output directories; add HTTP header/idle timeouts and bounded summary reads
 - Raise monitoring point retention for 48h and downsample merged/history series while preserving the full time span
 - Add regression tests for bounded snapshots, aggregated timelines, error normalization/caps, history compaction, and job retention
+
+## 2026-12-16 :: b83f28e :: feat(runtime): stream bounded latest failure samples to observation cards
+
+- Keep the newest failure samples in fixed-size rings across control-loader, business-loader and mixed metrics, so long runs keep refreshing the sample window instead of freezing on the first batch
+- Publish business-loader failure samples in live_summary.json during execution (normal, unified and hold_open paths), and merge bounded sample windows for multi-agent/mixed summaries
+- Add RuntimeFailureSamples to control, business, WireGuard business and real-business observation cards with newest-first ordering, total failure counts, expandable request/response detail and bounded rendering
+- Cap failure sample windows before writing live summaries to keep polling payloads and frontend DOM size stable during multi-day runs
+- Add tests for latest-sample retention, live business failure samples, mixed sample window behavior and frontend normalization
