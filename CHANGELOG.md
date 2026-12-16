@@ -1679,3 +1679,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - GUI managerClient parses structured errors and renders actionable diagnostics for local Agent/token/start failures
 - Cap quic-loader fixed-iteration runs to the number of distinct valid users to avoid duplicate private keys in pool builds
 - Add regression tests for local Agent token resolution, auth-token sync, and structured error parsing
+
+## 2026-12-16 :: 4538e82 :: fix(platform): harden load generators and result convergence for 48h runs
+
+- Bound vuscheduler snapshot retention with adaptive sampling, track peaks incrementally, and throttle scheduler_runtime writes; split mixed live summary writes from final result files
+- Aggregate control/business timeline.csv into adaptive per-bucket rows instead of one row per request; teach the GUI parser to read the bounded aggregated format
+- Normalize dynamic error messages and cap error/reason counter cardinality in loaders and mixed metrics
+- Compact history records before Manager sync, throttle running-record upserts, add server-side history compaction and request size limits
+- Retain Agent job metadata and clean old job output directories; add HTTP header/idle timeouts and bounded summary reads
+- Raise monitoring point retention for 48h and downsample merged/history series while preserving the full time span
+- Add regression tests for bounded snapshots, aggregated timelines, error normalization/caps, history compaction, and job retention
