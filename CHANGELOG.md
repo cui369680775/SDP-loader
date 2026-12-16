@@ -1669,3 +1669,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Match legacy numbered tool apps by prefix and port so reruns reuse iperf/mock apps instead of creating duplicates
 - Show skipped counts and details in the GUI seed result section
 - Add tests for group reuse, duplicate user/app/binding/authorization skips, genuine-failure continuation, resilient member add and legacy tool app reuse
+
+## 2026-12-16 :: 14acd09 :: fix(platform): restore local Agent token handling and structured API errors
+
+- Manager owns a local-agent.yaml (under the local work dir), passes it to the local Agent with -config, reuses its auth token, and restarts the local Agent if the process on the port rejects that token
+- Dispatcher attaches the resolved agent token for local and direct targets again; local Agent summary/find/update paths resolve the Manager-managed token from local-agent.yaml
+- Agent auth guards fail with structured AUTH_TOKEN_MISSING / AUTH_TOKEN_INVALID errors and constant-time token comparison
+- Add shared internal/apierr envelope with request IDs and structured code/category/where/cause/hint/details for Manager and Agent HTTP errors
+- GUI managerClient parses structured errors and renders actionable diagnostics for local Agent/token/start failures
+- Cap quic-loader fixed-iteration runs to the number of distinct valid users to avoid duplicate private keys in pool builds
+- Add regression tests for local Agent token resolution, auth-token sync, and structured error parsing
