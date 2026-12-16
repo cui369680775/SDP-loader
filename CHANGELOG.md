@@ -1655,3 +1655,17 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 ## 2026-12-10 :: b3ed9fc :: fix(dev): run desktop typecheck and Tauri from the GUI directory
 
 - Run npm commands from gui-modern after the runtime binaries were moved under bin, so start_desktop.bat continues to work from the repository root.
+
+## 2026-12-16 :: d8e9573 :: fix(gui): add remote execution switch to agent assignment cards
+
+- Add a 执行模式 远程/本地 switch and Manager URL input to the shared controller/business Agent assignment card
+- Allow selecting Agent weights directly on the controller and business specialty pages after enabling remote mode
+
+## 2026-12-16 :: 6cc1995 :: fix(seed-loader): make seed runs idempotent and separate skips from failures
+
+- Reuse existing user groups, users, apps and tool apps by exact lookup after duplicate/exists errors, then continue member add, bindings and authorization with the recovered IDs
+- Record recognizable duplicates in summary.skipped with stage/name/id/reason while keeping only genuine failures in summary.errors; log created/reused/skipped/failed counts
+- Add resilient group member adding that falls back to per-user adds when a batch is rejected for existing members
+- Match legacy numbered tool apps by prefix and port so reruns reuse iperf/mock apps instead of creating duplicates
+- Show skipped counts and details in the GUI seed result section
+- Add tests for group reuse, duplicate user/app/binding/authorization skips, genuine-failure continuation, resilient member add and legacy tool app reuse
