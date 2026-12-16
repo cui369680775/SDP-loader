@@ -1514,6 +1514,7 @@ export function AppShellJmxV5ContentA() {
                             {" · "}应用 {Array.isArray(seedSummaryRaw.apps) ? seedSummaryRaw.apps.length : 0}
                             {" · "}绑定 {Array.isArray(seedSummaryRaw.bindings) ? seedSummaryRaw.bindings.length : 0}
                             {" · "}授权 {Array.isArray(seedSummaryRaw.authorizations) ? seedSummaryRaw.authorizations.length : 0}
+                            {Array.isArray(seedSummaryRaw.skipped) && seedSummaryRaw.skipped.length ? ` · 跳过 ${seedSummaryRaw.skipped.length}` : ""}
                           </Text>
                         ) : null}
                       </Toolbar>
@@ -1531,6 +1532,23 @@ export function AppShellJmxV5ContentA() {
                                 <div className="ui-field-hint">管理端账密登录需要验证码时请填写 randomStr / code 或 captchaToken；二次校验场景建议切换为 Bearer Token。</div>
                               ) : null}
                             </>
+                          }
+                        />
+                      ) : null}
+                      {Array.isArray(seedSummaryRaw?.skipped) && seedSummaryRaw.skipped.length ? (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          message={`已跳过 ${seedSummaryRaw.skipped.length} 项已存在/重复数据`}
+                          description={
+                            <ul className="ui-list">
+                              {seedSummaryRaw.skipped.map((item: any, index: number) => {
+                                const text = typeof item === "string"
+                                  ? item
+                                  : [item?.stage, item?.name, item?.id ? `id=${item.id}` : "", item?.reason].filter(Boolean).join(" · ");
+                                return <li key={index}>{text}</li>;
+                              })}
+                            </ul>
                           }
                         />
                       ) : null}

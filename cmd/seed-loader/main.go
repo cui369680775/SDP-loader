@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,7 +82,17 @@ type Summary struct {
 	Apps        []SeedApp     `json:"apps"`
 	Bindings    []SeedBinding `json:"bindings"`
 	Auths       []SeedAuth    `json:"authorizations"`
+	Skipped     []SeedSkip    `json:"skipped,omitempty"`
 	Errors      []string      `json:"errors"`
+}
+
+// SeedSkip 记录因「此前已创建 / 已存在 / 重复」而跳过（复用了现有资产）的条目，
+// 与 Errors 中的真实失败分开统计，便于重复执行时判断实际缺口。
+type SeedSkip struct {
+	Stage  string `json:"stage"`
+	Name   string `json:"name"`
+	ID     string `json:"id,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type SeedUserGroup struct {
@@ -309,11 +320,33 @@ func run(cfg Config) Summary {
 		fmt.Printf("seed cleanup finished success=%t errors=%d\n", s.Success, len(s.Errors))
 		return s
 	}
+	recordSkipped := func(stage, name, id, reason string) {
+		reason = strings.TrimSpace(reason)
+		if len(reason) > 300 {
+			reason = reason[:300] + "...(truncated)"
+		}
+		name = strings.TrimSpace(name)
+		id = strings.TrimSpace(id)
+		s.Skipped = append(s.Skipped, SeedSkip{Stage: stage, Name: name, ID: id, Reason: reason})
+		if id != "" {
+			fmt.Printf("skip %s %s id=%s reason=%s\n", stage, name, id, reason)
+		} else {
+			fmt.Printf("skip %s %s reason=%s\n", stage, name, reason)
+		}
+	}
 	if cfg.CreateUserGroup {
-		fmt.Println("creating user group...")
-		group, err := c.CreateUserGroup(defaultString(cfg.UserGroupNamePrefix, "性能压测用户组"))
+		groupName := defaultString(cfg.UserGroupNamePrefix, "性能压测用户组")
+		fmt.Printf("creating user group %s...\n", groupName)
+		group, err := c.CreateUserGroup(groupName)
 		if err != nil {
-			s.Errors = append(s.Errors, "create user group failed: "+err.Error())
+			if existing, ok := c.FindUserGroupByName(groupName); ok {
+				s.UserGroup = existing
+				cfg.UserGroupID = firstNonEmpty(existing.ID, cfg.UserGroupID)
+				recordSkipped("user_group", groupName, existing.ID, "用户组已存在，复用现有用户组并继续后续步骤: "+err.Error())
+				fmt.Printf("user group reused id=%s\n", existing.ID)
+			} else {
+				s.Errors = append(s.Errors, "create user group failed: "+err.Error())
+			}
 		} else {
 			s.UserGroup = group
 			cfg.UserGroupID = firstNonEmpty(group.ID, cfg.UserGroupID)
@@ -323,33 +356,72 @@ func run(cfg Config) Summary {
 	groupMembersAdded := false
 	userErrs := 0
 	fmt.Printf("creating users parallel=%d...\n", seedMaxParallel)
-	createdUsers := make([]SeedUser, cfg.UserCount)
+	type userOutcome struct {
+		user    SeedUser
+		skipped bool
+		reason  string
+		err     error
+	}
+	userOutcomes := make([]userOutcome, cfg.UserCount)
 	// 本轮建过组就等 AddUsersToGroup 统一挂组，避免并发创建用户时写同一个刚建的组。
 	deferGroup := cfg.CreateUserGroup && s.UserGroup.ID != ""
-	userErrors := boundedParallel(cfg.UserCount, seedMaxParallel, func(i int) error {
+	boundedParallel(cfg.UserCount, seedMaxParallel, func(i int) error {
 		user, err := c.CreateUser(cfg, i, deferGroup)
-		if err != nil {
-			return err
+		if err == nil {
+			userOutcomes[i] = userOutcome{user: user}
+			return nil
 		}
-		createdUsers[i] = user
-		return nil
+		candidate := buildSeedUser(cfg, i)
+		if existing, ok := c.FindUserByUsername(candidate.Username); ok {
+			userOutcomes[i] = userOutcome{
+				user:    mergeReusedUser(existing, candidate),
+				skipped: true,
+				reason:  err.Error(),
+			}
+			return nil
+		}
+		if isDuplicateBusinessError(err) {
+			userOutcomes[i] = userOutcome{skipped: true, reason: err.Error()}
+			return nil
+		}
+		userOutcomes[i] = userOutcome{err: err}
+		return err
 	})
-	for i, err := range userErrors {
-		if err != nil {
-			userErrs++
-			s.Errors = append(s.Errors, fmt.Sprintf("create user %d failed: %v", i+1, err))
+	createdUserCount := 0
+	reusedUserCount := 0
+	for i, outcome := range userOutcomes {
+		if outcome.skipped {
+			if outcome.user.ID != "" {
+				s.Users = append(s.Users, outcome.user)
+				reusedUserCount++
+				recordSkipped("user", outcome.user.Username, outcome.user.ID, "用户已存在，复用现有用户并继续后续绑定/授权: "+outcome.reason)
+			} else {
+				recordSkipped("user", seedUsername(cfg, i), "", "识别为重复数据，但未能回查现有用户ID，已跳过: "+outcome.reason)
+			}
 			continue
 		}
-		s.Users = append(s.Users, createdUsers[i])
+		if outcome.err != nil {
+			userErrs++
+			s.Errors = append(s.Errors, fmt.Sprintf("create user %d failed: %v", i+1, outcome.err))
+			continue
+		}
+		s.Users = append(s.Users, outcome.user)
+		createdUserCount++
 	}
-	fmt.Printf("users done success=%d failed=%d\n", len(s.Users), userErrs)
+	fmt.Printf("users done created=%d reused=%d failed=%d\n", createdUserCount, reusedUserCount, userErrs)
 	if cfg.CreateUserGroup && s.UserGroup.ID != "" && len(s.Users) > 0 {
 		fmt.Println("adding users to user group...")
-		if err := c.AddUsersToGroup(s.UserGroup, s.Users); err != nil {
-			s.Errors = append(s.Errors, "add users to group failed: "+err.Error())
+		added, skipped, addErrs := c.AddUsersToGroupResilient(s.UserGroup, s.Users)
+		for _, user := range skipped {
+			recordSkipped("user_group_member", user.Username, user.ID, "用户已在用户组中，跳过重复添加")
+		}
+		if len(addErrs) > 0 {
+			for _, err := range addErrs {
+				s.Errors = append(s.Errors, "add users to group failed: "+err.Error())
+			}
 		} else {
 			groupMembersAdded = true
-			fmt.Printf("user group members done group=%s users=%d\n", s.UserGroup.ID, len(s.Users))
+			fmt.Printf("user group members done group=%s added=%d skipped=%d\n", s.UserGroup.ID, added, len(skipped))
 		}
 	}
 	appErrs := 0
@@ -364,52 +436,142 @@ func run(cfg Config) Summary {
 			appTasks = append(appTasks, appTask{typ: typ, index: i})
 		}
 	}
-	createdApps := make([]SeedApp, len(appTasks))
-	appErrors := boundedParallel(len(appTasks), seedMaxParallel, func(i int) error {
+	type appOutcome struct {
+		app     SeedApp
+		skipped bool
+		reason  string
+		err     error
+	}
+	appOutcomes := make([]appOutcome, len(appTasks))
+	boundedParallel(len(appTasks), seedMaxParallel, func(i int) error {
 		task := appTasks[i]
-		app, err := c.CreateApp(cfg, task.typ, task.index)
-		if err != nil {
-			return err
+		generated := SeedApp{
+			Name:   seedAppName(cfg, task.typ, task.index),
+			Type:   task.typ,
+			Port:   seedAppPort(cfg, task.typ, task.index),
+			Target: seedAppTargetIP(cfg, task.typ, task.index),
 		}
-		createdApps[i] = app
-		return nil
+		app, err := c.CreateApp(cfg, task.typ, task.index)
+		if err == nil {
+			appOutcomes[i] = appOutcome{app: app}
+			return nil
+		}
+		if existing, ok := c.FindAppByName(generated.Name); ok {
+			appOutcomes[i] = appOutcome{
+				app:     mergeReusedApp(existing, generated),
+				skipped: true,
+				reason:  err.Error(),
+			}
+			return nil
+		}
+		if isDuplicateBusinessError(err) {
+			appOutcomes[i] = appOutcome{skipped: true, reason: err.Error()}
+			return nil
+		}
+		appOutcomes[i] = appOutcome{err: err}
+		return err
 	})
-	for i, err := range appErrors {
+	createdAppCount := 0
+	reusedAppCount := 0
+	for i, outcome := range appOutcomes {
 		task := appTasks[i]
-		if err != nil {
-			appErrs++
-			s.Errors = append(s.Errors, fmt.Sprintf("create app %s/%d failed: %v", task.typ, task.index+1, err))
+		if outcome.skipped {
+			if outcome.app.ID != "" {
+				s.Apps = append(s.Apps, outcome.app)
+				reusedAppCount++
+				recordSkipped("app", outcome.app.Name, outcome.app.ID, "应用已存在，复用现有应用并继续后续绑定/授权: "+outcome.reason)
+			} else {
+				recordSkipped("app", seedAppName(cfg, task.typ, task.index), "", "识别为重复数据，但未能回查现有应用ID，已跳过: "+outcome.reason)
+			}
 			continue
 		}
-		s.Apps = append(s.Apps, createdApps[i])
+		if outcome.err != nil {
+			appErrs++
+			s.Errors = append(s.Errors, fmt.Sprintf("create app %s/%d failed: %v", task.typ, task.index+1, outcome.err))
+			continue
+		}
+		s.Apps = append(s.Apps, outcome.app)
+		createdAppCount++
 	}
 	if cfg.CreateToolApps {
-		toolApps := []struct {
+		// 工具应用编号按本轮计划中的常规应用总数固定，避免某次常规应用失败时编号漂移，
+		// 导致重复执行时误把已有 iperf/mock 应用当成新应用再建一份。
+		normalAppCount := len(appTasks)
+		toolTasks := []struct {
 			typ  string
 			next int
 		}{
-			{typ: "iperf", next: len(s.Apps)},
-			{typ: "mock", next: len(s.Apps) + 1},
+			{typ: "iperf", next: normalAppCount},
+			{typ: "mock", next: normalAppCount + 1},
 		}
-		created := make([]SeedApp, len(toolApps))
-		toolErrs := boundedParallel(len(toolApps), seedMaxParallel, func(i int) error {
-			app, err := c.CreateToolApp(cfg, toolApps[i].typ, toolApps[i].next)
-			if err != nil {
-				return err
+		toolOutcomes := make([]appOutcome, len(toolTasks))
+		boundedParallel(len(toolTasks), seedMaxParallel, func(i int) error {
+			task := toolTasks[i]
+			port, _, _, targetIP := seedToolAppMeta(cfg, task.typ)
+			generated := SeedApp{
+				Name:   seedToolAppName(cfg, task.typ, task.next),
+				Type:   task.typ,
+				Port:   port,
+				Target: targetIP,
 			}
-			created[i] = app
-			return nil
+			if existing, ok := c.FindToolApp(cfg, task.typ, generated.Name); ok {
+				toolOutcomes[i] = appOutcome{
+					app:     mergeReusedApp(existing, generated),
+					skipped: true,
+					reason:  "已存在同前缀/同端口工具应用，复用现有应用",
+				}
+				return nil
+			}
+			app, err := c.CreateToolApp(cfg, task.typ, task.next)
+			if err == nil {
+				toolOutcomes[i] = appOutcome{app: app}
+				return nil
+			}
+			if existing, ok := c.FindAppByName(generated.Name); ok {
+				toolOutcomes[i] = appOutcome{
+					app:     mergeReusedApp(existing, generated),
+					skipped: true,
+					reason:  err.Error(),
+				}
+				return nil
+			}
+			if existing, ok := c.FindToolApp(cfg, task.typ, generated.Name); ok {
+				toolOutcomes[i] = appOutcome{
+					app:     mergeReusedApp(existing, generated),
+					skipped: true,
+					reason:  err.Error(),
+				}
+				return nil
+			}
+			if isDuplicateBusinessError(err) {
+				toolOutcomes[i] = appOutcome{skipped: true, reason: err.Error()}
+				return nil
+			}
+			toolOutcomes[i] = appOutcome{err: err}
+			return err
 		})
-		for i, err := range toolErrs {
-			if err != nil {
-				appErrs++
-				s.Errors = append(s.Errors, fmt.Sprintf("create tool app %s failed: %v", toolApps[i].typ, err))
+		for i, outcome := range toolOutcomes {
+			task := toolTasks[i]
+			if outcome.skipped {
+				if outcome.app.ID != "" {
+					s.Apps = append(s.Apps, outcome.app)
+					reusedAppCount++
+					recordSkipped("tool_app", outcome.app.Name, outcome.app.ID, "工具应用已存在，复用现有应用并继续后续绑定/授权: "+outcome.reason)
+				} else {
+					recordSkipped("tool_app", seedToolAppName(cfg, task.typ, task.next), "", "识别为重复数据，但未能回查现有工具应用ID，已跳过: "+outcome.reason)
+				}
 				continue
 			}
-			s.Apps = append(s.Apps, created[i])
+			if outcome.err != nil {
+				appErrs++
+				s.Errors = append(s.Errors, fmt.Sprintf("create tool app %s failed: %v", task.typ, outcome.err))
+				continue
+			}
+			s.Apps = append(s.Apps, outcome.app)
+			createdAppCount++
 		}
 	}
-	fmt.Printf("apps done success=%d failed=%d\n", len(s.Apps), appErrs)
+	fmt.Printf("apps done created=%d reused=%d failed=%d\n", createdAppCount, reusedAppCount, appErrs)
 	if cfg.BindAppAccount {
 		bindErrs := 0
 		fmt.Printf("binding app accounts parallel=%d...\n", seedMaxParallel)
@@ -423,39 +585,76 @@ func run(cfg Config) Summary {
 				bindTasks = append(bindTasks, bindTask{user: user, app: app})
 			}
 		}
-		createdBindings := make([]SeedBinding, len(bindTasks))
-		bindErrors := boundedParallel(len(bindTasks), seedMaxParallel, func(i int) error {
+		type bindOutcome struct {
+			binding SeedBinding
+			skipped bool
+			reason  string
+			err     error
+		}
+		bindOutcomes := make([]bindOutcome, len(bindTasks))
+		boundedParallel(len(bindTasks), seedMaxParallel, func(i int) error {
 			task := bindTasks[i]
 			binding, err := c.BindAppAccount(cfg, task.user, task.app)
-			if err != nil {
-				return err
+			if err == nil {
+				bindOutcomes[i] = bindOutcome{binding: binding}
+				return nil
 			}
-			createdBindings[i] = binding
-			return nil
+			if isDuplicateBusinessError(err) {
+				bindOutcomes[i] = bindOutcome{
+					binding: SeedBinding{UserID: task.user.ID, AppID: task.app.ID, Username: cfg.AppAccountUsername},
+					skipped: true,
+					reason:  err.Error(),
+				}
+				return nil
+			}
+			bindOutcomes[i] = bindOutcome{err: err}
+			return err
 		})
-		for i, err := range bindErrors {
+		createdBindingCount := 0
+		skippedBindingCount := 0
+		for i, outcome := range bindOutcomes {
 			task := bindTasks[i]
-			if err != nil {
-				bindErrs++
-				s.Errors = append(s.Errors, fmt.Sprintf("bind app account user=%s app=%s failed: %v", task.user.ID, task.app.ID, err))
+			if outcome.skipped {
+				s.Bindings = append(s.Bindings, outcome.binding)
+				skippedBindingCount++
+				recordSkipped("app_account_binding", fmt.Sprintf("%s -> %s", firstNonEmpty(task.user.Username, task.user.ID), firstNonEmpty(task.app.Name, task.app.ID)), "", "应用账号绑定已存在，跳过重复创建: "+outcome.reason)
 				continue
 			}
-			s.Bindings = append(s.Bindings, createdBindings[i])
+			if outcome.err != nil {
+				bindErrs++
+				s.Errors = append(s.Errors, fmt.Sprintf("bind app account user=%s app=%s failed: %v", task.user.ID, task.app.ID, outcome.err))
+				continue
+			}
+			s.Bindings = append(s.Bindings, outcome.binding)
+			createdBindingCount++
 		}
-		fmt.Printf("app account bindings done success=%d failed=%d\n", len(s.Bindings), bindErrs)
+		fmt.Printf("app account bindings done created=%d skipped=%d failed=%d\n", createdBindingCount, skippedBindingCount, bindErrs)
 	}
 	if cfg.AuthorizeApps {
 		fmt.Println("authorizing users to apps...")
 		var auth SeedAuth
 		var err error
-		if groupMembersAdded && s.UserGroup.ID != "" {
+		useGroupAuth := groupMembersAdded && s.UserGroup.ID != ""
+		if useGroupAuth {
 			auth, err = c.AuthorizeUserGroupToApps(cfg, s.UserGroup, s.Apps)
 		} else {
 			auth, err = c.AuthorizeUsersToApps(cfg, s.Users, s.Apps)
 		}
 		if err != nil {
-			s.Errors = append(s.Errors, "authorize users/apps failed: "+err.Error())
-			fmt.Println("authorizations done success=0 failed=1")
+			if isDuplicateBusinessError(err) {
+				if useGroupAuth {
+					auth = SeedAuth{UserCount: 0, AppCount: len(s.Apps), ValidStart: cfg.AuthValidStart, ValidEnd: cfg.AuthValidEnd}
+					recordSkipped("authorization", s.UserGroup.Name, s.UserGroup.ID, "用户组授权已存在，跳过重复授权: "+err.Error())
+				} else {
+					auth = SeedAuth{UserCount: len(s.Users), AppCount: len(s.Apps), ValidStart: cfg.AuthValidStart, ValidEnd: cfg.AuthValidEnd}
+					recordSkipped("authorization", fmt.Sprintf("%d users -> %d apps", len(s.Users), len(s.Apps)), "", "授权关系已存在，跳过重复授权: "+err.Error())
+				}
+				s.Auths = append(s.Auths, auth)
+				fmt.Printf("authorizations skipped (already exists) users=%d apps=%d\n", auth.UserCount, auth.AppCount)
+			} else {
+				s.Errors = append(s.Errors, "authorize users/apps failed: "+err.Error())
+				fmt.Println("authorizations done success=0 failed=1")
+			}
 		} else {
 			s.Auths = append(s.Auths, auth)
 			fmt.Printf("authorizations done users=%d apps=%d\n", auth.UserCount, auth.AppCount)
@@ -464,7 +663,7 @@ func run(cfg Config) Summary {
 	s.Success = len(s.Errors) == 0
 	s.Config = cfg
 	s.FinishedAt = time.Now()
-	fmt.Printf("seed task finished success=%t users=%d apps=%d bindings=%d authorizations=%d errors=%d\n", s.Success, len(s.Users), len(s.Apps), len(s.Bindings), len(s.Auths), len(s.Errors))
+	fmt.Printf("seed task finished success=%t users=%d apps=%d bindings=%d authorizations=%d skipped=%d errors=%d\n", s.Success, len(s.Users), len(s.Apps), len(s.Bindings), len(s.Auths), len(s.Skipped), len(s.Errors))
 	return s
 }
 
@@ -546,6 +745,9 @@ func normalizeAccessToken(value string) string {
 	return value
 }
 
+// 管理端登录页使用 CryptoJS AES-CBC + ZeroPadding 加密 password + 当前时间后缀：
+// key/iv 均为 16 字节 UTF-8 字符串，明文为 password + ddHHmmss（如 16090807），
+// 结果取标准 Base64。这里与浏览器逐字节一致，避免明文提交被服务端拒绝。
 func encryptAdminPassword(password string, now time.Time) (string, error) {
 	return encryptAdminPasswordWithSuffix(password, now.Format("02150405"))
 }
@@ -603,6 +805,156 @@ func (c *Client) AddUsersToGroup(group SeedUserGroup, users []SeedUser) error {
 	}
 	var out map[string]any
 	return c.postJSON("/identity/businessusergroup/addUserGroupRel", body, &out)
+}
+
+// AddUsersToGroupResilient 先整批添加成员；若平台因「部分成员已在组内」而拒绝整批请求，
+// 则退化为逐用户添加，已存在成员记为跳过，缺失成员仍补进用户组。
+func (c *Client) AddUsersToGroupResilient(group SeedUserGroup, users []SeedUser) (added int, skipped []SeedUser, errs []error) {
+	unique := make([]SeedUser, 0, len(users))
+	seen := map[string]bool{}
+	for _, user := range users {
+		id := strings.TrimSpace(user.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, user)
+	}
+	if len(unique) == 0 {
+		return 0, nil, []error{errors.New("no users with id to add")}
+	}
+	batchErr := c.AddUsersToGroup(group, unique)
+	if batchErr == nil {
+		return len(unique), nil, nil
+	}
+	if len(unique) == 1 {
+		if isDuplicateBusinessError(batchErr) {
+			return 0, unique, nil
+		}
+		return 0, nil, []error{batchErr}
+	}
+	if !isDuplicateBusinessError(batchErr) && !strings.Contains(strings.ToLower(batchErr.Error()), "business code=") {
+		return 0, nil, []error{batchErr}
+	}
+	for _, user := range unique {
+		if addErr := c.AddUsersToGroup(group, []SeedUser{user}); addErr != nil {
+			if isDuplicateBusinessError(addErr) {
+				skipped = append(skipped, user)
+				continue
+			}
+			errs = append(errs, fmt.Errorf("add user %s: %w", user.Username, addErr))
+			continue
+		}
+		added++
+	}
+	return added, skipped, errs
+}
+
+func isDuplicateBusinessError(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"已存在", "已授权", "已绑定", "重复", "唯一", "同名",
+		"duplicate", "already", "exists", "exsit", "unique", "conflict",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) FindUserGroupByName(name string) (SeedUserGroup, bool) {
+	wanted := strings.TrimSpace(name)
+	if wanted == "" {
+		return SeedUserGroup{}, false
+	}
+	groups, err := c.ListUserGroups(wanted)
+	if err != nil {
+		return SeedUserGroup{}, false
+	}
+	for _, group := range groups {
+		if strings.TrimSpace(group.Name) == wanted && strings.TrimSpace(group.ID) != "" {
+			return group, true
+		}
+	}
+	return SeedUserGroup{}, false
+}
+
+func (c *Client) FindUserByUsername(username string) (SeedUser, bool) {
+	wanted := strings.TrimSpace(username)
+	if wanted == "" {
+		return SeedUser{}, false
+	}
+	users, err := c.ListUsers(wanted)
+	if err != nil {
+		return SeedUser{}, false
+	}
+	for _, user := range users {
+		if strings.TrimSpace(user.Username) == wanted && strings.TrimSpace(user.ID) != "" {
+			return user, true
+		}
+	}
+	return SeedUser{}, false
+}
+
+func (c *Client) FindAppByName(name string) (SeedApp, bool) {
+	wanted := strings.TrimSpace(name)
+	if wanted == "" {
+		return SeedApp{}, false
+	}
+	apps, err := c.ListApps(wanted)
+	if err != nil {
+		return SeedApp{}, false
+	}
+	for _, app := range apps {
+		if strings.TrimSpace(app.ID) == "" {
+			continue
+		}
+		if strings.TrimSpace(app.CustomID) == wanted || strings.TrimSpace(app.Names) == wanted || strings.TrimSpace(app.Name) == wanted {
+			return app, true
+		}
+	}
+	return SeedApp{}, false
+}
+
+// FindToolApp 按优先级复用已存在的工具应用：
+// 1) 本轮期望的精确名称；2) 同名前缀且同监听端口（兼容历史按 len(s.Apps) 编号的 iperf009/mock010）。
+func (c *Client) FindToolApp(cfg Config, typ, preferredName string) (SeedApp, bool) {
+	if existing, ok := c.FindAppByName(preferredName); ok {
+		return existing, true
+	}
+	prefix := defaultString(cfg.AppNamePrefix, "性能压测应用") + typ
+	desiredPort := cfg.MockAppPort
+	if typ == "iperf" {
+		desiredPort = cfg.IperfAppPort
+	}
+	apps, err := c.ListApps(prefix)
+	if err != nil {
+		return SeedApp{}, false
+	}
+	var fallback SeedApp
+	for _, app := range apps {
+		if strings.TrimSpace(app.ID) == "" {
+			continue
+		}
+		marker := firstNonEmpty(app.CustomID, app.Names, app.Name)
+		if !strings.HasPrefix(strings.TrimSpace(marker), prefix) {
+			continue
+		}
+		if desiredPort > 0 && app.Port == desiredPort {
+			return app, true
+		}
+		if fallback.ID == "" && (desiredPort <= 0 || app.Port == 0) {
+			fallback = app
+		}
+	}
+	if fallback.ID != "" {
+		return fallback, true
+	}
+	return SeedApp{}, false
 }
 
 func (c *Client) CleanupSeededAssets(cfg Config) error {
@@ -816,16 +1168,7 @@ func (c *Client) DeleteDevicesByFingerprintsOrUser(usernamePrefix string, devFps
 // deferGroup 为 true 时不在创建请求里写 groupIds：组员关系统一随后由 AddUsersToGroup 补。
 // 实测并发创建用户 + groupIds 指向同一轮里刚建好的组，平台会随机回 1121S0999 操作失败。
 func (c *Client) CreateUser(cfg Config, index int, deferGroup bool) (SeedUser, error) {
-	r := rand.New(rand.NewSource(time.Now().UnixNano() + int64(index)))
-	username := fmt.Sprintf("%s%d", defaultString(cfg.UsernamePrefix, "test"), index+1)
-	user := SeedUser{
-		Username: username,
-		Nickname: username,
-		Email:    username + "@qq.com",
-		Mobile:   fmt.Sprintf("135%08d", r.Intn(100000000)),
-		DevID:    fmt.Sprintf("seed-dev-%s-%03d", time.Now().Format("150405"), index+1),
-		Mac:      fmt.Sprintf("02:00:%02x:%02x:%02x:%02x", (index>>16)&0xff, (index>>8)&0xff, index&0xff, r.Intn(255)),
-	}
+	user := buildSeedUser(cfg, index)
 	groupIDs := []string{}
 	if !deferGroup && strings.TrimSpace(cfg.UserGroupID) != "" {
 		groupIDs = append(groupIDs, strings.TrimSpace(cfg.UserGroupID))
@@ -851,13 +1194,74 @@ func (c *Client) CreateUser(cfg Config, index int, deferGroup bool) (SeedUser, e
 	return user, nil
 }
 
-func (c *Client) CreateApp(cfg Config, typ string, index int) (SeedApp, error) {
-	port := seedAppPort(cfg, typ, index)
+func seedUsername(cfg Config, index int) string {
+	return fmt.Sprintf("%s%d", defaultString(cfg.UsernamePrefix, "test"), index+1)
+}
+
+func buildSeedUser(cfg Config, index int) SeedUser {
+	r := rand.New(rand.NewSource(time.Now().UnixNano() + int64(index)))
+	username := seedUsername(cfg, index)
+	return SeedUser{
+		Username: username,
+		Nickname: username,
+		Email:    username + "@qq.com",
+		Mobile:   fmt.Sprintf("135%08d", r.Intn(100000000)),
+		DevID:    fmt.Sprintf("seed-dev-%s-%03d", time.Now().Format("150405"), index+1),
+		Mac:      fmt.Sprintf("02:00:%02x:%02x:%02x:%02x", (index>>16)&0xff, (index>>8)&0xff, index&0xff, r.Intn(255)),
+	}
+}
+
+func mergeReusedUser(existing, generated SeedUser) SeedUser {
+	user := existing
+	if strings.TrimSpace(user.Username) == "" {
+		user.Username = generated.Username
+	}
+	if strings.TrimSpace(user.Nickname) == "" {
+		user.Nickname = firstNonEmpty(generated.Nickname, user.Username)
+	}
+	if strings.TrimSpace(user.Email) == "" {
+		user.Email = generated.Email
+	}
+	if strings.TrimSpace(user.Mobile) == "" {
+		user.Mobile = generated.Mobile
+	}
+	if strings.TrimSpace(user.DevID) == "" {
+		user.DevID = generated.DevID
+	}
+	if strings.TrimSpace(user.Mac) == "" {
+		user.Mac = generated.Mac
+	}
+	return user
+}
+
+func seedAppName(cfg Config, typ string, index int) string {
 	label := map[string]string{"l4": "4层应用", "l7": "7层应用", "l4_l7": "4加7层应用"}[typ]
 	if label == "" {
 		label = typ
 	}
-	name := fmt.Sprintf("%s%s%03d", defaultString(cfg.AppNamePrefix, "性能压测应用"), label, index+1)
+	return fmt.Sprintf("%s%s%03d", defaultString(cfg.AppNamePrefix, "性能压测应用"), label, index+1)
+}
+
+func mergeReusedApp(existing, generated SeedApp) SeedApp {
+	app := existing
+	app.ID = firstNonEmpty(app.ID, app.ResourceID)
+	app.ResourceID = firstNonEmpty(app.ResourceID, app.ID)
+	app.Name = firstNonEmpty(app.Name, generated.Name)
+	app.Names = firstNonEmpty(app.Names, app.Name)
+	app.CustomID = firstNonEmpty(app.CustomID, generated.Name)
+	app.ResourceName = firstNonEmpty(app.ResourceName, app.Name)
+	app.ResourceType = nonZeroInt(app.ResourceType, 1)
+	app.Type = firstNonEmpty(generated.Type, app.Type)
+	if app.Port <= 0 {
+		app.Port = generated.Port
+	}
+	app.Target = firstNonEmpty(app.Target, generated.Target)
+	return app
+}
+
+func (c *Client) CreateApp(cfg Config, typ string, index int) (SeedApp, error) {
+	port := seedAppPort(cfg, typ, index)
+	name := seedAppName(cfg, typ, index)
 	app := SeedApp{Name: name, Type: typ, Port: port}
 	proxyModel := map[string]string{"l4": "1", "l7": "2", "l4_l7": "3"}[typ]
 	targetIP := seedAppTargetIP(cfg, typ, index)
@@ -965,12 +1369,7 @@ func (c *Client) CreateApp(cfg Config, typ string, index int) (SeedApp, error) {
 	return app, nil
 }
 
-func (c *Client) CreateToolApp(cfg Config, typ string, index int) (SeedApp, error) {
-	port := 0
-	name := ""
-	appProtocol := []string{}
-	protocol := ""
-	targetIP := ""
+func seedToolAppMeta(cfg Config, typ string) (port int, protocol string, appProtocol []string, targetIP string) {
 	if typ == "iperf" {
 		port = cfg.IperfAppPort
 		appProtocol = []string{"http", "udp", "tcp"}
@@ -988,7 +1387,16 @@ func (c *Client) CreateToolApp(cfg Config, typ string, index int) (SeedApp, erro
 		}
 	}
 	targetIP = firstNonEmpty(strings.TrimSpace(targetIP), strings.TrimSpace(cfg.TargetIP), "192.153.0.33")
-	name = fmt.Sprintf("%s%s%03d", defaultString(cfg.AppNamePrefix, "性能压测应用"), typ, index+1)
+	return port, protocol, appProtocol, targetIP
+}
+
+func seedToolAppName(cfg Config, typ string, index int) string {
+	return fmt.Sprintf("%s%s%03d", defaultString(cfg.AppNamePrefix, "性能压测应用"), typ, index+1)
+}
+
+func (c *Client) CreateToolApp(cfg Config, typ string, index int) (SeedApp, error) {
+	port, protocol, appProtocol, targetIP := seedToolAppMeta(cfg, typ)
+	name := seedToolAppName(cfg, typ, index)
 	app := SeedApp{Name: name, Type: typ, Port: port}
 	proxyModel := "1"
 	appID := fmt.Sprintf("e84b565eeef8b099%s%s%06d", time.Now().Format("15040500"), appTypeIDSegment(typ), index+1)
@@ -1428,15 +1836,56 @@ func (c *Client) ListApps(name string) ([]SeedApp, error) {
 	rows := extractRows(out)
 	apps := make([]SeedApp, 0, len(rows))
 	for _, row := range rows {
+		port, target := appPortAndTargetFromRow(row)
 		apps = append(apps, SeedApp{
 			ID:        firstNonEmpty(stringPath(row, "id"), stringPath(row, "appId"), stringPath(row, "resourceId")),
 			Name:      firstNonEmpty(stringPath(row, "names"), stringPath(row, "name"), stringPath(row, "resourceName")),
 			Names:     stringPath(row, "names"),
 			CustomID:  stringPath(row, "customId"),
 			Principal: stringPath(row, "principal"),
+			Port:      port,
+			Target:    target,
 		})
 	}
 	return apps, nil
+}
+
+func appPortAndTargetFromRow(row map[string]any) (int, string) {
+	target := ""
+	for _, key := range []string{"accessConfigJson", "releaseConfigJson"} {
+		raw := strings.TrimSpace(stringPath(row, key))
+		if raw == "" {
+			continue
+		}
+		var cfg struct {
+			Config []struct {
+				IP   string `json:"ip"`
+				Port any    `json:"port"`
+			} `json:"config"`
+		}
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			continue
+		}
+		for _, item := range cfg.Config {
+			if target == "" {
+				target = strings.TrimSpace(item.IP)
+			}
+			portText := strings.TrimSpace(fmt.Sprintf("%v", item.Port))
+			if portText == "" || portText == "<nil>" {
+				continue
+			}
+			first := strings.Split(portText, "/")[0]
+			if n, err := strconv.Atoi(strings.TrimSpace(first)); err == nil && n > 0 {
+				return n, target
+			}
+		}
+	}
+	if raw := strings.TrimSpace(stringPath(row, "listenPort")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n, target
+		}
+	}
+	return 0, target
 }
 
 func (c *Client) ListUsers(username string) ([]SeedUser, error) {
@@ -1459,6 +1908,8 @@ func (c *Client) ListUsers(username string) ([]SeedUser, error) {
 			ID:       firstNonEmpty(stringPath(row, "userId"), stringPath(row, "id")),
 			Username: firstNonEmpty(stringPath(row, "username"), stringPath(row, "name")),
 			Nickname: stringPath(row, "nickname"),
+			Email:    stringPath(row, "email"),
+			Mobile:   stringPath(row, "mobile"),
 		})
 	}
 	return users, nil

@@ -2,13 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestCheckBusinessResponseRejectsNonZeroCode(t *testing.T) {
@@ -619,5 +623,370 @@ func TestCreateToolAppsUseSeparatePorts(t *testing.T) {
 		if releaseFirst["protocol"] != want[i].protocol {
 			t.Fatalf("%s: release protocol must be %q, got %v", want[i].label, want[i].protocol, releaseFirst["protocol"])
 		}
+	}
+}
+
+func TestEncryptAdminPasswordUsesDayHourMinuteSecondSuffix(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 8, 7, 0, time.Local)
+	if got := now.Format("02150405"); got != "16090807" {
+		t.Fatalf("unexpected suffix layout %q", got)
+	}
+	got, err := encryptAdminPassword("AdminSecret", now)
+	if err != nil {
+		t.Fatalf("encryptAdminPassword failed: %v", err)
+	}
+	want, err := encryptAdminPasswordWithSuffix("AdminSecret", "16090807")
+	if err != nil {
+		t.Fatalf("encryptAdminPasswordWithSuffix failed: %v", err)
+	}
+	if got != want || strings.Contains(got, "AdminSecret") {
+		t.Fatalf("unexpected ciphertext got=%q want=%q", got, want)
+	}
+}
+
+func TestRunSkipsExistingUserGroupAndAddsMembers(t *testing.T) {
+	var mu sync.Mutex
+	var relPayload map[string]any
+	var groupAuthPayload map[string]any
+	userAuthCalled := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/identity/oauth2/token":
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		case "/identity/businessusergroup/save":
+			_, _ = w.Write([]byte(`{"code":"1121B1001","msg":"用户组名称已存在"}`))
+		case "/identity/businessusergroup/list":
+			if got := r.URL.Query().Get("groupName"); got != "性能压测用户组" {
+				t.Errorf("unexpected groupName query %q", got)
+			}
+			_, _ = w.Write([]byte(`{"code":"0","data":[{"groupId":"g-existing","groupName":"性能压测用户组","groupDesc":"性能压测用户组"}]}`))
+		case "/identity/businessuser/save":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, _ = fmt.Fprintf(w, `{"code":"0","data":{"id":"u-%v"}}`, body["username"])
+		case "/identity/businessusergroup/addUserGroupRel":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			relPayload = body
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":"0","msg":"OK"}`))
+		case "/identity/appManage/save":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"id":"app-1"}}`))
+		case "/decision/v1/authorizedUserGroup/addAuth":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			groupAuthPayload = body
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		case "/decision/v1/authorizedUser/addAuth":
+			mu.Lock()
+			userAuthCalled = true
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	cfg := Config{
+		AdminBaseURL:        server.URL,
+		AuthMode:            "password",
+		AdminUsername:       "admin",
+		AdminPassword:       "AdminSecret",
+		CreateUserGroup:     true,
+		UserGroupNamePrefix: "性能压测用户组",
+		UserCount:           2,
+		UsernamePrefix:      "test",
+		UserPassword:        "UserPass@123",
+		AppCount:            1,
+		AppNamePrefix:       "性能压测应用",
+		AppTypes:            []string{"l4"},
+		CreateToolApps:      false,
+		BindAppAccount:      false,
+		AuthorizeApps:       true,
+	}
+	summary := run(cfg)
+	if !summary.Success || len(summary.Errors) != 0 {
+		t.Fatalf("expected idempotent success, got success=%t errors=%v", summary.Success, summary.Errors)
+	}
+	if summary.UserGroup.ID != "g-existing" {
+		t.Fatalf("expected reused group g-existing, got %+v", summary.UserGroup)
+	}
+	if len(summary.Users) != 2 || len(summary.Apps) != 1 || len(summary.Auths) != 1 {
+		t.Fatalf("unexpected summary counts users=%d apps=%d auths=%d", len(summary.Users), len(summary.Apps), len(summary.Auths))
+	}
+	if len(summary.Skipped) != 1 || summary.Skipped[0].Stage != "user_group" || summary.Skipped[0].ID != "g-existing" {
+		t.Fatalf("expected one skipped user_group record, got %+v", summary.Skipped)
+	}
+	if relPayload == nil {
+		t.Fatalf("expected AddUsersToGroup call after group reuse")
+	}
+	groupObj, _ := relPayload["businessUserGroup"].(map[string]any)
+	if groupObj["groupId"] != "g-existing" {
+		t.Fatalf("expected group relation for g-existing, got %#v", relPayload)
+	}
+	list, _ := relPayload["businessUserList"].([]any)
+	if len(list) != 2 {
+		t.Fatalf("expected 2 group members, got %#v", relPayload["businessUserList"])
+	}
+	if groupAuthPayload == nil || userAuthCalled {
+		t.Fatalf("expected group authorization after adding members; groupAuth=%v userAuthCalled=%v", groupAuthPayload != nil, userAuthCalled)
+	}
+}
+
+func TestRunReusesDuplicateUsersAppsBindingsAndAuthorization(t *testing.T) {
+	var mu sync.Mutex
+	var addedGroupUsers []string
+	var groupIDUsed string
+	userAuthCalled := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/identity/oauth2/token":
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		case "/identity/businessusergroup/save":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"groupId":"g-new"}}`))
+		case "/identity/businessusergroup/addUserGroupRel":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			var names []string
+			if list, ok := body["businessUserList"].([]any); ok {
+				for _, item := range list {
+					if row, ok := item.(map[string]any); ok {
+						names = append(names, fmt.Sprintf("%v", row["username"]))
+					}
+				}
+			}
+			mu.Lock()
+			if groupObj, ok := body["businessUserGroup"].(map[string]any); ok {
+				groupIDUsed = fmt.Sprintf("%v", groupObj["groupId"])
+			}
+			addedGroupUsers = names
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":"0","msg":"OK"}`))
+		case "/identity/businessuser/save":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if fmt.Sprintf("%v", body["username"]) == "test1" {
+				_, _ = w.Write([]byte(`{"code":"1121B0102","msg":"用户名已存在"}`))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"code":"0","data":{"id":"u-new-%v"}}`, body["username"])
+		case "/identity/businessuser/page":
+			wanted := r.URL.Query().Get("username")
+			if wanted == "test1" {
+				_, _ = w.Write([]byte(`{"code":"0","data":{"records":[{"userId":"u-100","username":"test100","nickname":"test100"},{"userId":"u-old-1","username":"test1","nickname":"test1","email":"test1@qq.com","mobile":"13500000001"}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":"0","data":{"records":[]}}`))
+		case "/identity/appManage/save":
+			_, _ = w.Write([]byte(`{"code":"1121B3001","msg":"应用名称已存在"}`))
+		case "/identity/appManage/page":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"records":[{"id":"other-app","names":"性能压测应用4层应用001-other","customId":"性能压测应用4层应用001-other"},{"id":"app-old-1","names":"性能压测应用4层应用001","customId":"性能压测应用4层应用001","accessConfigJson":"{\"config\":[{\"ip\":\"192.153.0.33\",\"port\":\"18080/18080\"}]}"}]}}`))
+		case "/identity/appuserinfo/save":
+			_, _ = w.Write([]byte(`{"code":"1121S0002","msg":"应用账号绑定已存在"}`))
+		case "/decision/v1/authorizedUserGroup/addAuth":
+			_, _ = w.Write([]byte(`{"code":"1121S0003","msg":"授权关系已存在"}`))
+		case "/decision/v1/authorizedUser/addAuth":
+			mu.Lock()
+			userAuthCalled = true
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":"0"}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	cfg := Config{
+		AdminBaseURL:        server.URL,
+		AuthMode:            "password",
+		AdminUsername:       "admin",
+		AdminPassword:       "AdminSecret",
+		CreateUserGroup:     true,
+		UserGroupNamePrefix: "性能压测用户组",
+		UserCount:           2,
+		UsernamePrefix:      "test",
+		UserPassword:        "UserPass@123",
+		AppCount:            1,
+		AppNamePrefix:       "性能压测应用",
+		AppTypes:            []string{"l4"},
+		CreateToolApps:      false,
+		BindAppAccount:      true,
+		AppAccountUsername:  "root",
+		AppAccountPassword:  "AppPass@123",
+		AuthorizeApps:       true,
+	}
+	summary := run(cfg)
+	if !summary.Success || len(summary.Errors) != 0 {
+		t.Fatalf("expected duplicate re-run to succeed with skips, got success=%t errors=%v", summary.Success, summary.Errors)
+	}
+	if len(summary.Users) != 2 {
+		t.Fatalf("expected 2 users (1 reused + 1 created), got %+v", summary.Users)
+	}
+	userIDs := map[string]string{}
+	for _, user := range summary.Users {
+		userIDs[user.Username] = user.ID
+	}
+	if userIDs["test1"] != "u-old-1" || userIDs["test2"] != "u-new-test2" {
+		t.Fatalf("unexpected reused/created user ids: %#v", userIDs)
+	}
+	if len(summary.Apps) != 1 || summary.Apps[0].ID != "app-old-1" || summary.Apps[0].ResourceID != "app-old-1" {
+		t.Fatalf("expected existing app reused, got %+v", summary.Apps)
+	}
+	if len(summary.Bindings) != 2 {
+		t.Fatalf("expected 2 skipped bindings kept in summary, got %+v", summary.Bindings)
+	}
+	if len(summary.Auths) != 1 || userAuthCalled {
+		t.Fatalf("expected duplicate group authorization to be skipped, auths=%+v userAuthCalled=%v", summary.Auths, userAuthCalled)
+	}
+	mu.Lock()
+	gotGroupID := groupIDUsed
+	gotMembers := append([]string(nil), addedGroupUsers...)
+	mu.Unlock()
+	if gotGroupID != "g-new" {
+		t.Fatalf("unexpected group id used for members: %q", gotGroupID)
+	}
+	sort.Strings(gotMembers)
+	if strings.Join(gotMembers, ",") != "test1,test2" {
+		t.Fatalf("expected reused+created users added to group, got %v", gotMembers)
+	}
+	stages := map[string]int{}
+	for _, item := range summary.Skipped {
+		stages[item.Stage]++
+	}
+	if stages["user"] != 1 || stages["app"] != 1 || stages["app_account_binding"] != 2 || stages["authorization"] != 1 {
+		t.Fatalf("unexpected skipped summary: %+v", summary.Skipped)
+	}
+}
+
+func TestAddUsersToGroupResilientFallsBackPerUser(t *testing.T) {
+	var mu sync.Mutex
+	var batches []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/identity/businessusergroup/addUserGroupRel" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		list, _ := body["businessUserList"].([]any)
+		mu.Lock()
+		batches = append(batches, len(list))
+		mu.Unlock()
+		if len(list) > 1 {
+			_, _ = w.Write([]byte(`{"code":"1121S0999","msg":"成员已存在，整批加入失败"}`))
+			return
+		}
+		if len(list) == 1 {
+			row, _ := list[0].(map[string]any)
+			if fmt.Sprintf("%v", row["username"]) == "test1" {
+				_, _ = w.Write([]byte(`{"code":"1121S0001","msg":"用户已在组内，已存在"}`))
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"code":"0","msg":"OK"}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{AdminBaseURL: server.URL})
+	added, skipped, errs := client.AddUsersToGroupResilient(
+		SeedUserGroup{ID: "g1", Name: "性能压测用户组"},
+		[]SeedUser{{ID: "u1", Username: "test1"}, {ID: "u2", Username: "test2"}},
+	)
+	if len(errs) != 0 || added != 1 || len(skipped) != 1 || skipped[0].Username != "test1" {
+		t.Fatalf("unexpected resilient add result added=%d skipped=%+v errs=%v", added, skipped, errs)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 3 || batches[0] != 2 || batches[1] != 1 || batches[2] != 1 {
+		t.Fatalf("expected batch then per-user fallback, got batches=%v", batches)
+	}
+}
+
+func TestRunRecordsTrueFailureButContinuesLaterSteps(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/identity/oauth2/token":
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		case "/identity/businessusergroup/save":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"groupId":"g1"}}`))
+		case "/identity/businessuser/save":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if fmt.Sprintf("%v", body["username"]) == "test1" {
+				_, _ = w.Write([]byte(`{"code":"1121B9999","msg":"服务器内部错误"}`))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"code":"0","data":{"id":"u-%v"}}`, body["username"])
+		case "/identity/businessuser/page":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"records":[]}}`))
+		case "/identity/businessusergroup/addUserGroupRel":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"OK"}`))
+		case "/identity/appManage/save":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"id":"app-1"}}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	cfg := Config{
+		AdminBaseURL:        server.URL,
+		AuthMode:            "password",
+		AdminUsername:       "admin",
+		AdminPassword:       "AdminSecret",
+		CreateUserGroup:     true,
+		UserGroupNamePrefix: "性能压测用户组",
+		UserCount:           2,
+		UsernamePrefix:      "test",
+		UserPassword:        "UserPass@123",
+		AppCount:            1,
+		AppNamePrefix:       "性能压测应用",
+		AppTypes:            []string{"l4"},
+		CreateToolApps:      false,
+		BindAppAccount:      false,
+		AuthorizeApps:       false,
+	}
+	summary := run(cfg)
+	if summary.Success {
+		t.Fatalf("expected task failure when a genuine error occurs")
+	}
+	if len(summary.Errors) != 1 || !strings.Contains(summary.Errors[0], "create user 1 failed") {
+		t.Fatalf("expected one genuine user failure, got %v", summary.Errors)
+	}
+	if len(summary.Users) != 1 || summary.Users[0].Username != "test2" {
+		t.Fatalf("expected later user still created, got %+v", summary.Users)
+	}
+	if len(summary.Apps) != 1 {
+		t.Fatalf("expected later app step still executed, got %+v", summary.Apps)
+	}
+	if len(summary.Skipped) != 0 {
+		t.Fatalf("genuine failure must not be recorded as skipped: %+v", summary.Skipped)
+	}
+}
+
+func TestFindToolAppReusesLegacyNumberedAppByPort(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/identity/appManage/page" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":"0","data":{"records":[{"id":"legacy-iperf","names":"性能压测应用iperf009","customId":"性能压测应用iperf009","accessConfigJson":"{\"config\":[{\"ip\":\"192.153.0.50\",\"port\":\"10021/10021\"}]}"},{"id":"wrong-port","names":"性能压测应用iperf008","customId":"性能压测应用iperf008","accessConfigJson":"{\"config\":[{\"ip\":\"192.153.0.50\",\"port\":\"9999/9999\"}]}"}]}}`))
+	}))
+	defer server.Close()
+	client := NewClient(Config{AdminBaseURL: server.URL})
+
+	app, ok := client.FindToolApp(Config{AppNamePrefix: "性能压测应用", IperfAppPort: 10021}, "iperf", "性能压测应用iperf010")
+	if !ok || app.ID != "legacy-iperf" || app.Port != 10021 || app.Target != "192.153.0.50" {
+		t.Fatalf("expected legacy iperf app by port match, got ok=%v app=%+v", ok, app)
+	}
+	if _, ok := client.FindToolApp(Config{AppNamePrefix: "性能压测应用", IperfAppPort: 10022}, "iperf", "性能压测应用iperf010"); ok {
+		t.Fatalf("must not reuse tool app with a different port")
 	}
 }
