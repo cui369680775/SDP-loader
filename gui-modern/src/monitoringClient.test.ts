@@ -100,7 +100,7 @@ describe("mergeMonitoringSnapshot", () => {
     expect(merged.series.map((s) => s.metric).sort()).toEqual(["cpu_usage_pct", "memory_used_pct"]);
   });
 
-  it("trims merged history to maxPointsPerSeries, keeping the newest points", () => {
+  it("downsamples merged history to maxPointsPerSeries while preserving the full time span", () => {
     const previous = makeSnapshot({
       series: [{ node_id: "app-01", metric: "cpu_usage_pct", unit: "pct", points: [{ at: "2026-01-01T00:00:00Z", value: 1 }, { at: "2026-01-01T00:00:01Z", value: 2 }] }]
     });
@@ -108,7 +108,7 @@ describe("mergeMonitoringSnapshot", () => {
       series: [{ node_id: "app-01", metric: "cpu_usage_pct", unit: "pct", points: [{ at: "2026-01-01T00:00:02Z", value: 3 }] }]
     });
     const merged = mergeMonitoringSnapshot(previous, incoming, 2);
-    expect(merged.series[0].points.map((p) => p.value)).toEqual([2, 3]);
+    expect(merged.series[0].points.map((p) => p.value)).toEqual([1, 3]);
   });
 
   it("takes non-series fields (coverage, state, cursor) from the incoming snapshot", () => {

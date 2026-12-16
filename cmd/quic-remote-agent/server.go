@@ -178,6 +178,7 @@ func main() {
 	s.startWireGuardPoolSweeper()
 	s.startCategrafSweeper()
 	s.startTunnelServerIdleSweeper()
+	s.startJobRetentionSweeper()
 
 	log.Printf("quic-remote-agent id=%s transport=%s listening on %s config=%s", s.agentID, s.transport, cfg.Listen, options.ConfigPath)
 	if s.transport == agentconfig.TransportReverse {
@@ -190,5 +191,11 @@ func main() {
 			startManagerRegistrationLoop(managerURL, cfg.PublicURL, cfg.Listen, cfg.DisplayName, s.currentAuthToken, cfg.AgentID, cfg.AllowedRoles, cfg.Labels, options.ConfigPath, cfg.Manager.InsecureSkipVerify)
 		})
 	}
-	log.Fatal(http.ListenAndServe(cfg.Listen, mux))
+	httpServer := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	log.Fatal(httpServer.ListenAndServe())
 }

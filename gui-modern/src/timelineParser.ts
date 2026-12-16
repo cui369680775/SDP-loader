@@ -48,7 +48,7 @@ export function parseControlTimelineCsv(
   const atIndex = headers.indexOf("at");
   const successIndex = headers.indexOf("success");
   const latencyIndex = headers.indexOf("latency_ms");
-  if (atIndex < 0 || successIndex < 0 || latencyIndex < 0) return [];
+  if (atIndex < 0) return [];
 
   const effectiveBucketSec = Math.max(1, Number(bucketSec) || 5);
   const bucketMs = effectiveBucketSec * 1000;
@@ -69,6 +69,95 @@ export function parseControlTimelineCsv(
         .filter((item: any) => Number.isFinite(item.at) && item.target >= 0)
         .sort((a: any, b: any) => a.at - b.at)
     : [];
+
+  const samplesIndex = headers.indexOf("samples");
+  const p95Index = headers.indexOf("p95_ms");
+  const p99Index = headers.indexOf("p99_ms");
+  const bucketSecIndex = headers.indexOf("bucket_sec");
+  const avgIndex = headers.indexOf("avg_ms");
+  const failIndex = headers.indexOf("fail");
+  const successCountIndex = headers.indexOf("success_count");
+  if (samplesIndex >= 0 && p95Index >= 0 && p99Index >= 0) {
+    // Aggregated timeline format (new loaders): one row per bucket, bounded by
+    // duration, instead of one CSV row per request.
+    const aggregated = new Map<number, {
+      samples: number;
+      success: number;
+      fail: number;
+      avgWeighted: number;
+      p95: number;
+      p99: number;
+      bucketSec: number;
+      phase?: string;
+    }>();
+    for (const line of lines.slice(1)) {
+      const cols = parseCsvLine(line);
+      const ts = new Date(cols[atIndex] || "").getTime();
+      if (!Number.isFinite(ts)) continue;
+      const samples = Math.max(0, Number(cols[samplesIndex] || 0));
+      if (samples <= 0) continue;
+      const success = Math.max(0, Number(cols[successCountIndex >= 0 ? successCountIndex : successIndex] || 0));
+      const fail = failIndex >= 0 ? Math.max(0, Number(cols[failIndex] || 0)) : Math.max(0, samples - success);
+      const rowBucketSec = Math.max(1, Number(cols[bucketSecIndex >= 0 ? bucketSecIndex : -1] || effectiveBucketSec));
+      const avg = Math.max(0, Number(cols[avgIndex >= 0 ? avgIndex : -1] || 0));
+      const p95 = Math.max(0, Number(cols[p95Index] || 0));
+      const p99 = Math.max(0, Number(cols[p99Index] || 0));
+      const existing = aggregated.get(ts);
+      if (existing) {
+        existing.avgWeighted += avg * samples;
+        existing.samples += samples;
+        existing.success += success;
+        existing.fail += fail;
+        existing.p95 = Math.max(existing.p95, p95);
+        existing.p99 = Math.max(existing.p99, p99);
+        existing.bucketSec = Math.max(existing.bucketSec, rowBucketSec);
+      } else {
+        aggregated.set(ts, {
+          samples,
+          success,
+          fail,
+          avgWeighted: avg * samples,
+          p95,
+          p99,
+          bucketSec: rowBucketSec,
+          phase: ``
+        });
+      }
+    }
+    if (aggregated.size === 0) return [];
+    const entries = [...aggregated.entries()].sort((a, b) => a[0] - b[0]);
+    const firstTs = entries[0][0];
+    return entries.map(([ts, item]) => {
+      const elapsedSec = Math.max(0, (ts - firstTs) / 1000);
+      let cursorSec = 0;
+      const stage = stages.find((row: any) => {
+        const duration = Math.max(0, Number(row.durationSec || 0));
+        const matched = duration === 0 || elapsedSec < cursorSec + duration;
+        cursorSec += duration;
+        return matched;
+      }) || stages[stages.length - 1];
+      const runtimePoint = runtimeTimeline.reduce((current: any, point: any) => (point.at <= ts ? point : current), null);
+      const effectiveSpanSec = item.bucketSec > 0 ? item.bucketSec : effectiveBucketSec;
+      // Keep the first partial bucket's TPS conservative; tail partial buckets
+      // already contain an aggregated count and are pruned below when tiny.
+      const tps = Number((item.samples / Math.max(0.1, effectiveSpanSec)).toFixed(2));
+      return {
+        at: new Date(ts).toISOString(),
+        phase: stage?.name || undefined,
+        concurrency: runtimePoint ? (runtimePoint.online > 0 ? runtimePoint.online : runtimePoint.target) : stage?.concurrency || undefined,
+        samples: item.samples,
+        success: item.success,
+        fail: item.fail,
+        tps,
+        avgMs: Number((item.avgWeighted / Math.max(1, item.samples)).toFixed(2)),
+        p95: Number(item.p95.toFixed(2)),
+        p99: Number(item.p99.toFixed(2)),
+        latencyPercentilesHidden: item.success < 10
+      };
+    });
+  }
+
+  if (successIndex < 0 || latencyIndex < 0) return [];
 
   type BucketItem = {
     samples: number;

@@ -110,7 +110,11 @@ func cliOverridesOf(cfg Config) map[string]bool {
 			return false
 		}
 		seen := false
-		set.Visit(func(v *flag.Flag) { if v.Name == name { seen = true } })
+		set.Visit(func(v *flag.Flag) {
+			if v.Name == name {
+				seen = true
+			}
+		})
 		return seen
 	}
 	for _, name := range []string{"concurrency", "duration", "timeout", "iterations", "mode", "precheck", "precheck-target", "precheck-concurrency", "access-policy-rps"} {
@@ -1543,7 +1547,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 	metricsCh := make(chan StepMetric, 4096)
 	var collectorDone sync.WaitGroup
 	metrics := newLoadMetricAccumulator(cfg, runStartedAt)
-	timeline, timelineErr := newStepTimelineWriter(cfg.OutputDir)
+	timeline, timelineErr := newStepTimelineWriter(cfg.OutputDir, cfg.Duration)
 	result := loadRunResult{metrics: metrics, timelineErr: timelineErr}
 	contextWriter, err := newUserContextWriter(cfg.UserContextOutput)
 	if err != nil {

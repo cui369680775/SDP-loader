@@ -202,3 +202,22 @@ func TestSchedulerPinsScenarioAndCSVIdentityForUserLifetime(t *testing.T) {
 		t.Fatalf("user 2 assignment changed: %#v", got)
 	}
 }
+
+func TestSchedulerBoundsRetainedSnapshotsAndKeepsPeaks(t *testing.T) {
+	plan := mustPlan(t, []loadplan.Stage{{ID: "hold", TargetConcurrency: 2, Hold: 30 * time.Millisecond}})
+	factory := newRecordingFactory()
+	result := Run(context.Background(), plan, sourceFor(2), factory.build, Options{
+		Tick:             time.Millisecond,
+		SnapshotInterval: 5 * time.Millisecond,
+		MaxSnapshots:     3,
+	})
+	if len(result.Snapshots) == 0 || len(result.Snapshots) > 3 {
+		t.Fatalf("retained snapshots=%d want 1..3", len(result.Snapshots))
+	}
+	if result.PeakOnline < 1 || result.PeakReady < 1 {
+		t.Fatalf("peak fields not tracked: online=%d ready=%d", result.PeakOnline, result.PeakReady)
+	}
+	if got := RetentionSnapshotInterval(48*time.Hour, 1800); got <= 0 || got > 5*time.Minute {
+		t.Fatalf("48h retention interval=%s", got)
+	}
+}

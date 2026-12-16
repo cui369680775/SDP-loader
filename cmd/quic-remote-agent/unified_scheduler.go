@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -137,6 +138,35 @@ func newUnifiedMixedMetrics() *unifiedMixedMetrics {
 }
 
 const unifiedMixedFailureSampleLimit = 100
+const maxUnifiedFailureReasons = 200
+
+var (
+	unifiedFailureEndpointPortRE = regexp.MustCompile(`(?i)(?:(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-f:]+\]):\d{1,5}`)
+	unifiedFailureTimestampRE    = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
+	unifiedFailureHexIDRE        = regexp.MustCompile(`\b[0-9a-fA-F]{16,}\b`)
+)
+
+func normalizeUnifiedFailureReason(reason string) string {
+	text := strings.Join(strings.Fields(strings.TrimSpace(reason)), " ")
+	if text == "" {
+		return "unknown"
+	}
+	text = unifiedFailureEndpointPortRE.ReplaceAllString(text, "HOST:PORT")
+	text = unifiedFailureTimestampRE.ReplaceAllString(text, "TIME")
+	text = unifiedFailureHexIDRE.ReplaceAllString(text, "ID")
+	if len(text) > 200 {
+		text = text[:200] + "..."
+	}
+	return text
+}
+
+func incrementUnifiedFailure(counter map[string]int, reason string) {
+	key := normalizeUnifiedFailureReason(reason)
+	if _, exists := counter[key]; !exists && len(counter) >= maxUnifiedFailureReasons-1 {
+		key = "other"
+	}
+	counter[key]++
+}
 
 func unifiedMixedFailureSampleMaps(raw any) []map[string]any {
 	var values []any
@@ -206,7 +236,7 @@ func (m *unifiedMixedMetrics) recordAction(step map[string]any, success bool, du
 		metric.Success++
 	} else {
 		metric.Fail++
-		m.failures[firstNonEmptyString(reason, action)]++
+		incrementUnifiedFailure(m.failures, firstNonEmptyString(reason, action))
 	}
 	metric.TotalTime += duration
 }
@@ -870,16 +900,18 @@ func (s *Server) runUnifiedMixedJob(job *jobrunner.Job, req MixedStartRequest) {
 		}
 		return user
 	}, vuscheduler.Options{
-		Tick: 100 * time.Millisecond,
+		Tick:             100 * time.Millisecond,
+		SnapshotInterval: vuscheduler.RetentionSnapshotInterval(schedulerPlan.PlannedDuration(), 1800),
+		MaxSnapshots:     1800,
 		Snapshot: func(snapshot vuscheduler.Snapshot) {
 			if !lastWrittenAt.IsZero() && snapshot.At.Sub(lastWrittenAt) < liveSummaryInterval {
 				return
 			}
 			lastWrittenAt = snapshot.At
-			s.writeUnifiedMixedSummary(job, req, plan, runtimePlan, agentValidity, vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{snapshot}}, metrics)
+			s.writeUnifiedMixedSummary(job, req, plan, runtimePlan, agentValidity, vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{snapshot}}, metrics, false)
 		},
 	})
-	s.writeUnifiedMixedSummary(job, req, plan, runtimePlan, agentValidity, result, metrics)
+	s.writeUnifiedMixedSummary(job, req, plan, runtimePlan, agentValidity, result, metrics, true)
 	writeUnifiedMixedJourneyDebug(job.OutputDir)
 	s.finishUnifiedMixedJob(job, &result, nil)
 }
@@ -960,7 +992,7 @@ func (w *unifiedMixedErrorWorker) Initialize(context.Context) error { return w.e
 func (w *unifiedMixedErrorWorker) Iterate(context.Context) error    { return w.err }
 func (w *unifiedMixedErrorWorker) Cleanup(context.Context) error    { return nil }
 
-func (s *Server) writeUnifiedMixedSummary(job *jobrunner.Job, req MixedStartRequest, plan loadplan.Plan, runtimePlan *workload.RuntimePlan, agentValidity agentcapacity.Assessment, result vuscheduler.Result, metrics *unifiedMixedMetrics) {
+func (s *Server) writeUnifiedMixedSummary(job *jobrunner.Job, req MixedStartRequest, plan loadplan.Plan, runtimePlan *workload.RuntimePlan, agentValidity agentcapacity.Assessment, result vuscheduler.Result, metrics *unifiedMixedMetrics, final bool) {
 	last := map[string]any{}
 	elapsedSec := 0
 	if len(result.Snapshots) > 1 {
@@ -993,10 +1025,12 @@ func (s *Server) writeUnifiedMixedSummary(job *jobrunner.Job, req MixedStartRequ
 	attempts, scenarioSuccess, scenarioFail, actionMetrics, failureTop, businessSummary := metrics.snapshot()
 	// RetiredUsers 是调度器当前轮次已经退出的虚拟用户数，不能用累计场景次数替代。
 	doneUsers := maxInt(0, result.RetiredUsers-intFromAny(last["failed"]))
-	peakOnline, peakReady := 0, 0
-	for _, snapshot := range result.Snapshots {
-		peakOnline = maxInt(peakOnline, snapshot.Online)
-		peakReady = maxInt(peakReady, snapshot.Ready)
+	peakOnline, peakReady := result.PeakOnline, result.PeakReady
+	if peakOnline == 0 && peakReady == 0 {
+		for _, snapshot := range result.Snapshots {
+			peakOnline = maxInt(peakOnline, snapshot.Online)
+			peakReady = maxInt(peakReady, snapshot.Ready)
+		}
 	}
 	stageRows := make([]map[string]any, 0, len(plan.Stages))
 	for _, stage := range plan.Stages {
@@ -1075,6 +1109,8 @@ func (s *Server) writeUnifiedMixedSummary(job *jobrunner.Job, req MixedStartRequ
 	if runtimePlan != nil {
 		summary["workload_plan"] = runtimePlan.Workload
 		summary["runtime_plan"] = runtimePlan
+	}
+	if final && runtimePlan != nil {
 		totalRequests := int64(intFromAny(businessSummary["total_requests"]))
 		failedRequests := int64(intFromAny(businessSummary["failed_count"]))
 		stableSec := maxInt(0, elapsedSec-runtimePlan.Workload.Population.RampUpSec)
@@ -1097,7 +1133,9 @@ func (s *Server) writeUnifiedMixedSummary(job *jobrunner.Job, req MixedStartRequ
 		}
 	}
 	writeJSONFile(filepath.Join(job.OutputDir, "live_summary.json"), summary)
-	writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+	if final {
+		writeJSONFile(filepath.Join(job.OutputDir, "summary.json"), summary)
+	}
 }
 
 func mixedRequestExpectsBusiness(req MixedStartRequest) bool {

@@ -269,7 +269,7 @@ func TestUnifiedMixedSummaryReportsUsersPendingStart(t *testing.T) {
 	result := vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{{
 		At: time.Now(), StageID: "fixed", Target: 10, Started: 6, Initializing: 2, Ready: 4,
 	}}}
-	(&Server{}).writeUnifiedMixedSummary(job, MixedStartRequest{}, plan, nil, agentcapacity.Assessment{}, result, newUnifiedMixedMetrics())
+	(&Server{}).writeUnifiedMixedSummary(job, MixedStartRequest{}, plan, nil, agentcapacity.Assessment{}, result, newUnifiedMixedMetrics(), false)
 	data, err := os.ReadFile(filepath.Join(dir, "live_summary.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +296,7 @@ func TestUnifiedMixedLiveSummaryUsesJobStartTime(t *testing.T) {
 	result := vuscheduler.Result{Snapshots: []vuscheduler.Snapshot{{
 		At: time.Now(), StageID: "fixed", Target: 1, Started: 1, Ready: 1, Online: 1,
 	}}}
-	(&Server{}).writeUnifiedMixedSummary(job, MixedStartRequest{}, plan, nil, agentcapacity.Assessment{}, result, newUnifiedMixedMetrics())
+	(&Server{}).writeUnifiedMixedSummary(job, MixedStartRequest{}, plan, nil, agentcapacity.Assessment{}, result, newUnifiedMixedMetrics(), false)
 	data, err := os.ReadFile(filepath.Join(dir, "live_summary.json"))
 	if err != nil {
 		t.Fatal(err)

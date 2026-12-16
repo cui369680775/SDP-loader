@@ -136,3 +136,27 @@ describe("mergeControlTrendSeries", () => {
     expect(merged[0].p95).toBe(35); // max p95
   });
 });
+
+describe("parseControlTimelineCsv aggregated format", () => {
+  it("parses bounded per-bucket rows written by the new loader", () => {
+    const csv = [
+      "at,bucket_sec,phase,step,samples,success,fail,avg_ms,p95_ms,p99_ms,error_type,error_msg",
+      "2026-09-02T09:20:00Z,5,压测,,100,99,1,20.50,50.00,80.00,,",
+      "2026-09-02T09:20:05Z,5,压测,,200,198,2,30.00,60.00,90.00,,"
+    ].join("\n");
+    const points = parseControlTimelineCsv(csv, 5, {
+      load_stages: [{ name: "压测", duration_sec: 60, concurrency: 100 }],
+      runtime_timeline: [{ At: "2026-09-02T09:20:00Z", Target: 100, Online: 80 }]
+    });
+    expect(points.length).toBe(2);
+    expect(points[0].samples).toBe(100);
+    expect(points[0].success).toBe(99);
+    expect(points[0].fail).toBe(1);
+    expect(points[0].tps).toBe(20);
+    expect(points[0].avgMs).toBe(20.5);
+    expect(points[0].p95).toBe(50);
+    expect(points[0].p99).toBe(80);
+    expect(points[0].concurrency).toBe(80);
+    expect(points[1].samples).toBe(200);
+  });
+});

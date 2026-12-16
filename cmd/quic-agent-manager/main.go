@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -549,7 +550,7 @@ func main() {
 	// can learn whether a license is installed, while login and the license
 	// upload itself stay reachable.
 	handler = s.licenseMiddleware(handler)
-	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second, Handler: handler}
+	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, Handler: handler}
 	var serveErr error
 	if webEnabled && !*webInsecure {
 		serveErr = server.ListenAndServeTLS(certFile, keyFile)
@@ -851,6 +852,7 @@ func (s *Server) handleHistoryUpsert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var record map[string]any
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	if err := decodeJSON(w, r, &record); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -897,21 +899,138 @@ func compactIncomingHistoryRecord(record map[string]any) map[string]any {
 	if record == nil {
 		return record
 	}
-	if rows, ok := record["wireGuardClientHealthRows"].([]any); ok && len(rows) > 30 {
-		record["wireGuardClientHealthRows"] = rows[:30]
+	capSlice := func(key string, limit int) {
+		if rows, ok := record[key].([]any); ok && len(rows) > limit {
+			record[key] = rows[len(rows)-limit:]
+		}
+	}
+	downsampleKey := func(key string, limit int) {
+		if rows, ok := record[key].([]any); ok && len(rows) > limit {
+			record[key] = downsampleAnySlice(rows, limit)
+		}
+	}
+	capSlice("wireGuardClientHealthRows", 30)
+	downsampleKey("trend", 1200)
+	downsampleKey("businessTrend", 1200)
+	downsampleKey("tunnelSamples", 200)
+	downsampleKey("tunnelSummaries", 50)
+	capSlice("execLog", 300)
+	capSlice("tunnelLog", 200)
+	capSlice("businessLog", 240)
+	capSlice("wireGuardClientsLog", 260)
+	if rows, ok := record["rows"].([]any); ok && len(rows) > 400 {
+		record["rows"] = append([]any{rows[0]}, rows[len(rows)-399:]...)
+	}
+	if summary, ok := record["summary"].(map[string]any); ok {
+		compactHistorySummaryMap(summary)
+	}
+	if summary, ok := record["businessSummary"].(map[string]any); ok {
+		compactHistorySummaryMap(summary)
+	}
+	for _, key := range []string{"jobs", "businessJobs", "wireGuardClientsJobs", "tunnelJobs"} {
+		if jobs, ok := record[key].([]any); ok {
+			for _, item := range jobs {
+				job, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if summary, ok := job["summary"].(map[string]any); ok {
+					compactHistorySummaryMap(summary)
+				}
+			}
+		}
 	}
 	if snapshot, ok := record["monitoringSnapshot"].(map[string]any); ok {
 		if seriesList, ok := snapshot["series"].([]any); ok {
 			for _, item := range seriesList {
 				if seriesMap, ok := item.(map[string]any); ok {
 					if points, ok := seriesMap["points"].([]any); ok && len(points) > 360 {
-						seriesMap["points"] = points[len(points)-360:]
+						seriesMap["points"] = downsampleAnySlice(points, 360)
 					}
 				}
 			}
 		}
 	}
 	return record
+}
+
+func downsampleAnySlice(items []any, limit int) []any {
+	if limit <= 0 || len(items) <= limit {
+		return items
+	}
+	out := make([]any, 0, limit)
+	if limit == 1 {
+		return []any{items[len(items)-1]}
+	}
+	for i := 0; i < limit; i++ {
+		index := i * (len(items) - 1) / (limit - 1)
+		out = append(out, items[index])
+	}
+	return out
+}
+
+func capMapEntries(value any, limit int) any {
+	entries, ok := value.(map[string]any)
+	if !ok || len(entries) <= limit {
+		return value
+	}
+	keys := make([]string, 0, len(entries))
+	for key := range entries {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		left, _ := entries[keys[i]].(float64)
+		right, _ := entries[keys[j]].(float64)
+		return left > right
+	})
+	kept := make(map[string]any, limit)
+	var other float64
+	for index, key := range keys {
+		valueNumber, _ := entries[key].(float64)
+		if index < limit-1 {
+			kept[key] = entries[key]
+		} else {
+			other += valueNumber
+		}
+	}
+	if other > 0 {
+		existing, _ := kept["other"].(float64)
+		kept["other"] = existing + other
+	}
+	return kept
+}
+
+func compactHistorySummaryMap(summary map[string]any) {
+	if summary == nil {
+		return
+	}
+	if timeline, ok := summary["runtime_timeline"].([]any); ok && len(timeline) > 600 {
+		summary["runtime_timeline"] = downsampleAnySlice(timeline, 600)
+	}
+	if samples, ok := summary["failure_samples"].([]any); ok && len(samples) > 50 {
+		summary["failure_samples"] = samples[:50]
+	}
+	if counter, ok := summary["error_msg_counter"]; ok {
+		summary["error_msg_counter"] = capMapEntries(counter, 100)
+	}
+	if nested, ok := summary["per_step_error_msgs"].(map[string]any); ok {
+		for step, value := range nested {
+			nested[step] = capMapEntries(value, 60)
+		}
+	}
+	if nested, ok := summary["per_step_errors"].(map[string]any); ok {
+		for step, value := range nested {
+			nested[step] = capMapEntries(value, 60)
+		}
+	}
+	if business, ok := summary["business"].(map[string]any); ok {
+		if samples, ok := business["failure_samples"].([]any); ok && len(samples) > 50 {
+			business["failure_samples"] = samples[:50]
+		}
+		if counter, ok := business["error_msg_counter"]; ok {
+			business["error_msg_counter"] = capMapEntries(counter, 100)
+		}
+	}
 }
 
 func (s *Server) handleHistoryDelete(w http.ResponseWriter, r *http.Request) {
@@ -2620,7 +2739,11 @@ func (s *Server) maybeFillStatusSummary(reqPath string, targetHost string, raw [
 	}
 
 	for _, p := range candidates {
-		if data, err := os.ReadFile(p); err == nil {
+		if st, statErr := os.Stat(p); statErr == nil && st.Size() > 0 && st.Size() <= 24<<20 {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
 			var sum map[string]any
 			if err := json.Unmarshal(data, &sum); err == nil {
 				payload["summary"] = sum

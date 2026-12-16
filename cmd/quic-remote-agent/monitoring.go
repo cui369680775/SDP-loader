@@ -59,7 +59,9 @@ const (
 	// fixed-window
 	// trade-off already used for scheduler runtime timelines elsewhere in this
 	// codebase (e.g. cmd/business-loader/unified_runtime.go's 600-entry cap).
-	monitoringMaxPointsPerSeries = 17280
+	// 40000 covers a 48h run at the minimum 5s interval (34560 points) with a
+	// small margin; longer runs drop the oldest points in a fixed window.
+	monitoringMaxPointsPerSeries = 40000
 	// monitoringSnapshotMaxPointsPerSeries caps how many points a single
 	// MonitoringSeries carries in one snapshot response. A first full pull
 	// (no `since`) on a long run over many nodes would otherwise ship the whole
@@ -68,7 +70,7 @@ const (
 	// only the most recent window makes the first payload bounded no matter how
 	// long the run has been going; incremental polls (with `since`) are already
 	// small and unaffected.
-	monitoringSnapshotMaxPointsPerSeries = 720
+	monitoringSnapshotMaxPointsPerSeries = 1440
 	monitoringMaxRemoteCounters          = 4096
 
 	// maxCategrafArchiveBytes must match maxInlineCategrafArchiveBytes in

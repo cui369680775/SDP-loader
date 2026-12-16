@@ -54,7 +54,7 @@ type controlUnifiedWorker struct {
 	// rebuilds the once-set on every iteration, so a "login once then refresh"
 	// flow degraded into a full login chain per loop and reported 0% errors
 	// while measuring the wrong thing.
-	session       *userSession
+	session *userSession
 }
 
 func (w *controlUnifiedWorker) Initialize(context.Context) error {
@@ -103,7 +103,7 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 		fmt.Fprintf(os.Stderr, "unified control load rejected: %v\n", err)
 		return result
 	}
-	timeline, err := newStepTimelineWriter(cfg.OutputDir)
+	timeline, err := newStepTimelineWriter(cfg.OutputDir, plan.PlannedDuration())
 	if err != nil {
 		result.timelineErr = err
 	}
@@ -171,13 +171,20 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 			contextWriter: contextWriter,
 		}
 	}
-	runtimeSnapshots := make([]vuscheduler.Snapshot, 0, 600)
+	const maxRetainedSnapshots = 1800
+	runtimeSnapshots := make([]vuscheduler.Snapshot, 0, 256)
 	var runtimeMu sync.Mutex
+	retainInterval := vuscheduler.RetentionSnapshotInterval(plan.PlannedDuration(), maxRetainedSnapshots)
+	lastRuntimeWrite := time.Time{}
 	writeRuntime := func(snapshot vuscheduler.Snapshot) {
+		if !lastRuntimeWrite.IsZero() && snapshot.At.Sub(lastRuntimeWrite) < retainInterval {
+			return
+		}
+		lastRuntimeWrite = snapshot.At
 		runtimeMu.Lock()
 		runtimeSnapshots = append(runtimeSnapshots, snapshot)
-		if len(runtimeSnapshots) > 600 {
-			runtimeSnapshots = runtimeSnapshots[len(runtimeSnapshots)-600:]
+		if len(runtimeSnapshots) > maxRetainedSnapshots {
+			runtimeSnapshots = runtimeSnapshots[len(runtimeSnapshots)-maxRetainedSnapshots:]
 		}
 		timeline := append([]vuscheduler.Snapshot(nil), runtimeSnapshots...)
 		runtimeMu.Unlock()
@@ -187,7 +194,12 @@ func runUnifiedControlLoad(cfg Config, users []User, plan loadplan.Plan, runStar
 			})
 		}
 	}
-	runUnifiedMixedPlan(context.Background(), plan, source, runUnifiedControl, vuscheduler.Options{Tick: 10 * time.Millisecond, Snapshot: writeRuntime})
+	runUnifiedMixedPlan(context.Background(), plan, source, runUnifiedControl, vuscheduler.Options{
+		Tick:             10 * time.Millisecond,
+		Snapshot:         writeRuntime,
+		SnapshotInterval: retainInterval,
+		MaxSnapshots:     maxRetainedSnapshots,
+	})
 	close(stopLive)
 	liveWriter.Wait()
 	close(metricsCh)

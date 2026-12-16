@@ -41,7 +41,18 @@ export async function getMonitoringSnapshot(managerBase: string, agentBaseUrl: s
  * (see the Coverage.Reporting fix in cmd/quic-remote-agent/monitoring.go's
  * snapshot function). Only `series[*].points` needs point-level merging.
  */
-export function mergeMonitoringSnapshot(previous: MonitoringSnapshot | null, incoming: MonitoringSnapshot, maxPointsPerSeries = 720): MonitoringSnapshot {
+function downsamplePoints<T>(points: T[], limit: number): T[] {
+  if (!Array.isArray(points) || limit <= 0 || points.length <= limit) return points;
+  if (limit === 1) return [points[points.length - 1]];
+  const out: T[] = [];
+  const step = (points.length - 1) / (limit - 1);
+  for (let i = 0; i < limit; i += 1) {
+    out.push(points[Math.round(i * step)]);
+  }
+  return out;
+}
+
+export function mergeMonitoringSnapshot(previous: MonitoringSnapshot | null, incoming: MonitoringSnapshot, maxPointsPerSeries = 1440): MonitoringSnapshot {
   if (!previous || previous.monitor_run_id !== incoming.monitor_run_id) {
     // Different (or first) run: nothing to merge, and merging series across
     // two different monitor runs would silently blend unrelated data.
@@ -61,7 +72,7 @@ export function mergeMonitoringSnapshot(previous: MonitoringSnapshot | null, inc
     const seenAt = new Set(existing.points.map((point) => point.at));
     const merged = existing.points.concat(series.points.filter((point) => !seenAt.has(point.at)));
     merged.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
-    const trimmed = maxPointsPerSeries > 0 && merged.length > maxPointsPerSeries ? merged.slice(merged.length - maxPointsPerSeries) : merged;
+    const trimmed = maxPointsPerSeries > 0 && merged.length > maxPointsPerSeries ? downsamplePoints(merged, maxPointsPerSeries) : merged;
     bySeriesKey.set(key, { ...series, points: trimmed });
   }
   return { ...incoming, series: Array.from(bySeriesKey.values()) };
@@ -82,7 +93,7 @@ function isTerminalMonitoringState(state: string): boolean {
 export function combineMonitoringSnapshots(
   snapshots: Array<MonitoringSnapshot | null | undefined>,
   monitorRunId = "",
-  maxPointsPerSeries = 720
+  maxPointsPerSeries = 1440
 ): MonitoringSnapshot | null {
   const items = (snapshots || []).filter(Boolean) as MonitoringSnapshot[];
   if (!items.length) return null;
@@ -111,7 +122,7 @@ export function combineMonitoringSnapshots(
       const seenAt = new Set(existing.points.map((point) => point.at));
       const merged = existing.points.concat((series.points || []).filter((point) => !seenAt.has(point.at)));
       merged.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
-      const points = maxPointsPerSeries > 0 && merged.length > maxPointsPerSeries ? merged.slice(merged.length - maxPointsPerSeries) : merged;
+      const points = maxPointsPerSeries > 0 && merged.length > maxPointsPerSeries ? downsamplePoints(merged, maxPointsPerSeries) : merged;
       bySeriesKey.set(key, { ...series, points });
     }
     for (const gap of item.gaps || []) {

@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/csv"
+	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,7 +17,25 @@ import (
 const (
 	businessTimelineFlushRows     = 100
 	businessTimelineFlushInterval = time.Second
+	maxBusinessErrorKeys          = 200
 )
+
+func incrementBoundedBusinessError(counter map[string]int, key string) {
+	if counter == nil {
+		return
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		key = "unknown"
+	}
+	if len(key) > 160 {
+		key = key[:160]
+	}
+	if _, exists := counter[key]; !exists && len(counter) >= maxBusinessErrorKeys-1 {
+		key = "other"
+	}
+	counter[key]++
+}
 
 type businessMetricSnapshot struct {
 	scenarioAll      clientruntime.Snapshot
@@ -64,7 +84,7 @@ func (a *businessMetricAccumulator) add(metric BusinessMetric) {
 	if metric.Success {
 		a.interfaceSuccess.Add(base)
 	} else {
-		a.errorCounter[metric.ErrorType]++
+		incrementBoundedBusinessError(a.errorCounter, metric.ErrorType)
 	}
 }
 
@@ -95,16 +115,48 @@ func cloneBusinessCounter(source map[string]int) map[string]int {
 	return result
 }
 
-type businessTimelineWriter struct {
-	mu      sync.Mutex
-	file    *os.File
-	writer  *csv.Writer
-	pending int
-	stop    chan struct{}
-	done    chan struct{}
+func businessTimelineBucketSeconds(totalDuration time.Duration) int {
+	seconds := int(totalDuration.Seconds())
+	if seconds <= 0 {
+		seconds = 3600
+	}
+	bucket := (seconds + 1999) / 2000
+	if bucket < 1 {
+		bucket = 1
+	}
+	if bucket > 60 {
+		bucket = 60
+	}
+	return bucket
 }
 
-func newBusinessTimelineWriter(outputDir string) (*businessTimelineWriter, error) {
+type businessTimelineBucket struct {
+	start      time.Time
+	scenario   string
+	iface      string
+	samples    int
+	success    int
+	fail       int
+	latencySum int64
+	latencies  []int64
+	bytesSent  int64
+	bytesRecv  int64
+	lastAt     time.Time
+}
+
+type businessTimelineWriter struct {
+	mu        sync.Mutex
+	file      *os.File
+	writer    *csv.Writer
+	bucketSec int
+	bucketMs  int64
+	buckets   map[int64]map[string]*businessTimelineBucket
+	latestKey int64
+	stop      chan struct{}
+	done      chan struct{}
+}
+
+func newBusinessTimelineWriter(outputDir string, totalDuration time.Duration) (*businessTimelineWriter, error) {
 	if strings.TrimSpace(outputDir) == "" {
 		return nil, nil
 	}
@@ -115,8 +167,17 @@ func newBusinessTimelineWriter(outputDir string) (*businessTimelineWriter, error
 	if err != nil {
 		return nil, err
 	}
-	w := &businessTimelineWriter{file: file, writer: csv.NewWriter(file), stop: make(chan struct{}), done: make(chan struct{})}
-	if err := w.writer.Write([]string{"at", "user", "scenario", "interface", "kind", "success", "latency_ms", "status_code", "bytes_sent", "bytes_recv", "error_type", "error_msg"}); err != nil {
+	bucketSec := businessTimelineBucketSeconds(totalDuration)
+	w := &businessTimelineWriter{
+		file:      file,
+		writer:    csv.NewWriter(file),
+		bucketSec: bucketSec,
+		bucketMs:  int64(bucketSec) * 1000,
+		buckets:   map[int64]map[string]*businessTimelineBucket{},
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	if err := w.writer.Write([]string{"at", "bucket_sec", "scenario", "interface", "samples", "success", "fail", "avg_ms", "p95_ms", "p99_ms", "bytes_sent", "bytes_recv", "error_type", "error_msg"}); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
@@ -135,18 +196,97 @@ func (w *businessTimelineWriter) write(metric BusinessMetric) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if err := w.writer.Write([]string{
-		metric.At.Format(time.RFC3339Nano), metric.User, metric.Scenario, metric.Interface, metric.Kind,
-		strconv.FormatBool(metric.Success), strconv.FormatInt(metric.LatencyMs, 10), strconv.Itoa(metric.StatusCode),
-		strconv.FormatInt(metric.BytesSent, 10), strconv.FormatInt(metric.BytesRecv, 10), metric.ErrorType, metric.ErrorMsg,
-	}); err != nil {
-		return err
+	key := (metric.At.UnixMilli() / w.bucketMs) * w.bucketMs
+	group := w.buckets[key]
+	if group == nil {
+		group = map[string]*businessTimelineBucket{}
+		w.buckets[key] = group
 	}
-	w.pending++
-	if w.pending >= businessTimelineFlushRows {
-		return w.flushLocked()
+	groupKey := metric.Scenario + "\x00" + metric.Interface
+	bucket := group[groupKey]
+	if bucket == nil {
+		bucket = &businessTimelineBucket{
+			start:    time.UnixMilli(key).UTC(),
+			scenario: metric.Scenario,
+			iface:    metric.Interface,
+		}
+		group[groupKey] = bucket
 	}
-	return nil
+	bucket.samples++
+	bucket.bytesSent += metric.BytesSent
+	bucket.bytesRecv += metric.BytesRecv
+	if metric.Success {
+		bucket.success++
+		bucket.latencySum += metric.LatencyMs
+		bucket.latencies = append(bucket.latencies, metric.LatencyMs)
+	} else {
+		bucket.fail++
+	}
+	if metric.At.After(bucket.lastAt) {
+		bucket.lastAt = metric.At
+	}
+	if key > w.latestKey {
+		w.latestKey = key
+	}
+	if w.latestKey > 0 {
+		cutoff := w.latestKey - w.bucketMs
+		for k, buckets := range w.buckets {
+			if k < cutoff {
+				w.writeBucketGroupLocked(buckets)
+				delete(w.buckets, k)
+			}
+		}
+	}
+	return w.writer.Error()
+}
+
+func (w *businessTimelineWriter) writeBucketGroupLocked(buckets map[string]*businessTimelineBucket) {
+	keys := make([]string, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		bucket := buckets[k]
+		if bucket == nil || bucket.samples == 0 {
+			continue
+		}
+		avgMs, p95Ms, p99Ms := 0.0, 0.0, 0.0
+		if bucket.success > 0 {
+			avgMs = float64(bucket.latencySum) / float64(bucket.success)
+			if len(bucket.latencies) > 0 {
+				sorted := append([]int64(nil), bucket.latencies...)
+				sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+				percentile := func(p float64) float64 {
+					index := int(math.Ceil((p/100)*float64(len(sorted)))) - 1
+					if index < 0 {
+						index = 0
+					}
+					if index >= len(sorted) {
+						index = len(sorted) - 1
+					}
+					return float64(sorted[index])
+				}
+				p95Ms, p99Ms = percentile(95), percentile(99)
+			}
+		}
+		_ = w.writer.Write([]string{
+			bucket.start.Format(time.RFC3339),
+			strconv.Itoa(w.bucketSec),
+			bucket.scenario,
+			bucket.iface,
+			strconv.Itoa(bucket.samples),
+			strconv.Itoa(bucket.success),
+			strconv.Itoa(bucket.fail),
+			strconv.FormatFloat(avgMs, 'f', 2, 64),
+			strconv.FormatFloat(p95Ms, 'f', 2, 64),
+			strconv.FormatFloat(p99Ms, 'f', 2, 64),
+			strconv.FormatInt(bucket.bytesSent, 10),
+			strconv.FormatInt(bucket.bytesRecv, 10),
+			"",
+			"",
+		})
+	}
 }
 
 func (w *businessTimelineWriter) flushLoop() {
@@ -157,7 +297,14 @@ func (w *businessTimelineWriter) flushLoop() {
 		select {
 		case <-ticker.C:
 			w.mu.Lock()
-			_ = w.flushLocked()
+			nowMs := time.Now().UnixMilli()
+			for k, buckets := range w.buckets {
+				if nowMs >= k+2*w.bucketMs {
+					w.writeBucketGroupLocked(buckets)
+					delete(w.buckets, k)
+				}
+			}
+			w.writer.Flush()
 			w.mu.Unlock()
 		case <-w.stop:
 			return
@@ -166,8 +313,16 @@ func (w *businessTimelineWriter) flushLoop() {
 }
 
 func (w *businessTimelineWriter) flushLocked() error {
+	keys := make([]int64, 0, len(w.buckets))
+	for k := range w.buckets {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	for _, k := range keys {
+		w.writeBucketGroupLocked(w.buckets[k])
+		delete(w.buckets, k)
+	}
 	w.writer.Flush()
-	w.pending = 0
 	return w.writer.Error()
 }
 

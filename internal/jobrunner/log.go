@@ -129,9 +129,26 @@ func JobLogTail(lines []string, r *http.Request) (string, int, int, bool) {
 	return strings.Join(lines[start:], "\n"), total, tail, start > 0
 }
 
+const defaultJSONMapReadLimit = 24 << 20
+
 func ReadJSONMap(path string) (map[string]any, bool) {
-	b, err := os.ReadFile(path)
+	return ReadJSONMapLimited(path, defaultJSONMapReadLimit)
+}
+
+// ReadJSONMapLimited refuses to read oversized summaries into memory. Long
+// unified runs previously grew summary.json far beyond the reverse-channel
+// envelope and caused an allocation spike on every status poll.
+func ReadJSONMapLimited(path string, maxBytes int64) (map[string]any, bool) {
+	f, err := os.Open(path)
 	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if st, statErr := f.Stat(); statErr == nil && maxBytes > 0 && st.Size() > maxBytes {
+		return nil, false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || (maxBytes > 0 && int64(len(b)) > maxBytes) {
 		return nil, false
 	}
 	var out map[string]any

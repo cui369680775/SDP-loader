@@ -27,7 +27,7 @@ func runBusinessLoad(cfg BusinessConfig, scenarioFile BusinessScenarioFile, cont
 		failureSamples: make(chan BusinessFailureSample, maxInt(1, cfg.FailureSampleLimit)),
 	}
 	result := BusinessRunResult{metricState: newBusinessMetricAccumulator()}
-	timeline, err := newBusinessTimelineWriter(cfg.OutputDir)
+	timeline, err := newBusinessTimelineWriter(cfg.OutputDir, cfg.Duration)
 	if err != nil {
 		result.timelineErr = err
 	}

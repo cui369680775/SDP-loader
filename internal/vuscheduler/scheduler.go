@@ -12,6 +12,8 @@ import (
 
 var ErrAssignmentExhausted = errors.New("virtual-user assignment source exhausted")
 
+const defaultMaxRetainedSnapshots = 1800
+
 type UserState string
 
 const (
@@ -58,6 +60,11 @@ type Options struct {
 	Tick           time.Duration
 	CleanupTimeout time.Duration
 	Snapshot       func(Snapshot)
+	// SnapshotInterval limits how often snapshots are retained in Result.Snapshots
+	// and emitted to Snapshot. 0 means every scheduler tick (useful for short tests).
+	SnapshotInterval time.Duration
+	// MaxSnapshots caps the retained snapshot ring; 0 uses the default (1800).
+	MaxSnapshots int
 }
 
 type Snapshot struct {
@@ -78,6 +85,9 @@ type Result struct {
 	StartedUsers   int
 	RetiredUsers   int
 	PeakTarget     int
+	PeakOnline     int
+	PeakReady      int
+	PeakLooping    int
 	AssignmentErrs int
 	Iterations     int64
 	IterationTime  time.Duration
@@ -104,10 +114,36 @@ type runtime struct {
 	users         map[int]*runningUser
 	result        Result
 	snapshots     []Snapshot
+	peakOnline    int
+	peakReady     int
+	peakLooping   int
+	maxSnapshots  int
+	snapshotEvery time.Duration
+	lastSnapshot  time.Time
 	workers       sync.WaitGroup
 	iterations    atomic.Int64
 	iterationTime atomic.Int64
 	cleanupErrors atomic.Int64
+}
+
+// RetentionSnapshotInterval returns a snapshot cadence that keeps roughly
+// targetPoints samples across the whole run. It bounds memory and summary size
+// for multi-day runs while preserving full-run coverage.
+func RetentionSnapshotInterval(total time.Duration, targetPoints int) time.Duration {
+	if total <= 0 || targetPoints <= 0 {
+		return time.Second
+	}
+	interval := total / time.Duration(targetPoints)
+	if interval < time.Second {
+		interval = time.Second
+	}
+	if remainder := interval % time.Second; remainder != 0 {
+		interval += time.Second - remainder
+	}
+	if interval > 5*time.Minute {
+		interval = 5 * time.Minute
+	}
+	return interval
 }
 
 type reporter struct {
@@ -142,7 +178,15 @@ func Run(ctx context.Context, plan loadplan.Plan, assignments AssignmentSource, 
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	rt := &runtime{users: make(map[int]*runningUser)}
+	maxSnapshots := opts.MaxSnapshots
+	if maxSnapshots <= 0 {
+		maxSnapshots = defaultMaxRetainedSnapshots
+	}
+	rt := &runtime{
+		users:         make(map[int]*runningUser),
+		maxSnapshots:  maxSnapshots,
+		snapshotEvery: opts.SnapshotInterval,
+	}
 	started := time.Now()
 	deadline := started.Add(plan.PlannedDuration())
 	ticker := time.NewTicker(opts.Tick)
@@ -200,7 +244,7 @@ func Run(ctx context.Context, plan loadplan.Plan, assignments AssignmentSource, 
 			}
 			startUser(runCtx, rt, assignment, factory, opts.CleanupTimeout)
 		}
-		snapshot := rt.recordSnapshot(plan, elapsed, now)
+		snapshot, _ := rt.recordSnapshot(plan, elapsed, now)
 		if opts.Snapshot != nil {
 			opts.Snapshot(snapshot)
 		}
@@ -306,8 +350,9 @@ func stopUsers(rt *runtime) {
 	rt.workers.Wait()
 }
 
-func (rt *runtime) recordSnapshot(plan loadplan.Plan, elapsed time.Duration, at time.Time) Snapshot {
+func (rt *runtime) recordSnapshot(plan loadplan.Plan, elapsed time.Duration, at time.Time) (Snapshot, bool) {
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	stage, _ := plan.StageAt(elapsed)
 	snapshot := Snapshot{At: at, StageID: stage.ID, Target: plan.TargetAt(elapsed)}
 	for _, user := range rt.users {
@@ -332,15 +377,35 @@ func (rt *runtime) recordSnapshot(plan loadplan.Plan, elapsed time.Duration, at 
 			snapshot.Failed++
 		}
 	}
-	rt.snapshots = append(rt.snapshots, snapshot)
-	rt.mu.Unlock()
-	return snapshot
+	if snapshot.Online > rt.peakOnline {
+		rt.peakOnline = snapshot.Online
+	}
+	if snapshot.Ready > rt.peakReady {
+		rt.peakReady = snapshot.Ready
+	}
+	if snapshot.Looping > rt.peakLooping {
+		rt.peakLooping = snapshot.Looping
+	}
+	retain := rt.snapshotEvery <= 0 || rt.lastSnapshot.IsZero() || at.Sub(rt.lastSnapshot) >= rt.snapshotEvery
+	if retain {
+		rt.lastSnapshot = at
+		rt.snapshots = append(rt.snapshots, snapshot)
+		if len(rt.snapshots) > rt.maxSnapshots {
+			trim := len(rt.snapshots) - rt.maxSnapshots
+			copy(rt.snapshots, rt.snapshots[trim:])
+			rt.snapshots = rt.snapshots[:rt.maxSnapshots]
+		}
+	}
+	return snapshot, retain
 }
 
 func (rt *runtime) finish() Result {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	rt.result.Snapshots = append([]Snapshot(nil), rt.snapshots...)
+	rt.result.PeakOnline = rt.peakOnline
+	rt.result.PeakReady = rt.peakReady
+	rt.result.PeakLooping = rt.peakLooping
 	rt.result.Iterations = rt.iterations.Load()
 	rt.result.IterationTime = time.Duration(rt.iterationTime.Load())
 	rt.result.CleanupErrors = rt.cleanupErrors.Load()

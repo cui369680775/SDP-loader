@@ -64,7 +64,7 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 		result.WGStatsError = err.Error()
 		return result
 	}
-	timelineWriter, err := newBusinessTimelineWriter(cfg.OutputDir)
+	timelineWriter, err := newBusinessTimelineWriter(cfg.OutputDir, plan.PlannedDuration())
 	if err != nil {
 		result.timelineErr = err
 	}
@@ -112,45 +112,67 @@ func runUnifiedBusinessLoad(cfg BusinessConfig, plan loadplan.Plan, scenarioFile
 			rng:        rand.New(rand.NewSource(time.Now().UnixNano() + int64(assignment.UserID))),
 		}
 	}
-	runtimeSnapshots := make([]vuscheduler.Snapshot, 0, 600)
+	const maxRetainedSnapshots = 1800
+	runtimeSnapshots := make([]vuscheduler.Snapshot, 0, 256)
 	var runtimeMu sync.Mutex
+	retainInterval := vuscheduler.RetentionSnapshotInterval(plan.PlannedDuration(), maxRetainedSnapshots)
+	lastRuntimeWrite := time.Time{}
 	lastLiveSummaryAt := time.Time{}
 	liveSummaryInterval := time.Duration(maxInt(1, cfg.CollectIntervalSec)) * time.Second
 	writeRuntime := func(snapshot vuscheduler.Snapshot) {
-		runtimeMu.Lock()
-		runtimeSnapshots = append(runtimeSnapshots, snapshot)
-		if len(runtimeSnapshots) > 600 {
-			runtimeSnapshots = runtimeSnapshots[len(runtimeSnapshots)-600:]
+		runtimeWrite := lastRuntimeWrite.IsZero() || snapshot.At.Sub(lastRuntimeWrite) >= retainInterval
+		liveWrite := lastLiveSummaryAt.IsZero() || snapshot.At.Sub(lastLiveSummaryAt) >= liveSummaryInterval
+		if !runtimeWrite && !liveWrite {
+			return
 		}
-		timeline := append([]vuscheduler.Snapshot(nil), runtimeSnapshots...)
-		runtimeMu.Unlock()
-		if cfg.OutputDir != "" {
-			_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "scheduler_runtime.json"), map[string]any{
-				"load_model": plan.Model, "planned_duration_sec": int(plan.PlannedDuration() / time.Second), "runtime_timeline": timeline, "runtime": snapshot,
-			})
+		var timeline []vuscheduler.Snapshot
+		if runtimeWrite {
+			lastRuntimeWrite = snapshot.At
+			runtimeMu.Lock()
+			runtimeSnapshots = append(runtimeSnapshots, snapshot)
+			if len(runtimeSnapshots) > maxRetainedSnapshots {
+				runtimeSnapshots = runtimeSnapshots[len(runtimeSnapshots)-maxRetainedSnapshots:]
+			}
+			timeline = append([]vuscheduler.Snapshot(nil), runtimeSnapshots...)
+			runtimeMu.Unlock()
+			if cfg.OutputDir != "" {
+				_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "scheduler_runtime.json"), map[string]any{
+					"load_model": plan.Model, "planned_duration_sec": int(plan.PlannedDuration() / time.Second), "runtime_timeline": timeline, "runtime": snapshot,
+				})
+			}
+		}
+		if cfg.OutputDir != "" && liveWrite {
 			// The status endpoint prefers live_summary.json.  Unified scheduling used
 			// to emit only scheduler_runtime.json, so a running business job exposed no
 			// samples or elapsed time to the GUI until it had already finished.
-			if lastLiveSummaryAt.IsZero() || snapshot.At.Sub(lastLiveSummaryAt) >= liveSummaryInterval {
-				liveResult := BusinessRunResult{
-					metricState:     result.metricState,
-					RuntimeTimeline: timeline,
-					Capacity: BusinessCapacitySummary{
-						MaxVirtualUsers:                     int64(plan.PeakConcurrency()),
-						MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),
-						MaxBusinessTCPTLSConnections:        atomic.LoadInt64(&stats.maxConn),
-						NewBusinessConnections:              atomic.LoadInt64(&stats.newConn),
-						NewBusinessConnectionsPerSecPeak:    stats.newConnectionPeakPerSec(),
-						NewBusinessConnectionsPerSecBuckets: stats.connectionRateBuckets(),
-						ConnectionMode:                      cfg.ConnectionMode,
-					},
-				}
-				_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "live_summary.json"), buildBusinessSummary(cfg, liveResult, runStartedAt, snapshot.At))
-				lastLiveSummaryAt = snapshot.At
+			if timeline == nil {
+				runtimeMu.Lock()
+				timeline = append([]vuscheduler.Snapshot(nil), runtimeSnapshots...)
+				runtimeMu.Unlock()
 			}
+			liveResult := BusinessRunResult{
+				metricState:     result.metricState,
+				RuntimeTimeline: timeline,
+				Capacity: BusinessCapacitySummary{
+					MaxVirtualUsers:                     int64(plan.PeakConcurrency()),
+					MaxBusinessUsers:                    atomic.LoadInt64(&stats.maxUsers),
+					MaxBusinessTCPTLSConnections:        atomic.LoadInt64(&stats.maxConn),
+					NewBusinessConnections:              atomic.LoadInt64(&stats.newConn),
+					NewBusinessConnectionsPerSecPeak:    stats.newConnectionPeakPerSec(),
+					NewBusinessConnectionsPerSecBuckets: stats.connectionRateBuckets(),
+					ConnectionMode:                      cfg.ConnectionMode,
+				},
+			}
+			_ = writeBusinessJSON(filepath.Join(cfg.OutputDir, "live_summary.json"), buildBusinessSummary(cfg, liveResult, runStartedAt, snapshot.At))
+			lastLiveSummaryAt = snapshot.At
 		}
 	}
-	schedulerResult := runUnifiedBusinessPlan(context.Background(), plan, source, factory, vuscheduler.Options{Tick: 10 * time.Millisecond, Snapshot: writeRuntime})
+	schedulerResult := runUnifiedBusinessPlan(context.Background(), plan, source, factory, vuscheduler.Options{
+		Tick:             10 * time.Millisecond,
+		Snapshot:         writeRuntime,
+		SnapshotInterval: retainInterval,
+		MaxSnapshots:     maxRetainedSnapshots,
+	})
 	close(metricsCh)
 	collector.Wait()
 	if err := timelineWriter.close(); result.timelineErr == nil {

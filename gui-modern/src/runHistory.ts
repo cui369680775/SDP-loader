@@ -147,14 +147,125 @@ function compactRecord(record: RunHistoryRecord): RunHistoryRecord {
     tunnelLog: (record.tunnelLog || []).slice(-200),
     businessLog: (record.businessLog || []).slice(-240),
     wireGuardClientsLog: (record.wireGuardClientsLog || []).slice(-260),
-    trend: (record.trend || []).slice(-300),
-    businessTrend: (record.businessTrend || []).slice(-300)
+    trend: downsampleArray(record.trend || [], 300),
+    businessTrend: downsampleArray(record.businessTrend || [], 300)
     , monitoringSnapshot: record.monitoringSnapshot ? {
       ...record.monitoringSnapshot,
-      series: (record.monitoringSnapshot.series || []).map((series) => ({ ...series, points: (series.points || []).slice(-720) })),
+      series: (record.monitoringSnapshot.series || []).map((series) => ({ ...series, points: downsampleArray(series.points || [], 720) })),
       gaps: (record.monitoringSnapshot.gaps || []).slice(-100),
       alerts: (record.monitoringSnapshot.alerts || []).slice(-100)
     } : undefined
+  };
+}
+
+function downsampleArray<T>(items: T[] | undefined, limit: number): T[] {
+  const source = Array.isArray(items) ? items : [];
+  if (source.length <= limit || limit < 2) return source.slice(0, limit);
+  const out: T[] = [];
+  const step = (source.length - 1) / (limit - 1);
+  for (let i = 0; i < limit; i += 1) {
+    out.push(source[Math.round(i * step)]);
+  }
+  return out;
+}
+
+function capCounterMap(value: any, limit: number): any {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const entries = Object.entries(value);
+  if (entries.length <= limit) return value;
+  const sorted = entries.sort((a: any, b: any) => Number(b[1] || 0) - Number(a[1] || 0));
+  const kept: Record<string, any> = {};
+  let other = 0;
+  sorted.slice(0, Math.max(1, limit - 1)).forEach(([key, count]) => {
+    kept[key] = count;
+  });
+  sorted.slice(Math.max(1, limit - 1)).forEach(([, count]) => {
+    other += Number(count || 0);
+  });
+  if (other > 0) kept.other = Number(kept.other || 0) + other;
+  return kept;
+}
+
+function compactSummaryForManager(value: any): any {
+  if (!value || typeof value !== "object") return value;
+  let summary: any = stripFailureSamplePayloads({ ...value });
+  if (summary.business && typeof summary.business === "object") {
+    summary.business = stripFailureSamplePayloads({ ...summary.business });
+    if (summary.business.error_msg_counter) summary.business.error_msg_counter = capCounterMap(summary.business.error_msg_counter, 100);
+    if (summary.business.per_step_error_msgs) {
+      const capped: Record<string, any> = {};
+      for (const [key, row] of Object.entries(summary.business.per_step_error_msgs)) capped[key] = capCounterMap(row, 60);
+      summary.business.per_step_error_msgs = capped;
+    }
+  }
+  if (Array.isArray(summary.failure_samples)) summary.failure_samples = summary.failure_samples.slice(0, 50).map((sample: any) => sample && typeof sample === "object" ? stripFailureSamplePayloads({ failure_samples: [sample] }).failure_samples[0] : sample);
+  if (Array.isArray(summary.runtime_timeline)) summary.runtime_timeline = downsampleArray(summary.runtime_timeline, 600);
+  if (summary.error_msg_counter) summary.error_msg_counter = capCounterMap(summary.error_msg_counter, 100);
+  if (summary.per_step_error_msgs) {
+    const capped: Record<string, any> = {};
+    for (const [key, row] of Object.entries(summary.per_step_error_msgs)) capped[key] = capCounterMap(row, 60);
+    summary.per_step_error_msgs = capped;
+  }
+  if (summary.per_step_errors) {
+    const capped: Record<string, any> = {};
+    for (const [key, row] of Object.entries(summary.per_step_errors)) capped[key] = capCounterMap(row, 60);
+    summary.per_step_errors = capped;
+  }
+  try {
+    if (JSON.stringify(summary).length > 400000) {
+      if (Array.isArray(summary.runtime_timeline)) summary.runtime_timeline = downsampleArray(summary.runtime_timeline, 120);
+      delete summary.failure_samples;
+      if (summary.business) delete summary.business.failure_samples;
+    }
+  } catch {
+    // Keep the summary; JSON serialization failure will be reported by the caller.
+  }
+  return summary;
+}
+
+function compactJobSummaryForManager<T extends { summary?: any; command?: string; error?: string }>(job: T): T {
+  return {
+    ...job,
+    command: job.command ? String(job.command).slice(0, 500) : job.command,
+    error: job.error ? String(job.error).slice(0, 1000) : job.error,
+    summary: compactSummaryForManager(job.summary)
+  };
+}
+
+/** Bounded copy used for Manager history sync; avoids shipping full raw timelines and logs on every poll. */
+export function compactHistoryRecordForManager(record: RunHistoryRecord): RunHistoryRecord {
+  const rows = record.rows || [];
+  const snapshot = record.monitoringSnapshot ? {
+    ...record.monitoringSnapshot,
+    series: (record.monitoringSnapshot.series || []).map((series) => ({
+      ...series,
+      points: downsampleArray(series.points || [], 720)
+    })),
+    gaps: (record.monitoringSnapshot.gaps || []).slice(-100),
+    alerts: (record.monitoringSnapshot.alerts || []).slice(-100)
+  } : undefined;
+  return {
+    ...record,
+    jobs: (record.jobs || []).map(compactJobSummaryForManager),
+    businessJobs: (record.businessJobs || []).map(compactJobSummaryForManager),
+    wireGuardClientsJobs: (record.wireGuardClientsJobs || []).map(compactJobSummaryForManager),
+    tunnelJobs: (record.tunnelJobs || []).map((job) => compactJobSummaryForManager({
+      ...job,
+      iperf3ClientLog: job.iperf3ClientLog ? "[see task output]" : job.iperf3ClientLog
+    })),
+    businessSummary: compactSummaryForManager(record.businessSummary),
+    summary: compactSummaryForManager(record.summary),
+    rows: rows.length <= 400 ? rows : [rows[0], ...rows.slice(-399)],
+    trend: downsampleArray(record.trend || [], 1200),
+    businessTrend: downsampleArray(record.businessTrend || [], 1200),
+    execLog: (record.execLog || []).slice(-300),
+    tunnelLog: (record.tunnelLog || []).slice(-200),
+    businessLog: (record.businessLog || []).slice(-240),
+    wireGuardClientsLog: (record.wireGuardClientsLog || []).slice(-260),
+    tunnelSummaries: downsampleArray(record.tunnelSummaries || [], 50),
+    tunnelSamples: downsampleArray(record.tunnelSamples || [], 200),
+    wireGuardClientHealthRows: (record.wireGuardClientHealthRows || []).slice(0, 30),
+    monitoringSnapshot: snapshot
   };
 }
 

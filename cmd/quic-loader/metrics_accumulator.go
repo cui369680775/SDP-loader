@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/csv"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,7 +18,43 @@ import (
 const (
 	timelineFlushRows     = 100
 	timelineFlushInterval = time.Second
+	maxErrorCounterKeys   = 200
+	maxStepErrorKeys      = 60
 )
+
+var (
+	errorEndpointPortRE = regexp.MustCompile(`(?i)(?:(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-f:]+\]):\d{1,5}`)
+	errorTimestampRE    = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
+	errorHexIDRE        = regexp.MustCompile(`\b[0-9a-fA-F]{16,}\b`)
+)
+
+func normalizeMetricErrorMessage(message string) string {
+	text := strings.Join(strings.Fields(strings.TrimSpace(message)), " ")
+	if text == "" {
+		return ""
+	}
+	text = errorEndpointPortRE.ReplaceAllString(text, "HOST:PORT")
+	text = errorTimestampRE.ReplaceAllString(text, "TIME")
+	text = errorHexIDRE.ReplaceAllString(text, "ID")
+	if len(text) > 240 {
+		text = text[:240] + "..."
+	}
+	return text
+}
+
+func incrementBoundedCounter(counter map[string]int, key string, limit int) {
+	if counter == nil {
+		return
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		key = "unknown"
+	}
+	if _, exists := counter[key]; !exists && limit > 1 && len(counter) >= limit-1 {
+		key = "other"
+	}
+	counter[key]++
+}
 
 type loadRunResult struct {
 	metrics     *loadMetricAccumulator
@@ -99,11 +138,14 @@ func (a *loadMetricAccumulator) add(metric StepMetric) {
 	if metric.Success {
 		a.success.Add(base)
 	} else {
-		a.errorTypes[metric.ErrorType]++
+		incrementBoundedCounter(a.errorTypes, metric.ErrorType, maxErrorCounterKeys)
 		incrementNestedCounter(a.perStepErrors, metric.Step, metric.ErrorType)
-		if msg := strings.TrimSpace(metric.ErrorMsg); msg != "" {
-			a.errorMessages[msg]++
-			incrementNestedCounter(a.perStepErrorMsgs, metric.Step, msg)
+		if msg := normalizeMetricErrorMessage(metric.ErrorMsg); msg != "" {
+			incrementBoundedCounter(a.errorMessages, msg, maxErrorCounterKeys)
+			if a.perStepErrorMsgs[metric.Step] == nil {
+				a.perStepErrorMsgs[metric.Step] = map[string]int{}
+			}
+			incrementBoundedCounter(a.perStepErrorMsgs[metric.Step], msg, maxStepErrorKeys)
 		}
 	}
 	if stageKey := loadMetricStageKey(a.cfg, a.started, metric); stageKey != "" {
@@ -175,16 +217,47 @@ func cloneNestedIntCounter(source map[string]map[string]int) map[string]map[stri
 	return result
 }
 
-type stepTimelineWriter struct {
-	mu      sync.Mutex
-	file    *os.File
-	writer  *csv.Writer
-	pending int
-	stop    chan struct{}
-	done    chan struct{}
+// timelineBucketSeconds keeps timeline.csv bounded for multi-day runs: at most
+// roughly 2000-3000 bucket rows regardless of duration or request rate.
+func timelineBucketSeconds(totalDuration time.Duration) int {
+	seconds := int(totalDuration.Seconds())
+	if seconds <= 0 {
+		seconds = 3600
+	}
+	bucket := (seconds + 1999) / 2000
+	if bucket < 1 {
+		bucket = 1
+	}
+	if bucket > 60 {
+		bucket = 60
+	}
+	return bucket
 }
 
-func newStepTimelineWriter(outputDir string) (*stepTimelineWriter, error) {
+type stepTimelineBucket struct {
+	start      time.Time
+	phase      string
+	samples    int
+	success    int
+	fail       int
+	latencySum int64
+	latencies  []int64
+	lastAt     time.Time
+}
+
+type stepTimelineWriter struct {
+	mu        sync.Mutex
+	file      *os.File
+	writer    *csv.Writer
+	bucketSec int
+	bucketMs  int64
+	buckets   map[int64]*stepTimelineBucket
+	latestKey int64
+	stop      chan struct{}
+	done      chan struct{}
+}
+
+func newStepTimelineWriter(outputDir string, totalDuration time.Duration) (*stepTimelineWriter, error) {
 	if strings.TrimSpace(outputDir) == "" {
 		return nil, nil
 	}
@@ -195,8 +268,17 @@ func newStepTimelineWriter(outputDir string) (*stepTimelineWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &stepTimelineWriter{file: file, writer: csv.NewWriter(file), stop: make(chan struct{}), done: make(chan struct{})}
-	if err := w.writer.Write([]string{"at", "phase", "step", "success", "latency_ms", "status_code", "error_type", "error_msg"}); err != nil {
+	bucketSec := timelineBucketSeconds(totalDuration)
+	w := &stepTimelineWriter{
+		file:      file,
+		writer:    csv.NewWriter(file),
+		bucketSec: bucketSec,
+		bucketMs:  int64(bucketSec) * 1000,
+		buckets:   map[int64]*stepTimelineBucket{},
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	if err := w.writer.Write([]string{"at", "bucket_sec", "phase", "step", "samples", "success", "fail", "avg_ms", "p95_ms", "p99_ms", "error_type", "error_msg"}); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
@@ -215,18 +297,86 @@ func (w *stepTimelineWriter) write(metric StepMetric) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if err := w.writer.Write([]string{
-		metric.At.Format(time.RFC3339Nano), metric.Phase, metric.Step,
-		strconv.FormatBool(metric.Success), strconv.FormatInt(metric.LatencyMs, 10),
-		strconv.Itoa(metric.StatusCode), metric.ErrorType, metric.ErrorMsg,
-	}); err != nil {
-		return err
+	key := (metric.At.UnixMilli() / w.bucketMs) * w.bucketMs
+	bucket := w.buckets[key]
+	if bucket == nil {
+		bucket = &stepTimelineBucket{start: time.UnixMilli(key).UTC(), phase: metric.Phase}
+		w.buckets[key] = bucket
 	}
-	w.pending++
-	if w.pending >= timelineFlushRows {
-		return w.flushLocked()
+	if bucket.phase == "" && metric.Phase != "" {
+		bucket.phase = metric.Phase
 	}
-	return nil
+	bucket.samples++
+	if metric.Success {
+		bucket.success++
+		bucket.latencySum += metric.LatencyMs
+		bucket.latencies = append(bucket.latencies, metric.LatencyMs)
+	} else {
+		bucket.fail++
+	}
+	if metric.At.After(bucket.lastAt) {
+		bucket.lastAt = metric.At
+	}
+	if key > w.latestKey {
+		w.latestKey = key
+	}
+	// Emit closed buckets eagerly; two recent buckets stay open for out-of-order writes.
+	if w.latestKey > 0 {
+		cutoff := w.latestKey - w.bucketMs
+		for k := range w.buckets {
+			if k < cutoff {
+				w.writeBucketLocked(w.buckets[k])
+				delete(w.buckets, k)
+			}
+		}
+	}
+	return w.writer.Error()
+}
+
+func (w *stepTimelineWriter) writeBucketLocked(bucket *stepTimelineBucket) {
+	if bucket == nil || bucket.samples == 0 {
+		return
+	}
+	avgMs := 0.0
+	p95Ms := 0.0
+	p99Ms := 0.0
+	if bucket.success > 0 {
+		avgMs = float64(bucket.latencySum) / float64(bucket.success)
+		p95Ms, p99Ms = latencyPercentiles(bucket.latencies)
+	}
+	_ = w.writer.Write([]string{
+		bucket.start.Format(time.RFC3339),
+		strconv.Itoa(w.bucketSec),
+		bucket.phase,
+		"",
+		strconv.Itoa(bucket.samples),
+		strconv.Itoa(bucket.success),
+		strconv.Itoa(bucket.fail),
+		strconv.FormatFloat(avgMs, 'f', 2, 64),
+		strconv.FormatFloat(p95Ms, 'f', 2, 64),
+		strconv.FormatFloat(p99Ms, 'f', 2, 64),
+		"",
+		"",
+	})
+}
+
+func latencyPercentiles(values []int64) (float64, float64) {
+	if len(values) == 0 {
+		return 0, 0
+	}
+	sorted := append([]int64(nil), values...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	percentile := func(p float64) float64 {
+		index := int(math.Ceil((p/100)*float64(len(sorted)))) - 1
+		if index < 0 {
+			index = 0
+		}
+		if index >= len(sorted) {
+			index = len(sorted) - 1
+		}
+		return float64(sorted[index])
+	}
+	return percentile(95), percentile(99)
 }
 
 func (w *stepTimelineWriter) flushLoop() {
@@ -237,7 +387,15 @@ func (w *stepTimelineWriter) flushLoop() {
 		select {
 		case <-ticker.C:
 			w.mu.Lock()
-			_ = w.flushLocked()
+			nowMs := time.Now().UnixMilli()
+			for k, bucket := range w.buckets {
+				// Keep one bucket of grace for late-arriving metrics.
+				if nowMs >= k+2*w.bucketMs {
+					w.writeBucketLocked(bucket)
+					delete(w.buckets, k)
+				}
+			}
+			w.writer.Flush()
 			w.mu.Unlock()
 		case <-w.stop:
 			return
@@ -246,8 +404,16 @@ func (w *stepTimelineWriter) flushLoop() {
 }
 
 func (w *stepTimelineWriter) flushLocked() error {
+	keys := make([]int64, 0, len(w.buckets))
+	for k := range w.buckets {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	for _, k := range keys {
+		w.writeBucketLocked(w.buckets[k])
+		delete(w.buckets, k)
+	}
 	w.writer.Flush()
-	w.pending = 0
 	return w.writer.Error()
 }
 

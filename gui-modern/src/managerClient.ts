@@ -1,4 +1,5 @@
 import { beginDispatchProgress, endDispatchProgress } from "./dispatchProgress";
+import { compactHistoryRecordForManager, type RunHistoryRecord } from "./runHistory";
 
 export interface Agent {
   id: string;
@@ -719,13 +720,63 @@ export async function listManagerHistory<T = unknown>(managerBase: string): Prom
   return Array.isArray(data.records) ? data.records : [];
 }
 
-export async function upsertManagerHistory(managerBase: string, record: unknown): Promise<void> {
+const HISTORY_SYNC_RUNNING_INTERVAL_MS = 30_000;
+const historySyncLastSent = new Map<string, number>();
+const historySyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const historySyncPending = new Map<string, { managerBase: string; record: unknown }>();
+
+function isTerminalHistoryStatus(status: unknown): boolean {
+  const value = String(status || "").toLowerCase();
+  return value === "done" || value === "failed" || value === "stopped" || value === "cancelled" || value === "canceled";
+}
+
+async function sendManagerHistory(managerBase: string, record: unknown): Promise<void> {
   const resp = await fetchWithContext(`${trimBaseUrl(managerBase)}/api/history/upsert`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(record)
   });
   if (!resp.ok) throw new Error(`历史任务保存失败: HTTP ${resp.status} | ${await resp.text()}`);
+}
+
+function flushPendingManagerHistory(id: string): void {
+  historySyncTimers.delete(id);
+  const pending = historySyncPending.get(id);
+  historySyncPending.delete(id);
+  if (!pending) return;
+  historySyncLastSent.set(id, Date.now());
+  void sendManagerHistory(pending.managerBase, pending.record).catch((error) => {
+    console.warn("历史任务同步失败（稍后更新会重试）", error);
+  });
+}
+
+export async function upsertManagerHistory(managerBase: string, record: unknown): Promise<void> {
+  const raw = record as Partial<RunHistoryRecord> | null | undefined;
+  const compacted = raw && typeof raw === "object" ? compactHistoryRecordForManager(raw as RunHistoryRecord) : record;
+  const id = String((compacted as any)?.id || "");
+  if (!id) return sendManagerHistory(managerBase, compacted);
+  const terminal = isTerminalHistoryStatus((compacted as any)?.status);
+  if (terminal) {
+    const timer = historySyncTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      historySyncTimers.delete(id);
+    }
+    historySyncPending.delete(id);
+    historySyncLastSent.set(id, Date.now());
+    return sendManagerHistory(managerBase, compacted);
+  }
+  const now = Date.now();
+  const lastSent = historySyncLastSent.get(id) || 0;
+  if (now - lastSent >= HISTORY_SYNC_RUNNING_INTERVAL_MS) {
+    historySyncLastSent.set(id, now);
+    return sendManagerHistory(managerBase, compacted);
+  }
+  historySyncPending.set(id, { managerBase, record: compacted });
+  if (!historySyncTimers.has(id)) {
+    const delay = Math.max(1000, HISTORY_SYNC_RUNNING_INTERVAL_MS - (now - lastSent));
+    historySyncTimers.set(id, setTimeout(() => flushPendingManagerHistory(id), delay));
+  }
 }
 
 export async function deleteManagerHistory(managerBase: string, id: string): Promise<void> {
