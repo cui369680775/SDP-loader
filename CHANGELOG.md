@@ -1705,3 +1705,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Split monitoring evidence into cross-node comparison and per-node detail sections, with consistent unit scaling and configurable node labels
 - Flag unmatched-scenario failures and missing failure-detail data instead of claiming no obvious control-layer anomaly
 - Update report tests for vector charts, node grouping, control trends, KPI cards, screenshot fallback, and anomaly messaging
+
+## 2026-12-17 :: c9c3c39 :: fix(runtime): use wall-clock elapsed time for observation timers
+
+- Replace the background-throttled incremental elapsedSec counter with wall-clock job timing derived from startedAt/finishedAt and Agent summary elapsed_sec
+- Use the same elapsed source for the control-layer actual-duration tile and current-stage footnote, and freeze terminal jobs at the Agent-reported duration
+- Refresh live clock ticks immediately on visibilitychange/focus/pageshow and include active execution jobs in the live-tick lifecycle
+- Add regression coverage for running wall-clock elapsed time and stopped jobs missing finished_at
