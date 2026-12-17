@@ -125,7 +125,7 @@ import {
   signedNumber,
   roundNumber,
   mixedReadyDiagnostics,
-  secondsBetween,
+  jobElapsedSeconds,
   formatDurationSec,
   jobsTimingTile,
   valueWithDelta,
@@ -288,6 +288,7 @@ type AppShellJmxV5SetupControllerDependencies = Pick<
   | "csvPathPreview"
   | "elapsedSec"
   | "setElapsedSec"
+  | "liveClockTick"
   | "setLiveClockTick"
   | "setEditingTemplate"
   | "editingTemplate"
@@ -381,7 +382,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
     newStepTemplateId, runOrder, setRunOrder, setRunEnabled, runEnabled,
     summaryRaw, setPreview, preview, setPreviewFileName, previewFileName,
     running, csvContent, setCsvContent, csvName, setCsvName,
-    setCsvSource, csvPathPreview, elapsedSec, setElapsedSec, setLiveClockTick,
+    setCsvSource, csvPathPreview, elapsedSec, setElapsedSec, liveClockTick, setLiveClockTick,
     setEditingTemplate, editingTemplate, setTemplateModalOpen, setAgentPolicyTarget, agentPolicyTarget,
     setAgentPolicyRoles, agentPolicyRoles, setAgentPolicyLabels, agentPolicyLabels, setAgentPolicySaving,
     setDebugResult, setStepConfigOpen, setEditingStepIndex, editingStepIndex, setEditingStepDraft,
@@ -677,7 +678,8 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       }))
       : [{ id: "fixed", name: "固定并发", durationSec: Math.max(1, controlLoadTotalDuration || Number(model.run.durationSec || 0)), concurrency: Math.max(1, Number(model.run.concurrency || 0)) }];
     const continuousStaircase = controlLoadPlan.model === "staircase" && jobs.length > 0 && jobs.every((job) => !job.phaseId);
-    const totalElapsedSec = Math.max(...jobs.map((job) => secondsBetween(job.startedAt, job.finishedAt)), 0) || elapsedSec;
+    const elapsedForJob = (job: ExecutionJob) => jobElapsedSeconds(job, liveClockTick);
+    const totalElapsedSec = Math.max(...jobs.map(elapsedForJob), 0) || Number((summaryRaw as any)?.elapsed_sec || 0) || elapsedSec;
     // 阶段推进必须用终态判定 + 不回卷，否则页面会在跑完后回到阶段 1 再跑一轮，
     // 把样本数与 TPS 放大。判定逻辑见 resolveStaircaseCursor 及其单测。
     const staircaseCompleted = continuousStaircase && jobs.every((job) => isTerminalJobStatus(job.status));
@@ -697,10 +699,10 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
       ? jobs.filter((job) => job.phaseId === currentStage.id)
       : jobs;
     const currentSummary = mergeSummaries(currentJobs.map((job) => job.summary));
-    const elapsedFromJobs = Math.max(...currentJobs.map((job) => secondsBetween(job.startedAt, job.finishedAt)), 0);
+    const elapsedFromJobs = Math.max(...currentJobs.map(elapsedForJob), 0);
     const elapsedSecValue = continuousStaircase
       ? phaseElapsedSec
-      : elapsedFromJobs || Number(currentSummary?.elapsed_sec || 0) || elapsedSec;
+      : elapsedFromJobs || Number(currentSummary?.elapsed_sec || 0) || Number((summaryRaw as any)?.elapsed_sec || 0) || elapsedSec;
     const plannedSecValue = Math.max(1, Number(currentStage?.durationSec || controlLoadTotalDuration || model.run.durationSec || 0));
     const continuousSummary = continuousStaircase ? mergeSummaries(jobs.map((job) => job.summary)) : null;
     const stageRows = configuredStages.map((stage) => {
@@ -745,7 +747,7 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
         error: job.error || mixedJobErrorDetail(job)
       }))
     };
-  }, [controlLoadPlan, controlLoadTotalDuration, elapsedSec, executionJobs, model.run.concurrency, model.run.durationSec, summaryRaw]);
+  }, [controlLoadPlan, controlLoadTotalDuration, elapsedSec, executionJobs, liveClockTick, model.run.concurrency, model.run.durationSec, summaryRaw]);
 
   const phaseFromAllJobs = (quicJobs: ExecutionJob[], tunnels: TunnelExecutionJob[]): RunPhase => {
     const normalize = (s: unknown) => {
@@ -1071,27 +1073,28 @@ export function useAppShellJmxV5SetupController(dependencies: AppShellJmxV5Setup
   };
 
   useEffect(() => {
-    let timer: number | null = null;
-    if (running) {
-      timer = window.setInterval(() => {
-        setElapsedSec((prev) => prev + 1);
-      }, 1000);
-    }
-    return () => {
-      if (timer) window.clearInterval(timer);
-    };
-  }, [running]);
-
-  useEffect(() => {
     const hasLiveTask = running || businessRunning || tunnelRunning || wireGuardClientsRunning || compositeRunning
+      || executionJobs.some((job) => !isTerminalJobStatus(job.status))
       || businessJobs.some((job) => !isTerminalJobStatus(job.status))
       || wireGuardObserveJobs.some((job) => !isTerminalJobStatus(job.status))
       || (Array.isArray(tunnelJobs) && tunnelJobs.some((job) => !isTerminalJobStatus(job.status)));
     if (!hasLiveTask) return;
-    setLiveClockTick(Date.now());
-    const timer = window.setInterval(() => setLiveClockTick(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [businessJobs, businessRunning, compositeRunning, running, tunnelJobs, tunnelRunning, wireGuardClientsRunning, wireGuardObserveJobs]);
+    const syncClock = () => setLiveClockTick(Date.now());
+    syncClock();
+    const timer = window.setInterval(syncClock, 1000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") syncClock();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", syncClock);
+    window.addEventListener("pageshow", syncClock);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", syncClock);
+      window.removeEventListener("pageshow", syncClock);
+    };
+  }, [businessJobs, businessRunning, compositeRunning, executionJobs, running, tunnelJobs, tunnelRunning, wireGuardClientsRunning, wireGuardObserveJobs]);
 
   useEffect(() => {
     return () => {

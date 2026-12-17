@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bindCategrafNodeToAgent, categrafReceiverEndpoint, categrafReceiverUrlForCoordinator, knownAgentForCategrafReceiver, monitoringNodeDisplayName, resolvedCategrafReceiverUrl, resolveCategrafNodeBindings, tunnelTcpReliabilityChartOption } from "./AppShellJmxV5Shared";
+import { bindCategrafNodeToAgent, categrafReceiverEndpoint, categrafReceiverUrlForCoordinator, jobElapsedSeconds, knownAgentForCategrafReceiver, monitoringNodeDisplayName, resolvedCategrafReceiverUrl, resolveCategrafNodeBindings, tunnelTcpReliabilityChartOption } from "./AppShellJmxV5Shared";
 import type { Agent } from "./managerClient";
 import type { MonitoringNodeConfig } from "./monitoringTypes";
 import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
@@ -79,6 +79,23 @@ describe("Categraf monitoring node names", () => {
       node_id: "node-2", source: "categraf", categraf_agent_id: "removed-agent", display_name: "认证集群入口"
     };
     expect(bindCategrafNodeToAgent(node, newCollector.id, [newCollector]).display_name).toBe("认证集群入口");
+  });
+});
+
+describe("runtime observation elapsed seconds", () => {
+  it("uses the absolute clock for running jobs instead of incremental ticks", () => {
+    expect(jobElapsedSeconds({
+      status: "running",
+      startedAt: "2026-12-17T00:00:00.000Z"
+    }, Date.parse("2026-12-17T00:51:08.000Z"))).toBe(3068);
+  });
+
+  it("freezes stopped jobs at summary elapsed time when finishedAt is missing", () => {
+    expect(jobElapsedSeconds({
+      status: "stopped",
+      startedAt: "2026-12-17T00:00:00.000Z",
+      summary: { elapsed_sec: 3068 }
+    }, Date.parse("2026-12-17T04:46:31.000Z"))).toBe(3068);
   });
 });
 

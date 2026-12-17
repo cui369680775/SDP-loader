@@ -355,7 +355,7 @@ export function useAppShellJmxV5Controller() {
     newStepTemplateId, runOrder, setRunOrder, setRunEnabled, runEnabled,
     summaryRaw, setPreview, preview, setPreviewFileName, previewFileName,
     running, csvContent, setCsvContent, csvName, setCsvName,
-    setCsvSource, csvPathPreview, elapsedSec, setElapsedSec, setLiveClockTick,
+    setCsvSource, csvPathPreview, elapsedSec, setElapsedSec, liveClockTick, setLiveClockTick,
     setEditingTemplate, editingTemplate, setTemplateModalOpen, setAgentPolicyTarget, agentPolicyTarget,
     setAgentPolicyRoles, agentPolicyRoles, setAgentPolicyLabels, agentPolicyLabels, setAgentPolicySaving,
     setDebugResult, setStepConfigOpen, setEditingStepIndex, editingStepIndex, setEditingStepDraft,

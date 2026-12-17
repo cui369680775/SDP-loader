@@ -910,15 +910,22 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     for (const job of currentJobs) {
       try {
         const data = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/status?log_tail=120`) as RemoteStatusResponse;
+        const nextStatus = data.status || job.status;
+        const nextSummary = data.summary || job.summary;
+        const terminal = isTerminalJobStatus(nextStatus);
+        const finishedAt = normalizeFinishedAt(data.finished_at)
+          || normalizeFinishedAt((nextSummary as any)?.run_ended_at)
+          || normalizeFinishedAt(job.finishedAt)
+          || (terminal ? new Date().toISOString() : undefined);
         nextJobs.push({
           ...job,
-          status: data.status || job.status,
+          status: nextStatus,
 			startedAt: job.startedAt || data.started_at,
-          finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt(job.finishedAt),
+          finishedAt,
           error: data.error || "",
           command: data.command || job.command,
           outputDir: data.output_dir || job.outputDir,
-          summary: data.summary || job.summary
+          summary: nextSummary
         });
       } catch (e) {
         const detail = (e as Error).message;
@@ -1508,6 +1515,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       setActiveHistoryId(historyId);
       activeHistoryIdRef.current = historyId;
       setBusinessPhase("running");
+      setLiveClockTick(Date.now());
       setBusinessLog((prev) => [
         ...prev,
         `执行端: ${targets.map((target) => `${target.label}(weight=${target.weight})`).join(", ")}`,
@@ -4263,6 +4271,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     }
     setTunnelPhase("starting");
     setTunnelRunning(true);
+    setLiveClockTick(Date.now());
     setTunnelJobs([]);
     setTunnelSummaries([]);
     setTunnelSamples([]);
@@ -4840,6 +4849,7 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
       setRunning(true);
       setRunPhase("running");
       setElapsedSec(0);
+      setLiveClockTick(Date.now());
       setTargetDuration(controlLoadTotalDuration || model.run.durationSec);
       setRemoteStatus(jobs.map((job) => `${job.label}:${job.status}`).join(" | "));
       syncExecLog(() => [
@@ -4999,6 +5009,7 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
     compositeRunningRef.current = true;
     setCompositeRunning(true);
     setCompositePhase("starting");
+    setLiveClockTick(Date.now());
     setCompositeLog([`开始真实业务场景压测 ${new Date().toLocaleString()}`]);
     setRunDomain("composite");
     setResultSource("");

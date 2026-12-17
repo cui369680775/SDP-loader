@@ -446,7 +446,6 @@ export function AppShellJmxV5ContentB() {
     effectiveRealBusinessOutputs,
     effectiveRealBusinessOutputsWithAssets,
     effectiveRealBusinessSteps,
-    elapsedSec,
     enabledRealBusinessScenarios,
     ensureDesktopLocalServices,
     ensureLocalAgent,
@@ -3579,7 +3578,7 @@ export function AppShellJmxV5ContentB() {
                             tone={runPhase === "failed" ? "error" : running ? "brand" : runPhase === "done" ? "success" : "default"}
                           />
                           <MetricTile label="计划总时长" value={targetDuration || controlLoadTotalDuration || 0} suffix="s" />
-                          <MetricTile label="实际执行时长" value={elapsedSec} suffix="s" />
+                          <MetricTile label="实际执行时长" value={controlLiveObservation?.elapsedSec || 0} suffix="s" />
                           <MetricTile label="任务 Agent 数" value={new Set((controlLiveObservation?.jobRows || []).map((job) => job.agent)).size} />
                           <MetricTile
                             label="当前阶段"

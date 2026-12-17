@@ -318,7 +318,7 @@ export function realBusinessDeadlineBudget(input: RealBusinessDeadlineBudgetInpu
 }
 
 export function summarizeJobTiming(
-  jobs: Array<{ status: string; startedAt?: string; finishedAt?: string; durationSec?: number; localStartedAtMs?: number }>,
+  jobs: Array<{ status: string; startedAt?: string; finishedAt?: string; durationSec?: number; localStartedAtMs?: number; summary?: { elapsed_sec?: number } }>,
   nowMs = Date.now()
 ): { elapsedSec: number; plannedSec: number; remainingSec: number; running: boolean } {
   if (!jobs.length) return { elapsedSec: 0, plannedSec: 0, remainingSec: 0, running: false };
@@ -328,6 +328,10 @@ export function summarizeJobTiming(
   const elapsedSec = Math.max(0, ...source.map((job) => {
     // Go 零时间 finished_at 已在入库时清洗，这里再归一化一次兜底（历史记录/旧状态可能残留）
     const finishedAt = normalizeFinishedAt(job.finishedAt);
+    const reportedElapsed = Number(job.summary?.elapsed_sec);
+    if (isTerminalJobStatus(job.status) && Number.isFinite(reportedElapsed) && reportedElapsed > 0) {
+      return Math.floor(reportedElapsed);
+    }
     if (isTerminalJobStatus(job.status) && !finishedAt) return plannedSec;
     // 优先使用本地启动时间戳计算运行中耗时，避免远程 Agent 时钟超前导致 endMs < startMs 锁死在 0 秒
     if (job.localStartedAtMs && !finishedAt && Number.isFinite(job.localStartedAtMs)) {

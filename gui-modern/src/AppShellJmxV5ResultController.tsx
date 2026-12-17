@@ -123,6 +123,7 @@ import {
   roundNumber,
   mixedReadyDiagnostics,
   secondsBetween,
+  jobElapsedSeconds,
   formatDurationSec,
   jobsTimingTile,
   valueWithDelta,
@@ -1396,7 +1397,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     const currentJobs = activeJobs.length ? activeJobs : lastPhaseJobs;
     const currentSummary = mergeBusinessSummaries(currentJobs.map((job) => job.summary), "parallel") || {};
     const currentOverview = businessOverview(currentSummary);
-		const elapsedSec = Math.max(Number(currentSummary.elapsed_sec || 0), ...currentJobs.map((job) => secondsBetween(job.startedAt, job.finishedAt, liveClockTick)), 0);
+		const elapsedSec = Math.max(Number(currentSummary.elapsed_sec || 0), ...currentJobs.map((job) => jobElapsedSeconds(job, liveClockTick)), 0);
 		const plannedSec = Math.max(Number(currentSummary.planned_duration_sec || 0), ...currentJobs.map((job) => Number(job.durationSec || 0)), 0);
     return {
       jobRows: currentJobs,
@@ -1420,9 +1421,21 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 	const [wireGuardElapsedTick, setWireGuardElapsedTick] = useState(Date.now());
 	useEffect(() => {
 		if (!wireGuardBusinessActive) return;
-		setWireGuardElapsedTick(Date.now());
-		const timer = window.setInterval(() => setWireGuardElapsedTick(Date.now()), 1000);
-		return () => window.clearInterval(timer);
+		const syncTick = () => setWireGuardElapsedTick(Date.now());
+		syncTick();
+		const timer = window.setInterval(syncTick, 1000);
+		const onVisibilityChange = () => {
+			if (document.visibilityState === "visible") syncTick();
+		};
+		document.addEventListener("visibilitychange", onVisibilityChange);
+		window.addEventListener("focus", syncTick);
+		window.addEventListener("pageshow", syncTick);
+		return () => {
+			window.clearInterval(timer);
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+			window.removeEventListener("focus", syncTick);
+			window.removeEventListener("pageshow", syncTick);
+		};
 	}, [wireGuardBusinessActive]);
 
   const wireGuardAuditReportRows = useMemo((): WireGuardClientAuditReportRow[] => {
@@ -1478,9 +1491,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
 		const currentJobs = activeJobs.length ? activeJobs : (lastPhaseID ? wireGuardBusinessJobs.filter((job) => job.phaseId === lastPhaseID) : wireGuardBusinessJobs);
 		const summary = mergeBusinessSummaries(currentJobs.map((job) => job.summary), "parallel") || {};
 		const overview = businessOverview(summary);
-		const elapsedSec = !activeJobs.length && currentJobs.every((job) => job.startedAt && job.finishedAt)
-			? Math.max(...currentJobs.map((job) => secondsBetween(job.startedAt, job.finishedAt)), Number(summary.elapsed_sec || 0), 0)
-			: Math.max(Number(summary.elapsed_sec || 0), ...currentJobs.map((job) => secondsBetween(job.startedAt, job.finishedAt, wireGuardElapsedTick)), 0);
+		const elapsedSec = Math.max(Number(summary.elapsed_sec || 0), ...currentJobs.map((job) => jobElapsedSeconds(job, wireGuardElapsedTick)), 0);
 		const plannedSec = Math.max(Number(summary.planned_duration_sec || 0), ...currentJobs.map((job) => Number(job.durationSec || 0)), wireGuardBusinessConfiguredPlanSec, 0);
 		const activeClients = currentJobs.reduce((sum, job) => sum + Number(job.summary?.active_clients ?? job.concurrency ?? 0), 0);
 		const completedClients = currentJobs.reduce((sum, job) => sum + Number(job.summary?.completed_clients || 0), 0);
@@ -1987,10 +1998,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     const reportedElapsedSec = Number(sourceSummary.elapsed_sec || 0);
     const plannedSecValue = Number(sourceSummary.planned_duration_sec || sourceSummary.real_business?.planned_duration_sec || realBusinessPlannedDurationSec || 0);
     const activeMixedJobs = mixedJobs.filter((job) => !isTerminalJobStatus(job.status));
-    const elapsedSecValue = Math.max(reportedElapsedSec, ...mixedJobs.map((job) => {
-      if (isTerminalJobStatus(job.status) && !job.finishedAt) return reportedElapsedSec;
-      return secondsBetween(job.startedAt, job.finishedAt, liveClockTick);
-    }), 0);
+    const elapsedSecValue = Math.max(reportedElapsedSec, ...mixedJobs.map((job) => jobElapsedSeconds(job, liveClockTick)), 0);
     const sourceScenarioResults = Array.isArray(sourceSummary.scenario_results) ? sourceSummary.scenario_results : [];
     const scenarioBusinessRequests = sourceScenarioResults.reduce((acc: number, item: any) => acc + Number(item?.business?.total_requests || 0), 0);
     const scenarioBusinessRps = sourceScenarioResults.reduce((acc: number, item: any) => acc + Number(item?.business?.business_rps || item?.stages?.business?.rps || 0), 0)

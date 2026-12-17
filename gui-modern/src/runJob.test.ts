@@ -159,6 +159,22 @@ describe("summarizeJobTiming", () => {
     });
   });
 
+  it("freezes terminal elapsed time at the Agent summary duration when finishedAt is missing", () => {
+    const jobs = [{
+      status: "stopped",
+      startedAt: "2026-08-17T00:00:00.000Z",
+      durationSec: 172800,
+      summary: { elapsed_sec: 3068 }
+    }];
+
+    expect(summarizeJobTiming(jobs, Date.parse("2026-08-17T04:46:31.000Z"))).toEqual({
+      elapsedSec: 3068,
+      plannedSec: 172800,
+      remainingSec: 0,
+      running: false
+    });
+  });
+
   it("handles clock drift for finished jobs using localStartedAtMs or falling back to plannedSec", () => {
     // 跨机时间漂移导致 finishedAt < startedAt，但有 localStartedAtMs
     const localStart = Date.parse("2026-08-17T00:00:00.000Z");

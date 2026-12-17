@@ -990,6 +990,31 @@ export function secondsBetween(start?: string, end?: string, nowMs = Date.now())
   return Math.floor((endMs - startMs) / 1000);
 }
 
+/**
+ * Wall-clock elapsed time for one runtime-observation job.
+ * Running jobs use the absolute clock (so background-tab timer throttling cannot
+ * slow the counter); terminal jobs use the Agent summary duration when present
+ * and otherwise freeze at their finish timestamp instead of continuing to grow.
+ */
+export function jobElapsedSeconds(
+  job: { status?: string; startedAt?: string; finishedAt?: string; localStartedAtMs?: number; summary?: { elapsed_sec?: number } },
+  nowMs = Date.now()
+): number {
+  const terminal = isTerminalJobStatus(String(job.status || ""));
+  const reported = Number(job.summary?.elapsed_sec);
+  const hasReported = Number.isFinite(reported) && reported >= 0;
+  if (terminal) {
+    if (hasReported && reported > 0) return Math.floor(reported);
+    const finishedAt = normalizeFinishedAt(job.finishedAt);
+    if (finishedAt) return secondsBetween(job.startedAt, finishedAt, nowMs);
+    return 0;
+  }
+  const live = job.localStartedAtMs && Number.isFinite(job.localStartedAtMs)
+    ? Math.max(0, Math.floor((nowMs - job.localStartedAtMs) / 1000))
+    : secondsBetween(job.startedAt, undefined, nowMs);
+  return Math.max(live, hasReported ? Math.floor(reported) : 0);
+}
+
 export function formatDurationSec(value: unknown): string {
   const total = Math.max(0, Math.floor(Number(value || 0)));
   const min = Math.floor(total / 60);
