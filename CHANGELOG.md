@@ -1712,3 +1712,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Use the same elapsed source for the control-layer actual-duration tile and current-stage footnote, and freeze terminal jobs at the Agent-reported duration
 - Refresh live clock ticks immediately on visibilitychange/focus/pageshow and include active execution jobs in the live-tick lifecycle
 - Add regression coverage for running wall-clock elapsed time and stopped jobs missing finished_at
+
+## 2026-12-17 :: 446aef4 :: fix(mcp): bundle sdp-perf-mcp and support https manager loopback
+
+- Build and include sdp-perf-mcp in the Linux Manager bundle, pass -mcp-bin in run-manager.sh and install-manager.sh, and verify executable permissions
+- Resolve Manager loopback URL as https when web TLS is enabled so the managed MCP child talks to the same listener as the web UI
+- Allow the stdio MCP client to trust a self-signed certificate only for loopback https targets, preserving normal certificate checks for remote endpoints
+- Add tests for HTTPS loopback manager resolution and self-signed loopback MCP client calls
