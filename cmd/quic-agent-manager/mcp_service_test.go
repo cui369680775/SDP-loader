@@ -120,3 +120,10 @@ func TestManagerPortFromListenAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalManagerURLUsesHTTPSInWebTLSMode(t *testing.T) {
+	s := &Server{listenAddr: "0.0.0.0:60443", webTLS: true}
+	if got := s.localManagerURL(); got != "https://127.0.0.1:60443" {
+		t.Fatalf("web TLS local manager URL = %q, want https", got)
+	}
+}

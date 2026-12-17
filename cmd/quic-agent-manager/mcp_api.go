@@ -105,9 +105,14 @@ func validateMCPHTTPToken(token string) error {
 
 // localManagerURL is what the MCP child must call. It is always loopback: the
 // child runs on this host, and advertising the public URL would fail whenever
-// DNS or a reverse proxy is not reachable from the Manager itself.
+// DNS or a reverse proxy is not reachable from the Manager itself. Web mode
+// serves HTTPS on the Manager port, so the child must use the same scheme.
 func (s *Server) localManagerURL() string {
-	return "http://127.0.0.1:" + s.managerPort()
+	scheme := "http"
+	if s.webTLS {
+		scheme = "https"
+	}
+	return scheme + "://127.0.0.1:" + s.managerPort()
 }
 
 func (s *Server) managerPort() string {

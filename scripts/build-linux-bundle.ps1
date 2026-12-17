@@ -79,6 +79,8 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "go build agentctl failed with exit code $LASTEXITCODE" }
   & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "sdp-perf") .\cmd\sdp-perf
   if ($LASTEXITCODE -ne 0) { throw "go build sdp-perf failed with exit code $LASTEXITCODE" }
+  & $GoExe build -buildvcs=false -trimpath -ldflags="-s -w" -o (Join-Path $bundle "sdp-perf-mcp") .\cmd\sdp-perf-mcp
+  if ($LASTEXITCODE -ne 0) { throw "go build sdp-perf-mcp failed with exit code $LASTEXITCODE" }
 
   # Web 模式的前端产物。Manager 用 -web-dir 指向这个目录，所以它必须和
   # quic-agent-manager 一起发布；只发二进制会得到一个打不开的服务。
@@ -256,7 +258,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 PORT="${SDP_MANAGER_PORT:-60443}"
 BIND="${SDP_MANAGER_BIND:-0.0.0.0}"
 mkdir -p "$ROOT/manager-data" "$ROOT/remote-jobs"
-  chmod +x "$ROOT/quic-agent-manager" "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/sdp-perf"
+  chmod +x "$ROOT/quic-agent-manager" "$ROOT/quic-loader" "$ROOT/business-loader" "$ROOT/seed-loader" "$ROOT/wg-loader" "$ROOT/quic-remote-agent" "$ROOT/agentctl" "$ROOT/sdp-perf" "$ROOT/sdp-perf-mcp"
 WEB_ARGS=()
 if [ -d "$ROOT/web" ]; then
   WEB_ARGS=(-web -web-dir "$ROOT/web")
@@ -275,11 +277,12 @@ exec "$ROOT/quic-agent-manager" \
   -local-loader-bin "$ROOT/quic-loader" \
   -local-business-loader-bin "$ROOT/business-loader" \
   -local-seed-loader-bin "$ROOT/seed-loader" \
+  -mcp-bin "$ROOT/sdp-perf-mcp" \
   -local-work-dir "$ROOT/remote-jobs"
 '@
   Write-LinuxShellText -Text $runMgr -Destination (Join-Path $bundle "run-manager.sh")
 
-  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "install-agent.sh", "install-manager.sh", "install.sh", "uninstall.sh", "run-agent.sh", "run-manager.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
+  $fileNames = @("quic-loader", "business-loader", "seed-loader", "wg-loader", "quic-remote-agent", "quic-agent-manager", "agentctl", "sdp-perf", "sdp-perf-mcp", "install-agent.sh", "install-manager.sh", "install.sh", "uninstall.sh", "run-agent.sh", "run-manager.sh", "assets\categraf-v0.5.17-linux-amd64.tar.gz", "assets\categraf-v0.5.17-linux-arm64.tar.gz")
   if ($iperfBundled) {
     $fileNames += "iperf3"
   }

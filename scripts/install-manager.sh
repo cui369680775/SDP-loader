@@ -63,7 +63,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
-for required in quic-agent-manager web/index.html; do
+for required in quic-agent-manager sdp-perf-mcp web/index.html; do
   if [ ! -e "$SRC/$required" ]; then
     echo "安装包不完整，缺少：$SRC/$required" >&2
     echo "请先解压完整的 tar.gz 包，并在解压目录里执行本脚本。" >&2
@@ -111,7 +111,7 @@ if [ "$SRC" != "$INSTALL_DIR" ]; then
 fi
 
 for executable in \
-  quic-agent-manager quic-remote-agent quic-loader business-loader seed-loader \
+  quic-agent-manager sdp-perf-mcp quic-remote-agent quic-loader business-loader seed-loader \
   wg-loader wireguard-go iperf3 agentctl sdp-perf \
   run-manager.sh run-agent.sh install.sh install-agent.sh uninstall.sh; do
   [ -f "$INSTALL_DIR/$executable" ] && chmod 0755 "$INSTALL_DIR/$executable"
@@ -181,6 +181,7 @@ ExecStart=$INSTALL_DIR/quic-agent-manager \\
   -local-loader-bin $INSTALL_DIR/quic-loader \\
   -local-business-loader-bin $INSTALL_DIR/business-loader \\
   -local-seed-loader-bin $INSTALL_DIR/seed-loader \\
+  -mcp-bin $INSTALL_DIR/sdp-perf-mcp \\
   -local-work-dir $INSTALL_DIR/remote-jobs
 Restart=on-failure
 RestartSec=3

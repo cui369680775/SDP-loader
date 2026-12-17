@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,10 +27,27 @@ type ManagerClient struct {
 }
 
 func NewManagerClient(base string) *ManagerClient {
+	client := &http.Client{Timeout: 30 * time.Second}
+	if parsed, err := url.Parse(strings.TrimSpace(base)); err == nil && parsed.Scheme == "https" && isLoopbackHost(parsed.Hostname()) {
+		// The Manager's web mode uses a self-signed loopback certificate for
+		// its managed MCP child. Skip verification only for loopback targets;
+		// remote https endpoints keep normal certificate verification.
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+		client.Transport = transport
+	}
 	return &ManagerClient{
 		base: strings.TrimRight(base, "/"),
-		http: &http.Client{Timeout: 30 * time.Second},
+		http: client,
 	}
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(strings.TrimSpace(host), "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	return ip != nil && ip.IsLoopback()
 }
 
 // WithAuthToken attaches the Manager-issued credential to every request. The
@@ -127,7 +146,7 @@ func (c *ManagerClient) Watch(ctx context.Context, query url.Values) (map[string
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: watchHTTPTimeout(query.Get("timeout_ms"))}
+	client := &http.Client{Timeout: watchHTTPTimeout(query.Get("timeout_ms")), Transport: c.http.Transport}
 	if c.authToken != "" {
 		request.Header.Set("Authorization", "Bearer "+c.authToken)
 	}
