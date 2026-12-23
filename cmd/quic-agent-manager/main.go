@@ -456,6 +456,7 @@ func main() {
 
 	go s.startHealthCheckLoop()
 	go s.startCategrafDeploymentSweeper()
+	go s.startHistoryArchiver()
 	// Attachment housekeeping: pasted screenshots are content-addressed and
 	// would otherwise accumulate for the life of the install (see
 	// agent_attach_sweep.go).
@@ -876,6 +877,11 @@ func (s *Server) handleHistoryUpsert(w http.ResponseWriter, r *http.Request) {
 				record["monitoringSnapshot"] = existing["monitoringSnapshot"]
 			}
 		}
+		// A browser that has degraded its localStorage copy (or an older cached
+		// bundle) can send summary/job stubs or shorter trend/monitoring data
+		// back. Never let such a degraded update overwrite the Manager's
+		// complete archived result.
+		preserveUsableHistoryResult(existing, record)
 		break
 	}
 	next := make([]map[string]any, 0, len(records)+1)

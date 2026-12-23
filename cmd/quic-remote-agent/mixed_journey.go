@@ -148,7 +148,7 @@ func (s *Server) runMixedJourneySkeleton(job *jobrunner.Job, req MixedStartReque
 	writeLiveSummary()
 	if runtime.GOOS == "linux" && controlOK > 0 {
 		readyDiag = newReadyDiagnostics(mixedObservationMode(req), mixedReadySampleLimit(req))
-		if created, err := runMixedWireGuardStage(job, req, contextPath, controlOK, readyDiag); err != nil {
+		if created, err := s.runMixedWireGuardStage(job, req, contextPath, controlOK, readyDiag); err != nil {
 			stage, reason := classifyReadyError(err)
 			readyDiag.RecordFailure(stage, reason, ReadyFailureSample{Error: err.Error()})
 			jobrunner.AppendJobLog(job, "[ERR] wireguard stage failed: "+err.Error())
@@ -1632,7 +1632,7 @@ func (s *Server) runMixedJourneyStep(job *jobrunner.Job, req MixedStartRequest, 
 	case "login", "access_policy", "device_report":
 		success, reason = s.ensureMixedControlContext(job, req, state)
 	case "create_client", "wait_ready":
-		success, reason = ensureMixedTunnelReady(job, req, state, step)
+		success, reason = s.ensureMixedTunnelReady(job, req, state, step)
 	case "business_access":
 		if !state.tunnelReady {
 			success = false
@@ -1830,7 +1830,7 @@ func (s *Server) ensureMixedControlContext(job *jobrunner.Job, req MixedStartReq
 	return true, ""
 }
 
-func ensureMixedTunnelReady(job *jobrunner.Job, req MixedStartRequest, state *mixedStepChainState, step map[string]any) (bool, string) {
+func (s *Server) ensureMixedTunnelReady(job *jobrunner.Job, req MixedStartRequest, state *mixedStepChainState, step map[string]any) (bool, string) {
 	if state.readyDiagnostics == nil {
 		state.readyDiagnostics = newReadyDiagnostics(mixedObservationMode(req), mixedReadySampleLimit(req))
 	}
@@ -1853,7 +1853,7 @@ func ensureMixedTunnelReady(job *jobrunner.Job, req MixedStartRequest, state *mi
 			req.WireGuard["ready_timeout"] = fmt.Sprintf("%ds", plan.WaitTimeoutSec)
 		}
 	}
-	created, err := runMixedWireGuardStage(job, req, state.contextPath, state.controlOK, state.readyDiagnostics)
+	created, err := s.runMixedWireGuardStage(job, req, state.contextPath, state.controlOK, state.readyDiagnostics)
 	if err != nil {
 		state.failedUser = true
 		stage, reason := classifyReadyError(err)
@@ -2131,7 +2131,7 @@ func defaultWireGuardEndpointForScenario(body map[string]any) string {
 	return net.JoinHostPort(host, "60002")
 }
 
-func runMixedWireGuardStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, diag *readyDiagnostics) (int, error) {
+func (s *Server) runMixedWireGuardStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int, diag *readyDiagnostics) (int, error) {
 	if probe := probeWireGuard(true); !probe.Available {
 		return 0, errors.New(probe.Error)
 	}
@@ -2146,6 +2146,14 @@ func runMixedWireGuardStage(job *jobrunner.Job, req MixedStartRequest, contextPa
 	if err := validateWireGuardClientsRequest(&wgReq); err != nil {
 		return 0, err
 	}
+	// Namespace and interface names must be unique per job, exactly like the
+	// /api/wireguard/clients/start handler. The mixed journey used to reuse
+	// names such as sdp-client-real-online-w001-i001 across runs; a later run
+	// then hit the cached namespace dialer from the previous (already deleted)
+	// namespace, and every business request failed with
+	// "dial tcp <target>: no such device" before any packet left the host.
+	wgReq.NamespacePrefix = poolScopedNamespacePrefix(wgReq.NamespacePrefix, job.ID)
+	wgReq.WireGuardInterfacePrefix = poolScopedWireGuardInterfacePrefix(wgReq.WireGuardInterfacePrefix, job.ID)
 	contexts, err := loadWireGuardClientContexts(contextPath, wgReq.ClientCount)
 	if err != nil {
 		return 0, err
@@ -2164,7 +2172,12 @@ func runMixedWireGuardStage(job *jobrunner.Job, req MixedStartRequest, contextPa
 		LogLines:  []string{},
 		Kind:      "wireguard_clients",
 	}
-	runWireGuardClientsJobInline(createJob, instances, wgReq)
+	// The embedded WireGuard stage must run on the live Server: job pool
+	// bookkeeping scans s.workDir (the Agent's remote-jobs directory) to detect
+	// duplicate/leftover pools. A bare &Server{} has an empty workDir and made
+	// every real-business journey fail at tunnel_ready with
+	// "scan existing WireGuard pools: open : no such file or directory".
+	s.runWireGuardClientsJobInline(createJob, instances, wgReq)
 	for _, line := range createJob.LogLines {
 		jobrunner.AppendJobLog(job, "[wireguard] "+line)
 	}
@@ -2459,9 +2472,8 @@ func countHandshakeReadyWireGuardClients(items []WireGuardClientHealth) int {
 	return count
 }
 
-func runWireGuardClientsJobInline(job *jobrunner.Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
-	server := &Server{}
-	server.runWireGuardClientsJob(job, instances, req)
+func (s *Server) runWireGuardClientsJobInline(job *jobrunner.Job, instances []WireGuardClientInstance, req WireGuardClientsStartRequest) {
+	s.runWireGuardClientsJob(job, instances, req)
 }
 
 func (s *Server) runMixedBusinessStage(job *jobrunner.Job, req MixedStartRequest, contextPath string, limit int) (map[string]any, int, int, error) {

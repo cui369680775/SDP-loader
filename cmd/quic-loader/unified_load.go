@@ -29,9 +29,13 @@ func normalizedControlPlan(cfg Config) (loadplan.Plan, error) {
 	})
 }
 
-func validateUnifiedControlCapacity(plan loadplan.Plan, users []User) error {
-	if len(users) < plan.PeakConcurrency() {
-		return fmt.Errorf("CSV users %d are insufficient for peak concurrency %d", len(users), plan.PeakConcurrency())
+func validateUnifiedControlCapacity(plan loadplan.Plan, users []User, cloneLimit int) error {
+	if cloneLimit < 1 {
+		cloneLimit = 1
+	}
+	capacity := len(users) * cloneLimit
+	if capacity < plan.PeakConcurrency() {
+		return fmt.Errorf("identity capacity %d (CSV users=%d clone_limit=%d) is insufficient for peak concurrency %d", capacity, len(users), cloneLimit, plan.PeakConcurrency())
 	}
 	return nil
 }

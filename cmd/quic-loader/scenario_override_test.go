@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The Agent splits one global concurrency target across N Agents and passes
@@ -59,6 +60,22 @@ func TestMergeScenarioFileAppliesUnpinnedValues(t *testing.T) {
 	}
 }
 
+func TestMergeScenarioFileAppliesPerWorkerTransport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scenario.json")
+	content := `{"perWorkerTransport":true}`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := mergeScenarioFile(Config{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.PerWorkerTransport {
+		t.Fatal("perWorkerTransport was not applied")
+	}
+}
+
 func TestCLIOverridesDetectsExplicitFlags(t *testing.T) {
 	set := flag.NewFlagSet("test", flag.ContinueOnError)
 	set.Int("concurrency", 100, "")
@@ -98,5 +115,17 @@ func TestAuthInfoPayloadUsable(t *testing.T) {
 		if got := authInfoPayloadUsable(tc.resp); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestBuiltinFullScenarioAcceptsAccessPolicyRPS(t *testing.T) {
+	cfg := Config{
+		Host: "example.test", Port: 443, Duration: time.Second, Concurrency: 1,
+		Timeout: time.Second, Mode: ModeReuseConnection, Scenario: ScenarioFull,
+		WireGuardKeyStrategy: WireGuardKeyStrategyStatic, PrecheckConcurrency: 20,
+		IdentityCloneLimit: 1, AccessPolicyRPS: 3,
+	}
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("validateConfig rejected built-in accessPolicy rate limit: %v", err)
 	}
 }

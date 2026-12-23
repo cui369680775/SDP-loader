@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"quic-loader/internal/clientruntime"
 )
 
 // holdOpenConnectionPeak calculates the maximum number of connections that
@@ -240,6 +242,7 @@ func mergeBusinessGroupMaps(dst, src map[string]any) {
 	for key, raw := range src {
 		srcGroup := mapFromAny(raw)
 		dstGroup := mapFromAny(dst[key])
+		dstHadSamples := intFromAny(dstGroup["count"]) > 0
 		dstGroup["count"] = intFromAny(dstGroup["count"]) + intFromAny(srcGroup["count"])
 		dstGroup["success"] = intFromAny(dstGroup["success"]) + intFromAny(srcGroup["success"])
 		dstGroup["fail"] = intFromAny(dstGroup["fail"]) + intFromAny(srcGroup["fail"])
@@ -252,8 +255,153 @@ func mergeBusinessGroupMaps(dst, src map[string]any) {
 		dstGroup["received_bytes"] = int64FromAny(dstGroup["received_bytes"]) + int64FromAny(srcGroup["received_bytes"])
 		dstGroup["upload_mbps"] = numberFromAny(dstGroup["upload_mbps"]) + numberFromAny(srcGroup["upload_mbps"])
 		dstGroup["download_mbps"] = numberFromAny(dstGroup["download_mbps"]) + numberFromAny(srcGroup["download_mbps"])
+		// 上面的 max 只是没有直方图时的保守回退。两段分布各自的 P95 取最大既不是
+		// 合并后的 P95 上界也不是下界（快的 100 条 10ms 与慢的 100 条 100ms 合并，
+		// 合并 P95 约 95ms，而单看最大是 98ms），有直方图时必须合并后重算。
+		recomputeMergedBusinessGroupLatency(dstGroup, srcGroup, dstHadSamples)
 		dst[key] = dstGroup
 	}
+}
+
+// businessLatencyMinSamples 与 business-loader 的 hideInsufficientPercentiles
+// 一致：成功样本不足 20 时不报 P95/P99。
+const businessLatencyMinSamples = 20
+
+type mergedLatencyHistogram struct {
+	buckets  map[int]int64
+	overflow int64
+	total    int64
+}
+
+func readLatencyHistogramMap(raw any) (mergedLatencyHistogram, bool) {
+	value := mapFromAny(raw)
+	if len(value) == 0 {
+		return mergedLatencyHistogram{}, false
+	}
+	if unit := stringFromAny(value["unit"]); unit != "" && unit != "ms" {
+		return mergedLatencyHistogram{}, false
+	}
+	buckets := map[int]int64{}
+	total := int64(0)
+	for _, item := range sliceFromAny(value["buckets"]) {
+		bucket := mapFromAny(item)
+		bound := intFromAny(bucket["le"])
+		count := int64FromAny(bucket["count"])
+		if bound <= 0 || count <= 0 {
+			continue
+		}
+		buckets[bound] += count
+		total += count
+	}
+	overflow := int64FromAny(value["overflow_count"])
+	if total+overflow <= 0 {
+		return mergedLatencyHistogram{}, false
+	}
+	return mergedLatencyHistogram{buckets: buckets, overflow: overflow, total: total + overflow}, true
+}
+
+func (h mergedLatencyHistogram) add(other mergedLatencyHistogram) mergedLatencyHistogram {
+	merged := mergedLatencyHistogram{buckets: map[int]int64{}, overflow: h.overflow + other.overflow, total: h.total + other.total}
+	for bound, count := range h.buckets {
+		merged.buckets[bound] += count
+	}
+	for bound, count := range other.buckets {
+		merged.buckets[bound] += count
+	}
+	return merged
+}
+
+func (h mergedLatencyHistogram) raw() map[string]any {
+	bounds := make([]int, 0, len(h.buckets))
+	for bound := range h.buckets {
+		bounds = append(bounds, bound)
+	}
+	sort.Ints(bounds)
+	buckets := make([]any, 0, len(bounds))
+	for _, bound := range bounds {
+		buckets = append(buckets, map[string]any{"le": bound, "count": h.buckets[bound]})
+	}
+	return map[string]any{"unit": "ms", "buckets": buckets, "overflow_count": h.overflow}
+}
+
+// percentileMs 复用 clientruntime 的 nearest-rank + 桶内线性插值口径，
+// 保证多命名空间合并后的分位数与单次运行输出同一定义。
+func (h mergedLatencyHistogram) percentileMs(quantile float64) int64 {
+	if h.total <= 0 || quantile <= 0 {
+		return 0
+	}
+	histogram := make(map[string]int64, len(h.buckets))
+	for bound, count := range h.buckets {
+		histogram[strconv.Itoa(bound)] = count
+	}
+	return clientruntime.PercentileMs(clientruntime.GroupSnapshot{Count: h.total, Histogram: histogram}, quantile)
+}
+
+// recomputeMergedBusinessGroupLatency 在两侧都带延迟直方图时合并直方图并按合并后
+// 的样本重算分位数；任一侧缺少直方图（旧版本 loader 或精简摘要）时保持调用方
+// 已写入的保守 max 结果不动。
+func recomputeMergedBusinessGroupLatency(dstGroup, srcGroup map[string]any, dstHadSamples bool) {
+	dstSuccess, dstOK := readLatencyHistogramMap(dstGroup["latency_histogram_success"])
+	srcSuccess, srcOK := readLatencyHistogramMap(srcGroup["latency_histogram_success"])
+	if dstOK && srcOK {
+		merged := dstSuccess.add(srcSuccess)
+		dstGroup["latency_histogram_success"] = merged.raw()
+		success := intFromAny(dstGroup["success"])
+		var p50, p90, p95, p99, maxMs int64
+		if success >= businessLatencyMinSamples {
+			p50 = merged.percentileMs(0.50)
+			p90 = merged.percentileMs(0.90)
+			p95 = merged.percentileMs(0.95)
+			p99 = merged.percentileMs(0.99)
+			maxMs = merged.percentileMs(1)
+		}
+		dstGroup["p95_ms"] = p95
+		dstGroup["p99_ms"] = p99
+		if stats := mapFromAny(dstGroup["latency_success"]); len(stats) > 0 {
+			stats["samples"] = success
+			stats["p50_ms"] = p50
+			stats["p90_ms"] = p90
+			stats["p95_ms"] = p95
+			stats["p99_ms"] = p99
+			stats["max_ms"] = maxMs
+		}
+	} else if srcOK && !dstHadSamples {
+		// 合并进空目标：原样继承第一段样本的直方图与分位统计。
+		dstGroup["latency_histogram_success"] = srcSuccess.raw()
+		copyLatencyStatsMap(dstGroup, srcGroup, "latency_success")
+	}
+	dstAllTimed, dstAllOK := readLatencyHistogramMap(dstGroup["latency_histogram_all_timed"])
+	srcAllTimed, srcAllOK := readLatencyHistogramMap(srcGroup["latency_histogram_all_timed"])
+	if dstAllOK && srcAllOK {
+		merged := dstAllTimed.add(srcAllTimed)
+		dstGroup["latency_histogram_all_timed"] = merged.raw()
+		// 与 business-loader 一致：组级 p50_ms 取全部计时样本（含失败）的 P50。
+		p50 := merged.percentileMs(0.50)
+		dstGroup["p50_ms"] = p50
+		if stats := mapFromAny(dstGroup["latency_all_timed"]); len(stats) > 0 {
+			stats["samples"] = intFromAny(dstGroup["count"])
+			stats["p50_ms"] = p50
+			stats["p90_ms"] = merged.percentileMs(0.90)
+			stats["p95_ms"] = merged.percentileMs(0.95)
+			stats["p99_ms"] = merged.percentileMs(0.99)
+			stats["max_ms"] = merged.percentileMs(1)
+		}
+	} else if srcAllOK && !dstHadSamples {
+		dstGroup["latency_histogram_all_timed"] = srcAllTimed.raw()
+		copyLatencyStatsMap(dstGroup, srcGroup, "latency_all_timed")
+	}
+}
+
+func copyLatencyStatsMap(dstGroup, srcGroup map[string]any, key string) {
+	source := mapFromAny(srcGroup[key])
+	if len(source) == 0 {
+		return
+	}
+	cloned := make(map[string]any, len(source))
+	for field, value := range source {
+		cloned[field] = value
+	}
+	dstGroup[key] = cloned
 }
 
 func mergeCountMap(dst, src map[string]any) {

@@ -26,14 +26,29 @@ type historyJobProbe struct {
 // state only when there is enough evidence that the workload is no longer
 // trackable. A recent record is left untouched because a task can legitimately
 // be between history creation and its first Agent job update.
+//
+// A probe failure (Agent offline, reverse channel down, local Agent not
+// resolved) is not evidence that a job ended: the workload may still be
+// running after the browser that drove history polling was closed. Only an
+// explicit 404 from a reachable Agent marks an old running job interrupted.
+// Records previously mis-marked because the local Agent could not be resolved
+// are re-probed so their real terminal state and final summary can be restored.
 func (s *Server) reconcileHistoryRecords(records []map[string]any, now time.Time) ([]map[string]any, bool) {
 	changed := false
 	for i, record := range records {
-		if !historyRunningState(stringValue(record["status"])) {
+		running := historyRunningState(stringValue(record["status"]))
+		recovering := false
+		for _, job := range historyRecordJobs(record) {
+			if recoverableInterruptedHistoryJob(job) {
+				recovering = true
+				break
+			}
+		}
+		if !running && !recovering {
 			continue
 		}
 		age := historyRecordAge(record, now)
-		if age < historyProbeAfter {
+		if running && !recovering && age < historyProbeAfter {
 			continue
 		}
 
@@ -46,42 +61,80 @@ func (s *Server) reconcileHistoryRecords(records []map[string]any, now time.Time
 
 		jobs := historyRecordJobs(record)
 		if len(jobs) == 0 {
-			markHistoryInterrupted(record, now, "任务未生成执行端任务，已从历史运行态收敛为已中断")
-			changed = true
+			if running {
+				markHistoryInterrupted(record, now, "任务未生成执行端任务，已从历史运行态收敛为已中断")
+				changed = true
+			}
 			continue
 		}
 
+		recordChanged := false
 		for _, job := range jobs {
-			if historyTerminalState(stringValue(job["status"])) {
+			recoverable := recoverableInterruptedHistoryJob(job)
+			if historyTerminalState(stringValue(job["status"])) && !recoverable {
 				continue
 			}
 			probe := s.probeHistoryJob(record, job)
 			if probe.err == nil && probe.status != "" {
-				changed = applyHistoryJobProbe(job, probe.status, probe.payload, now) || changed
+				recordChanged = applyHistoryJobProbe(job, probe.status, probe.payload, now) || recordChanged
 				continue
 			}
-			if age >= historyUnreachableAfter {
-				reason := "无法从执行端确认任务状态"
-				if probe.missing {
-					reason = "执行端已找不到该任务"
-				} else if probe.err != nil {
-					reason = fmt.Sprintf("无法从执行端确认任务状态: %v", probe.err)
-				}
-				markHistoryJobInterrupted(job, now, reason)
-				changed = true
+			if recoverable {
+				// Still unreachable: keep the existing evidence instead of
+				// inventing another terminal transition.
+				continue
+			}
+			// Missing (HTTP 404) is the only probe failure that proves the
+			// job is gone. Unreachable Agent/channel errors leave the record
+			// running so a temporary network problem cannot fabricate an
+			// interruption for a multi-day workload.
+			if running && age >= historyUnreachableAfter && probe.missing {
+				markHistoryJobInterrupted(job, now, "执行端已找不到该任务")
+				recordChanged = true
 			}
 		}
 
 		nextStatus := historyAggregateStatus(jobs)
-		if nextStatus != "" && nextStatus != stringValue(record["status"]) {
+		previousStatus := stringValue(record["status"])
+		recordUpdated := false
+		if nextStatus != "" && nextStatus != previousStatus {
 			record["status"] = nextStatus
-			record["updatedAt"] = now.UTC().Format(time.RFC3339Nano)
-			if historyAllTerminal(jobs) {
-				record["finishedAt"] = now.UTC().Format(time.RFC3339Nano)
+			recordUpdated = true
+		}
+		if historyAllTerminal(jobs) && (recordUpdated || recordChanged) {
+			finished := latestHistoryJobFinishedAt(jobs, now)
+			if strings.TrimSpace(stringValue(record["finishedAt"])) != finished {
+				record["finishedAt"] = finished
+				recordUpdated = true
 			}
+		}
+		if nextStatus == "done" {
 			if errorText := firstHistoryJobError(jobs); errorText != "" {
+				if stringValue(record["error"]) != errorText {
+					record["error"] = errorText
+					recordUpdated = true
+				}
+			} else if _, has := record["error"]; has {
+				delete(record, "error")
+				recordUpdated = true
+			}
+		} else if recordUpdated {
+			if errorText := firstHistoryJobError(jobs); errorText != "" && stringValue(record["error"]) != errorText {
 				record["error"] = errorText
 			}
+		}
+		if historyAllTerminal(jobs) && nextStatus == "done" && (running || recovering) {
+			// The browser built rows/summary/trend from earlier polls. This
+			// reconciliation may have recovered a finished run while no page
+			// was open, so ask the UI to rebuild those derived fields from
+			// the freshly probed job summaries.
+			if stringValue(record["resultStale"]) != "true" {
+				record["resultStale"] = true
+				recordUpdated = true
+			}
+		}
+		if recordUpdated || recordChanged {
+			record["updatedAt"] = now.UTC().Format(time.RFC3339Nano)
 			changed = true
 		}
 	}
@@ -128,18 +181,41 @@ func (s *Server) resolveHistoryAgent(job map[string]any) (Agent, bool) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, agent := range s.agents {
 		if id != "" && agent.ID == id {
+			s.mu.Unlock()
 			return agent, true
 		}
 		if baseURL != "" && strings.TrimRight(agent.BaseURL, "/") == baseURL {
+			s.mu.Unlock()
 			return agent, true
 		}
+	}
+	s.mu.Unlock()
+	// The local Agent is hosted by the Manager itself and never registers in
+	// s.agents; /api/agent/list synthesizes it on demand. Without the same
+	// fallback here every historical job whose agentId is "local" probed as
+	// "历史记录对应的 Agent 不存在" and was wrongly turned into interrupted.
+	localURL := strings.TrimRight(strings.TrimSpace(s.localAgentURL), "/")
+	if localURL == "" {
+		localURL = fmt.Sprintf("http://127.0.0.1:%d", defaultLocalAgentPort)
+	}
+	if strings.EqualFold(id, LocalAgentID) || (baseURL != "" && strings.EqualFold(baseURL, localURL)) {
+		return Agent{
+			ID:        LocalAgentID,
+			BaseURL:   localURL,
+			Name:      "local",
+			Transport: "local",
+			Local:     true,
+			Status:    "online",
+			AuthToken: s.localAgentAuthTokenValue(),
+		}, true
 	}
 	if label == "" {
 		return Agent{}, false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, agent := range s.agents {
 		for _, candidate := range []string{agent.DisplayName, agent.Name, agent.Label, agent.Host} {
 			if strings.EqualFold(strings.TrimSpace(candidate), label) {
@@ -201,11 +277,66 @@ func applyHistoryJobProbe(job map[string]any, status string, payload map[string]
 			changed = true
 		}
 	}
-	if historyTerminalState(status) && strings.TrimSpace(stringValue(job["finishedAt"])) == "" {
-		job["finishedAt"] = now.UTC().Format(time.RFC3339Nano)
-		changed = true
+	if historyTerminalState(status) {
+		// A successful terminal probe clears an error left by an earlier
+		// reconcile/lost-contact pass. Failed jobs keep their error.
+		if status != "failed" && strings.TrimSpace(stringValue(job["error"])) != "" {
+			job["error"] = ""
+			changed = true
+		}
+		if status == "failed" && strings.TrimSpace(stringValue(job["error"])) == "" {
+			job["error"] = "执行端任务失败"
+			changed = true
+		}
+		if strings.TrimSpace(stringValue(job["finishedAt"])) == "" {
+			finished := ""
+			if summary, ok := payload["summary"].(map[string]any); ok {
+				finished = strings.TrimSpace(stringValue(summary["run_ended_at"]))
+			}
+			if finished == "" {
+				finished = now.UTC().Format(time.RFC3339Nano)
+			}
+			job["finishedAt"] = finished
+			changed = true
+		}
 	}
 	return changed
+}
+
+// recoverableInterruptedHistoryJob identifies the specific false-negative
+// produced by older reconcile passes: the local Agent was never looked up, so
+// a still-finished job was recorded as interrupted. Such jobs get another
+// probe; genuine interruptions and user stops are left alone.
+func recoverableInterruptedHistoryJob(job map[string]any) bool {
+	if normalizeHistoryJobStatus(stringValue(job["status"])) != "interrupted" {
+		return false
+	}
+	return strings.Contains(stringValue(job["error"]), "历史记录对应的 Agent 不存在")
+}
+
+// latestHistoryJobFinishedAt picks the real completion time reported by the
+// Agents instead of stamping the record with the moment reconciliation ran.
+func latestHistoryJobFinishedAt(jobs []map[string]any, fallback time.Time) string {
+	latest := time.Time{}
+	raw := ""
+	for _, job := range jobs {
+		value := strings.TrimSpace(stringValue(job["finishedAt"]))
+		if value == "" {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			continue
+		}
+		if at.After(latest) {
+			latest = at
+			raw = value
+		}
+	}
+	if raw != "" {
+		return raw
+	}
+	return fallback.UTC().Format(time.RFC3339Nano)
 }
 
 func historyRecordJobs(record map[string]any) []map[string]any {

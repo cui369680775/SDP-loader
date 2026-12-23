@@ -329,6 +329,29 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "csv content is empty"})
 		return
 	}
+	// A multi-agent dispatch hands every shard its own 0-based inclusive window
+	// of the pool. Applying it here (rather than at the loader) keeps the
+	// window in one place for both inline and path dispatches, and leaves the
+	// shared CSV cache holding the full pool.
+	csvWindowNote := ""
+	if req.CSVStartRow != nil || req.CSVEndRow != nil {
+		start, end := 0, 0
+		if req.CSVStartRow != nil {
+			start = *req.CSVStartRow
+		}
+		if req.CSVEndRow != nil {
+			end = *req.CSVEndRow
+		} else {
+			end = start
+		}
+		windowed, rowsTaken, err := applyCSVRowWindow(csvBytes, start, end)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		csvBytes = windowed
+		csvWindowNote = describeCSVRowWindow(start, end, rowsTaken)
+	}
 	if err := os.WriteFile(csvPath, csvBytes, 0o644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -359,41 +382,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if interval <= 0 {
 		interval = 5
 	}
-	args := []string{
-		"-host", req.Host,
-		"-port", fmt.Sprintf("%d", req.Port),
-		"-csv", csvPath,
-		"-public-key", req.PublicKey,
-		"-duration", req.Duration,
-		"-iterations", fmt.Sprintf("%d", req.Iterations),
-		"-concurrency", fmt.Sprintf("%d", req.Concurrency),
-		"-timeout", req.Timeout,
-		"-mode", req.Mode,
-		"-scenario", req.Scenario,
-		fmt.Sprintf("-insecure=%t", req.Insecure),
-		fmt.Sprintf("-precheck=%t", req.Precheck),
-		"-precheck-target", fmt.Sprintf("%d", req.PrecheckTarget),
-		"-precheck-concurrency", fmt.Sprintf("%d", req.PrecheckConcurrency),
-		"-access-policy-rps", fmt.Sprintf("%d", req.AccessPolicyRPS),
-		"-wireguard-key-strategy", strings.TrimSpace(req.WireGuardKeyStrategy),
-		"-wireguard-peer-public-key", strings.TrimSpace(req.WireGuardPeerPublicKey),
-		"-wireguard-endpoint", strings.TrimSpace(req.WireGuardEndpoint),
-		"-live-summary-interval", fmt.Sprintf("%ds", interval),
-		"-output", outputDir,
-	}
-	if strings.TrimSpace(req.Username) != "" {
-		args = append(args, "-username", req.Username)
-	}
-	if scenarioPath != "" {
-		args = append(args, "-scenario-file", scenarioPath)
-	}
-	if strings.TrimSpace(req.UserContextOutput) != "" {
-		args = append(args, "-user-context-output", strings.TrimSpace(req.UserContextOutput))
-	}
-	// 只在明确配置时透传，保持老 Manager 的请求落在 loader 默认值上。
-	if req.FailureSampleLimit > 0 {
-		args = append(args, "-failure-sample-limit", fmt.Sprintf("%d", req.FailureSampleLimit))
-	}
+	args := buildLoaderRunArgs(req, csvPath, scenarioPath, outputDir, interval)
 
 	cmd := exec.Command(s.loaderBin, args...)
 	cmd.Dir = jobDir
@@ -418,6 +407,9 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		StartedAt: time.Now(),
 		Command:   jobrunner.BuildCommandLine(s.loaderBin, args),
 		LogLines:  make([]string, 0, 256),
+	}
+	if csvWindowNote != "" {
+		job.LogLines = append(job.LogLines, csvWindowNote)
 	}
 
 	s.mu.Lock()
@@ -454,6 +446,78 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		Status:  "running",
 		Command: job.Command,
 	})
+}
+
+// buildLoaderRunArgs maps a run.start request onto quic-loader flags. Advanced
+// pacing/retry/guard knobs are only appended when the caller set them, so an
+// old Manager that never sends the new fields keeps landing on loader defaults.
+func buildLoaderRunArgs(req StartRequest, csvPath, scenarioPath, outputDir string, interval int) []string {
+	args := []string{
+		"-host", req.Host,
+		"-port", fmt.Sprintf("%d", req.Port),
+		"-csv", csvPath,
+		"-public-key", req.PublicKey,
+		"-duration", req.Duration,
+		"-iterations", fmt.Sprintf("%d", req.Iterations),
+		"-concurrency", fmt.Sprintf("%d", req.Concurrency),
+		"-timeout", req.Timeout,
+		"-mode", req.Mode,
+		"-scenario", req.Scenario,
+		fmt.Sprintf("-insecure=%t", req.Insecure),
+		fmt.Sprintf("-precheck=%t", req.Precheck),
+		"-precheck-target", fmt.Sprintf("%d", req.PrecheckTarget),
+		"-precheck-concurrency", fmt.Sprintf("%d", req.PrecheckConcurrency),
+		"-access-policy-rps", fmt.Sprintf("%d", req.AccessPolicyRPS),
+		"-wireguard-key-strategy", strings.TrimSpace(req.WireGuardKeyStrategy),
+		"-wireguard-peer-public-key", strings.TrimSpace(req.WireGuardPeerPublicKey),
+		"-wireguard-endpoint", strings.TrimSpace(req.WireGuardEndpoint),
+		"-live-summary-interval", fmt.Sprintf("%ds", interval),
+		"-output", outputDir,
+	}
+	if strings.TrimSpace(req.Username) != "" {
+		args = append(args, "-username", req.Username)
+	}
+	if scenarioPath != "" {
+		args = append(args, "-scenario-file", scenarioPath)
+	}
+	if strings.TrimSpace(req.UserContextOutput) != "" {
+		args = append(args, "-user-context-output", strings.TrimSpace(req.UserContextOutput))
+	}
+	// 只在明确配置时透传，保持老 Manager 的请求落在 loader 默认值上。
+	if req.FailureSampleLimit > 0 {
+		args = append(args, "-failure-sample-limit", fmt.Sprintf("%d", req.FailureSampleLimit))
+	}
+	if req.GlobalRPS > 0 {
+		args = append(args, "-global-rps", fmt.Sprintf("%d", req.GlobalRPS))
+	}
+	if req.LoginRPS > 0 {
+		args = append(args, "-login-rps", fmt.Sprintf("%d", req.LoginRPS))
+	}
+	if req.LogoutRPS > 0 {
+		args = append(args, "-logout-rps", fmt.Sprintf("%d", req.LogoutRPS))
+	}
+	if req.RefreshRPS > 0 {
+		args = append(args, "-refresh-rps", fmt.Sprintf("%d", req.RefreshRPS))
+	}
+	if req.TransientRetryAttempts > 0 {
+		args = append(args, "-transient-retry-attempts", fmt.Sprintf("%d", req.TransientRetryAttempts))
+	}
+	if strings.TrimSpace(req.TransientRetryBackoff) != "" {
+		args = append(args, "-transient-retry-backoff", strings.TrimSpace(req.TransientRetryBackoff))
+	}
+	if req.ClientGuardMaxHeapMB > 0 {
+		args = append(args, "-client-guard-max-heap-mb", fmt.Sprintf("%d", req.ClientGuardMaxHeapMB))
+	}
+	if req.ClientGuardMaxGoroutines > 0 {
+		args = append(args, "-client-guard-max-goroutines", fmt.Sprintf("%d", req.ClientGuardMaxGoroutines))
+	}
+	if req.IdentityCloneLimit > 1 {
+		args = append(args, "-identity-clone-limit", fmt.Sprintf("%d", req.IdentityCloneLimit))
+	}
+	if req.PerWorkerTransport {
+		args = append(args, "-per-worker-transport=true")
+	}
+	return args
 }
 
 func readCSVPathForJob(csvPath string, workDir string) ([]byte, string, error) {

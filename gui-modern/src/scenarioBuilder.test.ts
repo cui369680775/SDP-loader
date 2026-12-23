@@ -20,6 +20,35 @@ describe("buildScenarioContent", () => {
     expect(payload.scenarios[0].flow).toEqual(scenario.flow);
   });
 
+  it("carries advanced pacing and identity knobs into scenario content", () => {
+    const scenario = { id: "advanced-knobs", name: "高级参数", steps: [] };
+    const model = {
+      ...DEFAULT_MODEL,
+      scenarios: [scenario],
+      activeScenarioId: scenario.id,
+      run: {
+        ...DEFAULT_MODEL.run,
+        identityCloneLimit: 3,
+        globalRps: 120,
+        loginRps: 30,
+        transientRetryAttempts: 2,
+        transientRetryBackoffMs: 150,
+        clientGuardMaxHeapMb: 2048,
+        perWorkerTransport: true
+      }
+    };
+
+    const payload = JSON.parse(buildScenarioContent(model as any, [scenario.id], { [scenario.id]: true }));
+
+    expect(payload.identityCloneLimit).toBe(3);
+    expect(payload.globalRps).toBe(120);
+    expect(payload.loginRps).toBe(30);
+    expect(payload.transientRetryAttempts).toBe(2);
+    expect(payload.transientRetryBackoff).toBe("150ms");
+    expect(payload.clientGuardMaxHeapMb).toBe(2048);
+    expect(payload.perWorkerTransport).toBe(true);
+  });
+
   it("compiles interface actions from a flow-only control scenario", () => {
     const scenario = {
       id: "flow-only",

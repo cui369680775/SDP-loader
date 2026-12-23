@@ -67,7 +67,13 @@ function mergeDefaultTemplateExtractors(templates: AppModel["templates"] | undef
 }
 
 function normalizeRealBusinessScenarios(scenarios: any[] | undefined): AppModel["realBusiness"]["scenarios"] {
-  const source = scenarios?.length ? scenarios : DEFAULT_MODEL.realBusiness.scenarios;
+  const source = scenarios?.length ? [...scenarios] : [...DEFAULT_MODEL.realBusiness.scenarios];
+  for (const required of DEFAULT_MODEL.realBusiness.scenarios) {
+    if (!["real-online-idle", "real-online-business", "real-login-logout-cycle"].includes(required.id)) continue;
+    if (!source.some((scenario) => scenario?.id === required.id)) {
+      source.push(JSON.parse(JSON.stringify(required)));
+    }
+  }
   return source.map((scenario: any) => {
     const steps = (scenario.steps || []).map((step: any, index: number) => {
       const action = step.action || "login";

@@ -41,6 +41,12 @@ const (
 	// not discard an otherwise usable user context.
 	userContextRequestAttempts = 5
 	userContextRetryDelay      = 250 * time.Millisecond
+
+	// exitCodeAcceptanceFailed is returned when the run finished (or was
+	// rejected) without meeting its acceptance contract: identity pool
+	// rejected the requested concurrency, or the target concurrency was never
+	// reached. summary.json is still written so the report stays inspectable.
+	exitCodeAcceptanceFailed = 3
 )
 
 type Scenario string
@@ -69,10 +75,24 @@ type Config struct {
 	Scenario    Scenario
 	Insecure    bool
 
-	Precheck            bool
-	PrecheckTarget      int
-	PrecheckConcurrency int
-	AccessPolicyRPS     int
+	Precheck                 bool
+	PrecheckTarget           int
+	PrecheckConcurrency      int
+	AccessPolicyRPS          int
+	GlobalRPS                int
+	LoginRPS                 int
+	LogoutRPS                int
+	RefreshRPS               int
+	TransientRetryAttempts   int
+	TransientRetryBackoff    time.Duration
+	ClientGuardMaxHeapMB     int
+	ClientGuardMaxGoroutines int
+	// IdentityCloneLimit permits each physical CSV account to back multiple
+	// independent logical test identities (different devId/devFp/session).
+	IdentityCloneLimit int
+	// PerWorkerTransport isolates each active worker onto its own HTTP/3
+	// transport so one degraded QUIC session cannot couple many concurrent users.
+	PerWorkerTransport bool
 
 	ScenarioFile   string
 	CustomSteps    []scenarioStep
@@ -117,7 +137,7 @@ func cliOverridesOf(cfg Config) map[string]bool {
 		})
 		return seen
 	}
-	for _, name := range []string{"concurrency", "duration", "timeout", "iterations", "mode", "precheck", "precheck-target", "precheck-concurrency", "access-policy-rps"} {
+	for _, name := range []string{"concurrency", "duration", "timeout", "iterations", "mode", "precheck", "precheck-target", "precheck-concurrency", "access-policy-rps", "global-rps", "login-rps", "logout-rps", "refresh-rps", "transient-retry-attempts", "transient-retry-backoff", "client-guard-max-heap-mb", "client-guard-max-goroutines", "identity-clone-limit"} {
 		if visit(name) {
 			overrides[name] = true
 		}
@@ -135,32 +155,42 @@ type LoadPhase struct {
 }
 
 type ScenarioFileConfig struct {
-	Host                   string            `json:"host"`
-	Port                   int               `json:"port"`
-	PublicKey              string            `json:"publicKey"`
-	WireGuardKeyStrategy   string            `json:"wireguardKeyStrategy"`
-	WireGuardPeerPublicKey string            `json:"wireguardPeerPublicKey"`
-	WireGuardEndpoint      string            `json:"wireguardEndpoint"`
-	CSVPath                string            `json:"csv"`
-	Username               string            `json:"username"`
-	Duration               string            `json:"duration"`
-	Iterations             int               `json:"iterations"`
-	Concurrency            int               `json:"concurrency"`
-	Timeout                string            `json:"timeout"`
-	Mode                   string            `json:"mode"`
-	Scenario               string            `json:"scenario"`
-	Insecure               *bool             `json:"insecure"`
-	Precheck               *bool             `json:"precheck"`
-	PrecheckTarget         int               `json:"precheckTarget"`
-	PrecheckConcurrency    int               `json:"precheckConcurrency"`
-	AccessPolicyRPS        int               `json:"accessPolicyRps"`
-	OutputDir              string            `json:"output"`
-	ScenarioRef            string            `json:"scenarioRef"`
-	Phases                 []ScenarioPhase   `json:"phases"`
-	Steps                  []ScenarioStepDef `json:"steps"`
-	Interfaces             []ScenarioStepDef `json:"interfaces"`
-	Scenarios              []ScenarioDef     `json:"scenarios"`
-	LoadPlan               *loadplan.Plan    `json:"loadPlan"`
+	Host                     string            `json:"host"`
+	Port                     int               `json:"port"`
+	PublicKey                string            `json:"publicKey"`
+	WireGuardKeyStrategy     string            `json:"wireguardKeyStrategy"`
+	WireGuardPeerPublicKey   string            `json:"wireguardPeerPublicKey"`
+	WireGuardEndpoint        string            `json:"wireguardEndpoint"`
+	CSVPath                  string            `json:"csv"`
+	Username                 string            `json:"username"`
+	Duration                 string            `json:"duration"`
+	Iterations               int               `json:"iterations"`
+	Concurrency              int               `json:"concurrency"`
+	Timeout                  string            `json:"timeout"`
+	Mode                     string            `json:"mode"`
+	Scenario                 string            `json:"scenario"`
+	Insecure                 *bool             `json:"insecure"`
+	Precheck                 *bool             `json:"precheck"`
+	PrecheckTarget           int               `json:"precheckTarget"`
+	PrecheckConcurrency      int               `json:"precheckConcurrency"`
+	AccessPolicyRPS          int               `json:"accessPolicyRps"`
+	GlobalRPS                int               `json:"globalRps"`
+	LoginRPS                 int               `json:"loginRps"`
+	LogoutRPS                int               `json:"logoutRps"`
+	RefreshRPS               int               `json:"refreshRps"`
+	TransientRetryAttempts   int               `json:"transientRetryAttempts"`
+	TransientRetryBackoff    string            `json:"transientRetryBackoff"`
+	ClientGuardMaxHeapMB     int               `json:"clientGuardMaxHeapMb"`
+	ClientGuardMaxGoroutines int               `json:"clientGuardMaxGoroutines"`
+	IdentityCloneLimit       int               `json:"identityCloneLimit"`
+	PerWorkerTransport       *bool             `json:"perWorkerTransport,omitempty"`
+	OutputDir                string            `json:"output"`
+	ScenarioRef              string            `json:"scenarioRef"`
+	Phases                   []ScenarioPhase   `json:"phases"`
+	Steps                    []ScenarioStepDef `json:"steps"`
+	Interfaces               []ScenarioStepDef `json:"interfaces"`
+	Scenarios                []ScenarioDef     `json:"scenarios"`
+	LoadPlan                 *loadplan.Plan    `json:"loadPlan"`
 }
 
 type ScenarioPhase struct {
@@ -256,6 +286,45 @@ type StepMetric struct {
 	Duration   time.Duration `json:"-"`
 }
 
+// stepFailureError marks a step failure that has already produced its own
+// StepMetric. The flow executor still stops on it, but runScenarioWithFlow
+// skips the flow-level "flow_execute" report for these errors: the step sample
+// already carries user/request/response evidence, and reporting the propagated
+// error again would double-count the same failure.
+type stepFailureError struct {
+	Step string
+	Err  error
+}
+
+func (e *stepFailureError) Error() string {
+	if e == nil {
+		return ""
+	}
+	detail := ""
+	if e.Err != nil {
+		detail = e.Err.Error()
+	}
+	if e.Step == "" {
+		return detail
+	}
+	if detail == "" {
+		return fmt.Sprintf("step %s failed", e.Step)
+	}
+	return fmt.Sprintf("step %s failed: %s", e.Step, detail)
+}
+
+func (e *stepFailureError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func isStepFailure(err error) bool {
+	var stepErr *stepFailureError
+	return errors.As(err, &stepErr)
+}
+
 type FailureSample struct {
 	At         time.Time `json:"at"`
 	User       string    `json:"user,omitempty"`
@@ -329,6 +398,19 @@ type Summary struct {
 	LatencyHistogramSuccess  LatencyHistogram          `json:"latency_histogram_success"`
 	LatencyHistogramAllTimed LatencyHistogram          `json:"latency_histogram_all_timed"`
 	TargetDurationSec        int                       `json:"target_duration_sec"`
+	ConfiguredConcurrency    int                       `json:"configured_concurrency"`
+	ActualPeakConcurrency    int                       `json:"actual_peak_concurrency"`
+	TargetConcurrencyReached bool                      `json:"target_concurrency_reached"`
+	// FailureReason is non-empty when the run could not honour its acceptance
+	// contract (for example the identity pool rejected the requested
+	// concurrency). The loader still writes summary.json, then exits with a
+	// non-zero code so the job is reported as failed rather than done.
+	FailureReason        string              `json:"failure_reason,omitempty"`
+	ConnectionStats      ConnectionStats     `json:"connection_stats"`
+	IdentityPool         IdentityPoolStats   `json:"identity_pool"`
+	RateLimits           RateLimitStats      `json:"rate_limits"`
+	SessionRecoveryCount int64               `json:"session_recovery_count"`
+	ClientResources      ClientResourceStats `json:"client_resources"`
 }
 
 type LoadStageSummary struct {
@@ -351,25 +433,35 @@ type LoadStageSummary struct {
 }
 
 type ConfigView struct {
-	Host                   string   `json:"host"`
-	Port                   int      `json:"port"`
-	PublicKey              string   `json:"public_key"`
-	WireGuardKeyStrategy   string   `json:"wireguard_key_strategy"`
-	WireGuardPeerPublicKey string   `json:"wireguard_peer_public_key"`
-	WireGuardEndpoint      string   `json:"wireguard_endpoint"`
-	CSVPath                string   `json:"csv_path"`
-	DurationSec            int      `json:"duration_sec"`
-	Iterations             int      `json:"iterations"`
-	Concurrency            int      `json:"concurrency"`
-	TimeoutMs              int64    `json:"timeout_ms"`
-	Mode                   Mode     `json:"mode"`
-	Scenario               Scenario `json:"scenario"`
-	InsecureTLS            bool     `json:"insecure_tls"`
-	AccessPolicyRPS        int      `json:"access_policy_rps"`
-	ScenarioFile           string   `json:"scenario_file,omitempty"`
-	StepCount              int      `json:"step_count"`
-	PhaseCount             int      `json:"phase_count"`
-	TargetDurationSec      int      `json:"target_duration_sec"`
+	Host                     string   `json:"host"`
+	Port                     int      `json:"port"`
+	PublicKey                string   `json:"public_key"`
+	WireGuardKeyStrategy     string   `json:"wireguard_key_strategy"`
+	WireGuardPeerPublicKey   string   `json:"wireguard_peer_public_key"`
+	WireGuardEndpoint        string   `json:"wireguard_endpoint"`
+	CSVPath                  string   `json:"csv_path"`
+	DurationSec              int      `json:"duration_sec"`
+	Iterations               int      `json:"iterations"`
+	Concurrency              int      `json:"concurrency"`
+	TimeoutMs                int64    `json:"timeout_ms"`
+	Mode                     Mode     `json:"mode"`
+	Scenario                 Scenario `json:"scenario"`
+	InsecureTLS              bool     `json:"insecure_tls"`
+	AccessPolicyRPS          int      `json:"access_policy_rps"`
+	GlobalRPS                int      `json:"global_rps"`
+	LoginRPS                 int      `json:"login_rps"`
+	LogoutRPS                int      `json:"logout_rps"`
+	RefreshRPS               int      `json:"refresh_rps"`
+	IdentityCloneLimit       int      `json:"identity_clone_limit"`
+	TransientRetryAttempts   int      `json:"transient_retry_attempts"`
+	TransientRetryBackoffMs  int64    `json:"transient_retry_backoff_ms"`
+	ClientGuardMaxHeapMB     int      `json:"client_guard_max_heap_mb"`
+	ClientGuardMaxGoroutines int      `json:"client_guard_max_goroutines"`
+	PerWorkerTransport       bool     `json:"per_worker_transport"`
+	ScenarioFile             string   `json:"scenario_file,omitempty"`
+	StepCount                int      `json:"step_count"`
+	PhaseCount               int      `json:"phase_count"`
+	TargetDurationSec        int      `json:"target_duration_sec"`
 }
 
 type StepAgg struct {
@@ -402,6 +494,8 @@ func main() {
 		os.Exit(2)
 	}
 
+	resetConnectionStats()
+	resetSessionRecoveryStats()
 	users, err := loadUsers(cfg.CSVPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load csv failed: %v\n", err)
@@ -430,7 +524,7 @@ func main() {
 		// identity already in the pool. The Agent then rejected the pool with
 		// "duplicates private_key". Degrade to the accounts we actually have and
 		// say so loudly instead of producing a pool that cannot be built.
-		if cfg.Iterations > 0 && len(users) < cfg.Iterations {
+		if cfg.Iterations > 0 && len(users) < cfg.Iterations && cfg.IdentityCloneLimit <= 1 {
 			fmt.Fprintf(os.Stderr, "[WARN] requested %d clients but only %d distinct valid users are available; reducing iterations to %d\n", cfg.Iterations, len(users), len(users))
 			cfg.Iterations = len(users)
 		}
@@ -445,10 +539,29 @@ func main() {
 	}
 
 	start := time.Now()
+	resourceMonitor := startClientResourceMonitor(cfg.ClientGuardMaxHeapMB, cfg.ClientGuardMaxGoroutines)
 	runResult := runLoad(cfg, users, start)
+	resourceStats := resourceMonitor.Stop()
 	end := time.Now()
 
 	summary := buildSummaryFromSnapshot(cfg, start, end, runResult.metrics.snapshot())
+	summary.ConnectionStats = snapshotConnectionStats()
+	summary.IdentityPool = runResult.identityPool
+	summary.RateLimits = runResult.rateLimitStats
+	summary.SessionRecoveryCount = snapshotSessionRecoveryCount()
+	summary.ClientResources = resourceStats
+	summary.ActualPeakConcurrency = runResult.concurrency.peak
+	summary.TargetConcurrencyReached = runResult.concurrency.reached
+	summary.FailureReason = runResult.failure
+	if runResult.concurrency.target > 0 {
+		summary.ConfiguredConcurrency = runResult.concurrency.target
+	}
+	acceptanceFailed := runResult.failure != "" || (cfg.Concurrency > 0 && !summary.TargetConcurrencyReached)
+	if runResult.failure != "" {
+		fmt.Fprintf(os.Stderr, "[FAIL] %s\n", runResult.failure)
+	} else if cfg.Concurrency > 0 && !summary.TargetConcurrencyReached {
+		fmt.Fprintf(os.Stderr, "[FAIL] target concurrency not reached: configured=%d actual_peak=%d\n", summary.ConfiguredConcurrency, summary.ActualPeakConcurrency)
+	}
 	if err := writeOutputs(cfg.OutputDir, summary); err != nil {
 		fmt.Fprintf(os.Stderr, "write outputs failed: %v\n", err)
 		os.Exit(1)
@@ -456,6 +569,10 @@ func main() {
 	if runResult.timelineErr != nil {
 		fmt.Fprintf(os.Stderr, "write timeline failed: %v\n", runResult.timelineErr)
 		os.Exit(1)
+	}
+	if acceptanceFailed {
+		fmt.Fprintf(os.Stderr, "acceptance failed (exit %d); summary: %s\n", exitCodeAcceptanceFailed, filepath.Join(cfg.OutputDir, "summary.json"))
+		os.Exit(exitCodeAcceptanceFailed)
 	}
 
 	fmt.Printf("done. summary: %s\n", filepath.Join(cfg.OutputDir, "summary.json"))
@@ -483,6 +600,16 @@ func parseFlags() Config {
 	precheckTarget := flag.Int("precheck-target", 500, "max valid users to collect in precheck")
 	precheckConcurrency := flag.Int("precheck-concurrency", 20, "worker count for precheck")
 	accessPolicyRPS := flag.Int("access-policy-rps", 0, "global max RPS for accessPolicy step, 0 means unlimited")
+	globalRPS := flag.Int("global-rps", 0, "global max request RPS across all steps, 0 means unlimited")
+	loginRPS := flag.Int("login-rps", 0, "max RPS for login step, 0 means unlimited")
+	logoutRPS := flag.Int("logout-rps", 0, "max RPS for logout step, 0 means unlimited")
+	refreshRPS := flag.Int("refresh-rps", 0, "max RPS for refreshToken step, 0 means unlimited")
+	transientRetryAttempts := flag.Int("transient-retry-attempts", 0, "extra retries for transport-limited/5xx requests, 0 disables")
+	transientRetryBackoff := flag.Duration("transient-retry-backoff", 250*time.Millisecond, "base backoff for transient retries")
+	clientGuardMaxHeapMB := flag.Int("client-guard-max-heap-mb", 0, "record a client resource guard event when heap exceeds this MB (0 disables)")
+	clientGuardMaxGoroutines := flag.Int("client-guard-max-goroutines", 0, "record a client resource guard event when goroutines exceed this count (0 disables)")
+	identityCloneLimit := flag.Int("identity-clone-limit", 1, "maximum independent logical identities per physical account")
+	perWorkerTransport := flag.Bool("per-worker-transport", false, "use one HTTP/3 transport per worker instead of a shared transport")
 	scenarioFile := flag.String("scenario-file", "", "json scenario config path")
 	output := flag.String("output", filepath.Join("results", "quic-loader-"+time.Now().Format("20060102-150405")), "output directory")
 	liveSummaryInterval := flag.Duration("live-summary-interval", 0, "write live summary periodically, e.g. 5s; 0 disables")
@@ -492,30 +619,40 @@ func parseFlags() Config {
 	flag.Parse()
 
 	cfg := Config{
-		Host:                   *host,
-		Port:                   *port,
-		PublicKey:              *publicKey,
-		WireGuardKeyStrategy:   normalizeWireGuardKeyStrategy(*wireGuardKeyStrategy),
-		WireGuardPeerPublicKey: strings.TrimSpace(*wireGuardPeerPublicKey),
-		WireGuardEndpoint:      strings.TrimSpace(*wireGuardEndpoint),
-		Username:               *username,
-		CSVPath:                *csvPath,
-		Duration:               *duration,
-		Iterations:             *iterations,
-		Concurrency:            *concurrency,
-		Timeout:                *timeout,
-		Mode:                   Mode(*mode),
-		Scenario:               Scenario(*scenario),
-		Insecure:               *insecure,
-		Precheck:               *precheck,
-		PrecheckTarget:         *precheckTarget,
-		PrecheckConcurrency:    *precheckConcurrency,
-		AccessPolicyRPS:        *accessPolicyRPS,
-		ScenarioFile:           strings.TrimSpace(*scenarioFile),
-		OutputDir:              *output,
-		LiveSummaryInterval:    *liveSummaryInterval,
-		UserContextOutput:      strings.TrimSpace(*userContextOutput),
-		FailureSampleLimit:     *failureSampleLimit,
+		Host:                     *host,
+		Port:                     *port,
+		PublicKey:                *publicKey,
+		WireGuardKeyStrategy:     normalizeWireGuardKeyStrategy(*wireGuardKeyStrategy),
+		WireGuardPeerPublicKey:   strings.TrimSpace(*wireGuardPeerPublicKey),
+		WireGuardEndpoint:        strings.TrimSpace(*wireGuardEndpoint),
+		Username:                 *username,
+		CSVPath:                  *csvPath,
+		Duration:                 *duration,
+		Iterations:               *iterations,
+		Concurrency:              *concurrency,
+		Timeout:                  *timeout,
+		Mode:                     Mode(*mode),
+		Scenario:                 Scenario(*scenario),
+		Insecure:                 *insecure,
+		Precheck:                 *precheck,
+		PrecheckTarget:           *precheckTarget,
+		PrecheckConcurrency:      *precheckConcurrency,
+		AccessPolicyRPS:          *accessPolicyRPS,
+		GlobalRPS:                *globalRPS,
+		LoginRPS:                 *loginRPS,
+		LogoutRPS:                *logoutRPS,
+		RefreshRPS:               *refreshRPS,
+		TransientRetryAttempts:   *transientRetryAttempts,
+		TransientRetryBackoff:    *transientRetryBackoff,
+		ClientGuardMaxHeapMB:     *clientGuardMaxHeapMB,
+		ClientGuardMaxGoroutines: *clientGuardMaxGoroutines,
+		IdentityCloneLimit:       *identityCloneLimit,
+		PerWorkerTransport:       *perWorkerTransport,
+		ScenarioFile:             strings.TrimSpace(*scenarioFile),
+		OutputDir:                *output,
+		LiveSummaryInterval:      *liveSummaryInterval,
+		UserContextOutput:        strings.TrimSpace(*userContextOutput),
+		FailureSampleLimit:       *failureSampleLimit,
 	}
 	if cfg.WireGuardPeerPublicKey == "" {
 		cfg.WireGuardPeerPublicKey = defaultWireGuardPeerPublicKey
@@ -618,6 +755,40 @@ func mergeScenarioFile(base Config, path string) (Config, error) {
 	}
 	if sf.AccessPolicyRPS >= 0 && !pinned("access-policy-rps") {
 		cfg.AccessPolicyRPS = sf.AccessPolicyRPS
+	}
+	if sf.GlobalRPS > 0 && !pinned("global-rps") {
+		cfg.GlobalRPS = sf.GlobalRPS
+	}
+	if sf.LoginRPS > 0 && !pinned("login-rps") {
+		cfg.LoginRPS = sf.LoginRPS
+	}
+	if sf.LogoutRPS > 0 && !pinned("logout-rps") {
+		cfg.LogoutRPS = sf.LogoutRPS
+	}
+	if sf.RefreshRPS > 0 && !pinned("refresh-rps") {
+		cfg.RefreshRPS = sf.RefreshRPS
+	}
+	if sf.TransientRetryAttempts > 0 && !pinned("transient-retry-attempts") {
+		cfg.TransientRetryAttempts = sf.TransientRetryAttempts
+	}
+	if strings.TrimSpace(sf.TransientRetryBackoff) != "" && !pinned("transient-retry-backoff") {
+		d, e := time.ParseDuration(strings.TrimSpace(sf.TransientRetryBackoff))
+		if e != nil {
+			return base, fmt.Errorf("scenario transientRetryBackoff invalid: %w", e)
+		}
+		cfg.TransientRetryBackoff = d
+	}
+	if sf.ClientGuardMaxHeapMB > 0 && !pinned("client-guard-max-heap-mb") {
+		cfg.ClientGuardMaxHeapMB = sf.ClientGuardMaxHeapMB
+	}
+	if sf.ClientGuardMaxGoroutines > 0 && !pinned("client-guard-max-goroutines") {
+		cfg.ClientGuardMaxGoroutines = sf.ClientGuardMaxGoroutines
+	}
+	if sf.IdentityCloneLimit > 0 && !pinned("identity-clone-limit") {
+		cfg.IdentityCloneLimit = sf.IdentityCloneLimit
+	}
+	if sf.PerWorkerTransport != nil {
+		cfg.PerWorkerTransport = *sf.PerWorkerTransport
 	}
 	if strings.TrimSpace(sf.OutputDir) != "" {
 		cfg.OutputDir = strings.TrimSpace(sf.OutputDir)
@@ -1205,6 +1376,21 @@ func validateConfig(cfg Config) error {
 	if cfg.AccessPolicyRPS < 0 {
 		return errors.New("access-policy-rps must be >= 0")
 	}
+	if cfg.GlobalRPS < 0 || cfg.LoginRPS < 0 || cfg.LogoutRPS < 0 || cfg.RefreshRPS < 0 {
+		return errors.New("request RPS limits must be >= 0")
+	}
+	if cfg.TransientRetryAttempts < 0 {
+		return errors.New("transient-retry-attempts must be >= 0")
+	}
+	if cfg.TransientRetryBackoff < 0 {
+		return errors.New("transient-retry-backoff must be >= 0")
+	}
+	if cfg.ClientGuardMaxHeapMB < 0 || cfg.ClientGuardMaxGoroutines < 0 {
+		return errors.New("client guard limits must be >= 0")
+	}
+	if cfg.IdentityCloneLimit < 1 {
+		return errors.New("identity-clone-limit must be >= 1")
+	}
 	if len(cfg.NamedScenarios) > 0 {
 		if strings.TrimSpace(cfg.ScenarioRef) != "" {
 			if _, ok := cfg.NamedScenarios[strings.TrimSpace(cfg.ScenarioRef)]; !ok {
@@ -1227,6 +1413,14 @@ func validateConfig(cfg Config) error {
 		}
 		if !hasRateLimited {
 			return errors.New("access-policy-rps requires at least one rate-limited step")
+		}
+	}
+	// The normal concurrent worker paths need one distinct logical identity per
+	// active worker. Fail at startup instead of silently reducing concurrency.
+	if cfg.LoadPlan != nil {
+		peak := effectivePeakConcurrency(cfg)
+		if len(cfg.NamedScenarios) == 0 && cfg.Iterations == 0 && peak > 0 && cfg.IdentityCloneLimit < 1 {
+			return errors.New("identity-clone-limit must be >= 1")
 		}
 	}
 	for _, p := range resolvePhases(cfg) {
@@ -1535,14 +1729,20 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 		plan, err := normalizedControlPlan(cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid unified load plan: %v\n", err)
-			return loadRunResult{metrics: newLoadMetricAccumulator(cfg, runStartedAt)}
+			return loadRunResult{metrics: newLoadMetricAccumulator(cfg, runStartedAt), failure: fmt.Sprintf("invalid unified load plan: %v", err)}
+		}
+		if cfg.IdentityCloneLimit < 1 {
+			cfg.IdentityCloneLimit = 1
 		}
 		return runUnifiedControlLoad(cfg, users, plan, runStartedAt)
 	}
 
 	keyManager := newWireGuardKeyManager(cfg.WireGuardKeyStrategy, cfg.PublicKey, cfg.WireGuardPeerPublicKey)
 
-	var cursor uint64
+	cloneLimit := cfg.IdentityCloneLimit
+	if cloneLimit < 1 {
+		cloneLimit = 1
+	}
 
 	metricsCh := make(chan StepMetric, 4096)
 	var collectorDone sync.WaitGroup
@@ -1552,6 +1752,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 	contextWriter, err := newUserContextWriter(cfg.UserContextOutput)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create user context output failed: %v\n", err)
+		result.failure = fmt.Sprintf("create user context output failed: %v", err)
 		if closeErr := timeline.close(); result.timelineErr == nil {
 			result.timelineErr = closeErr
 		}
@@ -1593,12 +1794,17 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 	var sharedClient *http.Client
 	var sharedTransport *http3.Transport
 	if cfg.Mode == ModeReuseConnection {
+		// Always keep a fallback client for direct scenario calls/tests. The
+		// worker loop below uses its own HTTP/3 transport when
+		// PerWorkerTransport is enabled.
 		sharedTransport = newHTTP3Transport(cfg)
 		sharedClient = &http.Client{Transport: sharedTransport, Timeout: cfg.Timeout}
 	}
 
 	if cfg.Iterations > 0 {
 		steps := scenarioStepsForRun(cfg, "")
+		rateLimits := newRequestRateLimitSet(cfg, -1)
+		steps = attachRateLimiters(steps, rateLimits)
 		workers := cfg.Concurrency
 		if workers < 1 {
 			workers = 1
@@ -1606,11 +1812,29 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 		if workers > cfg.Iterations {
 			workers = cfg.Iterations
 		}
+		identityPool, poolErr := NewIdentityPool(users, workers, cloneLimit)
+		if poolErr != nil {
+			fmt.Fprintf(os.Stderr, "identity pool rejected: %v\n", poolErr)
+			result.failure = fmt.Sprintf("identity pool rejected: %v", poolErr)
+			close(metricsCh)
+			collectorDone.Wait()
+			close(stopLive)
+			liveWriter.Wait()
+			return result
+		}
 		var fixedWorkers sync.WaitGroup
+		tracker := newActiveConcurrencyTracker(workers)
 		for workerIndex := 0; workerIndex < workers; workerIndex++ {
 			fixedWorkers.Add(1)
 			go func(start int) {
 				defer fixedWorkers.Done()
+				tracker.enter()
+				defer tracker.leave()
+				var workerTransport *http3.Transport
+				if cfg.PerWorkerTransport && cfg.Mode == ModeReuseConnection {
+					workerTransport = newHTTP3Transport(cfg)
+					defer workerTransport.Close()
+				}
 				var workerPair *wireGuardKeyPair
 				if cfg.WireGuardKeyStrategy == WireGuardKeyStrategyPerWorker {
 					pair, err := generateWireGuardKeyPair()
@@ -1629,13 +1853,21 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 				// token and keys and never replays another identity's credentials.
 				sessions := map[string]*userSession{}
 				for i := start; i < cfg.Iterations; i += workers {
-					user := iterationUser(users, i)
+					identity, ok := identityPool.Acquire()
+					if !ok {
+						fmt.Fprintf(os.Stderr, "identity pool exhausted while starting iteration %d\n", i)
+						break
+					}
+					user := identity.User
 					session := sessions[user.Username]
 					if session == nil {
 						session = &userSession{}
 						sessions[user.Username] = session
 					}
 					client := sharedClient
+					if workerTransport != nil {
+						client = &http.Client{Transport: workerTransport, Timeout: cfg.Timeout}
+					}
 					var transportToClose *http3.Transport
 					if cfg.Mode == ModeNewConnection {
 						transportToClose = newHTTP3Transport(cfg)
@@ -1648,6 +1880,7 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 					if transportToClose != nil {
 						_ = transportToClose.Close()
 					}
+					identityPool.Release(identity)
 				}
 			}(workerIndex)
 		}
@@ -1662,10 +1895,17 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 		if sharedTransport != nil {
 			_ = sharedTransport.Close()
 		}
+		peak, reached := tracker.result()
+		result.concurrency.target = workers
+		result.concurrency.peak = peak
+		result.concurrency.reached = reached
+		result.identityPool = identityPool.Stats(workers, cloneLimit)
+		result.rateLimitStats = rateLimits.Stats()
 		return result
 	}
 
 	phases := resolvePhases(cfg)
+	allPhasesReached := len(phases) > 0
 	for _, phase := range phases {
 		deadline := time.Now().Add(phase.Duration)
 		phaseSteps := scenarioStepsForRun(cfg, phase.ScenarioRef)
@@ -1674,21 +1914,29 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 			phaseCfg.ScenarioRef = phase.ScenarioRef
 		}
 		var accessPolicyLimiter <-chan time.Time
-		var accessPolicyTicker *time.Ticker
-		if phase.AccessPolicyRPS > 0 {
-			interval := time.Second / time.Duration(phase.AccessPolicyRPS)
-			if interval <= 0 {
-				interval = time.Nanosecond
-			}
-			accessPolicyTicker = time.NewTicker(interval)
-			accessPolicyLimiter = accessPolicyTicker.C
-		}
+		rateLimits := newRequestRateLimitSet(cfg, phase.AccessPolicyRPS)
+		phaseSteps = attachRateLimiters(phaseSteps, rateLimits)
 
+		identityPool, poolErr := NewIdentityPool(users, phase.Concurrency, cloneLimit)
+		if poolErr != nil {
+			fmt.Fprintf(os.Stderr, "identity pool rejected for phase %s: %v\n", phase.Name, poolErr)
+			result.failure = fmt.Sprintf("identity pool rejected for phase %s: %v", phase.Name, poolErr)
+			allPhasesReached = false
+			break
+		}
 		var workers sync.WaitGroup
+		tracker := newActiveConcurrencyTracker(phase.Concurrency)
 		for i := 0; i < phase.Concurrency; i++ {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
+				tracker.enter()
+				defer tracker.leave()
+				var workerTransport *http3.Transport
+				if cfg.PerWorkerTransport && cfg.Mode == ModeReuseConnection {
+					workerTransport = newHTTP3Transport(cfg)
+					defer workerTransport.Close()
+				}
 				var workerPair *wireGuardKeyPair
 				if cfg.WireGuardKeyStrategy == WireGuardKeyStrategyPerWorker {
 					pair, err := generateWireGuardKeyPair()
@@ -1702,8 +1950,13 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 				// identity for the whole stage. Sessions are keyed by user because a
 				// session carries that user's token and wireguard keys -- sharing one
 				// across rotating users would replay the first user's credentials.
-				workerIndex := atomic.AddUint64(&cursor, 1) - 1
-				user := users[workerIndex%uint64(len(users))]
+				identity, ok := identityPool.Acquire()
+				if !ok {
+					fmt.Fprintf(os.Stderr, "identity pool exhausted for phase %s\n", phase.Name)
+					return
+				}
+				defer identityPool.Release(identity)
+				user := identity.User
 				sessions := map[string]*userSession{}
 				for time.Now().Before(deadline) {
 					session := sessions[user.Username]
@@ -1713,6 +1966,9 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 					}
 
 					client := sharedClient
+					if workerTransport != nil {
+						client = &http.Client{Transport: workerTransport, Timeout: cfg.Timeout}
+					}
 					var transportToClose *http3.Transport
 					if cfg.Mode == ModeNewConnection {
 						transportToClose = newHTTP3Transport(cfg)
@@ -1731,9 +1987,23 @@ func runLoad(cfg Config, users []User, runStartedAt time.Time) loadRunResult {
 			}()
 		}
 		workers.Wait()
-		if accessPolicyTicker != nil {
-			accessPolicyTicker.Stop()
+		result.rateLimitStats = mergeRateLimitStats(result.rateLimitStats, rateLimits.Stats())
+		peak, reached := tracker.result()
+		if peak > result.concurrency.peak {
+			result.concurrency.peak = peak
 		}
+		if phase.Concurrency > result.concurrency.target {
+			result.concurrency.target = phase.Concurrency
+		}
+		if !reached {
+			allPhasesReached = false
+		}
+		if phase == phases[len(phases)-1] {
+			result.identityPool = identityPool.Stats(phase.Concurrency, cloneLimit)
+		}
+	}
+	if result.failure == "" {
+		result.concurrency.reached = allPhasesReached && result.concurrency.target > 0 && result.concurrency.peak >= result.concurrency.target
 	}
 
 	close(metricsCh)
@@ -1900,6 +2170,52 @@ type userSession struct {
 	ctx   map[string]string
 	once  map[string]struct{}
 	ready bool
+	// tokenGeneration changes whenever login creates a new token. AccessPolicy
+	// must not continue using an older generation after a re-login.
+	tokenGeneration uint64
+}
+
+type activeConcurrencyTracker struct {
+	target int
+	mu     sync.Mutex
+	active int
+	peak   int
+}
+
+func newActiveConcurrencyTracker(target int) *activeConcurrencyTracker {
+	return &activeConcurrencyTracker{target: target}
+}
+
+func (t *activeConcurrencyTracker) enter() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.active++
+	if t.active > t.peak {
+		t.peak = t.active
+	}
+	t.mu.Unlock()
+}
+
+func (t *activeConcurrencyTracker) leave() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.active > 0 {
+		t.active--
+	}
+	t.mu.Unlock()
+}
+
+func (t *activeConcurrencyTracker) result() (peak int, reached bool) {
+	if t == nil {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.peak, t.target > 0 && t.peak >= t.target
 }
 
 func selectedControlFlow(cfg Config) map[string]any {
@@ -1946,22 +2262,45 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 			injectWireGuardContext(ctx, pair, keyManager.PeerPublicKey())
 		}
 	}
+	isLoginPath := func(path string) bool {
+		path = strings.ToLower(strings.TrimSpace(path))
+		return strings.Contains(path, "/controller/authn/login")
+	}
+	isAccessPolicyPath := func(path string) bool {
+		return strings.Contains(strings.ToLower(strings.TrimSpace(path)), "/strategy/accesspolicy")
+	}
+	isLogoutPath := func(path string) bool {
+		return strings.Contains(strings.ToLower(strings.TrimSpace(path)), "/controller/authn/logout")
+	}
 	if debugOnce {
 		fmt.Printf("[debug] start user=%s steps=%d\n", user.Username, len(steps))
 	}
 
 	runStep := func(step scenarioStep) error {
+		if step.rateLimits != nil && step.rateKind != "" {
+			step.rateLimits.Wait(step.rateKind)
+		}
 		if step.rateLimited && accessPolicyLimiter != nil {
 			<-accessPolicyLimiter
 		}
 		appliedBindings := applyVariableBindings(step.variableBindings, ctx)
+		if isAccessPolicyPath(step.path) && strings.TrimSpace(ctx["token"]) == "" {
+			err := errors.New("accessPolicy blocked: current token is missing")
+			invalidateSession(session, &ctx)
+			m := StepMetric{Phase: phaseName, Step: step.name, User: user.Username, Success: false, ErrorType: "token_lifecycle", ErrorMsg: err.Error(), At: time.Now()}
+			metricsCh <- m
+			return &stepFailureError{Step: step.name, Err: err}
+		}
 		if debugOnce {
 			for _, b := range appliedBindings {
 				fmt.Printf("[debug] bind %s<=%s\n", b.To, b.From)
 			}
 		}
 		reqPayload := step.body(user, cfg, ctx)
-		requestPreview := requestEvidence(step.method, cfg, step.path, step.headers, reqPayload)
+		var requestPreview string
+		if debugOnce {
+			requestPreview = requestEvidence(step.method, cfg, step.path, step.headers, reqPayload)
+		}
 		if debugOnce {
 			if bs, e := json.Marshal(reqPayload); e == nil {
 				raw := string(bs)
@@ -1976,7 +2315,8 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 		var status int
 		var rawResponse string
 		var err error
-		for attempt := 0; ; attempt++ {
+		attempts := retryAttemptsForConfig(cfg)
+		for attempt := 0; attempt < attempts; attempt++ {
 			resp, status, rawResponse, err = doRequest(
 				client,
 				cfg,
@@ -1987,10 +2327,25 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 				step.successCodes,
 				step.skipBusinessCodeChk,
 			)
-			if err == nil || attempt+1 >= userContextRequestAttempts || !shouldRetryUserContextRequest(cfg, status, err) {
+			retryable := shouldRetryUserContextRequest(cfg, status, err)
+			if !retryable && strings.TrimSpace(cfg.UserContextOutput) == "" {
+				retryable = shouldRetryTransientRequest(status, err)
+			}
+			if err == nil || attempt+1 >= attempts || !retryable {
 				break
 			}
-			time.Sleep(time.Duration(attempt+1) * userContextRetryDelay)
+			backoff := userContextRetryDelay
+			if strings.TrimSpace(cfg.UserContextOutput) == "" {
+				backoff = cfg.TransientRetryBackoff
+				if backoff <= 0 {
+					backoff = 250 * time.Millisecond
+				}
+			}
+			wait := time.Duration(attempt+1) * backoff
+			if wait > 2*time.Second {
+				wait = 2 * time.Second
+			}
+			time.Sleep(wait)
 		}
 		latency := time.Since(start)
 
@@ -2005,6 +2360,9 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 			Duration:   latency,
 		}
 		if err != nil {
+			if requestPreview == "" {
+				requestPreview = requestEvidence(step.method, cfg, step.path, step.headers, reqPayload)
+			}
 			m.ErrorMsg = err.Error()
 			m.ErrorType = classifyError(err)
 			m.Request = requestPreview
@@ -2013,10 +2371,13 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 				fmt.Printf("[debug] step=%s fail status=%d err=%s\n", step.name, status, err.Error())
 			}
 			metricsCh <- m
-			if !step.continueOnFailure {
-				return fmt.Errorf("step %s failed: %w", step.name, err)
+			if shouldInvalidateSessionOnError(err) {
+				invalidateSession(session, &ctx)
 			}
-			return nil
+			// The current token lifecycle must stop even when a scenario marks the
+			// failed step continueOnFailure; otherwise a stale token can reach
+			// accessPolicy after logout/re-login and recreate the server-side race.
+			return &stepFailureError{Step: step.name, Err: err}
 		}
 		before := map[string]string{}
 		if debugOnce {
@@ -2026,6 +2387,13 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 		}
 		if step.after != nil {
 			step.after(resp, ctx)
+			if isLoginPath(step.path) && strings.TrimSpace(ctx["token"]) != "" {
+				session.tokenGeneration++
+			}
+		}
+		if isLogoutPath(step.path) {
+			delete(ctx, "token")
+			session.tokenGeneration++
 		}
 		if isAccessPolicyStep(step) {
 			if !applyAccessPolicyWireGuardContext(resp, cfg, ctx) && debugOnce {
@@ -2081,7 +2449,12 @@ func runScenarioWithFlow(cfg Config, user User, client *http.Client, steps []sce
 			executor.RestoreOnce(session.once)
 		}
 		if err := executor.Execute(context.Background(), root); err != nil {
-			reportFlowFailure(metricsCh, phaseName, "flow_execute", err)
+			// Step failures already produced their own StepMetric above; only
+			// flow-level errors with no step sample need the extra record, or a
+			// single failed request would be counted twice.
+			if !isStepFailure(err) {
+				reportFlowFailure(metricsCh, phaseName, "flow_execute", err)
+			}
 			return false, ctx
 		}
 		session.ctx, session.once, session.ready = ctx, executor.OnceSet(), true
@@ -2175,6 +2548,8 @@ type scenarioStep struct {
 	successCodes        map[string]struct{}
 	continueOnFailure   bool
 	skipBusinessCodeChk bool
+	rateKind            string
+	rateLimits          *requestRateLimitSet
 	variableBindings    []scenarioStepBinding
 }
 
@@ -2222,9 +2597,10 @@ func buildScenarioSteps(cfg Config) []scenarioStep {
 		return base
 	}
 	return append(base, scenarioStep{
-		name:   "accessPolicy",
-		method: http.MethodPost,
-		path:   "/controller/strategy/accessPolicy",
+		name:        "accessPolicy",
+		method:      http.MethodPost,
+		path:        "/controller/strategy/accessPolicy",
+		rateLimited: true,
 		body: func(user User, cfg Config, s map[string]string) any {
 			return bodyAccessPolicy(user, cfg, s)
 		},
@@ -2564,6 +2940,7 @@ func doRequestWithTransportFallback(client *http.Client, cfg Config, req *http.R
 	if err == nil || !isQUICTransportFailure(err) {
 		return resp, err
 	}
+	connectionStats.quicFailures.Add(1)
 
 	// Some customer networks forward TCP/443 but drop or mishandle QUIC
 	// packets to the same endpoint. The SDP control endpoint advertises both
@@ -2575,11 +2952,17 @@ func doRequestWithTransportFallback(client *http.Client, cfg Config, req *http.R
 	}
 	defer transport.CloseIdleConnections()
 	fallbackClient := &http.Client{Transport: transport, Timeout: cfg.Timeout}
+	connectionStats.http1Fallbacks.Add(1)
 	fallbackReq, err := cloneRequest(req, body)
 	if err != nil {
 		return nil, err
 	}
-	return fallbackClient.Do(fallbackReq)
+	connectionStats.reconnectAttempts.Add(1)
+	resp, err = fallbackClient.Do(fallbackReq)
+	if err == nil {
+		connectionStats.reconnectSuccess.Add(1)
+	}
+	return resp, err
 }
 
 func cloneRequest(req *http.Request, body any) (*http.Request, error) {
@@ -2802,6 +3185,13 @@ func classifyError(err error) string {
 		}
 	}
 	switch {
+	case strings.Contains(msg, "no recent network activity"),
+		strings.Contains(msg, "handshake timeout"),
+		strings.Contains(msg, "connection reset"),
+		strings.Contains(msg, "eof"):
+		return "quic_transport"
+	case strings.Contains(msg, "http status 429"), strings.Contains(msg, "rate limit"):
+		return "rate_limited"
 	case strings.Contains(msg, "timeout"):
 		return "timeout"
 	case strings.Contains(msg, "connection refused"):
@@ -2898,25 +3288,35 @@ func buildSummaryFromSnapshot(cfg Config, start, end time.Time, metrics loadMetr
 	}
 	return Summary{
 		Config: ConfigView{
-			Host:                   cfg.Host,
-			Port:                   cfg.Port,
-			PublicKey:              cfg.PublicKey,
-			WireGuardKeyStrategy:   string(cfg.WireGuardKeyStrategy),
-			WireGuardPeerPublicKey: cfg.WireGuardPeerPublicKey,
-			WireGuardEndpoint:      resolveWireGuardEndpoint(cfg),
-			CSVPath:                cfg.CSVPath,
-			DurationSec:            effectiveDurationSec(cfg),
-			Iterations:             cfg.Iterations,
-			Concurrency:            effectivePeakConcurrency(cfg),
-			TimeoutMs:              cfg.Timeout.Milliseconds(),
-			Mode:                   cfg.Mode,
-			Scenario:               cfg.Scenario,
-			InsecureTLS:            cfg.Insecure,
-			AccessPolicyRPS:        cfg.AccessPolicyRPS,
-			ScenarioFile:           cfg.ScenarioFile,
-			StepCount:              len(scenarioStepsForRun(cfg, "")),
-			PhaseCount:             len(resolvePhases(cfg)),
-			TargetDurationSec:      effectiveDurationSec(cfg),
+			Host:                     cfg.Host,
+			Port:                     cfg.Port,
+			PublicKey:                cfg.PublicKey,
+			WireGuardKeyStrategy:     string(cfg.WireGuardKeyStrategy),
+			WireGuardPeerPublicKey:   cfg.WireGuardPeerPublicKey,
+			WireGuardEndpoint:        resolveWireGuardEndpoint(cfg),
+			CSVPath:                  cfg.CSVPath,
+			DurationSec:              effectiveDurationSec(cfg),
+			Iterations:               cfg.Iterations,
+			Concurrency:              effectivePeakConcurrency(cfg),
+			TimeoutMs:                cfg.Timeout.Milliseconds(),
+			Mode:                     cfg.Mode,
+			Scenario:                 cfg.Scenario,
+			InsecureTLS:              cfg.Insecure,
+			AccessPolicyRPS:          cfg.AccessPolicyRPS,
+			GlobalRPS:                cfg.GlobalRPS,
+			LoginRPS:                 cfg.LoginRPS,
+			LogoutRPS:                cfg.LogoutRPS,
+			RefreshRPS:               cfg.RefreshRPS,
+			IdentityCloneLimit:       cfg.IdentityCloneLimit,
+			TransientRetryAttempts:   cfg.TransientRetryAttempts,
+			TransientRetryBackoffMs:  cfg.TransientRetryBackoff.Milliseconds(),
+			ClientGuardMaxHeapMB:     cfg.ClientGuardMaxHeapMB,
+			ClientGuardMaxGoroutines: cfg.ClientGuardMaxGoroutines,
+			PerWorkerTransport:       cfg.PerWorkerTransport,
+			ScenarioFile:             cfg.ScenarioFile,
+			StepCount:                len(scenarioStepsForRun(cfg, "")),
+			PhaseCount:               len(resolvePhases(cfg)),
+			TargetDurationSec:        effectiveDurationSec(cfg),
 		},
 		RunStartedAt:             start,
 		RunEndedAt:               end,
@@ -2942,6 +3342,7 @@ func buildSummaryFromSnapshot(cfg Config, start, end time.Time, metrics loadMetr
 		LatencyHistogramSuccess:  buildLatencyHistogram(overallSuccess),
 		LatencyHistogramAllTimed: buildLatencyHistogram(overallAll),
 		TargetDurationSec:        effectiveDurationSec(cfg),
+		ConfiguredConcurrency:    cfg.Concurrency,
 	}
 }
 

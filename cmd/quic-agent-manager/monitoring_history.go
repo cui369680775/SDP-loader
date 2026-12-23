@@ -37,8 +37,19 @@ func (s *Server) persistMonitoringTerminalSnapshot(requestPath string, body []by
 		// marshal historyCache 的写路径构成 map 读写并发。
 		record = cloneHistoryRecord(record)
 		records[i] = record
-		record["monitoring"] = monitoringHistorySummary(payload)
-		record["monitoringSnapshot"] = compactMonitoringSnapshot(payload)
+		merged := compactMonitoringSnapshot(payload)
+		// Multiple Agents can host pieces of one logical monitoring run (one per
+		// collected node). A terminal stop response from one Agent must merge
+		// into the existing snapshot instead of replacing the other nodes' data.
+		if existingSnapshot := historyMap(record["monitoringSnapshot"]); existingSnapshot != nil &&
+			stringValue(existingSnapshot["monitor_run_id"]) == stringValue(payload["monitor_run_id"]) {
+			if combined := historyCombineMonitoringSnapshots([]map[string]any{payload}, stringValue(payload["monitor_run_id"])); combined != nil {
+				historyCarryForwardMonitoringSeries(combined, existingSnapshot)
+				merged = compactMonitoringSnapshot(historyTruncateMonitoringSnapshot(combined))
+			}
+		}
+		record["monitoring"] = monitoringHistorySummary(merged)
+		record["monitoringSnapshot"] = merged
 		record["updatedAt"] = time.Now().UTC().Format(time.RFC3339Nano)
 		found = true
 		break

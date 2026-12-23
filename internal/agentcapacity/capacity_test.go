@@ -2,11 +2,54 @@ package agentcapacity
 
 import "testing"
 
-func TestEvaluateValidForEightCoreThousandUsers(t *testing.T) {
-	host := HostSnapshot{CPUCount: 8, MemoryTotalBytes: 16 << 30, MemoryAvailableBytes: 12 << 30, FDLimit: 65535, FDUsed: 200, NamespaceSupported: true}
-	result := Evaluate(host, RuntimeSnapshot{WorkerLimit: 64, WorkerUsed: 8}, Request{TargetOnlineUsers: 1000, RequireNamespace: true})
-	if result.Status != StatusValid || result.SuggestedMaxOnlineUsers < 1000 {
-		t.Fatalf("unexpected assessment: %+v", result)
+func eightCoreHost() HostSnapshot {
+	return HostSnapshot{CPUCount: 8, MemoryTotalBytes: 16 << 30, MemoryAvailableBytes: 12 << 30, FDLimit: 65535, FDUsed: 200, NamespaceSupported: true}
+}
+
+func TestEvaluateOnlineBasisCapsEightCoreAgentNearSixHundred(t *testing.T) {
+	host := eightCoreHost()
+	runtimeState := RuntimeSnapshot{WorkerLimit: 64, WorkerUsed: 8}
+
+	valid := Evaluate(host, runtimeState, Request{TargetOnlineUsers: 480, RequireNamespace: true})
+	if valid.Status != StatusValid || valid.CapacityBasis != CapacityBasisOnline || valid.SuggestedMaxOnlineUsers != 600 {
+		t.Fatalf("expected valid online assessment capped at 600, got %+v", valid)
+	}
+	over := Evaluate(host, runtimeState, Request{TargetOnlineUsers: 1000, RequireNamespace: true})
+	if over.Status != StatusInvalid || over.SuggestedMaxOnlineUsers != 600 {
+		t.Fatalf("expected 1000 online users to exceed the 600 ceiling, got %+v", over)
+	}
+}
+
+func TestEvaluateActiveBusinessBasisCapsEightCoreAgentNearForty(t *testing.T) {
+	host := eightCoreHost()
+	runtimeState := RuntimeSnapshot{WorkerLimit: 64, WorkerUsed: 8}
+
+	valid := Evaluate(host, runtimeState, Request{TargetOnlineUsers: 32, RequireNamespace: true, ActiveBusiness: true})
+	if valid.Status != StatusValid || valid.CapacityBasis != CapacityBasisActiveBusiness || valid.SuggestedMaxOnlineUsers != 40 {
+		t.Fatalf("expected valid active-business assessment capped at 40, got %+v", valid)
+	}
+	atCeiling := Evaluate(host, runtimeState, Request{TargetOnlineUsers: 40, RequireNamespace: true, ActiveBusiness: true})
+	if atCeiling.Status != StatusDegraded || atCeiling.SuggestedMaxOnlineUsers != 40 {
+		t.Fatalf("expected 40 active users to be flagged degraded at the ceiling, got %+v", atCeiling)
+	}
+	for _, target := range []int{41, 120} {
+		over := Evaluate(host, runtimeState, Request{TargetOnlineUsers: target, RequireNamespace: true, ActiveBusiness: true})
+		if over.Status != StatusInvalid || over.SuggestedMaxOnlineUsers != 40 {
+			t.Fatalf("expected %d active users to be rejected, got %+v", target, over)
+		}
+	}
+}
+
+func TestEvaluateControlBasisKeepsLegacyCoefficient(t *testing.T) {
+	host := eightCoreHost()
+	result := Evaluate(host, RuntimeSnapshot{WorkerLimit: 64, WorkerUsed: 8}, Request{TargetOnlineUsers: 1000})
+	if result.Status != StatusValid || result.CapacityBasis != CapacityBasisControl || result.SuggestedMaxOnlineUsers != 1536 {
+		t.Fatalf("expected control basis to stay memory-bound at 1536, got %+v", result)
+	}
+	// 不要求 namespace 时 ActiveBusiness 不改变口径。
+	withFlag := Evaluate(host, RuntimeSnapshot{WorkerLimit: 64, WorkerUsed: 8}, Request{TargetOnlineUsers: 1000, ActiveBusiness: true})
+	if withFlag.CapacityBasis != CapacityBasisControl || withFlag.SuggestedMaxOnlineUsers != 1536 {
+		t.Fatalf("expected control basis to ignore active_business, got %+v", withFlag)
 	}
 }
 

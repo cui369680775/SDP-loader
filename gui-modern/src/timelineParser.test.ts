@@ -135,6 +135,74 @@ describe("mergeControlTrendSeries", () => {
     expect(merged[0].avgMs).toBe(25); // weighted avg
     expect(merged[0].p95).toBe(35); // max p95
   });
+
+  it("sums concurrency when one Agent's clock is minutes behind the others", () => {
+    const at = (iso: string, concurrency: number, offsetSec = 0) => ({
+      at: iso,
+      samples: 10,
+      success: 10,
+      fail: 0,
+      tps: 2,
+      avgMs: 20,
+      p95: 25,
+      p99: 30,
+      concurrency
+    });
+    const skewed = [at("2026-12-18T04:35:59.000Z", 17), at("2026-12-18T04:36:00.000Z", 17)];
+    const onTimeA = [at("2026-12-18T04:38:07.000Z", 16), at("2026-12-18T04:38:08.000Z", 16)];
+    const onTimeB = [at("2026-12-18T04:38:07.000Z", 17), at("2026-12-18T04:38:08.000Z", 17)];
+
+    const merged = mergeControlTrendSeries([skewed, onTimeA, onTimeB]);
+    expect(merged.length).toBe(2);
+    expect(merged.map((point) => point.concurrency)).toEqual([50, 50]);
+    // The axis is anchored on the middle (on-time) Agents, not the skewed one.
+    expect(merged[0].at).toBe("2026-12-18T04:38:07.000Z");
+  });
+
+  it("tolerates a one-second start offset between Agents", () => {
+    const at = (iso: string, concurrency: number) => ({
+      at: iso,
+      samples: 10,
+      success: 10,
+      fail: 0,
+      tps: 2,
+      avgMs: 20,
+      p95: 25,
+      p99: 30,
+      concurrency
+    });
+    const a = [at("2026-12-18T04:38:08.000Z", 17), at("2026-12-18T04:38:09.000Z", 17)];
+    const b = [at("2026-12-18T04:38:09.000Z", 16), at("2026-12-18T04:38:10.000Z", 16)];
+    const merged = mergeControlTrendSeries([a, b]);
+    expect(merged.map((point) => point.concurrency)).toEqual([33, 33]);
+  });
+
+  it("keeps a staircase plan's per-stage concurrency when merging Agents", () => {
+    const csvFor = (startIso: string, seconds: number) => {
+      const lines = ["at,bucket_sec,phase,step,samples,success,fail,avg_ms,p95_ms,p99_ms,error_type,error_msg"];
+      const start = new Date(startIso).getTime();
+      for (let index = 0; index < seconds; index += 1) {
+        lines.push(`${new Date(start + index * 1000).toISOString().replace(".000Z", "Z")},1,阶梯,,10,10,0,10.00,10.00,10.00,,`);
+      }
+      return lines.join("\n");
+    };
+    const summary = {
+      load_stages: [
+        { name: "阶段1", duration_sec: 10, concurrency: 10 },
+        { name: "阶段2", duration_sec: 10, concurrency: 30 }
+      ]
+    };
+    const agentA = parseControlTimelineCsv(csvFor("2026-12-18T05:00:00Z", 20), 1, summary);
+    // Second Agent's clock is two minutes behind; the merge must still line up
+    // by elapsed time and sum the stages.
+    const agentB = parseControlTimelineCsv(csvFor("2026-12-18T04:58:00Z", 20), 1, summary);
+
+    expect(agentA.map((point) => point.concurrency)).toEqual([...Array(10).fill(10), ...Array(10).fill(30)]);
+    const merged = mergeControlTrendSeries([agentA, agentB]);
+    expect(merged.length).toBe(20);
+    expect(merged.slice(0, 10).map((point) => point.concurrency)).toEqual(Array(10).fill(20));
+    expect(merged.slice(10, 20).map((point) => point.concurrency)).toEqual(Array(10).fill(60));
+  });
 });
 
 describe("parseControlTimelineCsv aggregated format", () => {

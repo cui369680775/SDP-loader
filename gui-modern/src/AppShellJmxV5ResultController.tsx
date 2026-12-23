@@ -619,9 +619,7 @@ export function useAppShellJmxV5ResultController(dependencies: AppShellJmxV5Resu
     return { first, last, maxTps, maxP95, maxFail, count: controlTrendPoints.length };
   }, [controlTrendPoints]);
   const trendDisplayRows = useMemo(() => {
-    const reversed = [...controlTrendPoints].reverse();
-    if (reversed.length <= 30) return reversed;
-    return reversed.slice(0, 30);
+    return [...controlTrendPoints].reverse();
   }, [controlTrendPoints]);
   const tunnelDisplayRows = useMemo(() => (
     tunnelSamples.length ? tunnelSamples : tunnelSummaries.map((summary, index) => ({

@@ -59,4 +59,17 @@ describe("时轴图表接入防重叠", () => {
     expect(axisLabel.formatter("14:30:15")).toBe("14:30");
     expect(axisLabel.formatter("最终")).toBe("最终");
   });
+
+  it("跨多天压测的类别标签带日期，避免两天数据看起来像同一天", () => {
+    const points = [
+      { at: "2026-12-18T06:44:00.000Z", tps: 10, avgMs: 20, p95: 30, concurrency: 1 },
+      { at: "2026-12-20T06:44:00.000Z", tps: 11, avgMs: 21, p95: 31, concurrency: 1 }
+    ] as any[];
+    const option = controlLatencyChartOption(points);
+    const data = (option.xAxis as any).data as string[];
+    expect(data).toHaveLength(2);
+    expect(data[0]).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
+    expect(data[1]).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
+    expect(data[0]).not.toEqual(data[1]);
+  });
 });

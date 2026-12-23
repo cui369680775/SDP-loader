@@ -107,12 +107,45 @@ type RuntimeSnapshot struct {
 type Request struct {
 	TargetOnlineUsers int  `json:"target_online_users"`
 	RequireNamespace  bool `json:"require_namespace"`
+	// ActiveBusiness 表示这些用户除了保持在线，还要持续发起业务请求（登录、
+	// 业务访问、登出重登等）。只保活在线的开销与活跃业务不在一个量级，必须
+	// 分开估算；RequireNamespace 为假时不看该字段，按纯控制层口径。
+	ActiveBusiness bool `json:"active_business,omitempty"`
+}
+
+// 容量口径与 CPU 系数（每核建议承载的在线用户数）。系数来自现场摸底，不是
+// 拍脑袋的整数：
+//   - control：不走 namespace 的纯控制层/在线口径，沿用历史 250；
+//   - online：WireGuard namespace 内只保持在线（每 20 秒 refreshToken），
+//     两台 8 核 Agent 按 400/600 分压实测全部 Ready，故 8 核约 600 用户；
+//   - active_business：namespace 内持续发业务请求，三台 8 核 Agent 按 7/7/6
+//     分 120 个用户时每台约 40 用户即把 CPU 打到约 98%、load 13~39，是明确
+//     瓶颈，故 8 核约 40 用户。
+const (
+	CapacityBasisControl        = "control"
+	CapacityBasisOnline         = "online"
+	CapacityBasisActiveBusiness = "active_business"
+
+	cpuUsersPerCoreControl        = 250
+	cpuUsersPerCoreOnline         = 75
+	cpuUsersPerCoreActiveBusiness = 5
+)
+
+func capacityBasis(req Request) (string, int) {
+	if !req.RequireNamespace {
+		return CapacityBasisControl, cpuUsersPerCoreControl
+	}
+	if req.ActiveBusiness {
+		return CapacityBasisActiveBusiness, cpuUsersPerCoreActiveBusiness
+	}
+	return CapacityBasisOnline, cpuUsersPerCoreOnline
 }
 
 type Assessment struct {
 	SchemaVersion           string          `json:"schema_version"`
 	ModelVersion            string          `json:"model_version"`
 	Status                  Status          `json:"status"`
+	CapacityBasis           string          `json:"capacity_basis,omitempty"`
 	RequestedOnlineUsers    int             `json:"requested_online_users"`
 	SuggestedMaxOnlineUsers int             `json:"suggested_max_online_users"`
 	HeadroomUsers           int             `json:"headroom_users"`
@@ -125,7 +158,8 @@ func Evaluate(host HostSnapshot, runtimeState RuntimeSnapshot, req Request) Asse
 	if host.CPUCount <= 0 {
 		host.CPUCount = runtime.NumCPU()
 	}
-	capacities := []int{host.CPUCount * 250}
+	basis, cpuUsersPerCore := capacityBasis(req)
+	capacities := []int{host.CPUCount * cpuUsersPerCore}
 	if host.MemoryAvailableBytes > 0 {
 		capacities = append(capacities, int(host.MemoryAvailableBytes/(8*1024*1024)))
 	}
@@ -137,7 +171,7 @@ func Evaluate(host HostSnapshot, runtimeState RuntimeSnapshot, req Request) Asse
 		suggested = 1
 	}
 	assessment := Assessment{
-		SchemaVersion: SchemaVersionV1, ModelVersion: "client-runtime-capacity/1",
+		SchemaVersion: SchemaVersionV1, ModelVersion: "client-runtime-capacity/2", CapacityBasis: basis,
 		Status: StatusValid, RequestedOnlineUsers: maxInt(0, req.TargetOnlineUsers),
 		SuggestedMaxOnlineUsers: suggested, HeadroomUsers: suggested - maxInt(0, req.TargetOnlineUsers),
 		Host: host, Runtime: runtimeState,

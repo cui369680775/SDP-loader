@@ -93,7 +93,7 @@ func TestStepTimelineWriterAggregatesRequestsIntoBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := time.Now()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 5; i++ {
 		if err := w.write(StepMetric{
 			At:        base.Add(time.Duration(i) * 100 * time.Millisecond),

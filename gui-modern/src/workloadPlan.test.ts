@@ -4,7 +4,8 @@ import activePlan from "../../testdata/workload/active-users-v1.json";
 import customPlan from "../../testdata/workload/custom-flow-v1.json";
 import legacyConfig from "../../testdata/workload/legacy-config-v1.json";
 import runtimeActive from "../../testdata/workload/runtime-active-v1.json";
-import { compileWorkloadPlan, constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, validateWorkloadPlan } from "./workloadPlan";
+import { ONLINE_IDLE_FLOW_REF, compileWorkloadPlan, constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, validateWorkloadPlan, workloadNeedsActiveBusinessCapacity } from "./workloadPlan";
+import { buildRealBusinessWorkloadPlan } from "./realBusinessPresets";
 
 describe("constrainWorkloadAcceptance", () => {
   it("clamps the minimum stable duration when the hold duration is shortened", () => {
@@ -63,5 +64,24 @@ describe("validateWorkloadPlan", () => {
       population: { target_online_users: 500 },
       behaviors: [{ active_users: 100 }]
     });
+  });
+});
+
+describe("workloadNeedsActiveBusinessCapacity", () => {
+  it("treats only keep-online plans as online capacity", () => {
+    expect(workloadNeedsActiveBusinessCapacity(onlinePlan)).toBe(false);
+    expect(workloadNeedsActiveBusinessCapacity(buildRealBusinessWorkloadPlan({ preset: "online", users: 500 }))).toBe(false);
+    expect(ONLINE_IDLE_FLOW_REF).toBe("real-online-idle");
+  });
+
+  it("uses active-business capacity for any business behavior, custom flow or missing plan", () => {
+    expect(workloadNeedsActiveBusinessCapacity(activePlan)).toBe(true);
+    expect(workloadNeedsActiveBusinessCapacity(customPlan)).toBe(true);
+    expect(workloadNeedsActiveBusinessCapacity(buildRealBusinessWorkloadPlan({ preset: "business", users: 50 }))).toBe(true);
+    expect(workloadNeedsActiveBusinessCapacity(buildRealBusinessWorkloadPlan({ preset: "session-cycle", users: 50 }))).toBe(true);
+    expect(workloadNeedsActiveBusinessCapacity(buildRealBusinessWorkloadPlan({ preset: "business-combo", users: 50, onlineUsers: 20 }))).toBe(true);
+    expect(workloadNeedsActiveBusinessCapacity(buildRealBusinessWorkloadPlan({ preset: "business-combo", users: 20, onlineUsers: 20 }))).toBe(false);
+    expect(workloadNeedsActiveBusinessCapacity(undefined)).toBe(true);
+    expect(workloadNeedsActiveBusinessCapacity({ kind: "custom", behaviors: [] })).toBe(true);
   });
 });

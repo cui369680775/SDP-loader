@@ -398,19 +398,43 @@ export function ControlResultView(props: Props) {
     .filter(Boolean)
     .join(" / ");
 
+  const failureReason = String(summaryRaw?.failure_reason || "").trim();
+  const targetConcurrencyMissed = summaryRaw?.target_concurrency_reached === false;
+  const configuredConcurrency = Number(summaryRaw?.configured_concurrency || runConfig.concurrency || 0);
+  const actualPeakConcurrency = Number(summaryRaw?.actual_peak_concurrency || 0);
+
   /**
    * 结论标签只说事实：执行配置里没有 TPS/P95 目标，
    * 判「未达标」等于替用户编一个标准，所以只按失败率分档。
+   * 但「执行失败」与「目标并发未达成」是客观事实，必须压过失败率分档：
+   * 100 并发只跑到 50 并发且全部成功时，不能显示「全部成功」。
    */
   const verdict = useMemo(() => {
+    if (failureReason) return { label: "执行失败", color: "error" as const };
+    if (targetConcurrencyMissed) return { label: "目标并发未达成", color: "error" as const };
     if (!samples) return { label: "无结果", color: "default" as const };
     if (fail === 0) return { label: "全部成功", color: "success" as const };
     if ((overallFailPercent || 0) >= 50) return { label: "失败率偏高", color: "error" as const };
     return { label: "存在失败", color: "warning" as const };
-  }, [fail, overallFailPercent, samples]);
+  }, [failureReason, targetConcurrencyMissed, fail, overallFailPercent, samples]);
 
   const narrative = useMemo<ReactNode>(() => {
+    if (failureReason) {
+      return (
+        <span>
+          本次执行失败：<strong>{failureReason}</strong>。未产生有效的容量结论，请修正后重新执行。
+        </span>
+      );
+    }
     if (!samples) {
+      if (targetConcurrencyMissed) {
+        return (
+          <span>
+            目标并发 <strong>{int(configuredConcurrency)}</strong> 未达成（实际峰值{" "}
+            <strong>{int(actualPeakConcurrency)}</strong>），本次执行没有可用样本，不能作为容量结论。
+          </span>
+        );
+      }
       return "尚未载入控制层结果。导入 summary.json，或完成一次控制层压测后回到此页查看结论。";
     }
     const parts: ReactNode[] = [
@@ -419,6 +443,14 @@ export function ControlResultView(props: Props) {
         <strong>{dec(overallFailPercent, 1)}%</strong>）。
       </span>
     ];
+    if (targetConcurrencyMissed) {
+      parts.unshift(
+        <span key="target-concurrency">
+          目标并发 <strong>{int(configuredConcurrency)}</strong> 未达成（实际峰值{" "}
+          <strong>{int(actualPeakConcurrency)}</strong>），以下数据只代表实际达到的并发水平。
+        </span>
+      );
+    }
     if (worstHop) {
       const allFailed = worstHop.fail === worstHop.samples;
       parts.push(
@@ -448,7 +480,7 @@ export function ControlResultView(props: Props) {
       parts.push(<span key="rest">其余 {healthyHopCount} 个步骤无失败，说明这些环节本身可用。</span>);
     }
     return parts;
-  }, [fail, healthyHopCount, hopRows.length, overallFailPercent, samples, topError, worstHop, worstHopTopError]);
+  }, [failureReason, targetConcurrencyMissed, configuredConcurrency, actualPeakConcurrency, fail, healthyHopCount, hopRows.length, overallFailPercent, samples, topError, worstHop, worstHopTopError]);
 
   /** 口径说明：解释为什么 P95 是成功样本口径，以及全计时口径差多少 */
   const latencyNote = useMemo<ReactNode>(() => {
@@ -969,6 +1001,11 @@ export function ControlResultView(props: Props) {
                       </div>
                     </div>
                   )}
+                  {trendPoints.length > 0 ? (
+                    <Text type="secondary">
+                      采样时间范围：{new Date(trendPoints[0].at).toLocaleString()} ~ {new Date(trendPoints[trendPoints.length - 1].at).toLocaleString()}
+                    </Text>
+                  ) : null}
                   <Table
                     {...dataTable({
                       scrollX: 940,
@@ -977,12 +1014,11 @@ export function ControlResultView(props: Props) {
                     rowKey="at"
                     dataSource={trendDisplayRows}
                     columns={trendColumns}
-                    pagination={trendDisplayRows.length > 15 ? { pageSize: 10, size: "small" } : false}
+                    pagination={trendDisplayRows.length > 15 ? { pageSize: 15, size: "small", showSizeChanger: false, showTotal: (total: number) => `共 ${total} 个采样点` } : false}
                   />
-                  {trendCount > trendDisplayRows.length ? (
+                  {trendCount > 0 ? (
                     <p className="cr-tab-caption">
-                      长时间压测已压缩展示，仅显示最近 {trendDisplayRows.length} 个采样点；
-                      完整趋势保留在历史任务与导出数据中。
+                      趋势采样共 {trendCount} 个采样点，按时间倒序分页展示；图表使用完整趋势数据。
                     </p>
                   ) : null}
                 </Stack>

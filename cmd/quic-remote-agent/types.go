@@ -7,26 +7,38 @@ import (
 )
 
 type StartRequest struct {
-	Host                   string         `json:"host"`
-	Port                   int            `json:"port"`
-	PublicKey              string         `json:"public_key"`
-	WireGuardKeyStrategy   string         `json:"wireguard_key_strategy"`
-	WireGuardPeerPublicKey string         `json:"wireguard_peer_public_key"`
-	WireGuardEndpoint      string         `json:"wireguard_endpoint"`
-	Username               string         `json:"username"`
-	Duration               string         `json:"duration"`
-	Iterations             int            `json:"iterations"`
-	Concurrency            int            `json:"concurrency"`
-	Timeout                string         `json:"timeout"`
-	Mode                   string         `json:"mode"`
-	Scenario               string         `json:"scenario"`
-	LoadPlan               *loadplan.Plan `json:"load_plan,omitempty"`
-	Insecure               bool           `json:"insecure"`
-	Precheck               bool           `json:"precheck"`
-	PrecheckTarget         int            `json:"precheck_target"`
-	PrecheckConcurrency    int            `json:"precheck_concurrency"`
-	AccessPolicyRPS        int            `json:"access_policy_rps"`
-	PullIntervalSec        int            `json:"pull_interval_sec"`
+	Host                     string         `json:"host"`
+	Port                     int            `json:"port"`
+	PublicKey                string         `json:"public_key"`
+	WireGuardKeyStrategy     string         `json:"wireguard_key_strategy"`
+	WireGuardPeerPublicKey   string         `json:"wireguard_peer_public_key"`
+	WireGuardEndpoint        string         `json:"wireguard_endpoint"`
+	Username                 string         `json:"username"`
+	Duration                 string         `json:"duration"`
+	Iterations               int            `json:"iterations"`
+	Concurrency              int            `json:"concurrency"`
+	Timeout                  string         `json:"timeout"`
+	Mode                     string         `json:"mode"`
+	Scenario                 string         `json:"scenario"`
+	LoadPlan                 *loadplan.Plan `json:"load_plan,omitempty"`
+	Insecure                 bool           `json:"insecure"`
+	Precheck                 bool           `json:"precheck"`
+	PrecheckTarget           int            `json:"precheck_target"`
+	PrecheckConcurrency      int            `json:"precheck_concurrency"`
+	AccessPolicyRPS          int            `json:"access_policy_rps"`
+	GlobalRPS                int            `json:"global_rps"`
+	LoginRPS                 int            `json:"login_rps"`
+	LogoutRPS                int            `json:"logout_rps"`
+	RefreshRPS               int            `json:"refresh_rps"`
+	TransientRetryAttempts   int            `json:"transient_retry_attempts"`
+	TransientRetryBackoff    string         `json:"transient_retry_backoff"`
+	ClientGuardMaxHeapMB     int            `json:"client_guard_max_heap_mb"`
+	ClientGuardMaxGoroutines int            `json:"client_guard_max_goroutines"`
+	// IdentityCloneLimit lets one physical CSV account back several
+	// independent logical identities. 0 falls back to 1 (no cloning).
+	IdentityCloneLimit int  `json:"identity_clone_limit"`
+	PerWorkerTransport bool `json:"per_worker_transport"`
+	PullIntervalSec    int  `json:"pull_interval_sec"`
 	// FailureSampleLimit caps failure samples kept per step in summary;
 	// 0 falls back to the loader default so old Agents keep working.
 	FailureSampleLimit int `json:"failure_sample_limit"`
@@ -34,6 +46,13 @@ type StartRequest struct {
 	CSVContent string `json:"csv_content"`
 	CSVName    string `json:"csv_name"`
 	CSVPath    string `json:"csv_path"`
+	// CSVStartRow/CSVEndRow select a 0-based inclusive window of CSV data rows
+	// (header excluded). Multi-agent dispatches must hand every shard its own
+	// disjoint window: the same account logging in from two agents makes the
+	// SDP server invalidate the older session, which shows up as a storm of
+	// "登录过期" on the step right after login. nil means "no window".
+	CSVStartRow *int `json:"csv_start_row,omitempty"`
+	CSVEndRow   *int `json:"csv_end_row,omitempty"`
 
 	ScenarioContent   string `json:"scenario_content"`
 	ScenarioName      string `json:"scenario_name"`

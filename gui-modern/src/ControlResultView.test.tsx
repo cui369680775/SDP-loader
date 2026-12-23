@@ -102,15 +102,15 @@ const samples: ControlFailureSample[] = [
   }
 ];
 
-function render(parts: { samples?: ControlFailureSample[]; failureDetails?: typeof failureDetails } = {}) {
+function render(parts: { samples?: ControlFailureSample[]; failureDetails?: typeof failureDetails; summaryRaw?: Record<string, unknown>; overallRow?: ResultRow } = {}) {
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
   act(() => {
     root!.render(
       <ControlResultView
-        overallRow={overallRow}
-        summaryRaw={{}}
+        overallRow={parts.overallRow ?? overallRow}
+        summaryRaw={parts.summaryRaw ?? {}}
         layeredRows={layeredRows}
         stageRows={[]}
         trendPoints={[]}
@@ -177,5 +177,30 @@ describe("ControlResultView 失败样本跳转", () => {
     expect(mfaRow?.querySelector(".cr-hop-action .ant-btn-link")).toBeNull();
     // 另外两步都失败过，各自有一个入口
     expect(el.querySelectorAll(".cr-hop-action .ant-btn-link")).toHaveLength(2);
+  }, TIMEOUT);
+});
+
+describe("ControlResultView 验收结论", () => {
+  const TIMEOUT = 20000;
+
+  it("summary 带 failure_reason 时显示执行失败而不是无结果", () => {
+    const el = render({ summaryRaw: { failure_reason: "identity pool rejected: capacity 2 < target 4" } });
+    const verdict = el.querySelector(".cr-verdict-line");
+    expect(verdict?.textContent).toContain("执行失败");
+    expect(el.querySelector(".cr-verdict-summary")?.textContent).toContain("identity pool rejected");
+  }, TIMEOUT);
+
+  it("目标并发未达成时即使零失败也不能显示全部成功", () => {
+    const allOk = row({ key: "overall", label: "总体", samples: 100, success: 100, fail: 0, tps: 3, avgMs: 20, p95: 40, p99: 50 });
+    const el = render({
+      overallRow: allOk,
+      failureDetails: [],
+      samples: [],
+      summaryRaw: { target_concurrency_reached: false, configured_concurrency: 100, actual_peak_concurrency: 50 }
+    });
+    const verdict = el.querySelector(".cr-verdict-line");
+    expect(verdict?.textContent).toContain("目标并发未达成");
+    expect(verdict?.textContent).not.toContain("全部成功");
+    expect(el.querySelector(".cr-verdict-summary")?.textContent).toContain("实际峰值");
   }, TIMEOUT);
 });

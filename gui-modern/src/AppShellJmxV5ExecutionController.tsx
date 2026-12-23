@@ -10,7 +10,7 @@ import { loadModel, saveModel } from "./storage";
 import type { JmxImportPreview } from "./jmx_import_v2";
 import { parseJmxPreviewV2 } from "./jmx_import_v2";
 import { parseDebugLogs, stringifyPretty } from "./debugLogParser";
-import { resolveCsvDispatch } from "./csvDispatch";
+import { resolveAgentCsvRows, resolveCsvDispatch } from "./csvDispatch";
 import { explainBusinessError } from "./businessErrorHints";
 import { downloadText } from "./download";
 import { connectSSHManagedAgent, deleteAgentById, deleteManagerHistory, deployOfficialCategraf, disconnectSSHManagedAgent, ensureLocalAgent, explainAgentProxyError, fetchBundleInfo, fetchOfficialCategrafStatus, listAgents, listManagerHistory, proxyAgentRequest, refreshAgents, registerAgent, renameAgent, resetReverseAgentCredential, stopOfficialCategraf, stopOfficialCategrafByRun, testSSHManagedAgent, updateAgent, updateAgentAuthToken, updateAgentPolicy, upsertManagerHistory, type Agent, type CategrafDeployment } from "./managerClient";
@@ -43,10 +43,10 @@ import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignme
 import { buildProjectTemplate } from "./projectTemplate";
 import { parseControlTimelineCsv, mergeControlTrendSeries } from "./timelineParser";
 import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, businessFailureRows, businessGroupRows, businessOverview, mergeBusinessSummaries, type BusinessTrendPoint } from "./businessResult";
-import { constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, type WorkloadPlan } from "./workloadPlan";
+import { constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, workloadNeedsActiveBusinessCapacity, type WorkloadPlan } from "./workloadPlan";
 import { WorkloadSceneEditor } from "./WorkloadSceneEditor";
 import { DEFAULT_WIREGUARD_TOKEN_REFRESH_SEC, wireGuardObserveIntervals } from "./clientRuntime";
-import { advanceWireGuardContextEnd, allocateTunnelServerPorts } from "./appShellDataHelpers";
+import { advanceWireGuardContextEnd, allocateTunnelServerPorts, buildCsvRowWindows, countCsvDataRows } from "./appShellDataHelpers";
 import { ActionBar, AutoGrid, Field, FieldGrid, KeyValueList, MetricGrid, MetricTile, Section, Stack, Toolbar } from "./ui/Layout";
 import { actionCol, dataTable, nameCol, numCol, tagCol } from "./ui/table";
 import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
@@ -624,9 +624,18 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     });
   };
 
-  const hydrateControlTrendFromTimeline = async (jobs: ExecutionJob[], historyId: string) => {
+  const hydrateControlTrendFromTimeline = async (jobs: ExecutionJob[], historyId: string, existingTrend?: TrendPoint[], expectedDurationSec?: number) => {
     const timelineJobs = jobs.filter((job) => job.baseUrl && job.jobId && isTerminalJobStatus(job.status));
     if (!timelineJobs.length) return;
+    // A restored record that already carries the full-run trend must not be
+    // recomputed from a subset of Agent timeline files (for example after the
+    // local Agent restarted and lost its finished job).
+    const currentTrend = existingTrend || trendPointsRef.current;
+    const expectedSpanMs = Math.max(0, Number(expectedDurationSec || 0)) * 1000;
+    const existingSpanMs = currentTrend.length > 1
+      ? Date.parse(currentTrend[currentTrend.length - 1].at) - Date.parse(currentTrend[0].at)
+      : 0;
+    if (expectedSpanMs > 0 && Number.isFinite(existingSpanMs) && existingSpanMs >= expectedSpanMs * 0.9) return;
     const customBucketSec = Math.max(1, Number(model.run.remotePullSec || 5));
     const settled = await Promise.allSettled(timelineJobs.map(async (job) => {
       const file = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/file?name=timeline.csv`) as RemoteJobFileResponse;
@@ -3810,7 +3819,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     return selectedBusinessScenarios;
   };
 
-  const createMixedJourneyPayload = (concurrency: number, csvShard?: CsvShardInfo, targetBaseUrl = "http://127.0.0.1:60442", agentPlan?: any) => {
+  const createMixedJourneyPayload = (concurrency: number, csvShard?: CsvShardInfo, targetBaseUrl = "http://127.0.0.1:60442", agentPlan?: any, csvWindow?: { startRow: number; endRow: number }) => {
     const mixed = syncMixedScenarioFromRealBusiness(concurrency);
     const effectiveUnifiedPlan: UnifiedLoadPlan = agentPlan?.stages?.length ? { model: "staircase", stages: agentPlan.stages } : realBusinessUnifiedLoadPlan;
     const businessScenarios = selectedMixedBusinessScenarios();
@@ -3924,6 +3933,11 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
       csv_content: csvShard?.content || effectiveCsv.content,
       csv_name: csvShard ? `${effectiveCsv.displayName || csvName || "users.csv"}#rows-${csvShard.startRow}-${csvShard.endRow}` : (csvName || effectiveCsv.displayName || fileNameFromPath(model.environment.csvPath || model.run.csvPath || "users.csv")),
       csv_path: csvShard?.content ? "" : csvPathForAgentTarget(effectiveCsv.path, targetBaseUrl),
+      // 0-based inclusive shard window; the Agent slices its local or inline
+      // copy so parallel Agents never lease the same account.
+      ...(csvWindow && csvWindow.endRow >= csvWindow.startRow
+        ? { csv_start_row: csvWindow.startRow, csv_end_row: csvWindow.endRow }
+        : {}),
       timeout: `${Math.max(1, Number(mixed.timeoutSec || 1))}s`,
       journey: {
         type: mixed.journeyType,
@@ -4743,6 +4757,52 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
         throw new Error("远程 Agent 分压比例必须合计 100%，且每个已选 Agent 比例需要大于 0");
       }
       const jobs: ExecutionJob[] = [];
+      // Every Agent must get its own slice of the user pool. Without this, all
+      // Agents start at CSV row 0, the same accounts are logged in from
+      // several hosts and the SDP server invalidates the older session, which
+      // surfaces as a storm of accessPolicy/getDistributeServer "登录过期".
+      const csvInputForShards = getEffectiveCsvInput();
+      const csvDispatches = new Map<string, Awaited<ReturnType<typeof resolveCsvDispatch>>>();
+      for (const target of targets) {
+        const dispatch = await resolveCsvDispatch({
+          proxyAgent,
+          baseUrl: target.baseUrl,
+          content: csvInputForShards.content,
+          path: csvPathForAgentTarget(csvInputForShards.path || activeEnvironment.csvPath || model.run.csvPath, target.baseUrl),
+        });
+        csvDispatches.set(target.id, dispatch);
+      }
+      const agentRowCounts: number[] = [];
+      for (const target of targets) {
+        let rows = csvDispatches.get(target.id)?.rows || 0;
+        if (!csvInputForShards.content.trim() && rows <= 0) {
+          rows = await resolveAgentCsvRows(
+            proxyAgent,
+            target.baseUrl,
+            csvPathForAgentTarget(csvInputForShards.path || activeEnvironment.csvPath || model.run.csvPath, target.baseUrl)
+          );
+        }
+        agentRowCounts.push(rows);
+      }
+      const knownRows = csvInputForShards.content.trim()
+        ? countCsvDataRows(csvInputForShards.content)
+        : Math.min(...agentRowCounts.filter((rows) => rows > 0));
+      const csvWindows = Number.isFinite(knownRows) && knownRows > 0
+        ? buildCsvRowWindows(knownRows, targets.map((target) => target.weight))
+        : [];
+      let csvShardLogLine = "";
+      if (targets.length > 1) {
+        const windowsReady = csvWindows.length === targets.length && csvWindows.every((window, index) => {
+          if (window.rowCount <= 0) return false;
+          if (csvInputForShards.content.trim()) return true;
+          const agentRows = agentRowCounts[index] || 0;
+          return agentRows >= window.endRow + 1;
+        });
+        if (!windowsReady) {
+          throw new Error("多 Agent 运行需要为每个 Agent 切分互不重叠的用户池，但当前无法确定 CSV 行数（路径模式请确认各 Agent 都能读取该 CSV 文件）。已阻止启动，避免同一账号被多个 Agent 同时登录。");
+        }
+        csvShardLogLine = `CSV分片: ${targets.map((target, index) => `${target.label}=第 ${csvWindows[index].startRow + 1}-${csvWindows[index].endRow + 1} 行（${csvWindows[index].rowCount} 用户）`).join("；")}`;
+      }
       const executionScenarioIds = controlLoadPlan.model === "staircase"
         ? stagedScenarioIds
         : selectedScenarioIds;
@@ -4782,17 +4842,19 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
           const loadPlan = continuousStages
             ? { model: "staircase", stages: continuousStages }
             : { model: "fixed", targetConcurrency: peakConcurrency, rampUpSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.rampUpSec : 0, holdSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.holdSec : model.run.durationSec };
-          // Hash-check the pool against the Agent's disk copy first: a rarely
-          // changing CSV ships with the bundle or lands there on the first
-          // push, and every later start dispatches by path alone.
-          const csvInput = getEffectiveCsvInput();
-          const csvDispatch = await resolveCsvDispatch({
-            proxyAgent,
-            baseUrl: target.baseUrl,
-            content: csvInput.content,
-            path: csvPathForAgentTarget(csvInput.path || activeEnvironment.csvPath || model.run.csvPath, target.baseUrl),
+          // Pool dispatch was hash-checked above; only the shard window is
+          // chosen here so every Agent leases a disjoint account range.
+          const csvDispatch = csvDispatches.get(target.id);
+          const shardWindow = csvWindows[i];
+          if (shardWindow && shardWindow.rowCount > 0 && shardWindow.rowCount < peakConcurrency) {
+            throw new Error(`CSV 用户数据不足以覆盖 ${target.label} 的并发：并发 ${peakConcurrency} / CSV 分片 ${shardWindow.rowCount} 行（第 ${shardWindow.startRow + 1}-${shardWindow.endRow + 1} 行）`);
+          }
+          const payload = createRunPayload(content, peakConcurrency, {
+            targetBaseUrl: target.baseUrl,
+            loadPlan,
+            csvDispatch,
+            csvWindow: shardWindow && shardWindow.rowCount > 0 ? { startRow: shardWindow.startRow, endRow: shardWindow.endRow } : undefined
           });
-          const payload = createRunPayload(content, peakConcurrency, { targetBaseUrl: target.baseUrl, loadPlan, csvDispatch });
           // Same history id + shard index => same key, so a retry after this
           // caller's own timeout re-attaches to the running job instead of
           // starting a second loader and doubling the load.
@@ -4855,6 +4917,7 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
       syncExecLog(() => [
         `开始执行 ${new Date().toLocaleString()}`,
         `执行端: ${jobs.map((job) => `${job.label}(${job.concurrency})`).join(", ")}`,
+        ...(csvShardLogLine ? [csvShardLogLine] : []),
         `任务ID: ${jobs.map((job) => `${job.label}:${job.jobId}`).join(" | ")}`,
         `执行场景快照: ${scenarioNames.map((name, index) => `${index + 1}. ${name}`).join(" | ")}`,
         `日志拉取频率: ${Math.max(1, model.run.remotePullSec)}s`,
@@ -4981,13 +5044,17 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
           throw new Error(`真实业务场景需要 Agent ${EXPECTED_AGENT_VERSION} 且上报 mixed_journey/real_business 能力，请先更新: ${unsupported.map((target: any) => `${target.label}=版本${target.version || "未知"}, mixed_journey=${target.mixed_journey ? "是" : "否"}, real_business=${target.real_business ? "是" : "否"}`).join(", ")}`);
         }
       }
+      // 预检与 Agent 侧容量模型用同一口径：只有纯保活（online / 仅 real-online-idle 行为）
+      // 才按在线容量估算，其余按活跃业务容量估算，避免用宽松口径放行必然打满 CPU 的计划。
+      const preflightActiveBusiness = workloadNeedsActiveBusinessCapacity(model.workloadPlan || migrateLegacyWorkloadPlan(model).plan);
       const preflightResults = await Promise.all(targets.map(async (target) => {
         try {
           return {
             target,
             result: await proxyAgent(target.baseUrl, "/api/preflight", "POST", {
               target_online_users: Math.max(1, Number(realBusinessPeakConcurrency || 1)),
-              require_namespace: true
+              require_namespace: true,
+              active_business: preflightActiveBusiness
             }) as { status?: string; suggested_max_online_users?: number; reasons?: string[] }
           };
         } catch (error) {
@@ -5029,8 +5096,14 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
       const csvShards = effectiveCsv.content.trim()
         ? buildCsvContentShards(effectiveCsv.content, targets.map((target) => target.weight))
         : [];
+      const csvWindows = effectiveCsv.content.trim()
+        ? buildCsvRowWindows(countCsvDataRows(effectiveCsv.content), targets.map((target) => target.weight))
+        : [];
       if (csvShards.length && csvShards.some((shard, index) => (allocations[index] || 0) > 0 && shard.rowCount < (allocations[index] || 0))) {
         throw new Error(`CSV 用户数据不足以按 Agent 分片：${targets.map((target, index) => `${target.label}=并发${allocations[index] || 0}/CSV${csvShards[index]?.rowCount || 0}行`).join("，")}`);
+      }
+      if (csvWindows.length && csvWindows.some((window, index) => (allocations[index] || 0) > 0 && window.rowCount < (allocations[index] || 0))) {
+        throw new Error(`CSV 用户数据不足以按 Agent 分片：${targets.map((target, index) => `${target.label}=并发${allocations[index] || 0}/CSV${csvWindows[index]?.rowCount || 0}行`).join("，")}`);
       }
       const mixedJobs: ExecutionJob[] = [];
       setElapsedSec(0);
@@ -5054,7 +5127,8 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
         if (allocation <= 0) continue;
         let data: RemoteStartResponse;
         try {
-          data = await proxyAgent(target.baseUrl, "/api/mixed/start", "POST", createMixedJourneyPayload(allocation, csvShards[i], target.baseUrl, agentPlans[i]), undefined, `mixed-${activeHistoryIdRef.current || "adhoc"}-${i}`) as RemoteStartResponse;
+          const targetWindow = csvWindows[i];
+          data = await proxyAgent(target.baseUrl, "/api/mixed/start", "POST", createMixedJourneyPayload(allocation, csvShards[i], target.baseUrl, agentPlans[i], targetWindow && targetWindow.rowCount > 0 ? { startRow: targetWindow.startRow, endRow: targetWindow.endRow } : undefined), undefined, `mixed-${activeHistoryIdRef.current || "adhoc"}-${i}`) as RemoteStartResponse;
         } catch (error) {
           const messageText = (error as Error).message || "";
           if (messageText.includes("HTTP 404") || messageText.includes("404 page not found")) {
@@ -5604,7 +5678,18 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
     }, 500);
   };
 
-  const restoreHistoryRecord = (record: RunHistoryRecord) => {
+  const restoreHistoryRecord = async (record: RunHistoryRecord) => {
+    // A stale page may still hold a record whose summary/trend was compacted
+    // in localStorage before the Manager restored it. Re-read the latest
+    // server copy before rendering so the result tabs always start from the
+    // archived summary/rows/trend.
+    try {
+      const latest = await listManagerHistory<RunHistoryRecord>(managerBase);
+      const matched = latest.find((item) => item.id === record.id);
+      if (matched) record = matched;
+    } catch {
+      // Manager unavailable: keep the snapshot passed by the history list.
+    }
     setRows(record.rows || []);
     // 执行日志随历史一并恢复（镜像同步，避免后续 append 用旧日志打底）。
     syncExecLog(() => (record.execLog || []).slice(-300));
@@ -5664,7 +5749,12 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
     setBusinessLog((record.businessLog || []).slice(-240));
     setWireGuardClientsLog((record.wireGuardClientsLog || []).slice(-260));
     if ((record.jobs || []).some((job) => job.jobId && job.baseUrl)) {
-      hydrateControlTrendFromTimeline(record.jobs || [], record.id).catch(() => undefined);
+      const expectedDurationSec = Math.max(
+        0,
+        ...(record.jobs || []).map((job: any) => Number(job.durationSec || job.summary?.elapsed_sec || 0)),
+        Number((record.run as any)?.durationSec || 0)
+      );
+      hydrateControlTrendFromTimeline(record.jobs || [], record.id, record.trend || [], expectedDurationSec).catch(() => undefined);
     }
     const restoredResultSubView: ResultSubView | undefined = record.domain === "control" ? "control" :
       record.domain === "business" ? "business" :

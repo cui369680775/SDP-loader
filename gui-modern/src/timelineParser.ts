@@ -264,13 +264,41 @@ export function parseControlTimelineCsv(
 }
 
 export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
+  type ParsedSeries = { origin: number; step: number; points: Array<{ ts: number; point: TrendPoint }> };
+  const parsed: ParsedSeries[] = [];
+  for (const points of series) {
+    const sorted = points
+      .map((point) => ({ point, ts: new Date(point.at || "").getTime() }))
+      .filter((item) => Number.isFinite(item.ts))
+      .sort((a, b) => a.ts - b.ts);
+    if (!sorted.length) continue;
+    let step = 0;
+    for (let index = 1; index < sorted.length; index += 1) {
+      const diff = sorted[index].ts - sorted[index - 1].ts;
+      if (diff > 0 && (step === 0 || diff < step)) step = diff;
+    }
+    parsed.push({ origin: sorted[0].ts, step: step > 0 ? step : 1000, points: sorted });
+  }
+  if (!parsed.length) return [];
+  // Agents stamp their timeline buckets with their own wall clock. A host
+  // whose clock drifts (e.g. two minutes behind) then has every bucket on a
+  // different `at` string, so joining on exact timestamps silently drops that
+  // Agent from the sum: 50 configured concurrency shows as 33 (16+17).
+  // Merge by elapsed time from each series' first bucket instead, and anchor
+  // the output axis on the middle first-bucket timestamp so one skewed Agent
+  // cannot shift the whole chart either.
+  const origins = parsed.map((item) => item.origin).sort((a, b) => a - b);
+  const base = origins[Math.floor((origins.length - 1) / 2)];
   const buckets = new Map<
-    string,
+    number,
     { samples: number; success: number; fail: number; tps: number; concurrency: number; avgWeighted: number; p95: number; p99: number; hidden: boolean }
   >();
-  for (const points of series) {
-    for (const point of points) {
-      const item = buckets.get(point.at) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0, hidden: false };
+  for (const { origin, step, points } of parsed) {
+    for (const { ts, point } of points) {
+      // Quantise to the series' own bucket step so sub-second start offsets
+      // between Agents still land on the same elapsed bucket.
+      const offset = Math.max(0, Math.round((ts - origin) / step) * step);
+      const item = buckets.get(offset) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0, hidden: false };
       item.samples += Number(point.samples || 0);
       item.success += Number(point.success || 0);
       item.fail += Number(point.fail || 0);
@@ -280,12 +308,12 @@ export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
       item.p95 = Math.max(item.p95, Number(point.p95 || 0));
       item.p99 = Math.max(item.p99, Number(point.p99 || 0));
       item.hidden = Boolean(item.hidden || point.latencyPercentilesHidden);
-      buckets.set(point.at, item);
+      buckets.set(offset, item);
     }
   }
-  const sortedEntries = [...buckets.entries()].sort((a, b) => new Date(a[0]).getTime() - new Date(b[0]).getTime());
-  return sortedEntries.map(([at, item]) => ({
-    at,
+  const sortedEntries = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
+  return sortedEntries.map(([offset, item]) => ({
+    at: new Date(base + offset).toISOString(),
     samples: item.samples,
     success: item.success,
     fail: item.fail,

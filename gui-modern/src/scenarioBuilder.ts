@@ -1,5 +1,6 @@
 import type { AppModel, BusinessInterface, BusinessScenario, BusinessScenarioStep, InterfaceTemplate, RealBusinessFlowNode, ScenarioModel, ScenarioStep, ThreeStagePhaseConfig } from "./types";
 import { normalizeLoadModel } from "./loadModel";
+import { controlRunAdvancedScenarioFields } from "./runAdvancedConfig";
 
 const DEFAULT_WIREGUARD_PEER_PUBLIC_KEY = "gbQb7c3+8hhpM2W45vw6SLlGbMGQcr7pcDnA1lLDIjg=";
 
@@ -284,6 +285,7 @@ export function buildScenarioContent(model: AppModel, runOrder: string[], runEna
     precheckTarget: model.run.precheckTarget,
     precheckConcurrency: model.run.precheckConcurrency,
     accessPolicyRps: model.run.accessPolicyRps,
+    ...controlRunAdvancedScenarioFields(model.run),
     scenarioRef: phaseScenarioRef,
     ...(controlPhases.length ? { phases: controlPhases } : {}),
     interfaces,
@@ -408,6 +410,7 @@ export function buildCompositeScenarioContent(model: AppModel, phasesOverride?: 
     precheckTarget: model.run.precheckTarget,
     precheckConcurrency: model.run.precheckConcurrency,
     accessPolicyRps: model.run.accessPolicyRps,
+    ...controlRunAdvancedScenarioFields(model.run),
     scenarioRef: phases[0]?.scenarioRef || selectedScenarios[0]?.id || "",
     phases,
     interfaces,

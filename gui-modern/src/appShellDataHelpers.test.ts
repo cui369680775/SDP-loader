@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { advanceWireGuardContextEnd, agentUpdateConfirmed, allocateTunnelServerPorts, allocateWireGuardParticipants, buildStreamingOnboardingCsv, extractWireGuardAuthorizedApps, isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, planWireGuardPoolAllocation, resolvePoolTargetClients, resolvePoolTopUpPlan, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode, validateEnvironmentForApply, wireGuardPoolUsableClients } from "./appShellDataHelpers";
+import { advanceWireGuardContextEnd, agentUpdateConfirmed, allocateTunnelServerPorts, allocateWireGuardParticipants, buildCsvRowWindows, buildStreamingOnboardingCsv, countCsvDataRows, extractWireGuardAuthorizedApps, isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, planWireGuardPoolAllocation, resolvePoolTargetClients, resolvePoolTopUpPlan, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode, validateEnvironmentForApply, wireGuardPoolUsableClients } from "./appShellDataHelpers";
 import type { Agent } from "./managerClient";
 import type { ScenarioModel, ScenarioStep } from "./types";
 
@@ -13,6 +13,28 @@ describe("wireguard usable pool capacity", () => {
     const plan = planWireGuardPoolAllocation({ targetClients:960, agents:[{id:"a",weight:50},{id:"b",weight:50}], pools:[{agentId:"a",jobId:"pa",clients:480,usableClients:479,contextEnd:480},{agentId:"b",jobId:"pb",clients:480,usableClients:480,contextEnd:960}] });
     expect(plan[0]).toMatchObject({missingClients:1,poolTargetClients:481,csvStartRow:960,contextEnd:961});
     expect(plan[1].missingClients).toBe(0);
+  });
+});
+
+describe("allocateTunnelServerPorts", () => {
+  it("counts data rows without the header or blank lines", () => {
+    expect(countCsvDataRows("username,age\n\ntest1,1\ntest2,2\n")).toBe(2);
+    expect(countCsvDataRows("")).toBe(0);
+  });
+  it("splits the pool into disjoint 0-based inclusive windows", () => {
+    const windows = buildCsvRowWindows(50, [34, 33, 33]);
+    expect(windows).toEqual([
+      { startRow: 0, endRow: 16, rowCount: 17 },
+      { startRow: 17, endRow: 33, rowCount: 17 },
+      { startRow: 34, endRow: 49, rowCount: 16 }
+    ]);
+    for (let index = 1; index < windows.length; index += 1) {
+      expect(windows[index].startRow).toBe(windows[index - 1].endRow + 1);
+    }
+  });
+  it("returns no window when the pool size is unknown", () => {
+    expect(buildCsvRowWindows(0, [50, 50])).toEqual([]);
+    expect(buildCsvRowWindows(50, [])).toEqual([]);
   });
 });
 

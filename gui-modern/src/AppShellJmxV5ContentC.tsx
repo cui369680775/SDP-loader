@@ -17,6 +17,8 @@ import type { MonitoringConfig, MonitoringNodeConfig, MonitoringSnapshot, Monito
 import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyReportDomain, RunDomain, ControlWorkStep, BusinessWorkStep, ClientWorkStep, TunnelWorkStep, CompositeWorkStep, AssetMode, BuildInfo, RemoteStartResponse, RemoteStatusResponse, RemoteJobFileResponse, DebugResult, BusinessDebugResult, BusinessLoadPhase, ReadinessRow, TunnelSampleRow, WireGuardClientHealthRow, DebugStepView, SSHAgentForm, RealBusinessAssetKind, RealBusinessFlowAssetOption, WireGuardContextStats, HistoryCompareRow, CsvShardInfo } from "./AppShellJmxV5Controller";
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { ControlResultView } from "./ControlResultView";
+import { StabilityVerificationResult } from "./StabilityVerificationResult";
+import { stabilityGroupCards } from "./stabilityVerification";
 
 /** 历史表的时间列：完整时间放 tooltip，单元格只留「月-日 时:分」，避免 170px 里塞年份和秒。 */
 function historyStamp(value: string): string {
@@ -1269,6 +1271,9 @@ export function AppShellJmxV5ContentC() {
               </Toolbar>
 
               {resultSubView === "scenario" ? (
+                stabilityGroupCards(summaryRaw || {}).length ? (
+                  <StabilityVerificationResult summary={summaryRaw || {}} />
+                ) : (
                 <Stack gap="md">
                   <ResourceCorrelationPanel title="真实业务场景" snapshot={monitoringForDomain("composite")} />
                   {mixedBusinessConclusion ? (
@@ -1703,6 +1708,7 @@ export function AppShellJmxV5ContentC() {
                     />
                   )}
                 </Stack>
+                )
               ) : null}
 
               {resultSubView === "control" ? (

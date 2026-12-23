@@ -63,6 +63,22 @@ describe("serializePersistedModel", () => {
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
   });
 
+  it("adds the fixed stability login/logout cycle to older stored models", () => {
+    const originalStorage = globalThis.localStorage;
+    const oldRealBusiness = {
+      ...DEFAULT_MODEL.realBusiness,
+      scenarios: DEFAULT_MODEL.realBusiness.scenarios.filter((scenario) => scenario.id !== "real-login-logout-cycle")
+    };
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: { getItem: () => JSON.stringify({ ...DEFAULT_MODEL, realBusiness: oldRealBusiness }) }
+    });
+
+    const model = loadModel();
+    expect(model.realBusiness.scenarios.some((scenario) => scenario.id === "real-login-logout-cycle")).toBe(true);
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalStorage });
+  });
+
   describe("legacy shared port migration", () => {
     const withStored = (tunnel: Record<string, unknown>, business?: Record<string, unknown>) => {
       const originalStorage = globalThis.localStorage;

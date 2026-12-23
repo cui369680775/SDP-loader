@@ -37,6 +37,7 @@ describe("compactHistoryRecordForManager", () => {
       },
       summary: {
         runtime_timeline: many(5000),
+        groups: [{ id: "stability-online", name: "在线保持用户", desired_users: 1000 }],
         error_msg_counter: errors,
         per_step_error_msgs: { login: errors },
         failure_samples: Array.from({ length: 200 }, (_item, index) => ({ error_msg: `e${index}`, request: "x".repeat(100), response: "y".repeat(100) }))
@@ -55,6 +56,7 @@ describe("compactHistoryRecordForManager", () => {
     expect(compacted.monitoringSnapshot.series[0].points[0].value).toBe(0);
     expect(compacted.monitoringSnapshot.series[0].points[719].value).toBe(4999);
     expect(compacted.summary.runtime_timeline.length).toBe(600);
+    expect(compacted.summary.groups).toEqual(record.summary.groups);
     expect(Object.keys(compacted.summary.error_msg_counter).length).toBeLessThanOrEqual(100);
     expect(compacted.summary.failure_samples.length).toBe(50);
     expect(compacted.summary.failure_samples[0].request).toBeUndefined();

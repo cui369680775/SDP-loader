@@ -762,6 +762,16 @@ export const DEFAULT_MODEL: AppModel = {
     precheckTarget: 500,
     precheckConcurrency: 20,
     accessPolicyRps: 0,
+    identityCloneLimit: 1,
+    globalRps: 0,
+    loginRps: 0,
+    logoutRps: 0,
+    refreshRps: 0,
+    transientRetryAttempts: 0,
+    transientRetryBackoffMs: 250,
+    clientGuardMaxHeapMb: 0,
+    clientGuardMaxGoroutines: 0,
+    perWorkerTransport: false,
     autoStopEnabled: false,
     maxErrorRatePercent: 5,
     maxP95Ms: 3000,
@@ -1086,6 +1096,21 @@ export const DEFAULT_MODEL: AppModel = {
           { id: "step-client", type: "client", action: "create_client", name: "创建 WireGuard 客户端", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "client_action", id: "create_namespace_client", name: "创建 namespace 客户端" }, inputVars: ["privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip"], outputVars: ["namespace", "wgInterface", "clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 1, backoff: "fixed", intervalSec: 2 }, config: { clientActionId: "create_namespace_client" } },
           { id: "step-ready", type: "wait", action: "wait_ready", name: "等待隧道握手 Ready", enabled: true, phase: "init", runMode: "wait_until", schedule: { waitTimeoutSec: 30 }, inputVars: ["namespace", "wgInterface"], outputVars: ["clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { waitSec: 30 } },
           { id: "step-business", type: "business", action: "business_access", name: "访问一次授权应用", enabled: true, phase: "business", runMode: "once", assetRef: { kind: "business_scenario", id: "business-default", name: "默认业务访问场景" }, inputVars: ["namespace", "wgInterface", "appList", "allowIps"], outputVars: ["businessResult", "businessRps", "businessP95"], failurePolicy: "mark_failed_continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { businessScenarioIds: ["business-default"] } },
+          { id: "step-logout", type: "cleanup", action: "logout", name: "退出登录", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "control_scenario", id: "logout", name: "登出场景" }, inputVars: ["token", "namespace"], outputVars: ["logoutResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "logout" } },
+          { id: "step-cleanup", type: "cleanup", action: "cleanup_client", name: "清理客户端资源", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "system_action", id: "cleanup_client", name: "断开隧道并清理 namespace" }, inputVars: ["namespace", "wgInterface"], outputVars: ["cleanupResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: {} }
+        ]
+      },
+      {
+        id: "real-login-logout-cycle",
+        name: "登录等待后登出循环",
+        description: "模拟用户登录、建立隧道、保持 5 秒后登出；行为组间隔结束后重新登录。",
+        enabled: true,
+        mode: "transactional",
+        steps: [
+          { id: "step-login", type: "control", action: "login", name: "客户端登录", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "control_scenario", id: "login_full_chain", name: "登录获取策略场景" }, inputVars: ["csv.username", "csv.password", "devId", "pubkey"], outputVars: ["token", "privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip", "appList"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "login_full_chain" } },
+          { id: "step-client", type: "client", action: "create_client", name: "创建 WireGuard 客户端", enabled: true, phase: "init", runMode: "once", assetRef: { kind: "client_action", id: "create_namespace_client", name: "创建 namespace 客户端" }, inputVars: ["privateKey", "publicKey", "vip4", "allowIps", "MTU", "l4gwVip"], outputVars: ["namespace", "wgInterface", "clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 1, backoff: "fixed", intervalSec: 2 }, config: { clientActionId: "create_namespace_client" } },
+          { id: "step-ready", type: "wait", action: "wait_ready", name: "等待隧道握手 Ready", enabled: true, phase: "init", runMode: "wait_until", schedule: { waitTimeoutSec: 30 }, inputVars: ["namespace", "wgInterface"], outputVars: ["clientReady"], failurePolicy: "stop_user", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { waitSec: 30 } },
+          { id: "step-hold", type: "business", action: "wait", name: "保持登录 5 秒", enabled: true, phase: "business", runMode: "once", schedule: { delaySec: 5 }, failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { waitSec: 5 } },
           { id: "step-logout", type: "cleanup", action: "logout", name: "退出登录", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "control_scenario", id: "logout", name: "登出场景" }, inputVars: ["token", "namespace"], outputVars: ["logoutResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: { controlScenarioId: "logout" } },
           { id: "step-cleanup", type: "cleanup", action: "cleanup_client", name: "清理客户端资源", enabled: true, phase: "cleanup", runMode: "on_exit", assetRef: { kind: "system_action", id: "cleanup_client", name: "断开隧道并清理 namespace" }, inputVars: ["namespace", "wgInterface"], outputVars: ["cleanupResult"], failurePolicy: "continue", retryPolicy: { maxRetries: 0, backoff: "fixed", intervalSec: 1 }, config: {} }
         ]

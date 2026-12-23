@@ -79,6 +79,38 @@ describe("assessment report export", () => {
     expect(buildMarkdownReport([], [], realBusiness)).toContain("真实业务场景业务链路诊断建议");
   });
 
+  it("exports behavior-group results before detailed scenario diagnostics", () => {
+    const realBusiness = {
+      ...meta,
+      scope: "specialty" as const,
+      domain: "realBusiness" as const,
+      domainLabel: "真实业务场景",
+      summary: {
+        groups: [{
+          id: "stability-active",
+          name: "业务访问用户",
+          desired_users: 200,
+          online_peak: 198,
+          scenario_success: 200,
+          failed_users: 0,
+          mode: "continuous",
+          business: { total_requests: 1000, successful_count: 999, business_rps: 20, p95_ms: 85 }
+        }]
+      }
+    };
+    const markdown = buildMarkdownReport([], [], realBusiness);
+    const html = buildHtmlReport([], [], realBusiness);
+    const csv = buildCsvReport([], [], [], realBusiness);
+    const json = JSON.parse(buildJsonReport([], [], realBusiness)) as { stabilityGroups: unknown[] };
+
+    expect(markdown).toContain("## 行为组稳定性结果");
+    expect(markdown).toContain("业务访问用户");
+    expect(html).toContain("行为组稳定性结果");
+    expect(html).toContain("业务访问用户");
+    expect(csv).toContain("stability_group,name,planned_users");
+    expect(json.stabilityGroups).toHaveLength(1);
+  });
+
   it("renders control trend charts in HTML and preserves controlTrend in JSON", () => {
     const controlTrend = [
       { at: "2026-08-04T00:00:00Z", samples: 10, success: 10, fail: 0, tps: 100, avgMs: 15, p95: 25, p99: 30, concurrency: 50 },

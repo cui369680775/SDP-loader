@@ -19,6 +19,8 @@ import type { ViewKey, MonitoringRunEntry, NavKey, ResultSubView, SpecialtyRepor
 import { useAppShellJmxV5Context } from "./AppShellJmxV5Context";
 import { RealBusinessFlowEditor } from "./RealBusinessFlowEditor";
 import { RuntimeFailureSamples } from "./RuntimeFailureSamples";
+import { StabilityVerificationPanel } from "./StabilityVerificationPanel";
+import { RealBusinessAdvancedConfig } from "./RealBusinessAdvancedConfig";
 import { isWebMode } from "./webMode";
 
 function wireGuardModeMessage(agent: Agent): string {
@@ -1542,24 +1544,39 @@ export function AppShellJmxV5ContentB() {
                 )}
                 {runDomain === "composite" && (
                   <Section
-                    title={<SectionTitle title="真实业务仿真压测" help="面向业务场景配置：选择虚拟用户要完成的动作链、压测模型、场景组合和验收标准。控制层、客户端、业务访问和清理动作都作为场景节点按顺序或调度策略执行。" />}
+                    title={<SectionTitle title="真实业务场景" help="选择固定业务预设，填写本次运行参数；复杂流程、负载曲线、阈值和采样设置统一收在高级配置中。" />}
                   >
                     <Stack gap="md">
-                      <Tabs
-                        activeKey={compositeWorkStep}
-                        onChange={(key) => setCompositeWorkStep(key as CompositeWorkStep)}
-                        items={[
-                          { key: "scenario", label: <RunDomainLabel title="业务场景" desc="用户要做什么" /> },
-                          { key: "load", label: <RunDomainLabel title="压测模型" desc="多少用户跑多久" /> },
-                          { key: "acceptance", label: <RunDomainLabel title="验收标准" desc="什么算通过" /> },
-                          { key: "status", label: <RunDomainLabel title="执行" desc="启动/停止/日志" /> }
-                        ]}
-                      />
+                      {compositeWorkStep === "status" ? (
+                        <Stack gap="sm">
+                          <Button onClick={() => setCompositeWorkStep("scenario")}>返回真实业务场景</Button>
+                        </Stack>
+                      ) : null}
                       {compositeWorkStep === "scenario" && (
                         <Stack gap="sm">
-                          <Section
-                            title="场景基础信息"
-                            description="是否参与压测由「压测模型」里的场景分配决定，这里只定义场景本身。"
+                          <StabilityVerificationPanel
+                            value={model.workloadPlan || migrateLegacyWorkloadPlan(model).plan}
+                            running={compositeRunning}
+                            disabled={running || tunnelRunning || businessRunning || wireGuardClientsRunning}
+                            onChange={applyWorkloadPlan}
+                            onStart={() => confirmStartWithReadiness("真实业务场景", startCompositeScenario, realBusinessReadinessRows)}
+                            effectiveSummary={`本次执行时长 ${formatDurationSec(realBusinessPlanSummary.durationSec)}；计划运行 ${model.workloadPlan?.population.target_online_users || model.realBusiness.totalConcurrency || 0} 个用户。验收不限制阈值，结果页只展示实际观测。`}
+                            advancedContent={(
+                              <RealBusinessAdvancedConfig
+                                plan={model.workloadPlan || migrateLegacyWorkloadPlan(model).plan}
+                                flows={model.realBusiness.scenarios.map((scenario) => ({ value: scenario.id, label: scenario.name }))}
+                                onPlanChange={applyWorkloadPlan}
+                                loadPlan={realBusinessUnifiedLoadPlan}
+                                onLoadPlanChange={patchRealBusinessUnifiedLoadPlan}
+                              />
+                            )}
+                          />
+                            <Section
+                              collapsible
+                              defaultCollapsed
+                              storageKey="composite-template-maintenance"
+                              title="高级配置：场景流程"
+                              description="用于维护预设引用的常规场景和底层动作；日常测试只需填写上方业务参数和执行时长。"
                             extra={
                               <Space size={8}>
                                 <Button size="small" type="primary" onClick={addRealBusinessScenario}>新增场景</Button>
@@ -1638,7 +1655,7 @@ export function AppShellJmxV5ContentB() {
                           </Section>
                         </Stack>
                       )}
-                      {compositeWorkStep === "load" && (
+                      {false && compositeWorkStep === "load" && (
                         <Stack gap="md">
                           <WorkloadSceneEditor
                             value={model.workloadPlan || migrateLegacyWorkloadPlan(model).plan}
@@ -1817,13 +1834,20 @@ export function AppShellJmxV5ContentB() {
                           </Section>
                         </Stack>
                       )}
-                      {compositeWorkStep === "acceptance" && (
+                      {false && compositeWorkStep === "acceptance" && (
                         <Stack gap="sm">
+                          <Alert
+                            type="info"
+                            showIcon
+                            message="验收阈值已移出常用配置"
+                            description="本页仅作为高级诊断保留底层默认值；当前真实业务场景页面只填写业务参数和执行时长，运行结果先展示实际观测数据。"
+                          />
                           <Section
-                      collapsible
-                      storageKey="composite-accept"
-                            title="验收阈值"
-                            description="任一阈值被突破即判定本轮不达标；留 0 表示不检查该项。"
+                            collapsible
+                            defaultCollapsed
+                            storageKey="composite-accept"
+                            title="高级验收阈值（可选）"
+                            description="仅在需要自动判定不达标时使用；任意字段留 0 表示不检查该项。"
                             extra={
                               <Space size={8}>
                                 <Switch checked={model.mixedScenario.autoStopEnabled} onChange={(v) => patchMixedScenario({ autoStopEnabled: v })} />
@@ -1896,6 +1920,7 @@ export function AppShellJmxV5ContentB() {
                       )}
                       {compositeWorkStep === "status" && (
                         <Stack gap="sm">
+                          <Button onClick={() => setCompositeWorkStep("scenario")}>返回真实业务场景配置</Button>
                           <Section title="执行场景与操作">
                             <Stack gap="sm">
                               <Table
@@ -2984,6 +3009,42 @@ export function AppShellJmxV5ContentB() {
                     <Toolbar dense>
                       <Checkbox checked={model.run.precheckEnabled} onChange={(e) => patchModel({ ...model, run: { ...model.run, precheckEnabled: e.target.checked } })}>启用 Precheck</Checkbox>
                       <Checkbox checked={model.run.insecure} onChange={(e) => patchModel({ ...model, run: { ...model.run, insecure: e.target.checked } })}>跳过 TLS 校验</Checkbox>
+                    </Toolbar>
+                  </Stack>
+                </Section>
+                <Section title="高级：限流、重试与客户端保护" description="默认不限流、不重试、不克隆账号。只有需要抑制登录风暴、隔离降级 QUIC 连接或复用账号时才调整；这些参数会随任务下发给 Agent 并写入 summary.config。">
+                  <Stack gap="sm">
+                    <FieldGrid columns={3}>
+                      <Field label="账号克隆上限" hint="每个物理账号可派生的独立逻辑身份数；1 表示一个账号只对应一个虚拟用户，容量不足时任务直接失败而不是静默降并发">
+                        <InputNumber min={1} value={model.run.identityCloneLimit ?? 1} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, identityCloneLimit: Math.max(1, Math.round(Number(v) || 1)) } })} />
+                      </Field>
+                      <Field label="全局 RPS 上限" hint="所有请求共享的总速率上限；0 表示不限速">
+                        <InputNumber min={0} value={model.run.globalRps ?? 0} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, globalRps: Math.max(0, Math.round(Number(v) || 0)) } })} />
+                      </Field>
+                      <Field label="登录 RPS" hint="login 步骤的速率上限；0 表示不限速">
+                        <InputNumber min={0} value={model.run.loginRps ?? 0} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, loginRps: Math.max(0, Math.round(Number(v) || 0)) } })} />
+                      </Field>
+                      <Field label="登出 RPS" hint="logout 步骤的速率上限；0 表示不限速">
+                        <InputNumber min={0} value={model.run.logoutRps ?? 0} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, logoutRps: Math.max(0, Math.round(Number(v) || 0)) } })} />
+                      </Field>
+                      <Field label="刷新 Token RPS" hint="refreshToken 步骤的速率上限；0 表示不限速">
+                        <InputNumber min={0} value={model.run.refreshRps ?? 0} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, refreshRps: Math.max(0, Math.round(Number(v) || 0)) } })} />
+                      </Field>
+                      <Field label="瞬时重试次数" hint="传输错误/429/5xx 的额外重试次数；0 表示不重试，保持失败率原始口径">
+                        <InputNumber min={0} value={model.run.transientRetryAttempts ?? 0} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, transientRetryAttempts: Math.max(0, Math.round(Number(v) || 0)) } })} />
+                      </Field>
+                      <Field label="重试退避(ms)" hint="瞬时重试的基础退避；默认 250ms">
+                        <InputNumber min={0} value={model.run.transientRetryBackoffMs ?? 250} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, transientRetryBackoffMs: Math.max(0, Math.round(Number(v) || 0)) } })} />
+                      </Field>
+                      <Field label="客户端堆告警(MB)" hint="压测进程堆超过该值时记录 guard_events；0 表示不判定">
+                        <InputNumber min={0} value={model.run.clientGuardMaxHeapMb ?? 0} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, clientGuardMaxHeapMb: Math.max(0, Math.round(Number(v) || 0)) } })} />
+                      </Field>
+                      <Field label="客户端 Goroutine 告警" hint="压测进程 goroutine 超过该值时记录 guard_events；0 表示不判定">
+                        <InputNumber min={0} value={model.run.clientGuardMaxGoroutines ?? 0} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, clientGuardMaxGoroutines: Math.max(0, Math.round(Number(v) || 0)) } })} />
+                      </Field>
+                    </FieldGrid>
+                    <Toolbar dense>
+                      <Checkbox checked={Boolean(model.run.perWorkerTransport)} onChange={(e) => patchModel({ ...model, run: { ...model.run, perWorkerTransport: e.target.checked } })}>每个 Worker 独立 HTTP/3 传输</Checkbox>
                     </Toolbar>
                   </Stack>
                 </Section>

@@ -555,6 +555,27 @@ function objectValue(value: unknown): Record<string, any> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 }
 
+function stabilityGroupRows(meta: ReportMeta): Array<Record<string, any>> {
+  return arrayRows(objectValue(meta.summary).groups).filter((item) => item && typeof item === "object");
+}
+
+function stabilityGroupTableRow(group: Record<string, any>): string[] {
+  const business = objectValue(group.business);
+  const total = Number(business.total_requests || 0);
+  const successRate = total ? Number(business.successful_count || 0) / total * 100 : 0;
+  return [
+    String(group.name || group.id || "-"),
+    String(group.desired_users ?? 0),
+    String(group.online_peak ?? 0),
+    String(group.scenario_success ?? 0),
+    String(group.failed_users ?? 0),
+    fixed(successRate),
+    fixed(business.business_rps),
+    business.p95_ms ? fixed(business.p95_ms) : "-",
+    String(group.mode || "-")
+  ];
+}
+
 // buildReportCaveats lists the measurement limits that actually applied to this
 // run. Each entry is derived from the run's own evidence, so it neither claims a
 // limit that did not happen nor hides one that did. The acceptance rules in
@@ -667,12 +688,22 @@ function capacityConclusion(rows: LayeredResultRow[], tunnels: TunnelReportRow[]
         ];
       case "realBusiness": {
         const acceptance = objectValue(meta.realBusinessAcceptance);
-        return [
+        const lines = [
           `真实业务场景：业务请求 ${summary.total_requests ?? 0}，成功率 ${fixed(Number(summary.success_rate || 0) * 100)}%，业务RPS ${fixed(summary.business_rps)}。`,
           `在线客户端证据：Ready ${wgReady}/${wgTotal}，用于解释登录、业务访问和退出链路的完成情况。`,
           `验收结论：${acceptance.title || "暂无统一验收结论"}。`,
           "解释边界：真实业务场景用于组合解释在线用户、Ready 和业务访问能力；控制器、客户端和网络链路专项仍应单独查看。"
         ];
+        const groups = stabilityGroupRows(meta);
+        if (groups.length) {
+          lines.splice(2, 0,
+            `行为组结果：${groups.map((group) => {
+              const row = stabilityGroupTableRow(group);
+              return `${row[0]}计划${row[1]}人/在线峰值${row[2]}/失败${row[4]}/业务RPS${row[6]}`;
+            }).join("；")}。`
+          );
+        }
+        return lines;
       }
     }
   }
@@ -1545,6 +1576,7 @@ export function buildMarkdownReport(
   const realBusinessAgentRows = arrayRows(meta.realBusinessAgents);
   const realBusinessReadyDiagnostics = objectValue(meta.realBusinessReadyDiagnostics);
   const realBusinessScenarioMetricRows = arrayRows(meta.realBusinessScenarioMetrics);
+  const stabilityGroups = stabilityGroupRows(meta);
   const realBusinessAttributionRows = arrayRows(objectValue(meta.realBusinessAttribution).evidence || objectValue(meta.realBusinessAttribution).rows);
   const includeRealBusinessDetails = meta.scope !== "specialty" || meta.domain === "realBusiness";
   const diagnosticSections = reportDiagnosticSections(meta, rows, failures, business, wireguard, tunnels);
@@ -1640,6 +1672,16 @@ export function buildMarkdownReport(
     aiSections.forEach((section) => {
       sections.push(`### ${section.title}`, section.lines.join("\n"), "");
     });
+  }
+  if (includeRealBusinessDetails && stabilityGroups.length) {
+    sections.push(
+      "",
+      "## 行为组稳定性结果",
+      mdTable(
+        ["行为组", "计划用户", "在线峰值", "场景成功", "失败用户", "业务成功率(%)", "业务RPS", "业务P95(ms)", "模式"],
+        stabilityGroups.map(stabilityGroupTableRow)
+      )
+    );
   }
   if (includeRealBusinessDetails && realBusinessScenarioMetricRows.length) {
     sections.push(
@@ -1902,6 +1944,7 @@ export function buildCsvReport(
   const realBusinessAgentRows = arrayRows(meta.realBusinessAgents);
   const realBusinessReadyDiagnostics = objectValue(meta.realBusinessReadyDiagnostics);
   const realBusinessScenarioMetricRows = arrayRows(meta.realBusinessScenarioMetrics);
+  const stabilityGroups = stabilityGroupRows(meta);
   const realBusinessAttributionRows = arrayRows(objectValue(meta.realBusinessAttribution).evidence || objectValue(meta.realBusinessAttribution).rows);
   const includeRealBusinessDetails = meta.scope !== "specialty" || meta.domain === "realBusiness";
   const diagnosticSections = reportDiagnosticSections(meta, rows, failures, business, wireguard, tunnels);
@@ -1984,6 +2027,12 @@ export function buildCsvReport(
     sections.push([
       "ai_analysis,key,value",
       ...aiRows.map(([key, value]) => ["ai_analysis", csvCell(key), csvCell(value)].join(","))
+    ].join("\n"));
+  }
+  if (includeRealBusinessDetails && stabilityGroups.length) {
+    sections.push([
+      "stability_group,name,planned_users,online_peak,scenario_success,failed_users,business_success_rate,business_rps,business_p95_ms,mode",
+      ...stabilityGroups.map((group) => stabilityGroupTableRow(group).map(csvCell).join(","))
     ].join("\n"));
   }
   if (includeRealBusinessDetails && realBusinessScenarioMetricRows.length) {
@@ -2171,6 +2220,7 @@ export function buildJsonReport(
     tunnelDiagnostics: diagnosticMap.tunnel || [],
     tunnelAnomalyRanking: tunnelAnomalyRanking(tunnels),
     metricMappings: scopedMetricMappings,
+    stabilityGroups: includeRealBusinessDetails ? stabilityGroupRows(meta) : [],
     realBusinessAcceptance: includeRealBusinessDetails ? objectValue(meta.realBusinessAcceptance) : {},
     assessment: objectValue(meta.assessment),
     aiAnalysis: objectValue(meta.aiAnalysis),
@@ -2242,6 +2292,8 @@ export function buildHtmlReport(
     : "";
   const realBusinessCapacityRows = arrayRows(meta.realBusinessCapacity).map((row) => `<tr><td>${htmlCell(row.name || "-")}</td><td>${htmlCell(row.value || "-")}</td><td>${htmlCell(row.status || "-")}</td><td>${htmlCell(row.detail || "-")}</td></tr>`).join("");
   const realBusinessScenarioMetricRows = arrayRows(meta.realBusinessScenarioMetrics).map((row) => `<tr><td>${htmlCell(row.scenarioName || "-")}</td><td>${fixed(row.scenarioTps)}</td><td>${row.completed ?? 0}</td><td>${row.failed ?? 0}</td><td>${fixed(Number(row.successRate || 0) * 100)}%</td><td>${fixed(row.avgMs)}</td><td>${row.p95Ms ? fixed(row.p95Ms) : "-"}</td><td>${row.p99Ms ? fixed(row.p99Ms) : "-"}</td></tr>`).join("");
+  const stabilityGroups = stabilityGroupRows(meta);
+  const stabilityGroupTableRows = stabilityGroups.map((group) => `<tr>${stabilityGroupTableRow(group).map((cell) => `<td>${htmlCell(cell)}</td>`).join("")}</tr>`).join("");
   const realBusinessReadyDiagnostics = objectValue(meta.realBusinessReadyDiagnostics);
   const realBusinessReadyRows = arrayRows(realBusinessReadyDiagnostics.reason_top).map((row) => `<tr><td>${htmlCell(realBusinessReadyDiagnostics.credibility?.level || "-")}</td><td>${htmlCell(realBusinessReadyDiagnostics.credibility?.primary_domain || "-")}</td><td>${htmlCell(realBusinessReadyDiagnostics.mode || "-")}</td><td>${htmlCell(row.stage || "-")}</td><td>${htmlCell(row.reason || "-")}</td><td>${row.count ?? 0}</td></tr>`).join("");
   const realBusinessAgentRows = arrayRows(meta.realBusinessAgents).map((row) => `<tr><td>${htmlCell(row.agent || "-")}</td><td>${htmlCell(row.status || "-")}</td><td>${row.plannedConcurrency ?? "-"}</td><td>${row.completedUsers ?? 0}/${row.totalUsers ?? 0}</td><td>${row.readyClients ?? "-"}</td><td>${fixed(row.readyRate)}%</td><td>${row.failedUsers ?? 0}</td><td>${fixed(row.businessRps)}</td><td>${row.businessP95 ? `${fixed(row.businessP95)} ms` : "-"}</td><td>${htmlCell(row.error || "-")}</td></tr>`).join("");
@@ -2358,6 +2410,7 @@ export function buildHtmlReport(
   ${assessmentRows ? `<h2>统一验收评估</h2>${table(["项目", "内容"], assessmentRows)}` : ""}
   ${aiAnalysisHtml}
   ${includeRealBusinessDetails && realBusinessCapacityRows ? `<h2>真实业务容量评估</h2>${table(["评估项", "结论值", "状态", "解释"], realBusinessCapacityRows)}` : ""}
+  ${includeRealBusinessDetails && stabilityGroupTableRows ? `<h2>行为组稳定性结果</h2>${table(["行为组", "计划用户", "在线峰值", "场景成功", "失败用户", "业务成功率(%)", "业务RPS", "业务P95(ms)", "模式"], stabilityGroupTableRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessScenarioMetricRows ? `<h2>业务场景性能</h2>${table(["场景", "场景TPS", "完成", "失败", "成功率", "平均(ms)", "P95(ms)", "P99(ms)"], realBusinessScenarioMetricRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessReadyRows ? `<h2>隧道 Ready 失败归因</h2>${table(["可信度", "主要归因", "观测模式", "阶段", "原因", "次数"], realBusinessReadyRows)}` : ""}
   ${includeRealBusinessDetails && realBusinessAgentRows ? `<h2>真实业务Agent贡献</h2>${table(["Agent", "状态", "分配并发", "完成/总用户", "Ready", "Ready率", "失败", "业务RPS", "业务P95", "错误"], realBusinessAgentRows)}` : ""}

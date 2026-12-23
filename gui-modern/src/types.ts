@@ -69,6 +69,17 @@ export interface RunConfig {
   precheckTarget: number;
   precheckConcurrency: number;
   accessPolicyRps: number;
+  /** 每个物理账号可派生的独立逻辑身份数；1 表示不复用账号。 */
+  identityCloneLimit?: number;
+  globalRps?: number;
+  loginRps?: number;
+  logoutRps?: number;
+  refreshRps?: number;
+  transientRetryAttempts?: number;
+  transientRetryBackoffMs?: number;
+  clientGuardMaxHeapMb?: number;
+  clientGuardMaxGoroutines?: number;
+  perWorkerTransport?: boolean;
   autoStopEnabled: boolean;
   maxErrorRatePercent: number;
   maxP95Ms: number;

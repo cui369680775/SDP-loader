@@ -476,6 +476,36 @@ export function buildCsvContentShards(content: string, weights: number[]): CsvSh
   });
 }
 
+export type CsvRowWindow = {
+  startRow: number;
+  endRow: number;
+  rowCount: number;
+};
+
+export function countCsvDataRows(content: string): number {
+  const lines = String(content || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((line) => line.trim());
+  return Math.max(0, lines.length - 1);
+}
+
+// buildCsvRowWindows returns one 0-based inclusive data-row window per weight.
+// Multi-agent dispatches must use these so two Agents cannot lease the same
+// account: the SDP server keeps one session per account, so a duplicate login
+// from a second Agent invalidates the first session and every follow-up step
+// (accessPolicy/getDistributeServer) fails with "登录过期".
+export function buildCsvRowWindows(totalRows: number, weights: number[]): CsvRowWindow[] {
+  const total = Math.max(0, Math.floor(Number(totalRows) || 0));
+  if (!total || !weights.length) return [];
+  const allocations = splitConcurrency(total, weights.map((item) => Math.max(0, Number(item || 0))));
+  let offset = 0;
+  return allocations.map((take) => {
+    const rowCount = Math.max(0, take);
+    const startRow = offset;
+    const endRow = rowCount > 0 ? offset + rowCount - 1 : -1;
+    offset += rowCount;
+    return { startRow, endRow, rowCount };
+  });
+}
+
 // Streaming onboarding is opt-in via scenarioId/scenarioContent only. forceEnable
 // alone must keep the context path so capacity/tunnel never send empty context.
 export function resolveWireGuardStartMode(override?: { scenarioId?: string; scenarioContent?: string }) {

@@ -39,6 +39,7 @@ import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, b
 import { constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, type WorkloadPlan } from "./workloadPlan";
 import { WorkloadSceneEditor } from "./WorkloadSceneEditor";
 import { DEFAULT_WIREGUARD_TOKEN_REFRESH_SEC, wireGuardObserveIntervals } from "./clientRuntime";
+import { controlRunAdvancedPayload } from "./runAdvancedConfig";
 import { ActionBar, AutoGrid, Field, FieldGrid, KeyValueList, MetricGrid, MetricTile, Section, Stack, Toolbar } from "./ui/Layout";
 import { actionCol, dataTable, nameCol, numCol, tagCol } from "./ui/table";
 import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
@@ -1977,7 +1978,7 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
     }
   };
 
-  const createRunPayload = (scenarioContent: string, concurrency: number, overrides: Partial<{ durationSec: number; timeoutSec: number; csvPath: string; targetBaseUrl: string; loadPlan: unknown; csvDispatch: CsvDispatch }> = {}) => {
+  const createRunPayload = (scenarioContent: string, concurrency: number, overrides: Partial<{ durationSec: number; timeoutSec: number; csvPath: string; targetBaseUrl: string; loadPlan: unknown; csvDispatch: CsvDispatch; csvWindow: { startRow: number; endRow: number } }> = {}) => {
     const effectiveCsv = getEffectiveCsvInput(overrides.csvPath);
     const dispatch = overrides.csvDispatch;
     const loadPlan = agentLoadPlan(overrides.loadPlan ?? model.run.loadPlan, defaultUnifiedLoadPlan(model.run.concurrency, model.run.durationSec));
@@ -2000,12 +2001,19 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
       // The executor validates this field even when precheck is disabled.
       precheck_concurrency: normalizePrecheckConcurrency(model.run.precheckConcurrency),
       access_policy_rps: model.run.accessPolicyRps,
+      ...controlRunAdvancedPayload(model.run),
       pull_interval_sec: model.run.remotePullSec,
       // csvDispatch resolved the Agent's copy up front: empty content means
       // the Agent already holds this exact pool and reads it from disk.
       csv_content: dispatch ? dispatch.content : effectiveCsv.content,
       csv_name: effectiveCsv.displayName,
       csv_path: dispatch ? dispatch.path : csvPathForAgentTarget(effectiveCsv.path, overrides.targetBaseUrl),
+      // csvWindow is the shard's 0-based inclusive slice of the pool. Without
+      // it every Agent starts at row 0 and the same accounts are logged in from
+      // several Agents at once, which the server answers with "登录过期".
+      ...(overrides.csvWindow && overrides.csvWindow.endRow >= overrides.csvWindow.startRow
+        ? { csv_start_row: overrides.csvWindow.startRow, csv_end_row: overrides.csvWindow.endRow }
+        : {}),
       scenario_content: scenarioContent,
       scenario_name: "scenario.generated.json",
       user_context_output: "user_contexts.jsonl",
@@ -2034,7 +2042,17 @@ Agent 重新显示在线后，再点击“更新”执行自动升级。`}
         duration: "1s",
         concurrency: 1,
         precheck: false,
-        access_policy_rps: 0
+        access_policy_rps: 0,
+        ...controlRunAdvancedPayload({
+          ...model.run,
+          identityCloneLimit: 1,
+          globalRps: 0,
+          loginRps: 0,
+          logoutRps: 0,
+          refreshRps: 0,
+          transientRetryAttempts: 0,
+          perWorkerTransport: false
+        })
       };
       const started = await proxyAgent(localBaseUrl, "/api/run/start", "POST", payload) as RemoteStartResponse;
       if (!started.job_id) throw new Error("执行端未返回控制层任务ID");
@@ -2222,7 +2240,17 @@ const overrideCsv = String(options?.csvOverride || "").trim();
         iterations: target,
         concurrency: generationConcurrency,
         precheck: false,
-        access_policy_rps: 0
+        access_policy_rps: 0,
+        ...controlRunAdvancedPayload({
+          ...model.run,
+          identityCloneLimit: 1,
+          globalRps: 0,
+          loginRps: 0,
+          logoutRps: 0,
+          refreshRps: 0,
+          transientRetryAttempts: 0,
+          perWorkerTransport: false
+        })
       }) as RemoteStartResponse;
       if (!started.job_id) throw new Error("执行端未返回上下文生成任务ID");
 

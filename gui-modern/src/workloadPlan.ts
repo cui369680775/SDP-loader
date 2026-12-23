@@ -77,6 +77,22 @@ export function constrainWorkloadAcceptance(plan: WorkloadPlan): WorkloadPlan {
   };
 }
 
+/** 真实业务里只保持在线（登录建连后仅做令牌刷新）的场景 ID，与 Agent 侧 onlineIdleFlowRef 一致。 */
+export const ONLINE_IDLE_FLOW_REF = "real-online-idle";
+
+/**
+ * 判断工作负载是否需要按「活跃业务」口径估算 Agent 容量：只有显式 online 或全部行为
+ * 都指向只保活场景时才按在线口径；业务访问、登出重登、自定义流程或没有行为定义时
+ * 一律按更保守的活跃业务口径，与 Agent 预检保持同一规则。
+ */
+export function workloadNeedsActiveBusinessCapacity(plan?: Pick<WorkloadPlan, "kind" | "behaviors"> | null): boolean {
+  if (!plan) return true;
+  if (plan.kind === "online") return false;
+  const behaviors = plan.behaviors || [];
+  if (!behaviors.length) return true;
+  return behaviors.some((behavior) => String(behavior.flow_ref || "").trim() !== ONLINE_IDLE_FLOW_REF);
+}
+
 export function validateWorkloadPlan(raw: unknown): WorkloadPlan {
   if (!raw || typeof raw !== "object") throw new Error("workload plan must be an object");
   const plan = raw as WorkloadPlan;

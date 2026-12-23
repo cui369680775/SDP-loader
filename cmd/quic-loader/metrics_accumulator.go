@@ -59,6 +59,17 @@ func incrementBoundedCounter(counter map[string]int, key string, limit int) {
 type loadRunResult struct {
 	metrics     *loadMetricAccumulator
 	timelineErr error
+	// failure records a fatal acceptance error (for example the identity pool
+	// cannot cover the requested concurrency). main writes the summary and then
+	// exits non-zero so the Agent/Manager/GUI never report such a run as done.
+	failure     string
+	concurrency struct {
+		target  int
+		peak    int
+		reached bool
+	}
+	identityPool   IdentityPoolStats
+	rateLimitStats RateLimitStats
 }
 
 type loadMetricSnapshot struct {

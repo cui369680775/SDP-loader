@@ -26,6 +26,7 @@ import { buildScenarioInterfaceResultTree, type LayeredResultRow } from "./resul
 import { mergeSummaries, parseSummaryObject, type SummaryFile } from "./resultParser";
 import { buildResultNodes } from "./resultTree";
 import { appendTrendPoint, buildTrendPoint, deleteRunHistory, historySampleCount, listRunHistory, mergeHistoryRecords, saveRunHistory, updateRunHistory, type RunHistoryRecord, type TrendPoint } from "./runHistory";
+import { needsHistoryRecovery, rebuildTerminalControlRecord } from "./historyRecovery";
 import { clampPercent, guardWireGuardLoadCompletion, isTerminalJobStatus, isTransientAgentPollingError, normalizeFinishedAt, normalizePrecheckConcurrency, phaseFromJobs, phaseFromJobsDuringPoll, realBusinessDeadlineBudget, splitConcurrency, splitConcurrencyExactly, summarizeJobTiming, trimPolledLogs, type BusinessExecutionJob, type ExecutionJob, type RunPhase, type TunnelExecutionJob, type WireGuardClientsExecutionJob, type WireGuardObserveExecutionJob } from "./runJob";
 import { buildBusinessInterfaceDebugScenarioContent, buildCompositeScenarioContent, buildControlInterfaceDebugSteps, buildDebugScenarioContent, buildScenarioContent, CONTROL_DEBUG_FALLBACK_CSV, effectiveBusinessScenarioSteps, effectiveControlScenarioSteps, extractTemplateRefs, type ControlDebugSelection, type ControlLoadPhase } from "./scenarioBuilder";
 import { analyzeStepConfig, BUILTIN_VARIABLES, collectUpstreamVariables, inferBindingsForTemplate, uniqueStrings } from "./variablePlanner";
@@ -2315,11 +2316,13 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
 
   const refreshHistory = async () => {
     try {
-      const records = await listManagerHistory<RunHistoryRecord>(managerBase);
+      const records = await listManagerHistory<RunHistoryRecord & { resultStale?: boolean }>(managerBase);
       const reconciled = await Promise.all(records.map(async (record) => {
         const hydrated = await hydrateWireGuardBusinessHistory(record);
         if (hydrated !== record) record = hydrated;
-        if (!["running", "starting", "stopping"].includes(record.status)) return record;
+        const live = ["running", "starting", "stopping"].includes(record.status);
+        const recovering = needsHistoryRecovery(record);
+        if (!live && !recovering) return record;
         // 各域取对应任务数组并向执行端对账：此前只有隧道域补拉，控制/客户端/
         // 业务/真实业务的中断记录会永远停在 running（Manager 对账要 15 分钟）。
         const jobsKey = record.domain === "tunnel" ? "tunnelJobs"
@@ -2327,7 +2330,8 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
           : record.domain === "wireguard" ? "wireGuardClientsJobs"
           : "jobs";
         const jobs = (record as any)[jobsKey] as any[] | undefined;
-        if (!jobs?.length || jobs.every((job) => isTerminalJobStatus(job.status))) return record;
+        if (!jobs?.length) return record;
+        if (live && !recovering && jobs.every((job) => isTerminalJobStatus(job.status))) return record;
         const statusPathFor = (job: any): string => {
           if (record.domain === "tunnel") return `/api/tunnel/iperf3/${job.jobId}/status?log_tail=0`;
           if (record.domain === "business") return `${businessJobApiPath(job, "status")}?log_tail=0`;
@@ -2338,19 +2342,51 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
         const polled = await Promise.all(jobs.map(async (job) => {
           try {
             const data = await proxyAgent(job.baseUrl, statusPathFor(job)) as RemoteStatusResponse;
-            return { ...job, status: data.status || job.status, startedAt: job.startedAt || data.started_at, finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt(job.finishedAt), error: data.error || job.error || "", summary: data.summary || job.summary };
+            const status = data.status || job.status;
+            return {
+              ...job,
+              status,
+              startedAt: job.startedAt || data.started_at,
+              finishedAt: normalizeFinishedAt(data.finished_at) || normalizeFinishedAt((data.summary as any)?.run_ended_at) || normalizeFinishedAt(job.finishedAt),
+              // 探测成功时清掉历史里的旧错误（例如误判中断留下的“Agent 不存在”），
+              // 只有真正 failed 的任务才保留错误信息。
+              error: status === "failed" ? (data.error || job.error || "") : (data.error || ""),
+              summary: data.summary || job.summary
+            };
           } catch {
             return job;
           }
         }));
         const updated = { ...record, [jobsKey]: polled } as RunHistoryRecord;
         if (!polled.every((job) => isTerminalJobStatus(job.status))) return updated;
-        updated.status = baseFutureDependencies.current.phaseFromAllJobs([], polled as any);
-        updated.finishedAt = record.finishedAt || new Date().toISOString();
-        updated.updatedAt = new Date().toISOString();
-        saveRunHistory(updated);
-        await upsertManagerHistory(managerBase, updated).catch(() => undefined);
-        return updated;
+        let trend: TrendPoint[] | undefined;
+        if ((record.domain === "control" || !record.domain) && recovering) {
+          const customBucketSec = Math.max(1, Number(model.run.remotePullSec || 5));
+          const series = await Promise.all(polled.map(async (job) => {
+            try {
+              const file = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/file?name=timeline.csv`) as { content?: string };
+              return parseControlTimelineCsv(file.content || "", customBucketSec, job.summary);
+            } catch {
+              return [] as TrendPoint[];
+            }
+          }));
+          const mergedTrend = mergeControlTrendSeries(series);
+          if (mergedTrend.length) trend = mergedTrend;
+        }
+        const finalRecord = (record.domain === "control" || !record.domain)
+          ? rebuildTerminalControlRecord(record, polled, trend)
+          : (() => {
+              const next = { ...updated } as RunHistoryRecord & { resultStale?: boolean };
+              next.status = baseFutureDependencies.current.phaseFromAllJobs([], polled as any);
+              next.finishedAt = polled.map((job: any) => normalizeFinishedAt(job.finishedAt)).filter(Boolean).sort().pop()
+                || record.finishedAt || new Date().toISOString();
+              next.updatedAt = new Date().toISOString();
+              delete next.resultStale;
+              return next;
+            })();
+        saveRunHistory(finalRecord);
+        await upsertManagerHistory(managerBase, finalRecord).catch(() => undefined);
+        return finalRecord;
       }));
       reconciled.forEach((record) => saveRunHistory(record));
       setHistory(reconciled);

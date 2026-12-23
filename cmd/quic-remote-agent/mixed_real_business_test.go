@@ -1297,3 +1297,53 @@ func TestMergeMixedScenarioPartSummariesAggregatesStepResultsAndAttribution(t *t
 		t.Fatalf("failure attribution should include concrete sample evidence: %+v", first)
 	}
 }
+
+func businessGroupWithHistogram(success int, bucketBound int, p95 int64) map[string]any {
+	return map[string]any{
+		"count": success, "success": success, "fail": 0, "p95_ms": p95, "p99_ms": p95, "p50_ms": p95,
+		"latency_success":           map[string]any{"samples": success, "p50_ms": p95, "p90_ms": p95, "p95_ms": p95, "p99_ms": p95, "max_ms": p95},
+		"latency_all_timed":         map[string]any{"samples": success, "p50_ms": p95, "p90_ms": p95, "p95_ms": p95, "p99_ms": p95, "max_ms": p95},
+		"latency_histogram_success": map[string]any{"unit": "ms", "buckets": []any{map[string]any{"le": bucketBound, "count": success}}, "overflow_count": 0},
+		"latency_histogram_all_timed": map[string]any{"unit": "ms", "buckets": []any{map[string]any{"le": bucketBound, "count": success}}, "overflow_count": 0},
+	}
+}
+
+func TestMergeBusinessGroupMapsRecomputesPercentilesFromMergedHistograms(t *testing.T) {
+	dst := map[string]any{}
+	// 命名空间 A：100 条成功样本全部约 10ms，单看 P95=10ms。
+	// 命名空间 B：100 条成功样本全部约 100ms，单看 P95=98ms。
+	// 合并后 200 条样本的 P95 是 95ms：既不是 A 的 10ms，也不是两者最大值 98ms。
+	mergeBusinessGroupMaps(dst, map[string]any{"访问": businessGroupWithHistogram(100, 10, 10)})
+	mergeBusinessGroupMaps(dst, map[string]any{"访问": businessGroupWithHistogram(100, 100, 98)})
+	group := mapFromAny(dst["访问"])
+	if got := intFromAny(group["p95_ms"]); got != 95 {
+		t.Fatalf("merged p95=%d want 95 (max of per-namespace p95 would be 98)", got)
+	}
+	stats := mapFromAny(group["latency_success"])
+	if got := intFromAny(stats["p95_ms"]); got != 95 {
+		t.Fatalf("merged latency_success.p95_ms=%d want 95", got)
+	}
+	if got := intFromAny(stats["samples"]); got != 200 {
+		t.Fatalf("merged latency_success.samples=%d want 200", got)
+	}
+	if got := intFromAny(group["p50_ms"]); got != 10 {
+		t.Fatalf("merged p50=%d want 10 from merged all-timed histogram", got)
+	}
+	buckets := sliceFromAny(mapFromAny(group["latency_histogram_success"])["buckets"])
+	if len(buckets) != 2 {
+		t.Fatalf("merged histogram should keep both populated buckets, got %#v", buckets)
+	}
+}
+
+func TestMergeBusinessGroupMapsHidesPercentilesBelowMinimumSamples(t *testing.T) {
+	dst := map[string]any{}
+	mergeBusinessGroupMaps(dst, map[string]any{"访问": businessGroupWithHistogram(5, 10, 10)})
+	mergeBusinessGroupMaps(dst, map[string]any{"访问": businessGroupWithHistogram(5, 100, 98)})
+	group := mapFromAny(dst["访问"])
+	if got := intFromAny(group["p95_ms"]); got != 0 {
+		t.Fatalf("merged p95=%d want 0 when merged success samples are below 20", got)
+	}
+	if got := intFromAny(mapFromAny(group["latency_success"])["p95_ms"]); got != 0 {
+		t.Fatalf("merged latency_success.p95_ms=%d want 0 below minimum samples", got)
+	}
+}

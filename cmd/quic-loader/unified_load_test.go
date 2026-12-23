@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/http3"
+
 	"quic-loader/internal/loadplan"
 )
 
@@ -40,13 +42,66 @@ func TestUnifiedControlPlanRejectsEmptyUsersBeforeRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateUnifiedControlCapacity(plan, nil); err == nil {
+	if err := validateUnifiedControlCapacity(plan, nil, 1); err == nil {
 		t.Fatal("expected insufficient CSV user error")
 	}
 }
 
+func TestUnifiedControlCapacityHonoursIdentityCloneLimit(t *testing.T) {
+	plan, err := (loadplan.Plan{Model: loadplan.ModelFixed, Stages: []loadplan.Stage{{
+		ID: "fixed", TargetConcurrency: 4, Hold: time.Second,
+	}}}).Validated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	users := []User{{Username: "u1", DevID: "d1"}, {Username: "u2", DevID: "d2"}}
+	if err := validateUnifiedControlCapacity(plan, users, 1); err == nil {
+		t.Fatal("2 accounts with clone limit 1 must not cover peak concurrency 4")
+	}
+	if err := validateUnifiedControlCapacity(plan, users, 2); err != nil {
+		t.Fatalf("2 accounts with clone limit 2 must cover peak concurrency 4: %v", err)
+	}
+}
+
+func TestUnifiedControlLoadReportsCapacityRejectionAsFailure(t *testing.T) {
+	plan, err := (loadplan.Plan{Model: loadplan.ModelFixed, Stages: []loadplan.Stage{{
+		ID: "fixed", TargetConcurrency: 4, Hold: time.Second,
+	}}}).Validated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{LoadPlan: &plan, IdentityCloneLimit: 1, OutputDir: t.TempDir()}
+	users := []User{{Username: "u1", DevID: "d1"}, {Username: "u2", DevID: "d2"}}
+	result := runLoad(cfg, users, time.Now())
+	if result.failure == "" {
+		t.Fatal("expected capacity rejection to be recorded as a run failure")
+	}
+}
+
+func TestLegacyPhasesLoadReportsIdentityPoolRejectionAsFailure(t *testing.T) {
+	cfg := Config{
+		Concurrency:        3,
+		Duration:           time.Second,
+		IdentityCloneLimit: 1,
+		OutputDir:          t.TempDir(),
+		Phases:             []LoadPhase{{Name: "p1", Duration: time.Second, Concurrency: 3}},
+	}
+	users := []User{{Username: "u1", DevID: "d1"}, {Username: "u2", DevID: "d2"}}
+	result := runLoad(cfg, users, time.Now())
+	if result.failure == "" {
+		t.Fatal("expected identity pool rejection to be recorded as a run failure")
+	}
+	if result.concurrency.reached {
+		t.Fatal("a rejected run must not report target concurrency as reached")
+	}
+}
+
 func TestControlAssignmentSourceReusesRetiredUsers(t *testing.T) {
-	source := &controlAssignmentSource{users: []User{{Username: "u1"}, {Username: "u2"}}}
+	pool, err := NewIdentityPool([]User{{Username: "u1"}, {Username: "u2"}}, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &controlAssignmentSource{identities: pool, byAssignment: map[int]Identity{}}
 	first, err := source.Next()
 	if err != nil {
 		t.Fatal(err)
@@ -102,5 +157,57 @@ func TestUnifiedControlWorkerRetainsUserAfterScenarioFailure(t *testing.T) {
 	metric := <-metrics
 	if metric.Success {
 		t.Fatal("expected recorded control request failure")
+	}
+}
+
+func TestUnifiedControlNewConnectionModeBuildsTransportPerIteration(t *testing.T) {
+	metrics := make(chan StepMetric, 4)
+	created := 0
+	worker := &controlUnifiedWorker{
+		cfg: Config{Host: "127.0.0.1", Port: 1, Mode: ModeNewConnection, Timeout: 100 * time.Millisecond},
+		user: User{Username: "u1"},
+		steps: []scenarioStep{{
+			name:   "authInfo",
+			method: http.MethodPost,
+			path:   "/controller/authn/authInfo",
+			body:   func(User, Config, map[string]string) any { return map[string]any{} },
+		}},
+		metrics:          metrics,
+		transportFactory: func(Config) *http3.Transport { created++; return &http3.Transport{} },
+	}
+	if err := worker.Initialize(context.Background()); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	if worker.transport != nil || worker.sharedClient != nil {
+		t.Fatal("new_connection must not keep a worker-level transport across iterations")
+	}
+	for i := 0; i < 2; i++ {
+		if err := worker.Iterate(context.Background()); err != nil {
+			t.Fatalf("iterate %d: %v", i, err)
+		}
+	}
+	if created != 2 {
+		t.Fatalf("transports created=%d want 2 (one per iteration)", created)
+	}
+	if err := worker.Cleanup(context.Background()); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+}
+
+func TestUnifiedControlReuseModeKeepsWorkerTransport(t *testing.T) {
+	worker := &controlUnifiedWorker{cfg: Config{Mode: ModeReuseConnection, PerWorkerTransport: true, Timeout: time.Second}}
+	if err := worker.Initialize(context.Background()); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	if worker.transport == nil || worker.sharedClient == nil {
+		t.Fatal("reuse_connection with per-worker transport must initialize one transport per worker")
+	}
+	client, release := worker.iterationClient()
+	if client != worker.sharedClient {
+		t.Fatal("reuse_connection must keep using the worker client across iterations")
+	}
+	release()
+	if err := worker.Cleanup(context.Background()); err != nil {
+		t.Fatalf("cleanup: %v", err)
 	}
 }

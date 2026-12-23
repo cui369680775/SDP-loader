@@ -349,3 +349,95 @@ func TestPersistentBusinessStopRequestSurvivesLateJobAttach(t *testing.T) {
 		t.Fatalf("late attached business job was not stopped: %+v", job)
 	}
 }
+
+func TestUnifiedMixedMetricsKeepStablePerGroupResults(t *testing.T) {
+	metrics := newUnifiedMixedMetrics()
+	metrics.configureRuntimePlan(&workload.RuntimePlan{
+		BehaviorAllocations: []workload.BehaviorAllocation{
+			{ID: "active", Name: "业务访问", FlowRef: "flow-active", Mode: workload.BehaviorContinuous, UserCount: 3},
+		},
+		OnlineOnlyUsers: 2,
+	})
+	metrics.recordGroupStarted("active", "业务访问")
+	metrics.recordGroupOnline("active", "业务访问", true)
+	metrics.recordActionForGroup("active", "业务访问", map[string]any{
+		"id": "step-business", "name": "业务访问", "action": "business_access",
+	}, true, 120*time.Millisecond, "")
+	metrics.recordBusinessForGroup("active", "业务访问", map[string]any{
+		"total_requests": 20, "successful_count": 19, "failed_count": 1,
+		"latency_success": map[string]any{"avg_ms": 35, "p95_ms": 80, "p99_ms": 95},
+		"business_interfaces": map[string]any{
+			"orders": map[string]any{"count": 20, "success": 19, "fail": 1, "avg_ms": 35, "p95_ms": 80, "p99_ms": 95},
+		},
+	})
+	metrics.recordGroupRetired("active", "业务访问", false)
+
+	groups := metrics.snapshotGroups()
+	if len(groups) != 2 {
+		t.Fatalf("group count=%d want 2", len(groups))
+	}
+	byID := map[string]map[string]any{}
+	for _, group := range groups {
+		byID[stringFromAny(group["id"])] = group
+	}
+	active := byID["active"]
+	if intFromAny(active["desired_users"]) != 3 || intFromAny(active["online_peak"]) != 1 {
+		t.Fatalf("unexpected active group population: %#v", active)
+	}
+	actions, ok := active["action_metrics"].([]map[string]any)
+	if !ok || len(actions) != 1 || intFromAny(actions[0]["success"]) != 1 {
+		t.Fatalf("unexpected active group actions: %#v", actions)
+	}
+	business := mapFromAny(active["business"])
+	if intFromAny(business["total_requests"]) != 20 || intFromAny(business["failed_count"]) != 1 {
+		t.Fatalf("unexpected active group business: %#v", business)
+	}
+	onlineOnly := byID[unifiedOnlineOnlyGroupID]
+	if intFromAny(onlineOnly["desired_users"]) != 2 {
+		t.Fatalf("unexpected online-only group: %#v", onlineOnly)
+	}
+
+	// A live summary is rewritten repeatedly. Snapshotting must not consume the
+	// weighted-average denominator and turn later reads into zero.
+	again := metrics.snapshotGroups()
+	var interfaces map[string]any
+	for _, group := range again {
+		if stringFromAny(group["id"]) == "active" {
+			interfaces = mapFromAny(mapFromAny(group["business"])["business_interfaces"])
+		}
+	}
+	if got := numberFromAny(mapFromAny(interfaces["orders"])["avg_ms"]); got != 35 {
+		t.Fatalf("second snapshot interface avg=%v want 35", got)
+	}
+}
+
+func TestMixedWorkloadCapacityBasisFollowsBehaviors(t *testing.T) {
+	plan := func(kind workload.Kind, flowRefs ...string) *workload.RuntimePlan {
+		behaviors := make([]workload.BehaviorPlan, 0, len(flowRefs))
+		for index, ref := range flowRefs {
+			users := 1
+			behaviors = append(behaviors, workload.BehaviorPlan{
+				ID: fmt.Sprintf("behavior-%d", index), Name: ref, ActiveUsers: &users, FlowRef: ref, Mode: workload.BehaviorContinuous,
+			})
+		}
+		return &workload.RuntimePlan{Workload: workload.Plan{Kind: kind, Behaviors: behaviors}}
+	}
+	cases := []struct {
+		name        string
+		runtimePlan *workload.RuntimePlan
+		want        bool
+	}{
+		{"legacy load plan without workload plan", nil, true},
+		{"explicit online workload", plan(workload.KindOnline), false},
+		{"only online-idle behaviors", plan(workload.KindCustom, "real-online-idle"), false},
+		{"business access behavior", plan(workload.KindCustom, "real-online-business"), true},
+		{"login logout cycle behavior", plan(workload.KindCustom, "real-login-logout-cycle"), true},
+		{"combo keeps online plus business", plan(workload.KindCustom, "real-online-idle", "real-online-business"), true},
+		{"custom flow reference", plan(workload.KindActive, "flow-default"), true},
+	}
+	for _, tc := range cases {
+		if got := mixedWorkloadNeedsActiveBusinessCapacity(tc.runtimePlan); got != tc.want {
+			t.Errorf("%s: mixedWorkloadNeedsActiveBusinessCapacity() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

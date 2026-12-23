@@ -185,7 +185,7 @@ func compactAgent(agent map[string]any) map[string]any {
 	for _, key := range []string{"capacity", "agent_validity"} {
 		if source, ok := agent[key].(map[string]any); ok {
 			compact := map[string]any{}
-			for _, field := range []string{"status", "headroom_users", "suggested_max_online_users", "requested_online_users", "reasons"} {
+			for _, field := range []string{"status", "capacity_basis", "headroom_users", "suggested_max_online_users", "requested_online_users", "reasons"} {
 				if value, present := source[field]; present {
 					compact[field] = value
 				}

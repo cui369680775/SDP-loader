@@ -57,6 +57,39 @@ func validateStart(req *StartRequest) error {
 		req.WireGuardPeerPublicKey = defaultWireGuardPeerPublicKey
 	}
 	req.WireGuardEndpoint = strings.TrimSpace(req.WireGuardEndpoint)
+	if req.GlobalRPS < 0 {
+		return errors.New("global_rps must be >= 0")
+	}
+	if req.LoginRPS < 0 {
+		return errors.New("login_rps must be >= 0")
+	}
+	if req.LogoutRPS < 0 {
+		return errors.New("logout_rps must be >= 0")
+	}
+	if req.RefreshRPS < 0 {
+		return errors.New("refresh_rps must be >= 0")
+	}
+	if req.TransientRetryAttempts < 0 {
+		return errors.New("transient_retry_attempts must be >= 0")
+	}
+	req.TransientRetryBackoff = strings.TrimSpace(req.TransientRetryBackoff)
+	if req.TransientRetryBackoff != "" {
+		if _, err := time.ParseDuration(req.TransientRetryBackoff); err != nil {
+			return fmt.Errorf("transient_retry_backoff invalid: %w", err)
+		}
+	}
+	if req.ClientGuardMaxHeapMB < 0 {
+		return errors.New("client_guard_max_heap_mb must be >= 0")
+	}
+	if req.ClientGuardMaxGoroutines < 0 {
+		return errors.New("client_guard_max_goroutines must be >= 0")
+	}
+	if req.IdentityCloneLimit < 0 {
+		return errors.New("identity_clone_limit must be >= 0")
+	}
+	if req.IdentityCloneLimit == 0 {
+		req.IdentityCloneLimit = 1
+	}
 	return nil
 }
 

@@ -66,6 +66,18 @@ describe("resolveCsvDispatch", () => {
     expect(proxyAgent).toHaveBeenCalledTimes(1);
   });
 
+  it("carries the Agent's CSV row count so path mode can be sharded", async () => {
+    const proxyAgent = vi.fn().mockResolvedValue({ match: true, source: "path", path: "samples/users_base_info.csv", rows: 30000 });
+    const dispatch = await resolveCsvDispatch({
+      proxyAgent,
+      baseUrl: "http://10.0.0.2:18080",
+      content: pool,
+      path: "samples/users_base_info.csv",
+    });
+    expect(dispatch.strategy).toBe("path");
+    expect(dispatch.rows).toBe(30000);
+  });
+
   it("re-checks after a mismatch so an edited pool gets synced", async () => {
     const proxyAgent = vi.fn().mockResolvedValueOnce({ match: false }).mockResolvedValueOnce({ match: true, source: "path" });
     const first = await resolveCsvDispatch({
