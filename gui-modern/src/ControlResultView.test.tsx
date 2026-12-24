@@ -183,6 +183,17 @@ describe("ControlResultView 失败样本跳转", () => {
 describe("ControlResultView 验收结论", () => {
   const TIMEOUT = 20000;
 
+  it("结论区只展示实测 TPS 与 P95，不再保留无数据的目标位", () => {
+    const el = render();
+    const facts = el.querySelector(".cr-verdict-facts");
+    expect(facts?.textContent).toContain("实测 TPS");
+    expect(facts?.textContent).toContain("3.00");
+    expect(facts?.textContent).toContain("实测 P95");
+    expect(facts?.textContent).toContain("40ms");
+    expect(facts?.textContent).not.toContain("目标");
+    expect(facts?.textContent).not.toContain("—");
+  }, TIMEOUT);
+
   it("summary 带 failure_reason 时显示执行失败而不是无结果", () => {
     const el = render({ summaryRaw: { failure_reason: "identity pool rejected: capacity 2 < target 4" } });
     const verdict = el.querySelector(".cr-verdict-line");

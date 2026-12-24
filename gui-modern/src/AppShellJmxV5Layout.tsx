@@ -1190,14 +1190,14 @@ export function AppShellJmxV5Layout() {
 
   const [webPasswordOpen, setWebPasswordOpen] = useState(false);
 
-  // 侧栏分组只默认展开「当前所在页」的那一组：五个分组全部展开会把下方的
-  // 「历史对比 / 专项报告 / AI智辅」挤出视口，全部收起又让人找不到自己在哪里。
-  // 切页时自动保证当前组展开；用户仍可手动收起或展开其它组。
+  // 侧栏分组只默认展开「当前所在页」的那一组（配置资产嵌在测试准备下，需要同时展开父子两级）：
+  // 全部分组展开会把下方的「历史对比 / 专项报告 / AI智辅」挤出视口，全部收起又让人找不到自己在哪里。
+  // 切页时自动保证当前组的祖先链展开；用户仍可手动收起或展开其它组。
   const navGroupKeyByNavKey: Partial<Record<NavKey, string>> = {
     environment: "prepare",
-    seed: "prepare",
     loadEnv: "prepare",
     monitoring: "prepare",
+    seed: "prepare",
     assetControlInterfaces: "assets",
     assetControlScenarios: "assets",
     assetBusinessInterfaces: "assets",
@@ -1220,10 +1220,15 @@ export function AppShellJmxV5Layout() {
     aiDiagnostics: "aiAssist"
   };
   const activeNavGroup = navGroupKeyByNavKey[selectedNavKey];
-  const [openNavGroups, setOpenNavGroups] = useState<string[]>(() => (activeNavGroup ? [activeNavGroup] : []));
+  const activeNavOpenKeys = activeNavGroup === "assets" ? ["prepare", "assets"] : activeNavGroup ? [activeNavGroup] : [];
+  const [openNavGroups, setOpenNavGroups] = useState<string[]>(() => activeNavOpenKeys);
   useEffect(() => {
     if (!activeNavGroup) return;
-    setOpenNavGroups((previous) => (previous.includes(activeNavGroup) ? previous : [...previous, activeNavGroup]));
+    const neededKeys = activeNavGroup === "assets" ? ["prepare", "assets"] : [activeNavGroup];
+    setOpenNavGroups((previous) => {
+      const missingKeys = neededKeys.filter((key) => !previous.includes(key));
+      return missingKeys.length ? [...previous, ...missingKeys] : previous;
+    });
   }, [activeNavGroup]);
 
   const onlineAgentCount = (pressureTestAgents || []).filter((agent) => agent.status === "online").length;
@@ -1478,20 +1483,20 @@ export function AppShellJmxV5Layout() {
                 icon: <RocketOutlined />,
                 children: [
                   { key: "environment", label: "测试环境", icon: <CloudServerOutlined /> },
-                  { key: "seed", label: "铺底数据", icon: <DatabaseOutlined /> },
                   { key: "loadEnv", label: "终端管理", icon: <DesktopOutlined /> },
-                  { key: "monitoring", label: "资源监控", icon: <MonitorOutlined /> }
-                ]
-              },
-              {
-                key: "assets",
-                label: "配置资产",
-                icon: <ApiOutlined />,
-                children: [
-                  { key: "assetControlInterfaces", label: "控制层接口库", icon: <ApiOutlined /> },
-                  { key: "assetControlScenarios", label: "控制层场景库", icon: <ApartmentOutlined /> },
-                  { key: "assetBusinessInterfaces", label: "业务接口库", icon: <ApiOutlined /> },
-                  { key: "assetBusinessScenarios", label: "业务场景库", icon: <ApartmentOutlined /> }
+                  { key: "monitoring", label: "资源监控", icon: <MonitorOutlined /> },
+                  { key: "seed", label: "铺底数据", icon: <DatabaseOutlined /> },
+                  {
+                    key: "assets",
+                    label: "配置资产",
+                    icon: <ApiOutlined />,
+                    children: [
+                      { key: "assetControlInterfaces", label: "控制层接口库", icon: <ApiOutlined /> },
+                      { key: "assetControlScenarios", label: "控制层场景库", icon: <ApartmentOutlined /> },
+                      { key: "assetBusinessInterfaces", label: "业务接口库", icon: <ApiOutlined /> },
+                      { key: "assetBusinessScenarios", label: "业务场景库", icon: <ApartmentOutlined /> }
+                    ]
+                  }
                 ]
               },
               {

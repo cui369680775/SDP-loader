@@ -92,9 +92,6 @@ type Props = {
   scenarioLabel?: string;
   resultSource?: string;
   remoteJobId?: string | null;
-  /** 执行配置里的目标值；没配就不显示目标，避免编造达标结论 */
-  targetTps?: number;
-  targetP95Ms?: number;
   /** 资源监控面板放页面末尾，空态告警不压住结论 */
   resourcePanel?: ReactNode;
 };
@@ -223,8 +220,6 @@ export function ControlResultView(props: Props) {
     scenarioLabel,
     resultSource,
     remoteJobId,
-    targetTps,
-    targetP95Ms,
     resourcePanel
   } = props;
 
@@ -734,24 +729,16 @@ export function ControlResultView(props: Props) {
         </div>
         <dl className="cr-verdict-facts">
           {/*
-            失败率/成功率不再放这里：它们是结论句里的数字，下方指标带还会再列一次。
-            结论带只保留「目标 vs 实测」——这是指标带没有、且最需要对照的信息。
+            控制层执行配置里没有 TPS/P95 目标值，这里不再保留永远为空的目标位，
+            只展示本次实测 TPS 与 P95；失败率/成功率已在结论句中给出。
           */}
           <div className="cr-fact">
-            <dt>目标 / 实测 TPS</dt>
-            <dd title={targetTps ? `目标 ${int(targetTps)}` : "本次执行未配置 TPS 目标"}>
-              {targetTps ? int(targetTps) : "—"}
-              <small>/ {hasSamples ? dec(overallRow?.tps) : "—"}</small>
-            </dd>
+            <dt>实测 TPS</dt>
+            <dd>{hasSamples ? dec(overallRow?.tps) : "—"}</dd>
           </div>
           <div className="cr-fact">
-            <dt>目标 / 实测 P95</dt>
-            <dd title={targetP95Ms ? `目标 ${int(targetP95Ms)}ms` : "本次执行未配置 P95 目标"}>
-              {targetP95Ms ? int(targetP95Ms) : "—"}
-              <small>
-                / {Number(overallRow?.p95 || 0) > 0 ? `${int(overallRow?.p95)}ms` : "—"}
-              </small>
-            </dd>
+            <dt>实测 P95</dt>
+            <dd>{Number(overallRow?.p95 || 0) > 0 ? `${int(overallRow?.p95)}ms` : "—"}</dd>
           </div>
         </dl>
       </section>
