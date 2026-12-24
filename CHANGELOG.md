@@ -1743,3 +1743,10 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - loader: 控制层 timeline.csv 在运行时长 ≥10s 时最短 5s 一桶（<10s 保持 1s），从源头保证每桶样本量足够稳定 P95
 - manager: history_result.go 同步重分桶/补桶/runtime 并发/前向填充合并逻辑，归档趋势与服务端报告与 GUI 一致
 - tests: 新增稀疏三 Agent 重分桶、合并并发恒为 10、合并分位可见性、前向填充、完整性检测、图表空值用例（vitest 聚焦 28 例、全量通过；go test ./cmd/quic-agent-manager ./cmd/quic-loader ./internal/... 831 通过；tsc 与 vite build 通过）
+## 2026-12-24 :: 385279a :: fix(control-trend): split timeline by step and allow per-step drill-down in trend view
+
+- loader: timeline.csv 每个时间桶在整体行(step 为空)之外新增按步骤拆分的行，记录各步骤自己的样本数/成功失败/均值/P95/P99；整体行仍是全部步骤混合口径，行数上界为桶数×(1+步骤数)
+- manager: history_result.go 解析 timeline.csv 时跳过 step 非空的行，归档趋势只消费整体行，避免同一批样本被重复累加
+- gui: timelineParser 聚合分支读取 step 列，把分步骤行挂到 TrendPoint.steps 供下钻，不混入整体趋势；多 Agent 合并按步骤累加样本、加权平均、分位取最差；新增 stripTrendStepDetails，历史记录持久化前剥离分步骤明细避免 localStorage/Manager 同步膨胀
+- gui: 控制层结果页「趋势采样」新增步骤下拉（全部步骤混合口径 / 单步骤），图表与表格只统计所选步骤的样本，并注明 summary 分位来自直方图分桶插值、趋势表按原始毫秒样本精确计算
+- tests: 新增 loader 同桶多步骤拆分、前端分步骤解析与多 Agent 合并用例；go test ./cmd/quic-loader ./cmd/quic-agent-manager 通过，vitest 与 tsc -b 通过
