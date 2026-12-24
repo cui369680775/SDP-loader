@@ -1719,3 +1719,17 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - Resolve Manager loopback URL as https when web TLS is enabled so the managed MCP child talks to the same listener as the web UI
 - Allow the stdio MCP client to trust a self-signed certificate only for loopback https targets, preserving normal certificate checks for remote endpoints
 - Add tests for HTTPS loopback manager resolution and self-signed loopback MCP client calls
+
+## 2026-12-24 :: 93f390b :: fix(platform): reuse retired VU identities, carve CSV windows per job, refresh real-business UI
+
+- loader: IdentityPool 新增 Reacquire，退役 VU 再启动时拿回原账号而非零值身份或重复租约；控制层调度源保留 UserID->Identity 映射并在升载时复用，业务层调度源新增 retired 队列，阶梯振荡(升-降-升)不再耗尽上下文
+- gui: 控制层「连接与超时」区新增显眼的「每个 VU 独立 HTTP/3 连接（每 Worker 独立传输）」开关与常显 Alert 说明（关闭时全任务共用一条连接，受单连接并发流上限与拥塞窗口约束；开启时每 VU 独占 QUIC 连接；new_connection 模式禁用），并从高级区移出
+- gui: 真实业务场景改为「在线保持 / 业务访问 / 登录登出循环 / 访问后退出」多选行为组，重做真实业务场景、流程维护与稳定性验证面板的布局、选项、阶梯负载与验收口径，补全高级配置与响应式样式
+- gui: 控制器按任务(场景×Agent)峰值并发从 CSV 头部切分互不重叠的账号窗口(buildCsvJobWindows/buildCsvDemandWindows)，多 Agent/多场景不再共享同一段账号；验收任务视图、结果视图、预设随新布局同步调整
+- tests: Go 与前端单测同步补齐（go test ./cmd/quic-loader ./cmd/business-loader 116 通过；全量 go test ./... 1382 通过、vitest 96 文件 939 用例通过）
+
+## 2026-12-24 :: 613f99b :: fix(gui): drop empty result targets and regroup test-preparation menu
+
+- gui: control-layer result verdict rail no longer shows the always-empty target TPS/P95 placeholders; it now presents measured TPS and P95 only and removes the unused target props
+- gui: reorder the test-preparation submenu to test environment, terminal management, resource monitoring, seed data, and asset configuration; seed data is fourth, asset configuration is fifth at the same level, and asset children open with the nested parent chain
+- tests: add result-view coverage asserting measured TPS/P95 render while target placeholders are gone; tsc, vitest (96 files / 940 tests) and vite build pass
