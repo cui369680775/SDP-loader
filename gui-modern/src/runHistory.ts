@@ -21,6 +21,22 @@ export type TrendPoint = {
   p95: number;
   p99: number;
   latencyPercentilesHidden?: boolean;
+  /**
+   * 同一时间桶内按步骤拆分的明细（来自 timeline.csv 的 step 行）。
+   * 只有整体行（step 为空）进入 samples/tps/avgMs/p95/p99；这里保留各步骤
+   * 自己的计数与分位，供结果页按接口下钻，不参与整体口径的再汇总。
+   */
+  steps?: TrendStepBucket[];
+};
+
+export type TrendStepBucket = {
+  step: string;
+  samples: number;
+  success: number;
+  fail: number;
+  avgMs: number;
+  p95: number;
+  p99: number;
 };
 
 export type RunHistoryRecord = {

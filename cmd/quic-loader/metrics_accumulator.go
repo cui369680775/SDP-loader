@@ -253,14 +253,30 @@ func timelineBucketSeconds(totalDuration time.Duration) int {
 }
 
 type stepTimelineBucket struct {
-	start      time.Time
-	phase      string
+	start  time.Time
+	phase  string
+	stat   stepLatencyStat
+	byStep map[string]*stepLatencyStat
+	lastAt time.Time
+}
+
+type stepLatencyStat struct {
 	samples    int
 	success    int
 	fail       int
 	latencySum int64
 	latencies  []int64
-	lastAt     time.Time
+}
+
+func (s *stepLatencyStat) add(metric StepMetric) {
+	s.samples++
+	if metric.Success {
+		s.success++
+		s.latencySum += metric.LatencyMs
+		s.latencies = append(s.latencies, metric.LatencyMs)
+	} else {
+		s.fail++
+	}
 }
 
 type stepTimelineWriter struct {
@@ -324,13 +340,20 @@ func (w *stepTimelineWriter) write(metric StepMetric) error {
 	if bucket.phase == "" && metric.Phase != "" {
 		bucket.phase = metric.Phase
 	}
-	bucket.samples++
-	if metric.Success {
-		bucket.success++
-		bucket.latencySum += metric.LatencyMs
-		bucket.latencies = append(bucket.latencies, metric.LatencyMs)
-	} else {
-		bucket.fail++
+	bucket.stat.add(metric)
+	// 同一时间桶内再按步骤拆分：整体行（step 为空）保留全部步骤的混合口径，
+	// 每个步骤另写一行，供趋势按接口下钻。只有整体行参与“总体趋势”的汇总，
+	// 下游解析器必须跳过 step 非空的行，否则会重复计数。
+	if step := strings.TrimSpace(metric.Step); step != "" {
+		if bucket.byStep == nil {
+			bucket.byStep = map[string]*stepLatencyStat{}
+		}
+		stat := bucket.byStep[step]
+		if stat == nil {
+			stat = &stepLatencyStat{}
+			bucket.byStep[step] = stat
+		}
+		stat.add(metric)
 	}
 	if metric.At.After(bucket.lastAt) {
 		bucket.lastAt = metric.At
@@ -352,24 +375,39 @@ func (w *stepTimelineWriter) write(metric StepMetric) error {
 }
 
 func (w *stepTimelineWriter) writeBucketLocked(bucket *stepTimelineBucket) {
-	if bucket == nil || bucket.samples == 0 {
+	if bucket == nil || bucket.stat.samples == 0 {
 		return
 	}
+	w.writeStatRowLocked(bucket, "", &bucket.stat)
+	if len(bucket.byStep) == 0 {
+		return
+	}
+	names := make([]string, 0, len(bucket.byStep))
+	for name := range bucket.byStep {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		w.writeStatRowLocked(bucket, name, bucket.byStep[name])
+	}
+}
+
+func (w *stepTimelineWriter) writeStatRowLocked(bucket *stepTimelineBucket, step string, stat *stepLatencyStat) {
 	avgMs := 0.0
 	p95Ms := 0.0
 	p99Ms := 0.0
-	if bucket.success > 0 {
-		avgMs = float64(bucket.latencySum) / float64(bucket.success)
-		p95Ms, p99Ms = latencyPercentiles(bucket.latencies)
+	if stat.success > 0 {
+		avgMs = float64(stat.latencySum) / float64(stat.success)
+		p95Ms, p99Ms = latencyPercentiles(stat.latencies)
 	}
 	_ = w.writer.Write([]string{
 		bucket.start.Format(time.RFC3339),
 		strconv.Itoa(w.bucketSec),
 		bucket.phase,
-		"",
-		strconv.Itoa(bucket.samples),
-		strconv.Itoa(bucket.success),
-		strconv.Itoa(bucket.fail),
+		step,
+		strconv.Itoa(stat.samples),
+		strconv.Itoa(stat.success),
+		strconv.Itoa(stat.fail),
 		strconv.FormatFloat(avgMs, 'f', 2, 64),
 		strconv.FormatFloat(p95Ms, 'f', 2, 64),
 		strconv.FormatFloat(p99Ms, 'f', 2, 64),

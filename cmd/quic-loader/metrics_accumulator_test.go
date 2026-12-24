@@ -82,8 +82,11 @@ func TestStepTimelineWriterFlushesRowsOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 2 || rows[1][2] != "p" || rows[1][4] != "1" || rows[1][5] != "1" || rows[1][7] != "5.00" {
+	if len(rows) != 3 || rows[1][2] != "p" || rows[1][3] != "" || rows[1][4] != "1" || rows[1][5] != "1" || rows[1][7] != "5.00" {
 		t.Fatalf("unexpected timeline rows: %#v", rows)
+	}
+	if rows[2][3] != "s" || rows[2][4] != "1" || rows[2][5] != "1" || rows[2][7] != "5.00" {
+		t.Fatalf("unexpected per-step timeline row: %#v", rows[2])
 	}
 }
 
@@ -117,11 +120,62 @@ func TestStepTimelineWriterAggregatesRequestsIntoBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 2 {
-		t.Fatalf("expected one aggregated bucket row, got %#v", rows)
+	if len(rows) != 3 {
+		t.Fatalf("expected one aggregated bucket row plus one per-step row, got %#v", rows)
 	}
-	if rows[1][2] != "固定负载" || rows[1][4] != "5" || rows[1][5] != "4" || rows[1][6] != "1" || rows[1][7] != "25.00" {
+	if rows[1][2] != "固定负载" || rows[1][3] != "" || rows[1][4] != "5" || rows[1][5] != "4" || rows[1][6] != "1" || rows[1][7] != "25.00" {
 		t.Fatalf("unexpected aggregated row: %#v", rows[1])
+	}
+	if rows[2][3] != "login" || rows[2][4] != "5" || rows[2][5] != "4" || rows[2][7] != "25.00" {
+		t.Fatalf("unexpected per-step row: %#v", rows[2])
+	}
+}
+
+// 回归：同一时间桶里多个步骤必须拆出各自的行，整体行仍是全部步骤的混合口径，
+// 否则趋势图只有混合曲线，平均被快步骤拉低而 P95/P99 被慢步骤顶高，看起来像统计错误。
+func TestStepTimelineWriterSplitsStepsWithinBucket(t *testing.T) {
+	dir := t.TempDir()
+	w, err := newStepTimelineWriter(dir, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 9; i++ {
+		if err := w.write(StepMetric{At: base.Add(time.Duration(i) * 100 * time.Millisecond), Step: "deviceList", Success: true, LatencyMs: 40}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.write(StepMetric{At: base.Add(time.Second), Step: "accessPolicy", Success: true, LatencyMs: 3042}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.write(StepMetric{At: base.Add(1100 * time.Millisecond), Step: "accessPolicy", Success: true, LatencyMs: 3042}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.close(); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(filepath.Join(dir, "timeline.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	rows, err := csv.NewReader(file).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("expected header + overall + two step rows, got %#v", rows)
+	}
+	// 整体行：11 个样本，均值 (9*40+2*3042)/11 = 585.8，P95 落在慢步骤样本上
+	if rows[1][3] != "" || rows[1][4] != "11" || rows[1][5] != "11" || rows[1][7] != "585.82" || rows[1][8] != "3042.00" {
+		t.Fatalf("unexpected overall row: %#v", rows[1])
+	}
+	// 步骤行按名称排序：accessPolicy 在前，deviceList 在后
+	if rows[2][3] != "accessPolicy" || rows[2][4] != "2" || rows[2][7] != "3042.00" || rows[2][8] != "3042.00" {
+		t.Fatalf("unexpected accessPolicy row: %#v", rows[2])
+	}
+	if rows[3][3] != "deviceList" || rows[3][4] != "9" || rows[3][7] != "40.00" || rows[3][8] != "40.00" {
+		t.Fatalf("unexpected deviceList row: %#v", rows[3])
 	}
 }
 

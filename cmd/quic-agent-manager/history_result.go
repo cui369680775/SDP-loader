@@ -856,6 +856,11 @@ func historyParseControlTimelineCsvWithSummary(content string, bucketSec int, su
 		if atIndex >= len(cols) {
 			continue
 		}
+		// 新版 loader 在每个时间桶里除整体行（step 为空）外还会写按步骤拆分的行，
+		// 供前端按接口下钻。总体趋势只消费整体行，否则同一批样本会被重复累加。
+		if strings.TrimSpace(valueAt(cols, "step")) != "" {
+			continue
+		}
 		tsFloat, ok := historyParseTimelineTime(cols[atIndex])
 		if !ok {
 			continue

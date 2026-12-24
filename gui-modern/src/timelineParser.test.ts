@@ -230,6 +230,55 @@ describe("parseControlTimelineCsv aggregated format", () => {
     expect(points[1].samples).toBe(200);
   });
 
+  it("keeps overall rows free of per-step rows and exposes the step breakdown for drill-down", () => {
+    const csv = [
+      "at,bucket_sec,phase,step,samples,success,fail,avg_ms,p95_ms,p99_ms,error_type,error_msg",
+      "2026-12-24T07:36:55Z,5,固定负载,,11,11,0,585.82,3042.00,3042.00,,",
+      "2026-12-24T07:36:55Z,5,固定负载,accessPolicy,2,2,0,3042.00,3042.00,3042.00,,",
+      "2026-12-24T07:36:55Z,5,固定负载,deviceList,9,9,0,40.00,45.00,48.00,,",
+      "2026-12-24T07:37:00Z,5,固定负载,,22,22,0,300.00,3042.00,3042.00,,"
+    ].join("\n");
+    const points = parseControlTimelineCsv(csv, 5, {
+      load_stages: [{ name: "固定负载", duration_sec: 10, concurrency: 10 }]
+    });
+    expect(points.length).toBe(2);
+    // 整体口径只累加 step 为空的行，不能被分步骤行重复计数。
+    expect(points[0].samples).toBe(11);
+    expect(points[0].avgMs).toBe(585.82);
+    expect(points[0].p95).toBe(3042);
+    expect(points[0].steps).toEqual([
+      { step: "accessPolicy", samples: 2, success: 2, fail: 0, avgMs: 3042, p95: 3042, p99: 3042 },
+      { step: "deviceList", samples: 9, success: 9, fail: 0, avgMs: 40, p95: 45, p99: 48 }
+    ]);
+    // 没有分步骤行的桶保持原样，不伪造空步骤明细。
+    expect(points[1].samples).toBe(22);
+    expect(points[1].steps).toBeUndefined();
+  });
+
+  it("merges per-step breakdowns across Agents by summing samples and keeping the worst percentile", () => {
+    const header = "at,bucket_sec,phase,step,samples,success,fail,avg_ms,p95_ms,p99_ms,error_type,error_msg";
+    const at = "2026-12-24T07:36:55Z";
+    const agentA = parseControlTimelineCsv([
+      header,
+      `${at},5,固定负载,,3,3,0,1040.67,3042.00,3042.00,,`,
+      `${at},5,固定负载,accessPolicy,1,1,0,3042.00,3042.00,3042.00,,`,
+      `${at},5,固定负载,deviceList,2,2,0,40.00,45.00,45.00,,`
+    ].join("\n"), 5);
+    const agentB = parseControlTimelineCsv([
+      header,
+      `${at},5,固定负载,,3,3,0,2040.67,3050.00,3050.00,,`,
+      `${at},5,固定负载,accessPolicy,1,1,0,3050.00,3050.00,3050.00,,`,
+      `${at},5,固定负载,deviceList,2,2,0,50.00,55.00,55.00,,`
+    ].join("\n"), 5);
+    const merged = mergeControlTrendSeries([agentA, agentB]);
+    expect(merged.length).toBe(1);
+    expect(merged[0].samples).toBe(6);
+    const accessPolicy = merged[0].steps?.find((item) => item.step === "accessPolicy");
+    expect(accessPolicy).toMatchObject({ samples: 2, success: 2, avgMs: 3046, p95: 3050, p99: 3050 });
+    const deviceList = merged[0].steps?.find((item) => item.step === "deviceList");
+    expect(deviceList).toMatchObject({ samples: 4, avgMs: 45, p95: 55, p99: 55 });
+  });
+
   it("re-buckets sparse 1s rows from three Agents into regular 5s windows with constant concurrency", () => {
     const header = "at,bucket_sec,phase,step,samples,success,fail,avg_ms,p95_ms,p99_ms,error_type,error_msg";
     const start = new Date("2026-12-24T06:42:00.000Z").getTime();

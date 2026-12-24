@@ -1,4 +1,4 @@
-import type { TrendPoint } from "./runHistory";
+import type { TrendPoint, TrendStepBucket } from "./runHistory";
 
 function parseCsvLine(line: string): string[] {
   const result: string[] = [];
@@ -113,7 +113,8 @@ function timelinePoint(
   firstBucket: number,
   item: AggregatedBucket | undefined,
   stages: TimelineStage[],
-  runtimeTimeline: TimelineRuntimePoint[]
+  runtimeTimeline: TimelineRuntimePoint[],
+  steps?: TrendStepBucket[]
 ): TrendPoint {
   const bucketSec = Math.max(0.1, bucketMs / 1000);
   const elapsedSec = Math.max(0, (bucket - firstBucket) / 1000);
@@ -121,7 +122,7 @@ function timelinePoint(
   const samples = Math.max(0, Number(item?.samples || 0));
   const success = Math.max(0, Number(item?.success || 0));
   const fail = Math.max(0, Number(item?.fail || 0));
-  return {
+  const point: TrendPoint = {
     at: new Date(bucket).toISOString(),
     phase: stage?.name || undefined,
     // The bucket spans [bucket, bucket+bucketMs); take the latest runtime
@@ -137,6 +138,8 @@ function timelinePoint(
     p99: samples > 0 ? Number((item?.p99 || 0).toFixed(2)) : 0,
     latencyPercentilesHidden: samples <= 0 || success < 10
   };
+  if (steps && steps.length) point.steps = steps;
+  return point;
 }
 
 /**
@@ -174,9 +177,11 @@ export function parseControlTimelineCsv(
   const avgIndex = headers.indexOf("avg_ms");
   const failIndex = headers.indexOf("fail");
   const successCountIndex = headers.indexOf("success_count");
+  const stepIndex = headers.indexOf("step");
   if (samplesIndex >= 0 && p95Index >= 0 && p99Index >= 0) {
     type AggregatedRow = {
       ts: number;
+      step: string;
       samples: number;
       success: number;
       fail: number;
@@ -185,6 +190,8 @@ export function parseControlTimelineCsv(
       p99: number;
     };
     const rows: AggregatedRow[] = [];
+    // step 非空的是同桶内的按步骤拆分行，只用于下钻，不能混进整体趋势重复计数。
+    const stepRows: AggregatedRow[] = [];
     let maxRowBucketSec = 1;
     for (const line of lines.slice(1)) {
       const cols = parseCsvLine(line);
@@ -196,15 +203,18 @@ export function parseControlTimelineCsv(
       const fail = failIndex >= 0 ? Math.max(0, Number(cols[failIndex] || 0)) : Math.max(0, samples - success);
       const rowBucketSec = Math.max(1, Number(cols[bucketSecIndex >= 0 ? bucketSecIndex : -1] || requestedBucketSec));
       maxRowBucketSec = Math.max(maxRowBucketSec, rowBucketSec);
-      rows.push({
+      const row: AggregatedRow = {
         ts,
+        step: stepIndex >= 0 ? String(cols[stepIndex] || "").trim() : "",
         samples,
         success,
         fail,
         avg: Math.max(0, Number(cols[avgIndex >= 0 ? avgIndex : -1] || 0)),
         p95: Math.max(0, Number(cols[p95Index] || 0)),
         p99: Math.max(0, Number(cols[p99Index] || 0))
-      });
+      };
+      if (row.step) stepRows.push(row);
+      else rows.push(row);
     }
     if (!rows.length) return [];
     // A loader that already wrote 60s rows cannot be split into 5s points;
@@ -226,6 +236,25 @@ export function parseControlTimelineCsv(
       item.p99 = Math.max(item.p99, row.p99);
       buckets.set(bucket, item);
     }
+    const emptyBucket = (): AggregatedBucket => ({ samples: 0, success: 0, fail: 0, avgWeighted: 0, p95: 0, p99: 0 });
+    const stepBuckets = new Map<string, Map<number, AggregatedBucket>>();
+    for (const row of stepRows) {
+      const bucket = Math.floor(row.ts / displayBucketMs) * displayBucketMs;
+      let byBucket = stepBuckets.get(row.step);
+      if (!byBucket) {
+        byBucket = new Map<number, AggregatedBucket>();
+        stepBuckets.set(row.step, byBucket);
+      }
+      const item = byBucket.get(bucket) || emptyBucket();
+      item.samples += row.samples;
+      item.success += row.success;
+      item.fail += row.fail;
+      item.avgWeighted += row.avg * row.samples;
+      item.p95 = Math.max(item.p95, row.p95);
+      item.p99 = Math.max(item.p99, row.p99);
+      byBucket.set(bucket, item);
+    }
+    const stepNames = [...stepBuckets.keys()].sort();
     const keys = [...buckets.keys()].sort((a, b) => a - b);
     if (!keys.length) return [];
     const firstBucket = timelineStartBucket(keys[0], runtimeTimeline, displayBucketMs);
@@ -235,7 +264,21 @@ export function parseControlTimelineCsv(
     const lastBucket = timelineEndBucket(keys[keys.length - 1], runtimeTimeline, displayBucketMs);
     const points: TrendPoint[] = [];
     for (let bucket = firstBucket; bucket <= lastBucket; bucket += displayBucketMs) {
-      points.push(timelinePoint(bucket, displayBucketMs, firstBucket, buckets.get(bucket), stages, runtimeTimeline));
+      const steps: TrendStepBucket[] = [];
+      for (const name of stepNames) {
+        const item = stepBuckets.get(name)?.get(bucket);
+        if (!item || item.samples <= 0) continue;
+        steps.push({
+          step: name,
+          samples: item.samples,
+          success: item.success,
+          fail: item.fail,
+          avgMs: Number((item.avgWeighted / item.samples).toFixed(2)),
+          p95: Number(item.p95.toFixed(2)),
+          p99: Number(item.p99.toFixed(2))
+        });
+      }
+      points.push(timelinePoint(bucket, displayBucketMs, firstBucket, buckets.get(bucket), stages, runtimeTimeline, steps));
     }
     return points;
   }
@@ -376,7 +419,17 @@ export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
   }
   const buckets = new Map<
     number,
-    { samples: number; success: number; fail: number; tps: number; concurrency: number; avgWeighted: number; p95: number; p99: number }
+    {
+      samples: number;
+      success: number;
+      fail: number;
+      tps: number;
+      concurrency: number;
+      avgWeighted: number;
+      p95: number;
+      p99: number;
+      steps: Map<string, { samples: number; success: number; fail: number; avgWeighted: number; p95: number; p99: number }>;
+    }
   >();
   // Walk every series across the full merged window. A window where an Agent
   // has no point (sparse legacy input, or its timeline ended earlier) keeps
@@ -389,7 +442,7 @@ export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
       if (point) {
         const concurrency = Number(point.concurrency);
         if (Number.isFinite(concurrency) && concurrency > 0) lastConcurrency = concurrency;
-        const item = buckets.get(offset) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0 };
+        const item = buckets.get(offset) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0, steps: new Map() };
         item.samples += Number(point.samples || 0);
         item.success += Number(point.success || 0);
         item.fail += Number(point.fail || 0);
@@ -398,29 +451,69 @@ export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
         item.avgWeighted += Number(point.avgMs || 0) * Number(point.samples || 0);
         item.p95 = Math.max(item.p95, Number(point.p95 || 0));
         item.p99 = Math.max(item.p99, Number(point.p99 || 0));
+        // 多 Agent 合并时各步骤样本同样累加，平均按样本加权，分位取各 Agent 的最差值。
+        for (const step of point.steps || []) {
+          const acc = item.steps.get(step.step) || { samples: 0, success: 0, fail: 0, avgWeighted: 0, p95: 0, p99: 0 };
+          const stepSamples = Number(step.samples || 0);
+          acc.samples += stepSamples;
+          acc.success += Number(step.success || 0);
+          acc.fail += Number(step.fail || 0);
+          acc.avgWeighted += Number(step.avgMs || 0) * stepSamples;
+          acc.p95 = Math.max(acc.p95, Number(step.p95 || 0));
+          acc.p99 = Math.max(acc.p99, Number(step.p99 || 0));
+          item.steps.set(step.step, acc);
+        }
         buckets.set(offset, item);
       } else if (lastConcurrency !== undefined) {
-        const item = buckets.get(offset) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0 };
+        const item = buckets.get(offset) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0, steps: new Map() };
         item.concurrency += lastConcurrency;
         buckets.set(offset, item);
       }
     }
   }
   const sortedEntries = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
-  return sortedEntries.map(([offset, item]) => ({
-    at: new Date(base + offset).toISOString(),
-    samples: item.samples,
-    success: item.success,
-    fail: item.fail,
-    tps: Number(item.tps.toFixed(2)),
-    concurrency: item.concurrency || undefined,
-    avgMs: item.samples ? Number((item.avgWeighted / item.samples).toFixed(2)) : 0,
-    p95: item.p95,
-    p99: item.p99,
-    // Hide only when the combined bucket is too small. One sparse Agent must
-    // not hide a percentile that another Agent measured with enough samples.
-    latencyPercentilesHidden: item.success < 10
-  }));
+  return sortedEntries.map(([offset, item]) => {
+    const steps: TrendStepBucket[] = [...item.steps.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([step, acc]) => ({
+        step,
+        samples: acc.samples,
+        success: acc.success,
+        fail: acc.fail,
+        avgMs: acc.samples ? Number((acc.avgWeighted / acc.samples).toFixed(2)) : 0,
+        p95: acc.p95,
+        p99: acc.p99
+      }));
+    const point: TrendPoint = {
+      at: new Date(base + offset).toISOString(),
+      samples: item.samples,
+      success: item.success,
+      fail: item.fail,
+      tps: Number(item.tps.toFixed(2)),
+      concurrency: item.concurrency || undefined,
+      avgMs: item.samples ? Number((item.avgWeighted / item.samples).toFixed(2)) : 0,
+      p95: item.p95,
+      p99: item.p99,
+      // Hide only when the combined bucket is too small. One sparse Agent must
+      // not hide a percentile that another Agent measured with enough samples.
+      latencyPercentilesHidden: item.success < 10
+    };
+    if (steps.length) point.steps = steps;
+    return point;
+  });
+}
+
+/**
+ * 历史记录持久化前剥离分步骤明细：steps 只在实时结果页下钻用，
+ * 写入 localStorage / 同步给 Manager 会让每条趋势点膨胀数倍。
+ */
+export function stripTrendStepDetails(points: TrendPoint[]): TrendPoint[] {
+  return points.map((point) => {
+    if (!point.steps) return point;
+    const copy = { ...point };
+    delete copy.steps;
+    return copy;
+  });
 }
 
 /**

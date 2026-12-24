@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { Button, Table, Tabs, Tag, Tooltip, Typography } from "antd";
+import { Button, Select, Table, Tabs, Tag, Tooltip, Typography } from "antd";
 import type { ResultRow } from "./types";
 import type { LayeredResultRow } from "./resultGrouper";
-import type { TrendPoint } from "./runHistory";
+import type { TrendPoint, TrendStepBucket } from "./runHistory";
 import { AutoGrid, Section, Stack } from "./ui/Layout";
 import { dataTable, numCol } from "./ui/table";
 import { controlLatencyChartOption, controlThroughputChartOption } from "./appShellChartOptions";
@@ -206,6 +206,9 @@ type SampleFilter =
   | { kind: "step"; stepId: string; label: string }
   | { kind: "error"; errorType: string; label: string };
 
+/** 趋势页签步骤筛选的「全部步骤」哨兵值 */
+const ALL_TREND_STEPS = "__all__";
+
 export function ControlResultView(props: Props) {
   const {
     overallRow,
@@ -232,6 +235,8 @@ export function ControlResultView(props: Props) {
   const [activeTab, setActiveTab] = useState("trend");
   /** 从图表跳过来的样本筛选；null 表示没筛 */
   const [sampleFilter, setSampleFilter] = useState<SampleFilter | null>(null);
+  /** 趋势页签的步骤筛选：ALL_TREND_STEPS 表示全部步骤混合口径 */
+  const [trendStep, setTrendStep] = useState<string>(ALL_TREND_STEPS);
   /** 明细区锚点：跳转后滚到这里，而不是留在半屏之上 */
   const DETAIL_ANCHOR_ID = "control-result-detail";
 
@@ -710,6 +715,49 @@ export function ControlResultView(props: Props) {
     []
   );
 
+  /**
+   * 趋势可下钻到单个步骤：loader 在每个时间桶里除整体行（step 为空）外还会写
+   * 按步骤拆分的行，解析后挂在 TrendPoint.steps 上。整体行是全部步骤的混合
+   * 口径——平均响应被快步骤拉低，P95/P99 却由占比足够大的慢步骤决定；切到
+   * 单个步骤后，图与表只统计该步骤自己的样本。
+   */
+  const trendStepNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const point of trendPoints) {
+      for (const step of point.steps || []) names.add(step.step);
+    }
+    return [...names].sort();
+  }, [trendPoints]);
+  const activeTrendPoints = useMemo(() => {
+    if (trendStep === ALL_TREND_STEPS) return trendPoints;
+    let bucketSec = 5;
+    if (trendPoints.length >= 2) {
+      const diff = (new Date(trendPoints[1].at).getTime() - new Date(trendPoints[0].at).getTime()) / 1000;
+      if (Number.isFinite(diff) && diff > 0) bucketSec = diff;
+    }
+    return trendPoints.map((point): TrendPoint => {
+      const step: TrendStepBucket | undefined = (point.steps || []).find((item) => item.step === trendStep);
+      if (!step) {
+        return { ...point, samples: 0, success: 0, fail: 0, tps: 0, avgMs: 0, p95: 0, p99: 0, latencyPercentilesHidden: true, steps: undefined };
+      }
+      return {
+        ...point,
+        samples: step.samples,
+        success: step.success,
+        fail: step.fail,
+        tps: Number((step.samples / bucketSec).toFixed(2)),
+        avgMs: step.avgMs,
+        p95: step.p95,
+        p99: step.p99,
+        latencyPercentilesHidden: step.success < 10,
+        steps: undefined
+      };
+    });
+  }, [trendPoints, trendStep]);
+  const shownTrendRows = useMemo(
+    () => (trendStep === ALL_TREND_STEPS ? trendDisplayRows : [...activeTrendPoints].reverse()),
+    [trendStep, trendDisplayRows, activeTrendPoints]
+  );
   const trendCount = trendPoints.length;
   const showTrendCharts = trendCount >= 3;
 
@@ -967,15 +1015,35 @@ export function ControlResultView(props: Props) {
               label: "趋势采样",
               children: (
                 <Stack gap="md">
+                  {trendStepNames.length > 0 ? (
+                    <div className="cr-detail-bar">
+                      <Text type="secondary">趋势步骤</Text>
+                      <Select
+                        size="small"
+                        style={{ minWidth: 200 }}
+                        value={trendStep}
+                        onChange={setTrendStep}
+                        options={[
+                          { value: ALL_TREND_STEPS, label: "全部步骤（混合口径）" },
+                          ...trendStepNames.map((name) => ({ value: name, label: name }))
+                        ]}
+                      />
+                      <Text type="secondary">
+                        {trendStep === ALL_TREND_STEPS
+                          ? "整体口径：平均响应按样本加权，P95/P99 由占比 ≥5% 的最慢步骤决定"
+                          : `仅统计步骤「${trendStep}」自己的样本`}
+                      </Text>
+                    </div>
+                  ) : null}
                   {showTrendCharts ? (
                     <AutoGrid minWidth={420}>
                       <div>
                         <Text type="secondary">吞吐量与响应时间</Text>
-                        <ReactECharts style={{ height: 280 }} option={controlLatencyChartOption(trendPoints)} />
+                        <ReactECharts style={{ height: 280 }} option={controlLatencyChartOption(activeTrendPoints)} />
                       </div>
                       <div>
                         <Text type="secondary">吞吐量与并发量</Text>
-                        <ReactECharts style={{ height: 280 }} option={controlThroughputChartOption(trendPoints)} />
+                        <ReactECharts style={{ height: 280 }} option={controlThroughputChartOption(activeTrendPoints)} />
                       </div>
                     </AutoGrid>
                   ) : (
@@ -1001,13 +1069,14 @@ export function ControlResultView(props: Props) {
                       emptyText: <span className="cr-empty">没有趋势采样数据</span>
                     })}
                     rowKey="at"
-                    dataSource={trendDisplayRows}
+                    dataSource={shownTrendRows}
                     columns={trendColumns}
-                    pagination={trendDisplayRows.length > 15 ? { pageSize: 15, size: "small", showSizeChanger: false, showTotal: (total: number) => `共 ${total} 个采样点` } : false}
+                    pagination={shownTrendRows.length > 15 ? { pageSize: 15, size: "small", showSizeChanger: false, showTotal: (total: number) => `共 ${total} 个采样点` } : false}
                   />
                   {trendCount > 0 ? (
                     <p className="cr-tab-caption">
-                      趋势采样共 {trendCount} 个采样点，按时间倒序分页展示；图表使用完整趋势数据。
+                      趋势采样共 {trendCount} 个采样点，按时间倒序分页展示；图表使用完整趋势数据。趋势表按原始毫秒样本精确计算分位；
+                      结论与接口明细里的 summary 分位来自延迟直方图分桶插值（约 ±半个桶宽），两者不一致时以趋势表与分步骤口径为准。
                     </p>
                   ) : null}
                 </Stack>

@@ -41,7 +41,7 @@ import { LoadPlanEditor } from "./loadPlanEditor";
 import { validateBusinessConfiguration, validateBusinessInterfaceUrl } from "./businessValidation";
 import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadPlan, type UnifiedLoadStage } from "./loadModel";
 import { buildProjectTemplate } from "./projectTemplate";
-import { parseControlTimelineCsv, mergeControlTrendSeries, controlTrendLooksComplete } from "./timelineParser";
+import { parseControlTimelineCsv, mergeControlTrendSeries, controlTrendLooksComplete, stripTrendStepDetails } from "./timelineParser";
 import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, businessFailureRows, businessGroupRows, businessOverview, mergeBusinessSummaries, type BusinessTrendPoint } from "./businessResult";
 import { constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, workloadNeedsActiveBusinessCapacity, type WorkloadPlan } from "./workloadPlan";
 import { WorkloadSceneEditor } from "./WorkloadSceneEditor";
@@ -668,7 +668,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     trendPointsRef.current = timelineTrend;
     setTrendPoints(timelineTrend);
     if (historyId) {
-      const updated = updateRunHistory(historyId, { trend: timelineTrend });
+      const updated = updateRunHistory(historyId, { trend: stripTrendStepDetails(timelineTrend) });
       if (updated) {
         upsertManagerHistory(managerBase, updated).catch(() => undefined);
         setHistory(listRunHistory());
@@ -707,7 +707,7 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
         jobs,
         summary: merged,
         rows: parsedRows,
-        trend: nextTrend,
+        trend: stripTrendStepDetails(nextTrend),
 			monitoring: monitoringHistorySummary(monitoringSnapshotRef.current),
 			monitoringSnapshot: monitoringHistorySnapshot(monitoringSnapshotRef.current),
         finishedAt: !phasePoll && allTerminal ? new Date().toISOString() : undefined
