@@ -1190,6 +1190,42 @@ export function AppShellJmxV5Layout() {
 
   const [webPasswordOpen, setWebPasswordOpen] = useState(false);
 
+  // 侧栏分组只默认展开「当前所在页」的那一组：五个分组全部展开会把下方的
+  // 「历史对比 / 专项报告 / AI智辅」挤出视口，全部收起又让人找不到自己在哪里。
+  // 切页时自动保证当前组展开；用户仍可手动收起或展开其它组。
+  const navGroupKeyByNavKey: Partial<Record<NavKey, string>> = {
+    environment: "prepare",
+    seed: "prepare",
+    loadEnv: "prepare",
+    monitoring: "prepare",
+    assetControlInterfaces: "assets",
+    assetControlScenarios: "assets",
+    assetBusinessInterfaces: "assets",
+    assetBusinessScenarios: "assets",
+    runControl: "performance",
+    runWireguard: "performance",
+    runBusiness: "performance",
+    runTunnel: "performance",
+    runComposite: "performance",
+    resultControl: "outputs",
+    resultWireguard: "outputs",
+    resultBusiness: "outputs",
+    resultTunnel: "outputs",
+    resultScenario: "outputs",
+    acceptanceTunnel: "acceptance",
+    acceptanceOnlineUsers: "acceptance",
+    acceptanceConcurrentConnections: "acceptance",
+    acceptanceNewConnections: "acceptance",
+    aiAssessment: "aiAssist",
+    aiDiagnostics: "aiAssist"
+  };
+  const activeNavGroup = navGroupKeyByNavKey[selectedNavKey];
+  const [openNavGroups, setOpenNavGroups] = useState<string[]>(() => (activeNavGroup ? [activeNavGroup] : []));
+  useEffect(() => {
+    if (!activeNavGroup) return;
+    setOpenNavGroups((previous) => (previous.includes(activeNavGroup) ? previous : [...previous, activeNavGroup]));
+  }, [activeNavGroup]);
+
   const onlineAgentCount = (pressureTestAgents || []).filter((agent) => agent.status === "online").length;
   const isAnyTestRunning = Boolean(tunnelRunning || running || wireGuardClientsRunning || businessRunning || compositeRunning);
 
@@ -1431,9 +1467,9 @@ export function AppShellJmxV5Layout() {
           <Menu
             mode="inline"
             inlineIndent={14}
-            // 五个分组默认全部展开会把「历史对比/专项报告/AI智能评估」挤到视口之外，
-            // 用户必须逐个收起才看得见。默认全部收起，选中项的父级由 rc-menu 自动展开。
-            defaultOpenKeys={[]}
+            // 受控展开：默认只展开当前所在分组（见上方 openNavGroups），用户可手动开关。
+            openKeys={openNavGroups}
+            onOpenChange={(keys) => setOpenNavGroups(keys as string[])}
             selectedKeys={[selectedNavKey]}
             items={[
               {

@@ -196,7 +196,7 @@ body,
   flex: 0 0 auto;
   padding: 0 6px;
   color: var(--ui-brand-strong);
-  font-size: 11px;
+  font-size: var(--ui-fs-caption);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 16px;
@@ -206,9 +206,9 @@ body,
 }
 
 .brand-caption {
-  color: var(--ui-text-3);
-  font-size: 11px;
-  line-height: 14px;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
+  line-height: 16px;
   white-space: nowrap;
 }
 
@@ -233,8 +233,8 @@ body,
 }
 
 .workbench-crumb-label {
-  color: var(--ui-text-3);
-  font-size: 11px;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
   line-height: 16px;
 }
 
@@ -339,7 +339,7 @@ body,
 
 .tree-sider .ant-menu-submenu-title {
   color: var(--ui-text-2) !important;
-  font-size: 11px !important;
+  font-size: var(--ui-fs-caption) !important;
   font-weight: 600 !important;
   letter-spacing: 0.04em !important;
   text-transform: uppercase !important;
@@ -839,8 +839,8 @@ body,
   height: 18px;
   border-radius: 50%;
   background: var(--ui-surface-sunken);
-  color: var(--ui-text-3);
-  font-size: 11px;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
@@ -4670,16 +4670,65 @@ body,
   gap: var(--ui-space-sm);
 }
 
-/* 产出预览：把「跑完能拿到什么」画成灰底占位格，而不是再写一段说明文字 */
+/* 产出预览：把「跑完能拿到什么」画成灰底占位格，而不是再写一段说明文字。
+   首次访问默认展开，之后折叠为一行摘要（见 EmptyGuide）。 */
 .ui-empty-guide-preview {
   min-width: 0;
+}
+
+.ui-empty-guide-preview-head {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-sm);
+  margin-bottom: var(--ui-space-sm);
+}
+
+.ui-empty-guide-preview-head .ui-empty-guide-preview-label {
+  margin-bottom: 0;
 }
 
 .ui-empty-guide-preview-label {
   display: block;
   margin-bottom: var(--ui-space-sm);
-  color: var(--ui-text-3);
+  color: var(--ui-text-2);
   font-size: var(--ui-fs-caption);
+}
+
+.ui-empty-guide-preview.is-collapsed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--ui-space-xs) var(--ui-space-sm);
+}
+
+.ui-empty-guide-preview.is-collapsed .ui-empty-guide-preview-label {
+  margin-bottom: 0;
+}
+
+.ui-empty-guide-preview-summary {
+  min-width: 0;
+  color: var(--ui-text-1);
+  font-size: var(--ui-fs-body);
+}
+
+.ui-empty-guide-preview-toggle {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-brand-text);
+  font: inherit;
+  font-size: var(--ui-fs-caption);
+  cursor: pointer;
+}
+
+.ui-empty-guide-preview-toggle:hover {
+  text-decoration: underline;
+}
+
+.ui-empty-guide-preview-toggle:focus-visible {
+  outline: 2px solid var(--ui-brand);
+  outline-offset: 2px;
+  border-radius: var(--ui-radius-sm);
 }
 
 .ui-empty-guide-preview-grid {
@@ -4705,13 +4754,13 @@ body,
 }
 
 .ui-empty-guide-preview-hint {
-  color: var(--ui-text-3);
+  color: var(--ui-text-2);
   font-size: var(--ui-fs-caption);
   line-height: 1.5;
 }
 
 .ui-empty-guide-footnote {
-  color: var(--ui-text-3);
+  color: var(--ui-text-2);
   font-size: var(--ui-fs-caption);
   line-height: 1.7;
 }
@@ -5191,6 +5240,32 @@ body,
 
 .cr-strip-item b.is-bad { color: var(--ui-error-text); }
 .cr-strip-item b.is-good { color: var(--ui-success-text); }
+.cr-strip-item b.is-warn { color: var(--ui-warning-text); }
+
+.cr-strip-item b.is-text {
+  padding: 3px 0;
+  font-family: var(--ui-font);
+  font-size: var(--ui-fs-strong);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.acceptance-summary-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
+  cursor: help;
+}
+
+.cr-strip-suffix {
+  margin-left: 4px;
+  color: var(--ui-text-2);
+  font-family: var(--ui-font);
+  font-size: var(--ui-fs-caption);
+  font-weight: 500;
+}
 
 .cr-strip-item i {
   overflow: hidden;
@@ -5920,8 +5995,8 @@ body,
 
 .assistant-sidebar-group {
   padding: 6px 4px 2px;
-  font-size: 11px;
-  color: #8c8c8c;
+  font-size: var(--ui-fs-caption);
+  color: var(--ui-text-2);
   letter-spacing: 0.02em;
 }
 
@@ -5982,8 +6057,8 @@ body,
 }
 
 .assistant-session-meta {
-  font-size: 11px;
-  color: #8c8c8c;
+  font-size: var(--ui-fs-caption);
+  color: var(--ui-text-2);
   margin-top: 1px;
   white-space: nowrap;
   overflow: hidden;
@@ -6102,8 +6177,8 @@ body,
 .assistant-toolbar-title > span {
   display: block;
   margin-top: 1px;
-  color: var(--ui-text-3, #8c8c8c);
-  font-size: 11px;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
   line-height: 16px;
 }
 
@@ -6185,8 +6260,8 @@ body,
 }
 
 .assistant-message-head span + span {
-  color: var(--ui-text-3, #8c8c8c);
-  font-size: 11px;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
   font-weight: 400;
 }
 
@@ -6272,7 +6347,7 @@ body,
   padding: 6px 10px;
   border-bottom: 1px solid #e5e7eb;
   color: #6b7280;
-  font-size: 11px;
+  font-size: var(--ui-fs-caption);
 }
 
 .assistant-code-block pre {
@@ -6364,7 +6439,7 @@ body,
   place-items: center;
   border-radius: 9px;
   background: #edf0f4;
-  font-size: 10px;
+  font-size: var(--ui-fs-caption);
   font-variant-numeric: tabular-nums;
 }
 
@@ -6389,7 +6464,7 @@ body,
   width: 15px;
   margin-top: 2px;
   color: #16a34a;
-  font-size: 11px;
+  font-size: var(--ui-fs-caption);
   text-align: center;
 }
 
@@ -6445,7 +6520,7 @@ body,
 }
 
 .assistant-reasoning-count {
-  font-size: 11px;
+  font-size: var(--ui-fs-caption);
   font-variant-numeric: tabular-nums;
   opacity: 0.75;
 }
@@ -6467,8 +6542,8 @@ body,
 
 .assistant-activity-summary,
 .assistant-activity-detail {
-  color: #8a93a1;
-  font-size: 11px;
+  color: var(--ui-text-2);
+  font-size: var(--ui-fs-caption);
   line-height: 16px;
   overflow-wrap: anywhere;
 }
@@ -6631,7 +6706,7 @@ body,
   padding: 8px;
   border-radius: 6px;
   background: #f7f7f8;
-  font-size: 11px;
+  font-size: var(--ui-fs-caption);
   white-space: pre-wrap;
 }
 
@@ -7054,66 +7129,101 @@ body,
 
 .real-business-config-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
 }
 
+.real-business-config-head .ant-btn {
+  flex: none;
+}
+
 .real-business-config-subtitle {
-  margin-top: 6px;
-  color: #667085;
+  color: #475467;
   line-height: 1.55;
 }
 
-.real-business-presets {
+/* 行为组：三张可独立开关的卡片（多选），不是互斥单选 */
+.real-business-groups {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
+  align-items: stretch;
 }
 
-.real-business-preset {
+.real-business-group {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 5px;
-  min-height: 78px;
-  padding: 10px 12px;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
   border: 1px solid #d9e1ec;
-  border-radius: 9px;
+  border-radius: 10px;
   background: #fff;
-  color: #344054;
-  text-align: left;
-  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 
-.real-business-preset strong {
+.real-business-group.is-enabled {
+  border-color: #1677ff;
+  background: #f6faff;
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.08);
+}
+
+.real-business-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.real-business-group-switch {
+  display: inline-flex;
+  flex: none;
+}
+
+.real-business-group-head strong {
   color: #1d2939;
   font-size: 14px;
 }
 
-.real-business-preset span {
-  color: #667085;
+.real-business-group-head .ant-tag {
+  flex: none;
+  margin-inline-end: 0;
+  margin-left: auto;
+}
+
+.real-business-group-desc {
+  margin: 0;
+  min-height: 36px;
+  color: #475467;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.5;
 }
 
-.real-business-preset:hover,
-.real-business-preset.is-selected {
-  border-color: #1677ff;
-  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.1);
-}
-
-.real-business-preset.is-selected {
-  background: #f0f7ff;
-}
-
-.real-business-main-config,
-.real-business-business-config,
-.real-business-advanced {
+.real-business-group-fields {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  align-items: end;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: auto;
+}
+
+.real-business-group-fields label {
+  color: #344054;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.real-business-group-fields .ant-input-number-group-wrapper {
+  width: 100%;
+  min-width: 0;
+}
+
+.real-business-main-config {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
 }
 
 .real-business-field {
@@ -7122,10 +7232,11 @@ body,
   min-width: 0;
 }
 
-.real-business-field label {
+.real-business-field > label {
   color: #344054;
   font-size: 12px;
   font-weight: 600;
+  line-height: 20px;
 }
 
 .real-business-inline {
@@ -7133,19 +7244,57 @@ body,
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-height: 32px;
 }
 
 .real-business-inline .ant-input-number {
-  width: 110px;
+  width: 120px;
+  flex: none;
 }
 
-.real-business-field .ant-input-number,
-.real-business-field .ant-input-number-group-wrapper {
-  width: 100%;
+.real-business-inline .ant-select,
+.real-business-inline .ant-btn {
+  flex: none;
+}
+
+.real-business-field > .ant-input-number,
+.real-business-field > .ant-input-number-group-wrapper {
+  width: 160px;
+  max-width: 100%;
+}
+
+.real-business-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f5f7fa;
+  color: #475467;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.real-business-summary {
+  padding: 8px 10px;
+  border-left: 3px solid #1677ff;
+  border-radius: 0 8px 8px 0;
+  background: #f0f7ff;
+  color: #1d2939;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.real-business-advanced,
+.real-business-advanced-config {
+  display: grid;
+  gap: 12px;
+}
+
+.real-business-advanced-section {
+  display: grid;
+  gap: 8px;
 }
 
 @media (max-width: 1100px) {
-  .real-business-presets {
+  .real-business-groups {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
@@ -7156,10 +7305,8 @@ body,
     align-items: stretch;
   }
 
-  .real-business-presets,
-  .real-business-main-config,
-  .real-business-business-config,
-  .real-business-advanced {
+  .real-business-groups,
+  .real-business-main-config {
     grid-template-columns: 1fr;
   }
 }

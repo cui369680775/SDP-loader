@@ -43,7 +43,7 @@ import { tunnelThroughputChartOption, tunnelLossChartOption } from "./appShellCh
 import { diagnoseTunnelConnectivity, type TunnelDiagnosticResult } from "./tunnelDiagnostics";
 import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
 import { TunnelDiagnosticModal } from "./TunnelDiagnosticModal";
-import { Field, FieldGrid, MetricGrid, MetricTile, Section, Stack, StepNav, type StepState } from "./ui/Layout";
+import { Field, FieldGrid, MetricGrid, MetricStrip, MetricTile, Section, Stack, StepNav, type StepState } from "./ui/Layout";
 import { effectiveControlScenarioSteps } from "./scenarioBuilder";
 import { jobsTimingTile, formatDurationSec, tunnelTcpReliabilityChartOption } from "./AppShellJmxV5Shared";
 import { isTerminalJobStatus, summarizeJobTiming, type TunnelExecutionJob } from "./runJob";
@@ -2801,7 +2801,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           const finished = taskResult.state === "pass" || taskResult.state === "fail";
           // 只允许一个 current：前面的条件满足即为 done，第一个未满足的为 current。
           const currentIndex = finished ? 4 : allReady ? 3 : blocked ? 2 : 1;
-          const states: StepState[] = ["done", "done", "done", "done"];
+          // 尚未到达的步骤必须是 pending：之前把四步全初始化为 done，导致第 3 步还「待处理」时第 4 步已经打勾。
+          const states: StepState[] = ["pending", "pending", "pending", "pending"];
+          for (let index = 0; index < currentIndex; index += 1) states[index] = "done";
           if (currentIndex < 4) states[currentIndex] = "current";
           return [
             {
@@ -2839,9 +2841,9 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           <Section
             collapsible
             id="acc-step-target"
-            storageKey="acc-target" title="1. 目标指标与规格标准" description="参考规格用于快速填入推荐值；实际验收与结论始终以本次填写的目标值为准。">
+            storageKey="acc-target" title="1. 目标指标与规格标准">
             <FieldGrid columns={2} minColumnWidth={200}>
-              <Field label="参考规格" span={2}>
+              <Field label="参考规格" span={2} help={<HelpTip text="参考规格只用于快速填入推荐值；实际验收与结论始终以本次填写的目标值为准。" />}>
                 <Select
                   value={profileId}
                   disabled={tunnelRunning || peakProbeActive || capacityTaskBusy}
@@ -4425,130 +4427,168 @@ const genRes = await generateWireGuardContexts(1, contextCsvOverride ? { csvOver
           })()}
 
           {/* 2. 统一收敛的核心 KPI 矩阵 (5 个核心 Tile，杜绝任何重复) */}
+          {/* 读数带与 ControlResultView 的结论区同款：目标、实测、达成率、状态一行读完，
+              未测得的值显示「—」而不是 0；口径说明收进标题右侧的「口径」提示，不再常驻。 */}
           <Section
             collapsible
-            storageKey="acc-summary" title="核心指标与结论" description="所有结论均基于服务端接收侧汇总或实际连接峰值核验。">
+            storageKey="acc-summary"
+            title="核心指标与结论"
+            extra={
+              <Tooltip title="所有结论均基于服务端接收侧汇总或实际连接峰值核验；未测得或样本不足的指标显示「—」，不显示 0。">
+                <span className="acceptance-summary-note">
+                  口径 <QuestionCircleOutlined />
+                </span>
+              </Tooltip>
+            }
+          >
             {acceptanceMetric === "tunnel" ? (
-              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
-                <MetricTile label={acceptanceMode === "peak" ? "当前探测档" : "任务目标"} value={activeTargetMbps} suffix="Mbps" />
-                <MetricTile
-                  label={taskResult.measurement === "offered" ? "当前发送" : "接收实测"}
-                  value={taskResult.actualMbps === undefined ? "-" : taskResult.actualMbps.toFixed(1)}
-                  suffix="Mbps"
-                  tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : "default"}
-                  footnote={taskResult.measurement === "offered" ? "运行中观测" : "以接收汇总判定"}
-                />
-                <MetricTile
-                  label="达成率"
-                  value={taskResult.actualMbps ? `${((taskResult.actualMbps / activeTargetMbps) * 100).toFixed(1)}%` : "-"}
-                  tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : "default"}
-                />
-                <MetricTile
-                  label={acceptanceMode === "peak" ? "探测状态" : "任务状态"}
-                  value={acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : stateLabel(taskResult.state)}
-                  tone={taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "running" ? "warning" : "default"}
-                />
-                <MetricTile label="执行耗时" value={liveTunnelTiming?.value || "-"} footnote={liveTunnelTiming?.footnote} />
-              </MetricGrid>
+              <MetricStrip
+                items={[
+                  { label: acceptanceMode === "peak" ? "当前探测档" : "任务目标", value: activeTargetMbps, suffix: "Mbps" },
+                  {
+                    label: taskResult.measurement === "offered" ? "当前发送" : "接收实测",
+                    value: taskResult.actualMbps === undefined ? "—" : taskResult.actualMbps.toFixed(1),
+                    suffix: "Mbps",
+                    tone: taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : "default",
+                    hint: taskResult.measurement === "offered" ? "运行中观测" : "以接收汇总判定"
+                  },
+                  {
+                    label: "达成率",
+                    value: taskResult.actualMbps ? `${((taskResult.actualMbps / activeTargetMbps) * 100).toFixed(1)}%` : "—",
+                    tone: taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : "default"
+                  },
+                  {
+                    label: acceptanceMode === "peak" ? "探测状态" : "任务状态",
+                    value: acceptanceMode === "peak" && peakProbe ? peakProbeLabel(peakProbe.status) : stateLabel(taskResult.state),
+                    tone: taskResult.state === "pass" ? "success" : taskResult.state === "fail" ? "error" : taskResult.state === "running" ? "warning" : "default",
+                    emphasis: "text"
+                  },
+                  { label: "执行耗时", value: liveTunnelTiming?.value || "—", hint: liveTunnelTiming?.footnote }
+                ]}
+              />
             ) : acceptanceMetric === "online_users" ? (
-              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
-                <MetricTile label="目标在线用户" value={capacityTask?.target || onlineUsersTarget} suffix="用户" />
-                <MetricTile
-                  label="实测就绪在线"
-                  value={wireGuardClientReadyCount}
-                  suffix="用户"
-                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"}
-                />
-                <MetricTile
-                  label="在线达成率"
-                  value={`${((wireGuardClientReadyCount / Math.max(1, capacityTask?.target || onlineUsersTarget)) * 100).toFixed(1)}%`}
-                  tone={capacityResult?.state === "pass" ? "success" : "default"}
-                />
-                {/* 两个数分开报：Agent 建议容量是发压端自己的资源上限，实测就绪才是被测侧表现。
-                    合在一起看会把"压不动"误读成"节点带不动"。 */}
-                <MetricTile
-                  label="Agent 建议容量"
-                  value={agentGate.suggested ?? "-"}
-                  suffix="用户"
-                  tone={agentGate.exhausted ? "warning" : "default"}
-                  footnote={agentGate.exhausted
-                    ? `已到发压端上限（余量 ${agentGate.headroom ?? 0}）`
-                    : agentGate.suggested !== undefined
-                      ? `未占用时余量 ${agentGate.headroom ?? "-"}`
-                      : "未取得 Agent 资源快照"}
-                />
-                <MetricTile
-                  label="Token 续存率"
-                  value={wireGuardTokenKeepaliveTotals.attempts > 0 ? `${((wireGuardTokenKeepaliveTotals.succeeded / wireGuardTokenKeepaliveTotals.attempts) * 100).toFixed(1)}%` : (capacityTask?.stage === "observing_online" ? "等待首轮续存" : (wireGuardClientReadyCount > 0 ? "稳态保持中启动" : "-"))}
-                  tone={wireGuardTokenKeepaliveTotals.failed > 0 ? "error" : wireGuardTokenKeepaliveTotals.succeeded > 0 ? "success" : "default"}
-                  footnote={wireGuardTokenKeepaliveTotals.attempts > 0 ? `成功 ${wireGuardTokenKeepaliveTotals.succeeded} / 失败 ${wireGuardTokenKeepaliveTotals.failed}` : (capacityTask?.stage === "observing_online" ? "稳态期持续保活" : "建池完成后每20s保活")}
-                />
-                    <MetricTile
-                      label="稳态保持状态"
-                      value={capacityTask?.stage === "generating_context" ? "预生成（旧模式）" : capacityTask?.stage === "observing_online" ? "稳态保持中" : stateLabel(capacityResult?.state || "not_measured")}
-                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default"}
-                  footnote={capacityTask?.stage === "observing_online" ? `剩余 ${capacityTask?.observeRemainingSec ?? 0} 秒` : undefined}
-                />
-              </MetricGrid>
+              <MetricStrip
+                items={[
+                  { label: "目标在线用户", value: capacityTask?.target || onlineUsersTarget, suffix: "用户" },
+                  {
+                    label: "实测就绪在线",
+                    value: capacityResult ? wireGuardClientReadyCount : "—",
+                    suffix: capacityResult ? "用户" : undefined,
+                    tone: capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default",
+                    hint: capacityResult ? undefined : "尚未启动，启动后按就绪客户端实时计数"
+                  },
+                  {
+                    label: "在线达成率",
+                    value: capacityResult
+                      ? `${((wireGuardClientReadyCount / Math.max(1, capacityTask?.target || onlineUsersTarget)) * 100).toFixed(1)}%`
+                      : "—",
+                    tone: capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"
+                  },
+                  // 两个数分开报：Agent 建议容量是发压端自己的资源上限，实测就绪才是被测侧表现。
+                  // 合在一起看会把"压不动"误读成"节点带不动"。
+                  {
+                    label: "Agent 建议容量",
+                    value: agentGate.suggested ?? "—",
+                    suffix: agentGate.suggested !== undefined ? "用户" : undefined,
+                    tone: agentGate.exhausted ? "warning" : "default",
+                    hint: agentGate.exhausted
+                      ? `已到发压端上限（余量 ${agentGate.headroom ?? 0}）`
+                      : agentGate.suggested !== undefined
+                        ? `未占用时余量 ${agentGate.headroom ?? "—"}`
+                        : "未取得 Agent 资源快照"
+                  },
+                  {
+                    label: "Token 续存率",
+                    value: wireGuardTokenKeepaliveTotals.attempts > 0
+                      ? `${((wireGuardTokenKeepaliveTotals.succeeded / wireGuardTokenKeepaliveTotals.attempts) * 100).toFixed(1)}%`
+                      : (capacityTask?.stage === "observing_online" ? "等待首轮续存" : (wireGuardClientReadyCount > 0 ? "稳态保持中启动" : "—")),
+                    tone: wireGuardTokenKeepaliveTotals.failed > 0 ? "error" : wireGuardTokenKeepaliveTotals.succeeded > 0 ? "success" : "default",
+                    emphasis: "text",
+                    hint: wireGuardTokenKeepaliveTotals.attempts > 0
+                      ? `成功 ${wireGuardTokenKeepaliveTotals.succeeded} / 失败 ${wireGuardTokenKeepaliveTotals.failed}`
+                      : (capacityTask?.stage === "observing_online" ? "稳态期持续保活" : "建池完成后每20s保活")
+                  },
+                  {
+                    label: "稳态保持状态",
+                    value: capacityTask?.stage === "generating_context" ? "预生成（旧模式）" : capacityTask?.stage === "observing_online" ? "稳态保持中" : stateLabel(capacityResult?.state || "not_measured"),
+                    tone: capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : capacityTaskBusy ? "warning" : "default",
+                    emphasis: "text",
+                    hint: capacityTask?.stage === "observing_online" ? `剩余 ${capacityTask?.observeRemainingSec ?? 0} 秒` : undefined
+                  }
+                ]}
+              />
             ) : acceptanceMetric === "concurrent_connections" ? (
-              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
-                <MetricTile label="目标并发连接" value={capacityTask?.target || capacityInputTarget} suffix="连接" />
-                <MetricTile
-                  label="发压端维持峰值"
-                  value={Number(businessSummaryRaw?.capacity?.max_business_tcp_tls_connections || 0)}
-                  suffix="连接"
-                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"}
-                />
-                {backendActiveConns !== undefined ? (
-                  <MetricTile
-                    label="后端实时维持"
-                    value={backendActiveConns}
-                    suffix="连接"
-                    tone={backendActiveConns >= (capacityTask?.target || capacityInputTarget) * 0.95 ? "success" : "default"}
-                  />
-                ) : null}
-                <MetricTile
-                  label="新建连接峰值"
-                  value={Number(businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak || 0).toFixed(0)}
-                  suffix="CPS"
-                />
-                <MetricTile
-                  label="参与客户端数"
-                  value={capacityTask?.clientCount || tunnelClientCount}
-                  suffix="用户"
-                />
-              </MetricGrid>
+              <MetricStrip
+                items={[
+                  { label: "目标并发连接", value: capacityTask?.target || capacityInputTarget, suffix: "连接" },
+                  {
+                    label: "发压端维持峰值",
+                    value: businessSummaryRaw?.capacity?.max_business_tcp_tls_connections != null
+                      ? Number(businessSummaryRaw.capacity.max_business_tcp_tls_connections)
+                      : "—",
+                    suffix: businessSummaryRaw?.capacity?.max_business_tcp_tls_connections != null ? "连接" : undefined,
+                    tone: capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default",
+                    hint: businessSummaryRaw?.capacity?.max_business_tcp_tls_connections != null ? undefined : "尚无实测数据"
+                  },
+                  {
+                    label: "后端实时维持",
+                    value: backendActiveConns ?? "—",
+                    suffix: backendActiveConns !== undefined ? "连接" : undefined,
+                    tone: backendActiveConns !== undefined && backendActiveConns >= (capacityTask?.target || capacityInputTarget) * 0.95 ? "success" : "default",
+                    hint: backendActiveConns !== undefined ? undefined : "未取得后端连接统计"
+                  },
+                  {
+                    label: "新建连接峰值",
+                    value: businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak != null
+                      ? Number(businessSummaryRaw.capacity.new_business_connections_per_sec_peak).toFixed(0)
+                      : "—",
+                    suffix: businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak != null ? "CPS" : undefined
+                  },
+                  {
+                    label: "参与客户端数",
+                    value: capacityTask?.clientCount || tunnelClientCount,
+                    suffix: "用户"
+                  }
+                ]}
+              />
             ) : (
-              <MetricGrid className="acceptance-metric-grid" minTileWidth={100}>
-                <MetricTile label="目标新建速率" value={capacityTask?.target || capacityInputTarget} suffix="CPS" />
-                <MetricTile
-                  label="稳态新建速率"
-                  value={Number(capacityResult?.actual ?? businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak ?? 0).toFixed(0)}
-                  suffix="CPS"
-                  tone={capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default"}
-                  footnote={`启动峰值 ${Number(businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak || 0).toFixed(0)} CPS，不作为达标依据`}
-                />
-                {backendTotalAccepted !== undefined ? (
-                  <MetricTile
-                    label="后端接收总连接"
-                    value={backendTotalAccepted}
-                    suffix="连接"
-                  />
-                ) : null}
-                <MetricTile
-                  label="建连成功率"
-                  value={businessSummaryRaw?.total_requests && !(businessSummaryRaw.successful_count === 0 && businessSummaryRaw?.capacity?.new_business_connections_per_sec_buckets)
-                    ? `${((businessSummaryRaw.successful_count / businessSummaryRaw.total_requests) * 100).toFixed(1)}%`
-                    : "-"}
-                  tone={businessSummaryRaw?.total_requests && businessSummaryRaw.successful_count === businessSummaryRaw.total_requests ? "success" : "default"}
-                  footnote={businessSummaryRaw?.successful_count === 0 && businessSummaryRaw?.capacity?.new_business_connections_per_sec_buckets ? "HTTP 成功计数未覆盖建连，验收以一秒成功桶为准" : undefined}
-                />
-                <MetricTile
-                  label="平均响应时延"
-                  value={businessSummaryRaw?.business_scenarios ? (Object.values(businessSummaryRaw.business_scenarios)[0] as any)?.avg_ms ?? "-" : "-"}
-                  suffix="ms"
-                />
-              </MetricGrid>
+              <MetricStrip
+                items={[
+                  { label: "目标新建速率", value: capacityTask?.target || capacityInputTarget, suffix: "CPS" },
+                  {
+                    label: "稳态新建速率",
+                    value: capacityResult?.actual != null
+                      ? Number(capacityResult.actual).toFixed(0)
+                      : businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak != null
+                        ? Number(businessSummaryRaw.capacity.new_business_connections_per_sec_peak).toFixed(0)
+                        : "—",
+                    suffix: capacityResult?.actual != null || businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak != null ? "CPS" : undefined,
+                    tone: capacityResult?.state === "pass" ? "success" : capacityResult?.state === "fail" ? "error" : "default",
+                    hint: businessSummaryRaw?.capacity?.new_business_connections_per_sec_peak != null
+                      ? `启动峰值 ${Number(businessSummaryRaw.capacity.new_business_connections_per_sec_peak).toFixed(0)} CPS，不作为达标依据`
+                      : "尚无实测数据"
+                  },
+                  {
+                    label: "后端接收总连接",
+                    value: backendTotalAccepted ?? "—",
+                    suffix: backendTotalAccepted !== undefined ? "连接" : undefined,
+                    hint: backendTotalAccepted !== undefined ? undefined : "未取得后端连接统计"
+                  },
+                  {
+                    label: "建连成功率",
+                    value: businessSummaryRaw?.total_requests && !(businessSummaryRaw.successful_count === 0 && businessSummaryRaw?.capacity?.new_business_connections_per_sec_buckets)
+                      ? `${((businessSummaryRaw.successful_count / businessSummaryRaw.total_requests) * 100).toFixed(1)}%`
+                      : "—",
+                    tone: businessSummaryRaw?.total_requests && businessSummaryRaw.successful_count === businessSummaryRaw.total_requests ? "success" : "default",
+                    hint: businessSummaryRaw?.successful_count === 0 && businessSummaryRaw?.capacity?.new_business_connections_per_sec_buckets ? "HTTP 成功计数未覆盖建连，验收以一秒成功桶为准" : undefined
+                  },
+                  {
+                    label: "平均响应时延",
+                    value: businessSummaryRaw?.business_scenarios ? (Object.values(businessSummaryRaw.business_scenarios)[0] as any)?.avg_ms ?? "—" : "—",
+                    suffix: "ms"
+                  }
+                ]}
+              />
             )}
           </Section>
 

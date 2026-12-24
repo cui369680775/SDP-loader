@@ -119,6 +119,62 @@ func TestControlAssignmentSourceReusesRetiredUsers(t *testing.T) {
 	}
 }
 
+// A retired virtual user that is started again must keep the account it was
+// originally leased. Retire used to drop the byAssignment entry before the
+// assignment went back on the retired list, so the next start for the same
+// UserID built its worker from a zero Identity (empty username) and every
+// request from that VU failed.
+func TestControlAssignmentSourceReusedRetiredUserKeepsIdentity(t *testing.T) {
+	pool, err := NewIdentityPool([]User{{Username: "u1"}, {Username: "u2"}}, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &controlAssignmentSource{identities: pool, byAssignment: map[int]Identity{}}
+	first, err := source.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Next(); err != nil {
+		t.Fatal(err)
+	}
+	original := source.byAssignment[first.UserID]
+	if original.User.Username != "u1" {
+		t.Fatalf("first lease identity=%+v want u1", original)
+	}
+	source.Retire(first)
+	reused, err := source.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused != first {
+		t.Fatalf("reused assignment=%+v want %+v", reused, first)
+	}
+	identity, ok := source.byAssignment[reused.UserID]
+	if !ok || identity.ID != original.ID || identity.User.Username != original.User.Username {
+		t.Fatalf("reused assignment identity ok=%v identity=%+v want %+v", ok, identity, original)
+	}
+	// The reused identity is leased again, so the pool reports two leases and
+	// still refuses to hand out a third identity beyond its capacity.
+	if stats := pool.Stats(2, 1); stats.Leased != 2 {
+		t.Fatalf("leased=%d want 2 after retired identity was re-acquired", stats.Leased)
+	}
+	if extra, ok := pool.Acquire(); ok {
+		t.Fatalf("pool handed out identity %+v beyond capacity while a retired identity was re-leased", extra)
+	}
+	// A second retire/reuse cycle must work as well.
+	source.Retire(reused)
+	again, err := source.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != first || source.byAssignment[again.UserID].User.Username != "u1" {
+		t.Fatalf("second reuse assignment=%+v identity=%+v", again, source.byAssignment[again.UserID])
+	}
+	if stats := pool.Stats(2, 1); stats.Leased != 2 {
+		t.Fatalf("leased=%d want 2 after second reuse", stats.Leased)
+	}
+}
+
 func TestUnifiedLoadStageSummaryBucketsMetricsByStageTime(t *testing.T) {
 	plan, err := (loadplan.Plan{Model: loadplan.ModelStaircase, Stages: []loadplan.Stage{
 		{ID: "stage-1", Name: "Stage 1", TargetConcurrency: 1, Hold: time.Second},

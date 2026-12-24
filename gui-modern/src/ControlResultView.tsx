@@ -256,6 +256,8 @@ export function ControlResultView(props: Props) {
   const samples = Number(overallRow?.samples || 0);
   const success = Number(overallRow?.success || 0);
   const fail = Number(overallRow?.fail || 0);
+  /** 没有样本时所有派生指标（TPS、均值、分位、占比）都不可计算，一律显示「—」而不是 0 */
+  const hasSamples = samples > 0;
   const overallFailPercent = failPercent(fail, samples);
 
   /**
@@ -739,7 +741,7 @@ export function ControlResultView(props: Props) {
             <dt>目标 / 实测 TPS</dt>
             <dd title={targetTps ? `目标 ${int(targetTps)}` : "本次执行未配置 TPS 目标"}>
               {targetTps ? int(targetTps) : "—"}
-              <small>/ {dec(overallRow?.tps)}</small>
+              <small>/ {hasSamples ? dec(overallRow?.tps) : "—"}</small>
             </dd>
           </div>
           <div className="cr-fact">
@@ -761,17 +763,17 @@ export function ControlResultView(props: Props) {
       <div className="cr-strip" role="group" aria-label="核心指标">
         <span className="cr-strip-item">
           <em>失败样本</em>
-          <b className={fail > 0 ? "is-bad" : undefined}>{int(fail)}</b>
-          <i>{topError ? `${topError.name} ${int(topError.count)} 次` : "无失败记录"}</i>
+          <b className={hasSamples && fail > 0 ? "is-bad" : undefined}>{hasSamples ? int(fail) : "—"}</b>
+          <i>{!hasSamples ? "暂无样本" : topError ? `${topError.name} ${int(topError.count)} 次` : "无失败记录"}</i>
         </span>
         <span className="cr-strip-item">
           <em>成功样本</em>
-          <b className="is-good">{int(success)}</b>
-          <i>总样本 {int(samples)}</i>
+          <b className={hasSamples ? "is-good" : undefined}>{hasSamples ? int(success) : "—"}</b>
+          <i>{hasSamples ? `总样本 ${int(samples)}` : "暂无样本"}</i>
         </span>
         <span className="cr-strip-item">
           <em>全局 TPS</em>
-          <b>{dec(overallRow?.tps)}</b>
+          <b>{hasSamples ? dec(overallRow?.tps) : "—"}</b>
           <i>总请求 / 总时长</i>
         </span>
         <span className="cr-strip-item">
@@ -955,7 +957,7 @@ export function ControlResultView(props: Props) {
               </div>
             </>
           ) : (
-            <div className="cr-empty">本次没有失败记录，或 summary 未包含错误分类。</div>
+            <div className="cr-empty">{hasSamples ? "本次没有失败记录，或 summary 未包含错误分类。" : "暂无样本，无法归因。"}</div>
           )}
         </Section>
       </div>

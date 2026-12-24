@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { advanceWireGuardContextEnd, agentUpdateConfirmed, allocateTunnelServerPorts, allocateWireGuardParticipants, buildCsvRowWindows, buildStreamingOnboardingCsv, countCsvDataRows, extractWireGuardAuthorizedApps, isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, planWireGuardPoolAllocation, resolvePoolTargetClients, resolvePoolTopUpPlan, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode, validateEnvironmentForApply, wireGuardPoolUsableClients } from "./appShellDataHelpers";
+import { advanceWireGuardContextEnd, agentUpdateConfirmed, allocateTunnelServerPorts, allocateWireGuardParticipants, buildCsvDemandWindows, buildCsvJobWindows, buildCsvRowWindows, buildStreamingOnboardingCsv, countCsvDataRows, extractWireGuardAuthorizedApps, isWireGuardContextUsable, normalizeWireGuardContextContentInput, pickWireGuardStreamingScenarioId, planWireGuardPoolAllocation, resolvePoolTargetClients, resolvePoolTopUpPlan, resolveTrackedAgent, resolveWireGuardPoolStartMode, resolveWireGuardStartMode, validateEnvironmentForApply, wireGuardPoolUsableClients } from "./appShellDataHelpers";
 import type { Agent } from "./managerClient";
 import type { ScenarioModel, ScenarioStep } from "./types";
 
@@ -35,6 +35,49 @@ describe("allocateTunnelServerPorts", () => {
   it("returns no window when the pool size is unknown", () => {
     expect(buildCsvRowWindows(0, [50, 50])).toEqual([]);
     expect(buildCsvRowWindows(50, [])).toEqual([]);
+  });
+  it("slices only the rows each target will lease, from the head of the pool", () => {
+    // 30000 行的池只切出峰值并发真正需要的 12 行，避免后置 Agent 被分到
+    // 池尾不存在的账号（旧实现会给出 20101-30000）。
+    const windows = buildCsvDemandWindows(30000, [4, 4, 4]);
+    expect(windows).toEqual([
+      { startRow: 0, endRow: 3, rowCount: 4 },
+      { startRow: 4, endRow: 7, rowCount: 4 },
+      { startRow: 8, endRow: 11, rowCount: 4 }
+    ]);
+    expect(windows[2].endRow).toBeLessThan(20000);
+  });
+  it("falls back to a proportional split when the pool cannot cover total demand", () => {
+    expect(buildCsvDemandWindows(9, [4, 4, 4])).toEqual(buildCsvRowWindows(9, [4, 4, 4]));
+    expect(buildCsvDemandWindows(0, [4, 4])).toEqual([]);
+    expect(buildCsvDemandWindows(100, [])).toEqual([]);
+  });
+  it("keeps the whole pool for a single job and splits disjoint windows per job otherwise", () => {
+    // 单任务沿用整池窗口。
+    expect(buildCsvJobWindows(30000, [200])).toEqual([{ startRow: 0, endRow: 29999, rowCount: 30000 }]);
+    // 同一 Agent 上启用两个场景（各 100 并发）时，两个 loader 进程必须拿到
+    // 互不重叠的窗口，否则都从 test1 开始租号、同号重复登录报「登录过期」。
+    const twoScenarios = buildCsvJobWindows(30000, [100, 100]);
+    expect(twoScenarios).toEqual([
+      { startRow: 0, endRow: 99, rowCount: 100 },
+      { startRow: 100, endRow: 199, rowCount: 100 }
+    ]);
+    // 多场景 × 多 Agent：按实际任务峰值并发顺序从池头部切窗，彼此不重叠。
+    const mixed = buildCsvJobWindows(20000, [40, 40, 60, 60]);
+    expect(mixed).toEqual([
+      { startRow: 0, endRow: 39, rowCount: 40 },
+      { startRow: 40, endRow: 79, rowCount: 40 },
+      { startRow: 80, endRow: 139, rowCount: 60 },
+      { startRow: 140, endRow: 199, rowCount: 60 }
+    ]);
+    for (let index = 1; index < mixed.length; index += 1) {
+      expect(mixed[index].startRow).toBe(mixed[index - 1].endRow + 1);
+    }
+  });
+  it("falls back to the proportional split for multiple jobs when the pool is too small", () => {
+    expect(buildCsvJobWindows(9, [6, 6])).toEqual(buildCsvRowWindows(9, [6, 6]));
+    expect(buildCsvJobWindows(0, [6, 6])).toEqual([]);
+    expect(buildCsvJobWindows(100, [])).toEqual([]);
   });
 });
 

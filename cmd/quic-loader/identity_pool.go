@@ -133,6 +133,36 @@ func (p *IdentityPool) Release(identity Identity) {
 	p.inUse--
 }
 
+// Reacquire leases a specific identity again after it was released. A retired
+// virtual user keeps its assignment and must come back with the same account,
+// so the identity is removed from the available queue (where Release appended
+// it) and marked leased again. Leaving the stale entry in the queue would make
+// a later Acquire either hand out a duplicate lease or stop at a leased index.
+func (p *IdentityPool) Reacquire(identity Identity) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if identity.ID < 0 || identity.ID >= len(p.identities) || p.leased[identity.ID] {
+		return false
+	}
+	removed := false
+	for i := p.head; i < len(p.available); i++ {
+		if p.available[i] == identity.ID {
+			p.available = append(p.available[:i], p.available[i+1:]...)
+			removed = true
+			break
+		}
+	}
+	if !removed {
+		return false
+	}
+	p.leased[identity.ID] = true
+	p.inUse++
+	if p.inUse > p.peak {
+		p.peak = p.inUse
+	}
+	return true
+}
+
 func (p *IdentityPool) Stats(configured, cloneLimit int) IdentityPoolStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()

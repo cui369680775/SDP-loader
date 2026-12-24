@@ -506,6 +506,49 @@ export function buildCsvRowWindows(totalRows: number, weights: number[]): CsvRow
   });
 }
 
+// buildCsvDemandWindows hands each target only the data rows it will actually
+// lease: a duration-based loader takes at most its peak concurrency of distinct
+// accounts, so slicing the whole pool proportionally (buildCsvRowWindows) is
+// unnecessary and unsafe. An uploaded pool may list more rows than the SDP
+// environment really has accounts; the extra tail rows then land entirely in
+// the last targets' windows and every request from those Agents fails with
+// "用户不存在". Sizing windows by demand keeps all targets inside the head of
+// the pool while still giving every target a disjoint 0-based inclusive range.
+// If the pool cannot even cover the total demand, fall back to the proportional
+// split so the caller's existing "CSV 数据不足" validation reports it.
+export function buildCsvDemandWindows(totalRows: number, demands: number[]): CsvRowWindow[] {
+  const total = Math.max(0, Math.floor(Number(totalRows) || 0));
+  if (!total || !demands.length) return [];
+  const wanted = demands.map((item) => Math.max(0, Math.ceil(Number(item) || 0)));
+  const need = wanted.reduce((sum, item) => sum + item, 0);
+  if (need <= 0) return [];
+  if (need > total) return buildCsvRowWindows(total, wanted);
+  let offset = 0;
+  return wanted.map((rowCount) => {
+    const startRow = offset;
+    const endRow = rowCount > 0 ? offset + rowCount - 1 : -1;
+    offset += rowCount;
+    return { startRow, endRow, rowCount };
+  });
+}
+
+// buildCsvJobWindows assigns one data-row window per dispatched loader job.
+// A control-layer job is a (scenario x Agent) pair and every job starts its own
+// loader process, so windows must be disjoint per job, not merely per Agent:
+// two scenarios enabled on the same Agent used to share that Agent's window and
+// both leased accounts from its first row, logging the same account in twice
+// ("登录过期"). A single job keeps the legacy whole-pool window; two or more
+// jobs each receive only the rows their own peak concurrency will lease,
+// carved from the head of the pool. Falls back to the proportional split when
+// the pool cannot cover the summed demand, which the caller's existing
+// "CSV 用户数据不足" validation rejects.
+export function buildCsvJobWindows(totalRows: number, peaks: number[]): CsvRowWindow[] {
+  const total = Math.max(0, Math.floor(Number(totalRows) || 0));
+  if (!total || !peaks.length) return [];
+  if (peaks.length === 1) return buildCsvRowWindows(total, [1]);
+  return buildCsvDemandWindows(total, peaks.map((peak) => Math.max(1, Math.ceil(Number(peak) || 0))));
+}
+
 // Streaming onboarding is opt-in via scenarioId/scenarioContent only. forceEnable
 // alone must keep the context path so capacity/tunnel never send empty context.
 export function resolveWireGuardStartMode(override?: { scenarioId?: string; scenarioContent?: string }) {

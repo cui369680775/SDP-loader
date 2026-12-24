@@ -1792,10 +1792,10 @@ export function AppShellJmxV5ContentA() {
                           onChange={(coordinatorAgentId) => patchModel({ ...model, monitoring: { ...model.monitoring, coordinatorAgentId } })}
                         />
                       </Field>
-                      <Field label="采样间隔" hint="每轮资源采集之间的间隔">
+                      <Field label="采样间隔" help={<HelpTip title="每轮资源采集之间的间隔。" />}>
                         <InputNumber addonAfter="秒" min={5} max={120} value={model.monitoring.intervalSec} onChange={(value) => patchModel({ ...model, monitoring: { ...model.monitoring, intervalSec: Number(value) || 10 } })} />
                       </Field>
-                      <Field label="开始延迟" hint="压测开始后延迟多久启动采集">
+                      <Field label="开始延迟" help={<HelpTip title="压测开始后延迟多久启动采集。" />}>
                         <InputNumber addonAfter="秒" min={0} max={3600} value={model.monitoring.startDelaySec} onChange={(value) => patchModel({ ...model, monitoring: { ...model.monitoring, startDelaySec: Math.max(0, Number(value) || 0) } })} />
                       </Field>
                       <Field label="采集端参与发压" hint="默认关闭：承担 Categraf 采集的 Agent 不进入发压候选池。开启后可用被测端机器一起分压，但它同时采集+发压会互相抢 CPU/网卡，产出的资源曲线属于混合负载，不能与纯发压数据直接横比。">

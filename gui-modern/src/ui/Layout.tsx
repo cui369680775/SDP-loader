@@ -140,6 +140,46 @@ export function MetricGrid({
   );
 }
 
+export type MetricStripItem = {
+  label: ReactNode;
+  value: ReactNode;
+  suffix?: ReactNode;
+  /** 读数下方的口径/来源脚注，一行省略 */
+  hint?: ReactNode;
+  tone?: "default" | "success" | "warning" | "error" | "brand";
+  /** metric=等宽大号数字（默认）；text=状态类文字，用正文级字号避免长中文撑破列宽 */
+  emphasis?: "metric" | "text";
+};
+
+/**
+ * 读数带：把一组派生指标压成一条横向读数带，与 ControlResultView 的结论区同款。
+ * 用于替代「目标 / 达成率 / 状态」这类互相重叠的等权磁贴墙：
+ * 目标值、实测值与结论在同一行里从左到右读，未测得的值统一显示「—」。
+ */
+export function MetricStrip({ items, ariaLabel = "核心指标" }: { items: MetricStripItem[]; ariaLabel?: string }) {
+  const toneClass = (tone: MetricStripItem["tone"]) =>
+    tone === "error" ? " is-bad" : tone === "success" ? " is-good" : tone === "warning" ? " is-warn" : undefined;
+  return (
+    <div
+      className="cr-strip"
+      role="group"
+      aria-label={ariaLabel}
+      style={{ gridTemplateColumns: `repeat(${Math.max(1, items.length)}, minmax(0, 1fr))` }}
+    >
+      {items.map((item, index) => (
+        <span className="cr-strip-item" key={index}>
+          <em>{item.label}</em>
+          <b className={[toneClass(item.tone), item.emphasis === "text" ? " is-text" : ""].filter(Boolean).join(" ") || undefined}>
+            {item.value}
+            {item.suffix ? <span className="cr-strip-suffix">{item.suffix}</span> : null}
+          </b>
+          {item.hint ? <i>{item.hint}</i> : null}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 /**
  * 等宽自动折行栅格：并排展示图表或说明卡，窗口变窄时自动堆叠。
  * 用它替代散落各处的 `style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))" }}`。
@@ -342,7 +382,21 @@ export function Stack({
  * 空状态引导：一条提示条回答不了「为什么空、我该点哪里、点完能看到什么」。
  * 这里把这三件事拆成固定三段——原因、可执行的下一步、该专项会产出的指标预览——
  * 让空页仍然是一个可操作的工作面，而不是一块 60% 高度的白板。
+ *
+ * 产出预览只在首次访问时默认展开，之后折叠为一行「跑完这里会出现：A · B · C」，
+ * 避免每天使用的人每次都重读同样的四块占位卡片；点「展开预览」可随时看全。
  */
+const EMPTY_GUIDE_PREVIEW_SEEN_KEY = "sdp-empty-guide-preview-seen";
+
+function hasSeenEmptyGuidePreview(): boolean {
+  try {
+    return window.localStorage.getItem(EMPTY_GUIDE_PREVIEW_SEEN_KEY) === "1";
+  } catch {
+    // 存储不可用（隐私模式等）时不自动展开，保持折叠的一行摘要
+    return true;
+  }
+}
+
 export function EmptyGuide({
   icon,
   title,
@@ -364,6 +418,16 @@ export function EmptyGuide({
   extra?: ReactNode;
   footnote?: ReactNode;
 }) {
+  const [previewExpanded, setPreviewExpanded] = useState<boolean>(() => !hasSeenEmptyGuidePreview());
+  useEffect(() => {
+    if (!previewExpanded) return;
+    try {
+      window.localStorage.setItem(EMPTY_GUIDE_PREVIEW_SEEN_KEY, "1");
+    } catch {
+      // 记不住就只在本次会话展开，不影响页面
+    }
+  }, [previewExpanded]);
+
   return (
     <div className="ui-empty-guide">
       <div className="ui-empty-guide-head">
@@ -375,17 +439,42 @@ export function EmptyGuide({
       </div>
       {actions ? <div className="ui-empty-guide-actions">{actions}</div> : null}
       {preview && preview.length ? (
-        <div className="ui-empty-guide-preview">
-          <span className="ui-empty-guide-preview-label">跑完这里会出现</span>
-          <div className="ui-empty-guide-preview-grid">
-            {preview.map((item, index) => (
-              <div className="ui-empty-guide-preview-item" key={`${item.label}-${index}`}>
-                <span className="ui-empty-guide-preview-name">{item.label}</span>
-                {item.hint ? <span className="ui-empty-guide-preview-hint">{item.hint}</span> : null}
-              </div>
-            ))}
+        previewExpanded ? (
+          <div className="ui-empty-guide-preview">
+            <div className="ui-empty-guide-preview-head">
+              <span className="ui-empty-guide-preview-label">跑完这里会出现</span>
+              <button
+                type="button"
+                className="ui-empty-guide-preview-toggle"
+                aria-expanded="true"
+                onClick={() => setPreviewExpanded(false)}
+              >
+                收起预览
+              </button>
+            </div>
+            <div className="ui-empty-guide-preview-grid">
+              {preview.map((item, index) => (
+                <div className="ui-empty-guide-preview-item" key={`${item.label}-${index}`}>
+                  <span className="ui-empty-guide-preview-name">{item.label}</span>
+                  {item.hint ? <span className="ui-empty-guide-preview-hint">{item.hint}</span> : null}
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="ui-empty-guide-preview is-collapsed">
+            <span className="ui-empty-guide-preview-label">跑完这里会出现</span>
+            <span className="ui-empty-guide-preview-summary">{preview.map((item) => item.label).join(" · ")}</span>
+            <button
+              type="button"
+              className="ui-empty-guide-preview-toggle"
+              aria-expanded="false"
+              onClick={() => setPreviewExpanded(true)}
+            >
+              展开预览
+            </button>
+          </div>
+        )
       ) : null}
       {extra}
       {footnote ? <div className="ui-empty-guide-footnote">{footnote}</div> : null}

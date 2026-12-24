@@ -16,9 +16,15 @@ import (
 type businessAssignmentSource struct {
 	contexts []UserContext
 	next     int
+	retired  []vuscheduler.Assignment
 }
 
 func (s *businessAssignmentSource) Next() (vuscheduler.Assignment, error) {
+	if len(s.retired) > 0 {
+		assignment := s.retired[0]
+		s.retired = s.retired[1:]
+		return assignment, nil
+	}
 	if s.next >= len(s.contexts) {
 		return vuscheduler.Assignment{}, vuscheduler.ErrAssignmentExhausted
 	}
@@ -27,7 +33,13 @@ func (s *businessAssignmentSource) Next() (vuscheduler.Assignment, error) {
 	return assignment, nil
 }
 
-func (s *businessAssignmentSource) Retire(vuscheduler.Assignment) {}
+// Retire keeps the assignment so a later ramp-up step hands the same CSV row
+// (same user context) back to a new virtual user instead of consuming a fresh
+// row. Without this an oscillating staircase plan (up-down-up) exhausted the
+// context list even though it never exceeded its validated peak concurrency.
+func (s *businessAssignmentSource) Retire(assignment vuscheduler.Assignment) {
+	s.retired = append(s.retired, assignment)
+}
 
 type businessUnifiedWorker struct {
 	cfg        BusinessConfig

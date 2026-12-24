@@ -1544,7 +1544,7 @@ export function AppShellJmxV5ContentB() {
                 )}
                 {runDomain === "composite" && (
                   <Section
-                    title={<SectionTitle title="真实业务场景" help="选择固定业务预设，填写本次运行参数；复杂流程、负载曲线、阈值和采样设置统一收在高级配置中。" />}
+                    title={<SectionTitle title="真实业务场景" help="勾选本次要模拟的用户行为（可多选），分别填写每组用户数、执行时长与爬坡时间；验收口径、阶梯负载曲线收在高级配置中，流程细节收在下方的场景流程与流程树编排中。" />}
                   >
                     <Stack gap="md">
                       {compositeWorkStep === "status" ? (
@@ -1560,11 +1560,9 @@ export function AppShellJmxV5ContentB() {
                             disabled={running || tunnelRunning || businessRunning || wireGuardClientsRunning}
                             onChange={applyWorkloadPlan}
                             onStart={() => confirmStartWithReadiness("真实业务场景", startCompositeScenario, realBusinessReadinessRows)}
-                            effectiveSummary={`本次执行时长 ${formatDurationSec(realBusinessPlanSummary.durationSec)}；计划运行 ${model.workloadPlan?.population.target_online_users || model.realBusiness.totalConcurrency || 0} 个用户。验收不限制阈值，结果页只展示实际观测。`}
                             advancedContent={(
                               <RealBusinessAdvancedConfig
                                 plan={model.workloadPlan || migrateLegacyWorkloadPlan(model).plan}
-                                flows={model.realBusiness.scenarios.map((scenario) => ({ value: scenario.id, label: scenario.name }))}
                                 onPlanChange={applyWorkloadPlan}
                                 loadPlan={realBusinessUnifiedLoadPlan}
                                 onLoadPlanChange={patchRealBusinessUnifiedLoadPlan}
@@ -1575,8 +1573,8 @@ export function AppShellJmxV5ContentB() {
                               collapsible
                               defaultCollapsed
                               storageKey="composite-template-maintenance"
-                              title="高级配置：场景流程"
-                              description="用于维护预设引用的常规场景和底层动作；日常测试只需填写上方业务参数和执行时长。"
+                              title="场景流程维护"
+                              description="维护上方各用户行为引用的场景流程（在线保持、业务访问、登录登出循环、访问后退出）；日常测试只需在上方勾选行为并填写用户数与执行时长。"
                             extra={
                               <Space size={8}>
                                 <Button size="small" type="primary" onClick={addRealBusinessScenario}>新增场景</Button>
@@ -2959,7 +2957,7 @@ export function AppShellJmxV5ContentB() {
                   renderFixedDetails={() => <Checkbox.Group value={controlSelectedScenarioIds} options={runRows.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onChange={(ids) => patchControlRunScenarioSelection(ids as string[])} />}
                   renderStageDetails={(stage) => renderStageScenarioPicker(stage, runRows.map((scenario) => ({ label: scenario.name, value: scenario.id })), controlSelectedScenarioIds, (scenarioAssignments) => patchControlLoadPlan({ ...controlLoadPlan, model: "staircase", stages: controlLoadPlan.model === "staircase" ? controlLoadPlan.stages.map((item) => item.id === stage.id ? { ...item, scenarioIds: scenarioAssignments.map((assignment) => assignment.scenarioId), scenarioAssignments } : item) : [] }))}
                 />
-                <Section title="连接与超时" description="控制层请求的连接复用方式、超时上限与 WireGuard 握手参数。">
+                <Section title="连接与超时" description="控制层请求的连接复用方式、超时上限与 WireGuard 握手参数；高并发场景重点看下方的「每个 VU 独立 HTTP/3 连接」开关。">
                   <FieldGrid columns={3}>
                     <Field label="超时(s)" hint="单请求等待上限，超过即计失败">
                       <InputNumber value={model.run.timeoutSec} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, timeoutSec: Number(v) || 1 } })} />
@@ -2994,6 +2992,33 @@ export function AppShellJmxV5ContentB() {
                       />
                     </Field>
                   </FieldGrid>
+                  <Stack gap="sm">
+                    <Toolbar dense>
+                      <Checkbox
+                        checked={Boolean(model.run.perWorkerTransport)}
+                        disabled={model.run.mode === "new_connection"}
+                        onChange={(e) => patchModel({ ...model, run: { ...model.run, perWorkerTransport: e.target.checked } })}
+                      >
+                        每个 VU 独立 HTTP/3 连接（每 Worker 独立传输）
+                      </Checkbox>
+                    </Toolbar>
+                    <Alert
+                      type={model.run.mode === "new_connection" ? "info" : model.run.perWorkerTransport ? "success" : "warning"}
+                      showIcon
+                      message={
+                        model.run.mode === "new_connection"
+                          ? "当前为「新建连接」模式：每轮迭代本就会新建并关闭独立 QUIC 连接，此开关不生效"
+                          : model.run.perWorkerTransport
+                            ? "已开启：每个虚拟用户独占一条 HTTP/3（QUIC）连接，并发 N 即最多 N 条独立连接并行"
+                            : "当前关闭：本任务所有虚拟用户共用一条 HTTP/3（QUIC）连接，请求会受对端单连接并发流上限与同一拥塞窗口约束而排队"
+                      }
+                      description={
+                        model.run.mode === "new_connection"
+                          ? "如需稳定压出目标并发，建议改用「连接复用」并按需控制本开关。"
+                          : "关闭（默认）时端口与内存开销最小，适合小并发或只看吞吐；要压出「N 并发 ≈ N 个账号同时在线」的目标并发/在线数，应开启本开关：每个 VU 各建一条 QUIC 连接，各有独立流控与拥塞窗口。代价是每个 VU 占用一个 UDP 套接字并各做一次握手，几百以上并发需要执行机有足够的内存、nofile 与过渡时间；上千并发请配合多 Agent 分配权重分摊。"
+                      }
+                    />
+                  </Stack>
                 </Section>
                 {renderAgentAssignmentCard("控制器 Agent 压测分配")}
                 <Section title="Precheck 与校验" description="正式加压前的预检规模，以及 TLS 校验开关。">
@@ -3012,7 +3037,7 @@ export function AppShellJmxV5ContentB() {
                     </Toolbar>
                   </Stack>
                 </Section>
-                <Section title="高级：限流、重试与客户端保护" description="默认不限流、不重试、不克隆账号。只有需要抑制登录风暴、隔离降级 QUIC 连接或复用账号时才调整；这些参数会随任务下发给 Agent 并写入 summary.config。">
+                <Section title="高级：限流、重试与客户端保护" description="默认不限流、不重试、不克隆账号。只有需要抑制登录风暴或复用账号时才调整；这些参数会随任务下发给 Agent 并写入 summary.config。">
                   <Stack gap="sm">
                     <FieldGrid columns={3}>
                       <Field label="账号克隆上限" hint="每个物理账号可派生的独立逻辑身份数；1 表示一个账号只对应一个虚拟用户，容量不足时任务直接失败而不是静默降并发">
@@ -3043,9 +3068,6 @@ export function AppShellJmxV5ContentB() {
                         <InputNumber min={0} value={model.run.clientGuardMaxGoroutines ?? 0} style={{ width: "100%" }} onChange={(v) => patchModel({ ...model, run: { ...model.run, clientGuardMaxGoroutines: Math.max(0, Math.round(Number(v) || 0)) } })} />
                       </Field>
                     </FieldGrid>
-                    <Toolbar dense>
-                      <Checkbox checked={Boolean(model.run.perWorkerTransport)} onChange={(e) => patchModel({ ...model, run: { ...model.run, perWorkerTransport: e.target.checked } })}>每个 Worker 独立 HTTP/3 传输</Checkbox>
-                    </Toolbar>
                   </Stack>
                 </Section>
                 <ActionBar

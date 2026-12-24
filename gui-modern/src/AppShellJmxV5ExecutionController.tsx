@@ -46,7 +46,7 @@ import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, b
 import { constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, workloadNeedsActiveBusinessCapacity, type WorkloadPlan } from "./workloadPlan";
 import { WorkloadSceneEditor } from "./WorkloadSceneEditor";
 import { DEFAULT_WIREGUARD_TOKEN_REFRESH_SEC, wireGuardObserveIntervals } from "./clientRuntime";
-import { advanceWireGuardContextEnd, allocateTunnelServerPorts, buildCsvRowWindows, countCsvDataRows } from "./appShellDataHelpers";
+import { advanceWireGuardContextEnd, allocateTunnelServerPorts, buildCsvJobWindows, buildCsvRowWindows, countCsvDataRows } from "./appShellDataHelpers";
 import { ActionBar, AutoGrid, Field, FieldGrid, KeyValueList, MetricGrid, MetricTile, Section, Stack, Toolbar } from "./ui/Layout";
 import { actionCol, dataTable, nameCol, numCol, tagCol } from "./ui/table";
 import { ResourceCorrelationPanel } from "./ResourceCorrelationPanel";
@@ -4787,22 +4787,14 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
       const knownRows = csvInputForShards.content.trim()
         ? countCsvDataRows(csvInputForShards.content)
         : Math.min(...agentRowCounts.filter((rows) => rows > 0));
-      const csvWindows = Number.isFinite(knownRows) && knownRows > 0
-        ? buildCsvRowWindows(knownRows, targets.map((target) => target.weight))
-        : [];
-      let csvShardLogLine = "";
-      if (targets.length > 1) {
-        const windowsReady = csvWindows.length === targets.length && csvWindows.every((window, index) => {
-          if (window.rowCount <= 0) return false;
-          if (csvInputForShards.content.trim()) return true;
-          const agentRows = agentRowCounts[index] || 0;
-          return agentRows >= window.endRow + 1;
-        });
-        if (!windowsReady) {
-          throw new Error("多 Agent 运行需要为每个 Agent 切分互不重叠的用户池，但当前无法确定 CSV 行数（路径模式请确认各 Agent 都能读取该 CSV 文件）。已阻止启动，避免同一账号被多个 Agent 同时登录。");
-        }
-        csvShardLogLine = `CSV分片: ${targets.map((target, index) => `${target.label}=第 ${csvWindows[index].startRow + 1}-${csvWindows[index].endRow + 1} 行（${csvWindows[index].rowCount} 用户）`).join("；")}`;
-      }
+      // 每个执行任务（场景 × Agent）的时长型压测只会租用不超过其峰值并发的
+      // 账号，且同一 Agent 上的多个场景各自起独立 loader 进程。因此分片要按
+      // 任务粒度、从用户池头部切出互不重叠的窗口：
+      // - 不能把整份 CSV 按比例摊给各 Agent：上传的 CSV 可能比服务端真实存在
+      //   的账号多，尾部无效账号会整段落到最后的分片，所有请求报「用户不存在」；
+      // - 也不能只按 Agent 切：同一 Agent 的多个场景会共用同一窗口、都从第一行
+      //   开始租号，同一账号被两个 loader 同时登录，会话互踢报「登录过期」。
+      // 单任务（本机或单 Agent 单场景）保持整池窗口。
       const executionScenarioIds = controlLoadPlan.model === "staircase"
         ? stagedScenarioIds
         : selectedScenarioIds;
@@ -4826,6 +4818,17 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
       const scenarioAllocations = controlLoadPlan.model === "staircase"
         ? executionScenarioIds.map(() => 1)
         : splitConcurrencyExactly(model.run.concurrency, selectedScenarioIds.map(() => 1));
+      type PlannedControlJob = {
+        scenarioIndex: number;
+        scenarioId: string;
+        scenarioName: string;
+        targetIndex: number;
+        target: (typeof targets)[number];
+        peakConcurrency: number;
+        loadPlan: unknown;
+        content: string;
+      };
+      const plannedJobs: PlannedControlJob[] = [];
       for (let scenarioIndex = 0; scenarioIndex < executionScenarioIds.length; scenarioIndex += 1) {
         const scenarioId = executionScenarioIds[scenarioIndex];
         const scenario = model.scenarios.find((item) => item.id === scenarioId);
@@ -4842,45 +4845,67 @@ data = await proxyAgent(target.baseUrl, "/api/tunnel/iperf3/start", "POST", targ
           const loadPlan = continuousStages
             ? { model: "staircase", stages: continuousStages }
             : { model: "fixed", targetConcurrency: peakConcurrency, rampUpSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.rampUpSec : 0, holdSec: controlLoadPlan.model === "fixed" ? controlLoadPlan.holdSec : model.run.durationSec };
-          // Pool dispatch was hash-checked above; only the shard window is
-          // chosen here so every Agent leases a disjoint account range.
-          const csvDispatch = csvDispatches.get(target.id);
-          const shardWindow = csvWindows[i];
-          if (shardWindow && shardWindow.rowCount > 0 && shardWindow.rowCount < peakConcurrency) {
-            throw new Error(`CSV 用户数据不足以覆盖 ${target.label} 的并发：并发 ${peakConcurrency} / CSV 分片 ${shardWindow.rowCount} 行（第 ${shardWindow.startRow + 1}-${shardWindow.endRow + 1} 行）`);
-          }
-          const payload = createRunPayload(content, peakConcurrency, {
-            targetBaseUrl: target.baseUrl,
-            loadPlan,
-            csvDispatch,
-            csvWindow: shardWindow && shardWindow.rowCount > 0 ? { startRow: shardWindow.startRow, endRow: shardWindow.endRow } : undefined
-          });
-          // Same history id + shard index => same key, so a retry after this
-          // caller's own timeout re-attaches to the running job instead of
-          // starting a second loader and doubling the load.
-          const data = await proxyAgent(
-            target.baseUrl,
-            "/api/run/start",
-            "POST",
-            payload,
-            undefined,
-            `control-${monitoringHistoryId}-${scenarioIndex}-${i}`
-          ) as RemoteStartResponse;
-          if (!data.job_id) {
-            throw new Error(`${target.label} 启动失败：执行端未返回任务ID`);
-          }
-          jobs.push({
-            agentId: target.id,
-            label: `${target.label}/${scenario.name}`,
-            baseUrl: target.baseUrl,
-            jobId: data.job_id,
-            status: data.status || "running",
-			startedAt: new Date().toISOString(),
-            command: data.command,
-            concurrency: peakConcurrency,
-            durationSec: controlLoadPlan.model === "staircase" ? controlLoadTotalDuration : undefined
-          });
+          plannedJobs.push({ scenarioIndex, scenarioId, scenarioName: scenario.name || scenarioId, targetIndex: i, target, peakConcurrency, loadPlan, content });
         }
+      }
+      // 每个任务只拿自己峰值并发那么多的行；需求之和超过池行数时回退比例分片，
+      // 由下面的「CSV 用户数据不足以覆盖」校验拦下，不会静默越界。
+      const jobPeaks = plannedJobs.map((job) => job.peakConcurrency);
+      const csvWindows = Number.isFinite(knownRows) && knownRows > 0 ? buildCsvJobWindows(knownRows, jobPeaks) : [];
+      let csvShardLogLine = "";
+      if (plannedJobs.length > 1) {
+        const windowsReady = csvWindows.length === plannedJobs.length && csvWindows.every((window, index) => {
+          if (window.rowCount <= 0) return false;
+          if (csvInputForShards.content.trim()) return true;
+          const agentRows = agentRowCounts[plannedJobs[index].targetIndex] || 0;
+          return agentRows >= window.endRow + 1;
+        });
+        if (!windowsReady) {
+          throw new Error("多任务/多 Agent 运行需要为每个执行任务切分互不重叠的用户池，但当前无法确定 CSV 行数（路径模式请确认各 Agent 都能读取该 CSV 文件）。已阻止启动，避免同一账号被多个任务同时登录。");
+        }
+        const singleScenario = executionScenarioIds.length <= 1;
+        csvShardLogLine = `CSV分片: ${plannedJobs.map((job, index) => `${singleScenario ? job.target.label : `${job.target.label}/${job.scenarioName}`}=第 ${csvWindows[index].startRow + 1}-${csvWindows[index].endRow + 1} 行（${csvWindows[index].rowCount} 用户）`).join("；")}`;
+      }
+      for (let jobIndex = 0; jobIndex < plannedJobs.length; jobIndex += 1) {
+        const { scenarioIndex, scenarioName, targetIndex: i, target, peakConcurrency, loadPlan, content } = plannedJobs[jobIndex];
+        // Pool dispatch was hash-checked above; only the shard window is
+        // chosen here so every job leases a disjoint account range.
+        const csvDispatch = csvDispatches.get(target.id);
+        const shardWindow = csvWindows[jobIndex];
+        if (shardWindow && shardWindow.rowCount > 0 && shardWindow.rowCount < peakConcurrency) {
+          throw new Error(`CSV 用户数据不足以覆盖 ${target.label} 的并发：并发 ${peakConcurrency} / CSV 分片 ${shardWindow.rowCount} 行（第 ${shardWindow.startRow + 1}-${shardWindow.endRow + 1} 行）`);
+        }
+        const payload = createRunPayload(content, peakConcurrency, {
+          targetBaseUrl: target.baseUrl,
+          loadPlan,
+          csvDispatch,
+          csvWindow: shardWindow && shardWindow.rowCount > 0 ? { startRow: shardWindow.startRow, endRow: shardWindow.endRow } : undefined
+        });
+        // Same history id + shard index => same key, so a retry after this
+        // caller's own timeout re-attaches to the running job instead of
+        // starting a second loader and doubling the load.
+        const data = await proxyAgent(
+          target.baseUrl,
+          "/api/run/start",
+          "POST",
+          payload,
+          undefined,
+          `control-${monitoringHistoryId}-${scenarioIndex}-${i}`
+        ) as RemoteStartResponse;
+        if (!data.job_id) {
+          throw new Error(`${target.label} 启动失败：执行端未返回任务ID`);
+        }
+        jobs.push({
+          agentId: target.id,
+          label: `${target.label}/${scenarioName}`,
+          baseUrl: target.baseUrl,
+          jobId: data.job_id,
+          status: data.status || "running",
+          startedAt: new Date().toISOString(),
+          command: data.command,
+          concurrency: peakConcurrency,
+          durationSec: controlLoadPlan.model === "staircase" ? controlLoadTotalDuration : undefined
+        });
       }
       if (!jobs.length) throw new Error("当前并发不足以分配给所选场景，请提高并发或减少场景");
       executionJobsRef.current = jobs;

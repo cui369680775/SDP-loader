@@ -2317,9 +2317,10 @@ export function AppShellJmxV5ContentC() {
                   <MetricTile label="历史任务" value={historyOverview.total} suffix="个" />
                   <MetricTile
                     label="完成率"
-                    value={fixedNumber(historyOverview.successRate, 1)}
-                    suffix="%"
-                    tone={historyOverview.successRate >= 90 ? "success" : historyOverview.successRate >= 60 ? "warning" : "error"}
+                    value={historyOverview.total > 0 ? fixedNumber(historyOverview.successRate, 1) : "—"}
+                    suffix={historyOverview.total > 0 ? "%" : undefined}
+                    tone={historyOverview.total > 0 ? (historyOverview.successRate >= 90 ? "success" : historyOverview.successRate >= 60 ? "warning" : "error") : "default"}
+                    footnote={historyOverview.total > 0 ? undefined : "完成一次压测后才有完成率"}
                   />
                   <MetricTile
                     label="失败 / 运行中"

@@ -25,10 +25,16 @@ type controlAssignmentSource struct {
 }
 
 func (s *controlAssignmentSource) Next() (vuscheduler.Assignment, error) {
-	if len(s.retired) > 0 {
+	for len(s.retired) > 0 {
 		assignment := s.retired[0]
 		s.retired = s.retired[1:]
-		return assignment, nil
+		// 退役的 VU 再次启动时必须拿回它原来的账号：Retire 只归还租约、
+		// 保留 UserID -> Identity 映射，这里再把该身份重新租给同一个 VU。
+		// 映射缺失或身份已无法再租时跳过该条，继续给新 VU 领新身份，绝不
+		// 把零值 Identity（空用户名）交给 Worker。
+		if identity, ok := s.byAssignment[assignment.UserID]; ok && s.identities != nil && s.identities.Reacquire(identity) {
+			return assignment, nil
+		}
 	}
 	if s.identities == nil {
 		return vuscheduler.Assignment{}, vuscheduler.ErrAssignmentExhausted
@@ -47,9 +53,10 @@ func (s *controlAssignmentSource) Next() (vuscheduler.Assignment, error) {
 }
 
 func (s *controlAssignmentSource) Retire(assignment vuscheduler.Assignment) {
+	// 归还租约但保留映射：调度器升载复用同一 assignment 时，Worker 仍按
+	// UserID 从 byAssignment 取回同一个账号。
 	if identity, ok := s.byAssignment[assignment.UserID]; ok {
 		s.identities.Release(identity)
-		delete(s.byAssignment, assignment.UserID)
 	}
 	s.retired = append(s.retired, assignment)
 }
