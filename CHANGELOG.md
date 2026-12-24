@@ -1733,3 +1733,13 @@ GUI 崩溃时无人调用 stop-by-run，重启后内存 job 表清空则 stop AP
 - gui: control-layer result verdict rail no longer shows the always-empty target TPS/P95 placeholders; it now presents measured TPS and P95 only and removes the unused target props
 - gui: reorder the test-preparation submenu to test environment, terminal management, resource monitoring, seed data, and asset configuration; seed data is fourth, asset configuration is fifth at the same level, and asset children open with the nested parent chain
 - tests: add result-view coverage asserting measured TPS/P95 render while target placeholders are gone; tsc, vitest (96 files / 940 tests) and vite build pass
+
+## 2026-12-24 :: 03a17b8 :: fix(control-trend): rebuild sparse timeline into regular windows with measured concurrency
+
+- gui: 控制层趋势解析把旧版 1s 聚合行按 max(remotePullSec, 行桶宽) 重分桶并补齐空桶（运行起点到运行终点），并发取桶结束时刻最近的 runtime 快照（无则回退阶段配置），不再因某秒无样本把该 Agent 的并发贡献丢成 0；空桶/成功不足 10 的桶隐藏分位
+- gui: 多 Agent 合并按相对起点偏移对齐并跨完整窗口前向填充各 Agent 最近实测并发，分位是否隐藏只看合并后的成功样本数；P95/平均在隐藏或空桶时输出 null 且不连线，吞吐图并发缺失为 null
+- gui: 删除 AppShellJmxV5Shared 的旧图表副本与 appShellDataHelpers 的旧时间线实现（改为从 timelineParser/appShellChartOptions 转出），控制层结果页统一使用唯一实现
+- gui: 历史趋势回填新增 controlTrendLooksComplete 检测（等距轴、实测并发、固定计划并发一致），旧记录打开或恢复时自动从全部 Agent 的 timeline.csv 重建，任一 Agent 读取失败则放弃覆盖
+- loader: 控制层 timeline.csv 在运行时长 ≥10s 时最短 5s 一桶（<10s 保持 1s），从源头保证每桶样本量足够稳定 P95
+- manager: history_result.go 同步重分桶/补桶/runtime 并发/前向填充合并逻辑，归档趋势与服务端报告与 GUI 一致
+- tests: 新增稀疏三 Agent 重分桶、合并并发恒为 10、合并分位可见性、前向填充、完整性检测、图表空值用例（vitest 聚焦 28 例、全量通过；go test ./cmd/quic-agent-manager ./cmd/quic-loader ./internal/... 831 通过；tsc 与 vite build 通过）
