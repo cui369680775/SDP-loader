@@ -230,6 +230,10 @@ func cloneNestedIntCounter(source map[string]map[string]int) map[string]map[stri
 
 // timelineBucketSeconds keeps timeline.csv bounded for multi-day runs: at most
 // roughly 2000-3000 bucket rows regardless of duration or request rate.
+// Short runs (<10s) keep 1s buckets for detail; regular runs use at least 5s
+// buckets so each row carries enough samples for a stable P95/P99 instead of
+// letting a handful of requests swing the percentile between fast and slow
+// paths.
 func timelineBucketSeconds(totalDuration time.Duration) int {
 	seconds := int(totalDuration.Seconds())
 	if seconds <= 0 {
@@ -238,6 +242,9 @@ func timelineBucketSeconds(totalDuration time.Duration) int {
 	bucket := (seconds + 1999) / 2000
 	if bucket < 1 {
 		bucket = 1
+	}
+	if seconds >= 10 && bucket < 5 {
+		bucket = 5
 	}
 	if bucket > 60 {
 		bucket = 60

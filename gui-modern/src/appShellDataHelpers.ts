@@ -1,6 +1,5 @@
 import type { AppModel, ScenarioModel } from "./types";
 import type { Agent } from "./managerClient";
-import type { TrendPoint } from "./runHistory";
 import { effectiveControlScenarioSteps, type ControlLoadPhase } from "./scenarioBuilder";
 import { EXPECTED_AGENT_VERSION } from "./releaseVersion.generated";
 import { splitConcurrency } from "./runJob";
@@ -328,96 +327,8 @@ export function parseCsvLine(line: string): string[] {
   return out.map((item) => item.trim().replace(/^\uFEFF/, ""));
 }
 
-function percentileValue(values: number[], percentile: number): number {
-  if (!values.length) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1));
-  return sorted[index] || 0;
-}
-
-export function parseControlTimelineCsv(content: string, bucketSec = 5, summary?: any): TrendPoint[] {
-  const lines = String(content || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter(Boolean);
-  if (lines.length < 2) return [];
-  const headers = parseCsvLine(lines[0]).map((item) => item.trim().toLowerCase());
-  const atIndex = headers.indexOf("at");
-  const successIndex = headers.indexOf("success");
-  const latencyIndex = headers.indexOf("latency_ms");
-  if (atIndex < 0 || successIndex < 0 || latencyIndex < 0) return [];
-  const bucketMs = Math.max(1, bucketSec) * 1000;
-  const stages = Array.isArray(summary?.load_stages) ? summary.load_stages.map((row: any) => ({ name: String(row?.name || row?.phase || "").trim(), durationSec: Math.max(0, Number(row?.duration_sec ?? row?.durationSec ?? 0)), concurrency: Math.max(0, Number(row?.concurrency ?? 0)) })).filter((row: any) => row.concurrency > 0) : [];
-  const runtimeTimeline = Array.isArray(summary?.runtime_timeline) ? summary.runtime_timeline
-    .map((item: any) => ({ at: new Date(item?.at || item?.At || 0).getTime(), target: Number(item?.target ?? item?.Target ?? 0) }))
-    .filter((item: any) => Number.isFinite(item.at) && item.target >= 0)
-    .sort((a: any, b: any) => a.at - b.at) : [];
-  const buckets = new Map<number, { samples: number; success: number; fail: number; latencies: number[] }>();
-  for (const line of lines.slice(1)) {
-    const cols = parseCsvLine(line);
-    const ts = new Date(cols[atIndex] || "").getTime();
-    if (!Number.isFinite(ts)) continue;
-    const bucket = Math.floor(ts / bucketMs) * bucketMs;
-    const item = buckets.get(bucket) || { samples: 0, success: 0, fail: 0, latencies: [] };
-    const ok = String(cols[successIndex] || "").toLowerCase() === "true";
-    const latency = Number(cols[latencyIndex] || 0);
-    item.samples += 1;
-    if (ok) item.success += 1;
-    else item.fail += 1;
-    if (ok && Number.isFinite(latency) && latency >= 0) item.latencies.push(latency);
-    buckets.set(bucket, item);
-  }
-  const sortedBuckets = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
-  const firstBucket = sortedBuckets[0]?.[0] ?? 0;
-  return sortedBuckets.map(([bucket, item]) => {
-    const avgMs = item.latencies.length ? item.latencies.reduce((acc, value) => acc + value, 0) / item.latencies.length : 0;
-    const elapsedSec = Math.max(0, (bucket - firstBucket) / 1000);
-    let cursorSec = 0;
-    const stage = stages.find((row: any) => { const duration = Math.max(0, Number(row.durationSec || 0)); const matched = duration === 0 || elapsedSec < cursorSec + duration; cursorSec += duration; return matched; }) || stages[stages.length - 1];
-    const runtimePoint = runtimeTimeline.reduce((current: any, point: any) => point.at <= bucket ? point : current, null);
-    return {
-      at: new Date(bucket).toISOString(),
-      phase: stage?.name || undefined,
-      concurrency: runtimePoint ? runtimePoint.target : stage?.concurrency || undefined,
-      samples: item.samples,
-      success: item.success,
-      fail: item.fail,
-      tps: Number((item.samples / Math.max(1, bucketSec)).toFixed(2)),
-      avgMs: Number(avgMs.toFixed(2)),
-      p95: percentileValue(item.latencies, 95),
-      p99: percentileValue(item.latencies, 99),
-      latencyPercentilesHidden: item.success < 20
-    };
-  });
-}
-
-export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
-  const buckets = new Map<string, { samples: number; success: number; fail: number; tps: number; concurrency: number; avgWeighted: number; p95: number; p99: number; hidden: boolean }>();
-  for (const points of series) {
-    for (const point of points) {
-      const item = buckets.get(point.at) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0, hidden: false };
-      item.samples += Number(point.samples || 0);
-      item.success += Number(point.success || 0);
-      item.fail += Number(point.fail || 0);
-      item.tps += Number(point.tps || 0);
-      item.concurrency += Number(point.concurrency || 0);
-      item.avgWeighted += Number(point.avgMs || 0) * Number(point.samples || 0);
-      item.p95 = Math.max(item.p95, Number(point.p95 || 0));
-      item.p99 = Math.max(item.p99, Number(point.p99 || 0));
-      item.hidden = Boolean(item.hidden || point.latencyPercentilesHidden);
-      buckets.set(point.at, item);
-    }
-  }
-  return [...buckets.entries()].sort((a, b) => new Date(a[0]).getTime() - new Date(b[0]).getTime()).map(([at, item]) => ({
-    at,
-    samples: item.samples,
-    success: item.success,
-    fail: item.fail,
-    tps: Number(item.tps.toFixed(2)),
-    concurrency: item.concurrency > 0 ? item.concurrency : undefined,
-    avgMs: item.samples > 0 ? Number((item.avgWeighted / item.samples).toFixed(2)) : 0,
-    p95: item.p95,
-    p99: item.p99,
-    latencyPercentilesHidden: item.hidden
-  }));
-}
+// 控制层时间线解析/合并只有一份实现，位于 timelineParser.ts；此处保留转出口兼容旧引用。
+export { parseControlTimelineCsv, mergeControlTrendSeries, controlTrendLooksComplete } from "./timelineParser";
 
 export function inspectCsvContent(content: string, requiredFields: string[]) {
   const lines = String(content || "").split(/\r?\n/).filter((line) => line.trim());

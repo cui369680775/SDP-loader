@@ -31,10 +31,123 @@ export type TimelineBucketOptions = {
   pruneTailArtifacts?: boolean;
 };
 
+type TimelineStage = { name: string; durationSec: number; concurrency: number };
+type TimelineRuntimePoint = { at: number; target: number; online: number };
+
+type AggregatedBucket = {
+  samples: number;
+  success: number;
+  fail: number;
+  avgWeighted: number;
+  p95: number;
+  p99: number;
+};
+
+function timelineStageAt(elapsedSec: number, stages: TimelineStage[]): TimelineStage | undefined {
+  let cursorSec = 0;
+  for (const stage of stages) {
+    const duration = Math.max(0, Number(stage.durationSec || 0));
+    if (duration === 0 || elapsedSec < cursorSec + duration) return stage;
+    cursorSec += duration;
+  }
+  return stages[stages.length - 1];
+}
+
+function timelineRuntimeAt(ts: number, runtimeTimeline: TimelineRuntimePoint[]): TimelineRuntimePoint | null {
+  let current: TimelineRuntimePoint | null = null;
+  for (const point of runtimeTimeline) {
+    if (point.at <= ts) current = point;
+    else break;
+  }
+  return current;
+}
+
+function timelineConcurrency(ts: number, runtimeTimeline: TimelineRuntimePoint[], stage?: TimelineStage): number | undefined {
+  const runtimePoint = timelineRuntimeAt(ts, runtimeTimeline);
+  if (runtimePoint) return runtimePoint.online > 0 ? runtimePoint.online : runtimePoint.target;
+  return stage?.concurrency || undefined;
+}
+
+function timelineContext(summary?: any): { stages: TimelineStage[]; runtimeTimeline: TimelineRuntimePoint[] } {
+  const stages: TimelineStage[] = Array.isArray(summary?.load_stages)
+    ? summary.load_stages.map((row: any) => ({
+        name: String(row?.name || row?.phase || "").trim(),
+        durationSec: Math.max(0, Number(row?.duration_sec ?? row?.durationSec ?? 0)),
+        concurrency: Math.max(0, Number(row?.concurrency ?? 0))
+      })).filter((row: TimelineStage) => row.concurrency > 0)
+    : [];
+  const runtimeTimeline: TimelineRuntimePoint[] = Array.isArray(summary?.runtime_timeline)
+    ? summary.runtime_timeline
+        .map((item: any) => ({
+          at: new Date(item?.at || item?.At || "").getTime(),
+          target: Number(item?.target ?? item?.Target ?? 0),
+          online: Number(item?.online ?? item?.Online ?? 0)
+        }))
+        .filter((item: TimelineRuntimePoint) => Number.isFinite(item.at) && item.at > 0 && item.target >= 0)
+        .sort((a: TimelineRuntimePoint, b: TimelineRuntimePoint) => a.at - b.at)
+    : [];
+  return { stages, runtimeTimeline };
+}
+
+function timelineStartBucket(firstDataBucket: number, runtimeTimeline: TimelineRuntimePoint[], bucketMs: number): number {
+  if (!runtimeTimeline.length) return firstDataBucket;
+  const runtimeStart = Math.floor(runtimeTimeline[0].at / bucketMs) * bucketMs;
+  if (runtimeStart > firstDataBucket) return firstDataBucket;
+  // Do not let a corrupt/stale summary expand the chart across an unbounded gap.
+  if (firstDataBucket - runtimeStart > bucketMs * 2000) return firstDataBucket;
+  return runtimeStart;
+}
+
+function timelineEndBucket(lastSampleBucket: number, runtimeTimeline: TimelineRuntimePoint[], bucketMs: number): number {
+  if (!runtimeTimeline.length) return lastSampleBucket;
+  const runtimeEnd = Math.floor(runtimeTimeline[runtimeTimeline.length - 1].at / bucketMs) * bucketMs;
+  if (runtimeEnd <= lastSampleBucket) return lastSampleBucket;
+  // Do not let a corrupt/stale summary stretch the chart across an unbounded gap.
+  if (runtimeEnd - lastSampleBucket > bucketMs * 2000) return lastSampleBucket;
+  return runtimeEnd;
+}
+
+function timelinePoint(
+  bucket: number,
+  bucketMs: number,
+  firstBucket: number,
+  item: AggregatedBucket | undefined,
+  stages: TimelineStage[],
+  runtimeTimeline: TimelineRuntimePoint[]
+): TrendPoint {
+  const bucketSec = Math.max(0.1, bucketMs / 1000);
+  const elapsedSec = Math.max(0, (bucket - firstBucket) / 1000);
+  const stage = timelineStageAt(elapsedSec, stages);
+  const samples = Math.max(0, Number(item?.samples || 0));
+  const success = Math.max(0, Number(item?.success || 0));
+  const fail = Math.max(0, Number(item?.fail || 0));
+  return {
+    at: new Date(bucket).toISOString(),
+    phase: stage?.name || undefined,
+    // The bucket spans [bucket, bucket+bucketMs); take the latest runtime
+    // snapshot inside the bucket so a sparse sample row still reflects how
+    // many VUs were actually online during that window.
+    concurrency: timelineConcurrency(bucket + bucketMs - 1, runtimeTimeline, stage),
+    samples,
+    success,
+    fail,
+    tps: Number((samples / bucketSec).toFixed(2)),
+    avgMs: samples > 0 ? Number(((item?.avgWeighted || 0) / samples).toFixed(2)) : 0,
+    p95: samples > 0 ? Number((item?.p95 || 0).toFixed(2)) : 0,
+    p99: samples > 0 ? Number((item?.p99 || 0).toFixed(2)) : 0,
+    latencyPercentilesHidden: samples <= 0 || success < 10
+  };
+}
+
 /**
  * Parses control timeline CSV data into aggregated TrendPoints.
- * Dynamically handles user-configured bucketSec (e.g. 1s, 2s, 5s, 10s)
- * and filters tail drain artifacts (partial buckets with severe TPS drops & P95 spikes).
+ *
+ * Aggregated rows are re-bucketed to at least the requested sampling window
+ * (default 5s) and missing windows are materialised with zero samples, so the
+ * chart uses a regular time axis instead of compressing sparse seconds
+ * together. Concurrency comes from the runtime snapshots (or stage fallback)
+ * and is therefore independent of whether a window happened to contain a
+ * completed request.
  */
 export function parseControlTimelineCsv(
   content: string,
@@ -50,25 +163,9 @@ export function parseControlTimelineCsv(
   const latencyIndex = headers.indexOf("latency_ms");
   if (atIndex < 0) return [];
 
-  const effectiveBucketSec = Math.max(1, Number(bucketSec) || 5);
-  const bucketMs = effectiveBucketSec * 1000;
-  const stages = Array.isArray(summary?.load_stages)
-    ? summary.load_stages.map((row: any) => ({
-        name: String(row?.name || row?.phase || "").trim(),
-        durationSec: Math.max(0, Number(row?.duration_sec ?? row?.durationSec ?? 0)),
-        concurrency: Math.max(0, Number(row?.concurrency ?? 0))
-      })).filter((row: any) => row.concurrency > 0)
-    : [];
-  const runtimeTimeline = Array.isArray(summary?.runtime_timeline)
-    ? summary.runtime_timeline
-        .map((item: any) => ({
-          at: new Date(item?.at || item?.At || 0).getTime(),
-          target: Number(item?.target ?? item?.Target ?? 0),
-          online: Number(item?.online ?? item?.Online ?? 0)
-        }))
-        .filter((item: any) => Number.isFinite(item.at) && item.target >= 0)
-        .sort((a: any, b: any) => a.at - b.at)
-    : [];
+  const requestedBucketSec = Math.max(1, Number(bucketSec) || 5);
+  const requestedBucketMs = requestedBucketSec * 1000;
+  const { stages, runtimeTimeline } = timelineContext(summary);
 
   const samplesIndex = headers.indexOf("samples");
   const p95Index = headers.indexOf("p95_ms");
@@ -78,18 +175,17 @@ export function parseControlTimelineCsv(
   const failIndex = headers.indexOf("fail");
   const successCountIndex = headers.indexOf("success_count");
   if (samplesIndex >= 0 && p95Index >= 0 && p99Index >= 0) {
-    // Aggregated timeline format (new loaders): one row per bucket, bounded by
-    // duration, instead of one CSV row per request.
-    const aggregated = new Map<number, {
+    type AggregatedRow = {
+      ts: number;
       samples: number;
       success: number;
       fail: number;
-      avgWeighted: number;
+      avg: number;
       p95: number;
       p99: number;
-      bucketSec: number;
-      phase?: string;
-    }>();
+    };
+    const rows: AggregatedRow[] = [];
+    let maxRowBucketSec = 1;
     for (const line of lines.slice(1)) {
       const cols = parseCsvLine(line);
       const ts = new Date(cols[atIndex] || "").getTime();
@@ -98,63 +194,50 @@ export function parseControlTimelineCsv(
       if (samples <= 0) continue;
       const success = Math.max(0, Number(cols[successCountIndex >= 0 ? successCountIndex : successIndex] || 0));
       const fail = failIndex >= 0 ? Math.max(0, Number(cols[failIndex] || 0)) : Math.max(0, samples - success);
-      const rowBucketSec = Math.max(1, Number(cols[bucketSecIndex >= 0 ? bucketSecIndex : -1] || effectiveBucketSec));
-      const avg = Math.max(0, Number(cols[avgIndex >= 0 ? avgIndex : -1] || 0));
-      const p95 = Math.max(0, Number(cols[p95Index] || 0));
-      const p99 = Math.max(0, Number(cols[p99Index] || 0));
-      const existing = aggregated.get(ts);
-      if (existing) {
-        existing.avgWeighted += avg * samples;
-        existing.samples += samples;
-        existing.success += success;
-        existing.fail += fail;
-        existing.p95 = Math.max(existing.p95, p95);
-        existing.p99 = Math.max(existing.p99, p99);
-        existing.bucketSec = Math.max(existing.bucketSec, rowBucketSec);
-      } else {
-        aggregated.set(ts, {
-          samples,
-          success,
-          fail,
-          avgWeighted: avg * samples,
-          p95,
-          p99,
-          bucketSec: rowBucketSec,
-          phase: ``
-        });
-      }
+      const rowBucketSec = Math.max(1, Number(cols[bucketSecIndex >= 0 ? bucketSecIndex : -1] || requestedBucketSec));
+      maxRowBucketSec = Math.max(maxRowBucketSec, rowBucketSec);
+      rows.push({
+        ts,
+        samples,
+        success,
+        fail,
+        avg: Math.max(0, Number(cols[avgIndex >= 0 ? avgIndex : -1] || 0)),
+        p95: Math.max(0, Number(cols[p95Index] || 0)),
+        p99: Math.max(0, Number(cols[p99Index] || 0))
+      });
     }
-    if (aggregated.size === 0) return [];
-    const entries = [...aggregated.entries()].sort((a, b) => a[0] - b[0]);
-    const firstTs = entries[0][0];
-    return entries.map(([ts, item]) => {
-      const elapsedSec = Math.max(0, (ts - firstTs) / 1000);
-      let cursorSec = 0;
-      const stage = stages.find((row: any) => {
-        const duration = Math.max(0, Number(row.durationSec || 0));
-        const matched = duration === 0 || elapsedSec < cursorSec + duration;
-        cursorSec += duration;
-        return matched;
-      }) || stages[stages.length - 1];
-      const runtimePoint = runtimeTimeline.reduce((current: any, point: any) => (point.at <= ts ? point : current), null);
-      const effectiveSpanSec = item.bucketSec > 0 ? item.bucketSec : effectiveBucketSec;
-      // Keep the first partial bucket's TPS conservative; tail partial buckets
-      // already contain an aggregated count and are pruned below when tiny.
-      const tps = Number((item.samples / Math.max(0.1, effectiveSpanSec)).toFixed(2));
-      return {
-        at: new Date(ts).toISOString(),
-        phase: stage?.name || undefined,
-        concurrency: runtimePoint ? (runtimePoint.online > 0 ? runtimePoint.online : runtimePoint.target) : stage?.concurrency || undefined,
-        samples: item.samples,
-        success: item.success,
-        fail: item.fail,
-        tps,
-        avgMs: Number((item.avgWeighted / Math.max(1, item.samples)).toFixed(2)),
-        p95: Number(item.p95.toFixed(2)),
-        p99: Number(item.p99.toFixed(2)),
-        latencyPercentilesHidden: item.success < 10
-      };
-    });
+    if (!rows.length) return [];
+    // A loader that already wrote 60s rows cannot be split into 5s points;
+    // older loaders that wrote 1s rows are merged into the requested 5s view.
+    const displayBucketSec = Math.max(requestedBucketSec, maxRowBucketSec);
+    const displayBucketMs = displayBucketSec * 1000;
+    const buckets = new Map<number, AggregatedBucket>();
+    for (const row of rows) {
+      const bucket = Math.floor(row.ts / displayBucketMs) * displayBucketMs;
+      const item = buckets.get(bucket) || { samples: 0, success: 0, fail: 0, avgWeighted: 0, p95: 0, p99: 0 };
+      item.samples += row.samples;
+      item.success += row.success;
+      item.fail += row.fail;
+      item.avgWeighted += row.avg * row.samples;
+      // Exact merged percentiles require the raw latencies/histogram. For
+      // coarse display buckets keep the worst sub-bucket percentile rather
+      // than inventing a lower value.
+      item.p95 = Math.max(item.p95, row.p95);
+      item.p99 = Math.max(item.p99, row.p99);
+      buckets.set(bucket, item);
+    }
+    const keys = [...buckets.keys()].sort((a, b) => a - b);
+    if (!keys.length) return [];
+    const firstBucket = timelineStartBucket(keys[0], runtimeTimeline, displayBucketMs);
+    // Every Agent's trend must cover the same run window: extend to the last
+    // runtime snapshot so an Agent whose tail windows had no samples still
+    // contributes its measured concurrency there.
+    const lastBucket = timelineEndBucket(keys[keys.length - 1], runtimeTimeline, displayBucketMs);
+    const points: TrendPoint[] = [];
+    for (let bucket = firstBucket; bucket <= lastBucket; bucket += displayBucketMs) {
+      points.push(timelinePoint(bucket, displayBucketMs, firstBucket, buckets.get(bucket), stages, runtimeTimeline));
+    }
+    return points;
   }
 
   if (successIndex < 0 || latencyIndex < 0) return [];
@@ -174,7 +257,7 @@ export function parseControlTimelineCsv(
     const cols = parseCsvLine(line);
     const ts = new Date(cols[atIndex] || "").getTime();
     if (!Number.isFinite(ts)) continue;
-    const bucket = Math.floor(ts / bucketMs) * bucketMs;
+    const bucket = Math.floor(ts / requestedBucketMs) * requestedBucketMs;
     const item = buckets.get(bucket) || {
       samples: 0,
       success: 0,
@@ -206,11 +289,10 @@ export function parseControlTimelineCsv(
     const lastItem = lastBucketEntry[1];
     const actualDurationSec = Math.max(0.001, (lastItem.maxTs - lastItem.minTs) / 1000);
 
-    // Calculate median/average samples of preceding full buckets
     const priorSamples = sortedBuckets.slice(0, -1).map((b) => b[1].samples);
     const avgPriorSamples = priorSamples.reduce((a, b) => a + b, 0) / priorSamples.length;
 
-    const isSeverelyTruncatedTime = actualDurationSec < effectiveBucketSec * 0.4;
+    const isSeverelyTruncatedTime = actualDurationSec < requestedBucketSec * 0.4;
     const isSeverelyDepletedSamples =
       lastItem.samples < avgPriorSamples * 0.35 ||
       (lastItem.samples < 20 && lastItem.samples < avgPriorSamples * 0.7);
@@ -220,51 +302,39 @@ export function parseControlTimelineCsv(
     }
   }
 
-  const firstBucket = sortedBuckets[0]?.[0] ?? 0;
-  return sortedBuckets.map(([bucket, item], index) => {
+  const firstDataBucket = sortedBuckets[0]?.[0] ?? 0;
+  const lastBucket = timelineEndBucket(sortedBuckets[sortedBuckets.length - 1]?.[0] ?? firstDataBucket, runtimeTimeline, requestedBucketMs);
+  const firstBucket = timelineStartBucket(firstDataBucket, runtimeTimeline, requestedBucketMs);
+  const byBucket = new Map(sortedBuckets);
+  const points: TrendPoint[] = [];
+  for (let bucket = firstBucket; bucket <= lastBucket; bucket += requestedBucketMs) {
+    const item = byBucket.get(bucket);
+    if (!item) {
+      points.push(timelinePoint(bucket, requestedBucketMs, firstBucket, undefined, stages, runtimeTimeline));
+      continue;
+    }
     const avgMs = item.latencies.length ? item.latencies.reduce((acc, value) => acc + value, 0) / item.latencies.length : 0;
     const elapsedSec = Math.max(0, (bucket - firstBucket) / 1000);
-    let cursorSec = 0;
-    const stage = stages.find((row: any) => {
-      const duration = Math.max(0, Number(row.durationSec || 0));
-      const matched = duration === 0 || elapsedSec < cursorSec + duration;
-      cursorSec += duration;
-      return matched;
-    }) || stages[stages.length - 1];
-    const runtimePoint = runtimeTimeline.reduce((current: any, point: any) => (point.at <= bucket ? point : current), null);
-
-    // For TPS calculation:
-    // If this is the last bucket in a multi-bucket sequence and its span is truncated,
-    // we can use effectiveSpanSec, otherwise standard bucket window effectiveBucketSec is used.
-    const isLast = index === sortedBuckets.length - 1;
-    const isMultiBucket = sortedBuckets.length > 1;
-    const bucketSpanSec = (item.maxTs - item.minTs) / 1000;
-    const effectiveSpanSec = isMultiBucket && isLast && bucketSpanSec > 0.5 && bucketSpanSec < effectiveBucketSec * 0.8
-      ? bucketSpanSec
-      : effectiveBucketSec;
-
-    const tps = Number((item.samples / Math.max(0.1, effectiveSpanSec)).toFixed(2));
-
-    return {
+    const stage = timelineStageAt(elapsedSec, stages);
+    points.push({
       at: new Date(bucket).toISOString(),
       phase: stage?.name || undefined,
-      // 优先展示运行时快照的实测在线（Online），旧快照缺字段时回退逐拍计划目标，
-      // 最后才用阶段配置值兜底——不把计划并发冒充实测。
-      concurrency: runtimePoint ? (runtimePoint.online > 0 ? runtimePoint.online : runtimePoint.target) : stage?.concurrency || undefined,
+      concurrency: timelineConcurrency(bucket + requestedBucketMs - 1, runtimeTimeline, stage),
       samples: item.samples,
       success: item.success,
       fail: item.fail,
-      tps,
+      tps: Number((item.samples / Math.max(0.1, requestedBucketSec)).toFixed(2)),
       avgMs: Number(avgMs.toFixed(2)),
       p95: percentileValue(item.latencies, 95),
       p99: percentileValue(item.latencies, 99),
       latencyPercentilesHidden: item.success < 10
-    };
-  });
+    });
+  }
+  return points;
 }
 
 export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
-  type ParsedSeries = { origin: number; step: number; points: Array<{ ts: number; point: TrendPoint }> };
+  type ParsedSeries = { origin: number; step: number; byOffset: Map<number, TrendPoint> };
   const parsed: ParsedSeries[] = [];
   for (const points of series) {
     const sorted = points
@@ -277,7 +347,15 @@ export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
       const diff = sorted[index].ts - sorted[index - 1].ts;
       if (diff > 0 && (step === 0 || diff < step)) step = diff;
     }
-    parsed.push({ origin: sorted[0].ts, step: step > 0 ? step : 1000, points: sorted });
+    const seriesStep = step > 0 ? step : 1000;
+    // Quantise to the series' own bucket step so sub-second start offsets
+    // between Agents still land on the same elapsed bucket.
+    const byOffset = new Map<number, TrendPoint>();
+    for (const { ts, point } of sorted) {
+      const offset = Math.max(0, Math.round((ts - sorted[0].ts) / seriesStep) * seriesStep);
+      byOffset.set(offset, point);
+    }
+    parsed.push({ origin: sorted[0].ts, step: seriesStep, byOffset });
   }
   if (!parsed.length) return [];
   // Agents stamp their timeline buckets with their own wall clock. A host
@@ -289,26 +367,43 @@ export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
   // cannot shift the whole chart either.
   const origins = parsed.map((item) => item.origin).sort((a, b) => a - b);
   const base = origins[Math.floor((origins.length - 1) / 2)];
+  const commonStep = Math.min(...parsed.map((item) => item.step));
+  let globalMaxOffset = 0;
+  for (const item of parsed) {
+    for (const offset of item.byOffset.keys()) {
+      if (offset > globalMaxOffset) globalMaxOffset = offset;
+    }
+  }
   const buckets = new Map<
     number,
-    { samples: number; success: number; fail: number; tps: number; concurrency: number; avgWeighted: number; p95: number; p99: number; hidden: boolean }
+    { samples: number; success: number; fail: number; tps: number; concurrency: number; avgWeighted: number; p95: number; p99: number }
   >();
-  for (const { origin, step, points } of parsed) {
-    for (const { ts, point } of points) {
-      // Quantise to the series' own bucket step so sub-second start offsets
-      // between Agents still land on the same elapsed bucket.
-      const offset = Math.max(0, Math.round((ts - origin) / step) * step);
-      const item = buckets.get(offset) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0, hidden: false };
-      item.samples += Number(point.samples || 0);
-      item.success += Number(point.success || 0);
-      item.fail += Number(point.fail || 0);
-      item.tps += Number(point.tps || 0);
-      item.concurrency += Number(point.concurrency || 0);
-      item.avgWeighted += Number(point.avgMs || 0) * Number(point.samples || 0);
-      item.p95 = Math.max(item.p95, Number(point.p95 || 0));
-      item.p99 = Math.max(item.p99, Number(point.p99 || 0));
-      item.hidden = Boolean(item.hidden || point.latencyPercentilesHidden);
-      buckets.set(offset, item);
+  // Walk every series across the full merged window. A window where an Agent
+  // has no point (sparse legacy input, or its timeline ended earlier) keeps
+  // that Agent's last measured online count instead of dropping its
+  // concurrency contribution to zero.
+  for (const { byOffset } of parsed) {
+    let lastConcurrency: number | undefined;
+    for (let offset = 0; offset <= globalMaxOffset; offset += commonStep) {
+      const point = byOffset.get(offset);
+      if (point) {
+        const concurrency = Number(point.concurrency);
+        if (Number.isFinite(concurrency) && concurrency > 0) lastConcurrency = concurrency;
+        const item = buckets.get(offset) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0 };
+        item.samples += Number(point.samples || 0);
+        item.success += Number(point.success || 0);
+        item.fail += Number(point.fail || 0);
+        item.tps += Number(point.tps || 0);
+        item.concurrency += Number.isFinite(concurrency) && concurrency > 0 ? concurrency : lastConcurrency || 0;
+        item.avgWeighted += Number(point.avgMs || 0) * Number(point.samples || 0);
+        item.p95 = Math.max(item.p95, Number(point.p95 || 0));
+        item.p99 = Math.max(item.p99, Number(point.p99 || 0));
+        buckets.set(offset, item);
+      } else if (lastConcurrency !== undefined) {
+        const item = buckets.get(offset) || { samples: 0, success: 0, fail: 0, tps: 0, concurrency: 0, avgWeighted: 0, p95: 0, p99: 0 };
+        item.concurrency += lastConcurrency;
+        buckets.set(offset, item);
+      }
     }
   }
   const sortedEntries = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
@@ -322,6 +417,49 @@ export function mergeControlTrendSeries(series: TrendPoint[][]): TrendPoint[] {
     avgMs: item.samples ? Number((item.avgWeighted / item.samples).toFixed(2)) : 0,
     p95: item.p95,
     p99: item.p99,
-    latencyPercentilesHidden: item.hidden || item.success < 10
+    // Hide only when the combined bucket is too small. One sparse Agent must
+    // not hide a percentile that another Agent measured with enough samples.
+    latencyPercentilesHidden: item.success < 10
   }));
+}
+
+/**
+ * A hydrated control trend has a regular sampling cadence, carries measured
+ * concurrency, and covers the expected run span. Older sparse merges (where
+ * missing seconds compressed the axis and dropped an Agent's concurrency)
+ * fail this check and should be rebuilt from the job timeline files.
+ */
+export function controlTrendLooksComplete(
+  points: TrendPoint[],
+  expectedDurationSec?: number,
+  expectedFixedConcurrency?: number
+): boolean {
+  if (!points.length) return false;
+  const times = points
+    .map((point) => new Date(point.at || "").getTime())
+    .filter((time) => Number.isFinite(time))
+    .sort((a, b) => a - b);
+  if (times.length !== points.length) return false;
+  const expectedSpanMs = Math.max(0, Number(expectedDurationSec || 0)) * 1000;
+  if (expectedSpanMs > 0 && times.length > 1 && times[times.length - 1] - times[0] < expectedSpanMs * 0.9) return false;
+  if (times.length >= 3) {
+    const diffs: number[] = [];
+    for (let index = 1; index < times.length; index += 1) {
+      const diff = times[index] - times[index - 1];
+      if (diff <= 0) return false;
+      diffs.push(diff);
+    }
+    const step = Math.min(...diffs);
+    const tolerance = Math.max(1000, step * 0.25);
+    if (diffs.some((diff) => Math.abs(diff - step) > tolerance)) return false;
+  }
+  const measuredConcurrency = points.some((point) => Number.isFinite(Number(point.concurrency)) && Number(point.concurrency) > 0);
+  if (!measuredConcurrency) return false;
+  if (expectedFixedConcurrency && expectedFixedConcurrency > 0) {
+    const sampled = points.filter((point) => Number(point.samples || 0) > 0);
+    if (!sampled.length) return false;
+    const tolerance = Math.max(1, expectedFixedConcurrency * 0.02);
+    if (sampled.some((point) => Math.abs(Number(point.concurrency || 0) - expectedFixedConcurrency) > tolerance)) return false;
+  }
+  return true;
 }

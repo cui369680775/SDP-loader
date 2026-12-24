@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { controlLatencyChartOption, timeAxisLabelOption, tunnelThroughputChartOption } from "./appShellChartOptions";
+import { controlLatencyChartOption, controlThroughputChartOption, timeAxisLabelOption, tunnelThroughputChartOption } from "./appShellChartOptions";
 
 describe("timeAxisLabelOption", () => {
   it("短时程保留秒并开启防重叠", () => {
@@ -71,5 +71,34 @@ describe("时轴图表接入防重叠", () => {
     expect(data[0]).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
     expect(data[1]).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
     expect(data[0]).not.toEqual(data[1]);
+  });
+
+  it("隐藏分位的桶与空桶不画 P95 假低谷，平均值只在有样本时输出", () => {
+    const points = [
+      { at: "2026-12-24T06:42:00.000Z", samples: 20, success: 20, fail: 0, tps: 4, avgMs: 400, p95: 3050, p99: 3200, concurrency: 10 },
+      { at: "2026-12-24T06:42:05.000Z", samples: 8, success: 8, fail: 0, tps: 1.6, avgMs: 380, p95: 0, p99: 0, concurrency: 10, latencyPercentilesHidden: true },
+      { at: "2026-12-24T06:42:10.000Z", samples: 0, success: 0, fail: 0, tps: 0, avgMs: 0, p95: 0, p99: 0, concurrency: 10, latencyPercentilesHidden: true }
+    ] as any[];
+    const series = controlLatencyChartOption(points).series as any[];
+    const p95 = series.find((item) => item.name === "P95(ms)");
+    const avg = series.find((item) => item.name === "平均(ms)");
+    const tps = series.find((item) => item.name === "TPS");
+    expect(p95.data).toEqual([3050, null, null]);
+    expect(p95.connectNulls).toBe(false);
+    expect(avg.data).toEqual([400, 380, null]);
+    expect(avg.connectNulls).toBe(false);
+    expect(tps.data).toEqual([4, 1.6, 0]);
+  });
+
+  it("吞吐图并发数缺失时为 null 且不连线，空桶保持实测并发", () => {
+    const points = [
+      { at: "2026-12-24T06:42:00.000Z", samples: 20, success: 20, fail: 0, tps: 4, avgMs: 400, p95: 3050, p99: 3200, concurrency: 10 },
+      { at: "2026-12-24T06:42:05.000Z", samples: 0, success: 0, fail: 0, tps: 0, avgMs: 0, p95: 0, p99: 0, concurrency: 10 },
+      { at: "2026-12-24T06:42:10.000Z", samples: 12, success: 12, fail: 0, tps: 2.4, avgMs: 420, p95: 3100, p99: 3300 }
+    ] as any[];
+    const series = controlThroughputChartOption(points).series as any[];
+    const concurrency = series.find((item) => item.name === "并发数");
+    expect(concurrency.data).toEqual([10, 10, null]);
+    expect(concurrency.connectNulls).toBe(false);
   });
 });

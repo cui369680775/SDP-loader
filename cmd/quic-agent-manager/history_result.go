@@ -786,6 +786,16 @@ func historyTimelinePointMeta(ts float64, elapsedSec float64, bucketSec float64,
 // written by the unified scheduler (one row per bucket). Legacy per-request
 // timelines return nil and the caller keeps the previously archived trend.
 func historyParseControlTimelineCsv(content string, bucketSec int) []map[string]any {
+	return historyParseControlTimelineCsvWithSummary(content, bucketSec, nil)
+}
+
+// historyParseControlTimelineCsvWithSummary mirrors the GUI timeline parser:
+// 1s buckets from older loaders are re-bucketed to at least the requested
+// display window (5s by default), missing windows are materialised as empty
+// buckets so the chart gets a regular time axis, and concurrency comes from
+// the runtime snapshots (or stage fallback) instead of whichever buckets
+// happened to contain samples.
+func historyParseControlTimelineCsvWithSummary(content string, bucketSec int, summary map[string]any) []map[string]any {
 	text := strings.ReplaceAll(content, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	lines := make([]string, 0)
@@ -818,20 +828,10 @@ func historyParseControlTimelineCsv(content string, bucketSec int) []map[string]
 	if !hasAt || !hasSamples || !hasP95 || !hasP99 {
 		return nil
 	}
-	effectiveBucketSec := bucketSec
-	if effectiveBucketSec < 1 {
-		effectiveBucketSec = 5
+	requestedBucketSec := float64(bucketSec)
+	if requestedBucketSec < 1 {
+		requestedBucketSec = 5
 	}
-	type aggregateBucket struct {
-		samples    float64
-		success    float64
-		fail       float64
-		avgWeight  float64
-		p95        float64
-		p99        float64
-		bucketSec  float64
-	}
-	aggregated := map[int64]*aggregateBucket{}
 	valueAt := func(cols []string, name string) string {
 		index, ok := column[name]
 		if !ok || index < 0 || index >= len(cols) {
@@ -839,6 +839,18 @@ func historyParseControlTimelineCsv(content string, bucketSec int) []map[string]
 		}
 		return cols[index]
 	}
+	type timelineRow struct {
+		ts        float64
+		samples   float64
+		success   float64
+		fail      float64
+		avg       float64
+		p95       float64
+		p99       float64
+		bucketSec float64
+	}
+	rows := make([]timelineRow, 0, len(lines)-1)
+	maxRowBucketSec := 1.0
 	for _, line := range lines[1:] {
 		cols := parseLine(line)
 		if atIndex >= len(cols) {
@@ -854,67 +866,105 @@ func historyParseControlTimelineCsv(content string, bucketSec int) []map[string]
 		}
 		success := math.Max(0, historyNum(valueAt(cols, "success")))
 		if _, exists := column["success_count"]; exists {
-			success = historyNum(valueAt(cols, "success_count"))
+			success = math.Max(0, historyNum(valueAt(cols, "success_count")))
 		}
 		fail := math.Max(0, samples-success)
 		if _, exists := column["fail"]; exists {
 			fail = math.Max(0, historyNum(valueAt(cols, "fail")))
 		}
-		rowBucketSec := float64(effectiveBucketSec)
+		rowBucketSec := requestedBucketSec
 		if raw := valueAt(cols, "bucket_sec"); raw != "" {
 			rowBucketSec = math.Max(1, historyNum(raw))
 		}
+		maxRowBucketSec = math.Max(maxRowBucketSec, rowBucketSec)
 		avg := 0.0
 		if raw := valueAt(cols, "avg_ms"); raw != "" {
 			avg = math.Max(0, historyNum(raw))
 		}
-		p95 := math.Max(0, historyNum(valueAt(cols, "p95_ms")))
-		p99 := math.Max(0, historyNum(valueAt(cols, "p99_ms")))
-		ts := int64(tsFloat)
-		existing := aggregated[ts]
-		if existing != nil {
-			existing.avgWeight += avg * samples
-			existing.samples += samples
-			existing.success += success
-			existing.fail += fail
-			existing.p95 = math.Max(existing.p95, p95)
-			existing.p99 = math.Max(existing.p99, p99)
-			existing.bucketSec = math.Max(existing.bucketSec, rowBucketSec)
-		} else {
-			aggregated[ts] = &aggregateBucket{
-				samples: samples, success: success, fail: fail,
-				avgWeight: avg * samples, p95: p95, p99: p99, bucketSec: rowBucketSec,
-			}
-		}
+		rows = append(rows, timelineRow{
+			ts:        tsFloat,
+			samples:   samples,
+			success:   success,
+			fail:      fail,
+			avg:       avg,
+			p95:       math.Max(0, historyNum(valueAt(cols, "p95_ms"))),
+			p99:       math.Max(0, historyNum(valueAt(cols, "p99_ms"))),
+			bucketSec: rowBucketSec,
+		})
 	}
-	if len(aggregated) == 0 {
+	if len(rows) == 0 {
 		return nil
 	}
-	keys := make([]int64, 0, len(aggregated))
-	for ts := range aggregated {
-		keys = append(keys, ts)
+	// A loader that already wrote 60s rows cannot be split into 5s points;
+	// older loaders that wrote 1s rows are merged into the requested view.
+	displayBucketSec := math.Max(requestedBucketSec, maxRowBucketSec)
+	displayBucketMs := int64(math.Round(displayBucketSec * 1000))
+	type aggregateBucket struct {
+		samples   float64
+		success   float64
+		fail      float64
+		avgWeight float64
+		p95       float64
+		p99       float64
+	}
+	buckets := map[int64]*aggregateBucket{}
+	for _, row := range rows {
+		bucket := int64(math.Floor(row.ts/float64(displayBucketMs))) * displayBucketMs
+		item := buckets[bucket]
+		if item == nil {
+			item = &aggregateBucket{}
+			buckets[bucket] = item
+		}
+		item.samples += row.samples
+		item.success += row.success
+		item.fail += row.fail
+		item.avgWeight += row.avg * row.samples
+		// Exact merged percentiles need the raw latencies; for coarse display
+		// buckets keep the worst sub-bucket percentile as a conservative value.
+		item.p95 = math.Max(item.p95, row.p95)
+		item.p99 = math.Max(item.p99, row.p99)
+	}
+	if len(buckets) == 0 {
+		return nil
+	}
+	keys := make([]int64, 0, len(buckets))
+	for bucket := range buckets {
+		keys = append(keys, bucket)
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	firstTs := float64(keys[0])
-	points := make([]map[string]any, 0, len(keys))
-	for _, ts := range keys {
-		item := aggregated[ts]
-		elapsedSec := math.Max(0, (float64(ts)-firstTs)/1000)
-		phase, concurrency := historyTimelinePointMeta(float64(ts), elapsedSec, float64(effectiveBucketSec), nil, nil)
-		spanSec := item.bucketSec
-		if spanSec <= 0 {
-			spanSec = float64(effectiveBucketSec)
+	stages, runtimePoints := historyTimelineContext(summary)
+	firstBucket := historyTimelineStartBucket(keys[0], runtimePoints, displayBucketMs)
+	// Every Agent's trend must cover the same run window: extend to the last
+	// runtime snapshot so an Agent whose tail windows had no samples still
+	// contributes its measured concurrency there.
+	lastBucket := historyTimelineEndBucket(keys[len(keys)-1], runtimePoints, displayBucketMs)
+	points := make([]map[string]any, 0, int((lastBucket-firstBucket)/displayBucketMs)+1)
+	for bucket := firstBucket; bucket <= lastBucket; bucket += displayBucketMs {
+		item := buckets[bucket]
+		samples, success, fail, avgWeight, p95, p99 := 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+		if item != nil {
+			samples, success, fail = item.samples, item.success, item.fail
+			avgWeight, p95, p99 = item.avgWeight, item.p95, item.p99
 		}
+		elapsedSec := math.Max(0, float64(bucket-firstBucket)/1000)
+		// Take the latest runtime snapshot inside the bucket so a window
+		// without samples still reports how many VUs were online.
+		phase, concurrency := historyTimelinePointMeta(float64(bucket+displayBucketMs-1), elapsedSec, displayBucketSec, stages, runtimePoints)
 		point := map[string]any{
-			"at":                      historyFormatMillis(float64(ts)),
-			"samples":                 item.samples,
-			"success":                 item.success,
-			"fail":                    item.fail,
-			"tps":                     historyRound(item.samples/math.Max(0.1, spanSec), 2),
-			"avgMs":                   historyRound(item.avgWeight/math.Max(1, item.samples), 2),
-			"p95":                     historyRound(item.p95, 2),
-			"p99":                     historyRound(item.p99, 2),
-			"latencyPercentilesHidden": item.success < 10,
+			"at":                       historyFormatMillis(float64(bucket)),
+			"samples":                  samples,
+			"success":                  success,
+			"fail":                     fail,
+			"tps":                      historyRound(samples/math.Max(0.1, displayBucketSec), 2),
+			"avgMs":                    0.0,
+			"p95":                      0.0,
+			"p99":                      0.0,
+			"latencyPercentilesHidden": samples <= 0 || success < 10,
+		}
+		if samples > 0 {
+			point["avgMs"] = historyRound(avgWeight/samples, 2)
+			point["p95"] = historyRound(p95, 2)
+			point["p99"] = historyRound(p99, 2)
 		}
 		if phase != "" {
 			point["phase"] = phase
@@ -927,48 +977,41 @@ func historyParseControlTimelineCsv(content string, bucketSec int) []map[string]
 	return points
 }
 
-func historyParseControlTimelineCsvWithSummary(content string, bucketSec int, summary map[string]any) []map[string]any {
-	points := historyParseControlTimelineCsv(content, bucketSec)
-	if len(points) == 0 || summary == nil {
-		return points
+func historyTimelineStartBucket(firstDataBucket int64, runtimePoints []historyTimelineRuntimePoint, bucketMs int64) int64 {
+	if len(runtimePoints) == 0 {
+		return firstDataBucket
 	}
-	stages, runtimePoints := historyTimelineContext(summary)
-	firstTs := 0.0
-	for _, point := range points {
-		if ts, ok := historyParseTimelineTime(stringValue(point["at"])); ok {
-			firstTs = ts
-			break
-		}
+	runtimeStart := int64(math.Floor(runtimePoints[0].at/float64(bucketMs))) * bucketMs
+	if runtimeStart > firstDataBucket {
+		return firstDataBucket
 	}
-	for _, point := range points {
-		ts, ok := historyParseTimelineTime(stringValue(point["at"]))
-		if !ok {
-			continue
-		}
-		elapsedSec := math.Max(0, (ts-firstTs)/1000)
-		phase, concurrency := historyTimelinePointMeta(ts, elapsedSec, float64(bucketSec), stages, runtimePoints)
-		if phase != "" {
-			point["phase"] = phase
-		} else {
-			delete(point, "phase")
-		}
-		if concurrency != nil {
-			point["concurrency"] = concurrency
-		} else {
-			delete(point, "concurrency")
-		}
+	// Do not let a corrupt/stale summary expand the chart across an unbounded gap.
+	if firstDataBucket-runtimeStart > bucketMs*2000 {
+		return firstDataBucket
 	}
-	return points
+	return runtimeStart
+}
+
+func historyTimelineEndBucket(lastSampleBucket int64, runtimePoints []historyTimelineRuntimePoint, bucketMs int64) int64 {
+	if len(runtimePoints) == 0 {
+		return lastSampleBucket
+	}
+	runtimeEnd := int64(math.Floor(runtimePoints[len(runtimePoints)-1].at/float64(bucketMs))) * bucketMs
+	if runtimeEnd <= lastSampleBucket {
+		return lastSampleBucket
+	}
+	// Do not let a corrupt/stale summary stretch the chart across an unbounded gap.
+	if runtimeEnd-lastSampleBucket > bucketMs*2000 {
+		return lastSampleBucket
+	}
+	return runtimeEnd
 }
 
 func historyMergeControlTrendSeries(series [][]map[string]any) []map[string]any {
 	type parsedSeries struct {
-		origin float64
-		step   float64
-		points []struct {
-			ts    float64
-			point map[string]any
-		}
+		origin   float64
+		step     float64
+		byOffset map[int64]map[string]any
 	}
 	parsed := make([]parsedSeries, 0, len(series))
 	for _, points := range series {
@@ -1000,7 +1043,14 @@ func historyMergeControlTrendSeries(series [][]map[string]any) []map[string]any 
 		if step <= 0 {
 			step = 1000
 		}
-		parsed = append(parsed, parsedSeries{origin: sorted[0].ts, step: step, points: sorted})
+		// Quantise to the series' own bucket step so sub-second start offsets
+		// between Agents still land on the same elapsed bucket.
+		byOffset := map[int64]map[string]any{}
+		for _, entry := range sorted {
+			offset := int64(math.Max(0, math.Round((entry.ts-sorted[0].ts)/step)*step))
+			byOffset[offset] = entry.point
+		}
+		parsed = append(parsed, parsedSeries{origin: sorted[0].ts, step: step, byOffset: byOffset})
 	}
 	if len(parsed) == 0 {
 		return nil
@@ -1011,6 +1061,22 @@ func historyMergeControlTrendSeries(series [][]map[string]any) []map[string]any 
 	}
 	sort.Float64s(origins)
 	base := origins[(len(origins)-1)/2]
+	commonStep := parsed[0].step
+	globalMaxOffset := int64(0)
+	for _, item := range parsed {
+		if item.step < commonStep {
+			commonStep = item.step
+		}
+		for offset := range item.byOffset {
+			if offset > globalMaxOffset {
+				globalMaxOffset = offset
+			}
+		}
+	}
+	step := int64(commonStep)
+	if step <= 0 {
+		step = 1000
+	}
 	type bucket struct {
 		samples     float64
 		success     float64
@@ -1020,29 +1086,48 @@ func historyMergeControlTrendSeries(series [][]map[string]any) []map[string]any 
 		avgWeight   float64
 		p95         float64
 		p99         float64
-		hidden      bool
 	}
 	buckets := map[int64]*bucket{}
+	// Walk every series across the full merged window. A window where an Agent
+	// has no point (sparse legacy input, or its timeline ended earlier) keeps
+	// that Agent's last measured online count instead of dropping its
+	// concurrency contribution to zero.
 	for _, item := range parsed {
-		for _, entry := range item.points {
-			offset := int64(math.Max(0, math.Round((entry.ts-item.origin)/item.step)*item.step))
+		lastConcurrency := 0.0
+		for offset := int64(0); offset <= globalMaxOffset; offset += step {
+			point := item.byOffset[offset]
+			if point == nil {
+				if lastConcurrency <= 0 {
+					continue
+				}
+				target := buckets[offset]
+				if target == nil {
+					target = &bucket{}
+					buckets[offset] = target
+				}
+				target.concurrency += lastConcurrency
+				continue
+			}
+			concurrency := historyNum(point["concurrency"])
+			if concurrency > 0 {
+				lastConcurrency = concurrency
+			} else {
+				concurrency = lastConcurrency
+			}
 			target := buckets[offset]
 			if target == nil {
 				target = &bucket{}
 				buckets[offset] = target
 			}
-			samples := historyNum(entry.point["samples"])
+			samples := historyNum(point["samples"])
 			target.samples += samples
-			target.success += historyNum(entry.point["success"])
-			target.fail += historyNum(entry.point["fail"])
-			target.tps += historyNum(entry.point["tps"])
-			target.concurrency += historyNum(entry.point["concurrency"])
-			target.avgWeight += historyNum(entry.point["avgMs"]) * samples
-			target.p95 = math.Max(target.p95, historyNum(entry.point["p95"]))
-			target.p99 = math.Max(target.p99, historyNum(entry.point["p99"]))
-			if hidden, ok := entry.point["latencyPercentilesHidden"].(bool); ok && hidden {
-				target.hidden = true
-			}
+			target.success += historyNum(point["success"])
+			target.fail += historyNum(point["fail"])
+			target.tps += historyNum(point["tps"])
+			target.concurrency += concurrency
+			target.avgWeight += historyNum(point["avgMs"]) * samples
+			target.p95 = math.Max(target.p95, historyNum(point["p95"]))
+			target.p99 = math.Max(target.p99, historyNum(point["p99"]))
 		}
 	}
 	keys := make([]int64, 0, len(buckets))
@@ -1054,15 +1139,17 @@ func historyMergeControlTrendSeries(series [][]map[string]any) []map[string]any 
 	for _, offset := range keys {
 		item := buckets[offset]
 		point := map[string]any{
-			"at":                      historyFormatMillis(base + float64(offset)),
-			"samples":                 item.samples,
-			"success":                 item.success,
-			"fail":                    item.fail,
-			"tps":                     historyRound(item.tps, 2),
-			"avgMs":                   0.0,
-			"p95":                     item.p95,
-			"p99":                     item.p99,
-			"latencyPercentilesHidden": item.hidden || item.success < 10,
+			"at":      historyFormatMillis(base + float64(offset)),
+			"samples": item.samples,
+			"success": item.success,
+			"fail":    item.fail,
+			"tps":     historyRound(item.tps, 2),
+			"avgMs":   0.0,
+			"p95":     item.p95,
+			"p99":     item.p99,
+			// Hide only when the combined bucket is too small. One sparse Agent
+			// must not hide a percentile another Agent measured with enough samples.
+			"latencyPercentilesHidden": item.success < 10,
 		}
 		if item.samples > 0 {
 			point["avgMs"] = historyRound(item.avgWeight/item.samples, 2)

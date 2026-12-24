@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseControlTimelineCsv, mergeControlTrendSeries } from "./timelineParser";
+import { parseControlTimelineCsv, mergeControlTrendSeries, controlTrendLooksComplete } from "./timelineParser";
 
 describe("parseControlTimelineCsv", () => {
   it("parses timeline csv with default 5s bucket", () => {
@@ -105,7 +105,9 @@ describe("trend concurrency source", () => {
       ]
     });
     expect(points.length).toBeGreaterThan(0);
-    expect(points[0].concurrency).toBe(40);
+    // 并发取该 5s 桶结束时刻（09:20:04.999）之前最近的 runtime 快照：
+    // 桶内 09:20:01 的 Online 已升到 42，不再取桶首的 40。
+    expect(points[0].concurrency).toBe(42);
   });
 
   it("falls back to the per-tick target when snapshots predate the online field", () => {
@@ -226,5 +228,158 @@ describe("parseControlTimelineCsv aggregated format", () => {
     expect(points[0].p99).toBe(80);
     expect(points[0].concurrency).toBe(80);
     expect(points[1].samples).toBe(200);
+  });
+
+  it("re-buckets sparse 1s rows from three Agents into regular 5s windows with constant concurrency", () => {
+    const header = "at,bucket_sec,phase,step,samples,success,fail,avg_ms,p95_ms,p99_ms,error_type,error_msg";
+    const start = new Date("2026-12-24T06:42:00.000Z").getTime();
+    // 每个 Agent 只写出「有完成样本」的秒：样本秒互不重合，模拟真实稀疏时间线。
+    const agentCsv = (offsetSec: number, seconds: number[]) => {
+      const lines = [header];
+      for (const second of seconds) {
+        const at = new Date(start + second * 1000).toISOString();
+        lines.push(`${at},1,压测,,8,8,0,40.00,60.00,80.00,,`);
+      }
+      return lines.join("\n");
+    };
+    const runtimeFor = (online: number, target: number) => {
+      const timeline = [];
+      for (let second = 0; second < 60; second += 1) {
+        timeline.push({ At: new Date(start + second * 1000).toISOString(), Target: target, Online: second === 0 ? 0 : online });
+      }
+      return timeline;
+    };
+    const summaryFor = (concurrency: number, online: number) => ({
+      load_stages: [{ name: "压测", duration_sec: 60, concurrency }],
+      runtime_timeline: runtimeFor(online, concurrency)
+    });
+    const local = parseControlTimelineCsv(agentCsv(0, [1, 2, 6, 7, 13, 21, 34, 47, 58]), 5, summaryFor(4, 4));
+    const agentB = parseControlTimelineCsv(agentCsv(0, [0, 3, 8, 12, 19, 39, 52]), 5, summaryFor(3, 3));
+    const agentC = parseControlTimelineCsv(agentCsv(0, [4, 9, 11, 17, 24, 44, 55]), 5, summaryFor(3, 3));
+
+    // 0..55s 每 5s 一个点，空秒被补齐成规则时间轴。
+    expect(local.map((point) => point.at)).toEqual(
+      Array.from({ length: 12 }, (_, index) => new Date(start + index * 5000).toISOString())
+    );
+    // 没有样本的桶并发仍然是 4（而不是 0）。
+    expect(local.map((point) => point.concurrency)).toEqual(Array(12).fill(4));
+    const merged = mergeControlTrendSeries([local, agentB, agentC]);
+    expect(merged).toHaveLength(12);
+    expect(merged.map((point) => point.concurrency)).toEqual(Array(12).fill(10));
+    // 规则 5s 间隔，不再被稀疏样本压缩成等距类别。
+    const times = merged.map((point) => new Date(point.at).getTime());
+    expect(times.slice(1).map((time, index) => time - times[index])).toEqual(Array(11).fill(5000));
+    // 桶内 5 个 1s 子桶（local 1,2 + agentB 0,3 + agentC 4）= 40 样本 → TPS 8。
+    expect(merged[0].samples).toBe(40);
+    expect(merged[0].tps).toBe(8);
+    expect(merged[0].latencyPercentilesHidden).toBe(false);
+    // 空桶：samples=0、TPS=0、分位隐藏，但并发仍计入。
+    const emptyBucket = merged.find((point) => point.samples === 0);
+    expect(emptyBucket).toBeTruthy();
+    expect(emptyBucket!.tps).toBe(0);
+    expect(emptyBucket!.latencyPercentilesHidden).toBe(true);
+    expect(emptyBucket!.concurrency).toBe(10);
+  });
+});
+
+describe("mergeControlTrendSeries percentile visibility", () => {
+  it("hides percentiles only when the combined bucket has fewer than 10 successes", () => {
+    const point = (at: string, success: number, hidden: boolean, concurrency: number) => ({
+      at,
+      samples: success,
+      success,
+      fail: 0,
+      tps: success / 5,
+      avgMs: 20,
+      // 解析器在小样本桶里仍算出分位值，只是标记隐藏不画到图上。
+      p95: 3000,
+      p99: 3100,
+      concurrency,
+      latencyPercentilesHidden: hidden
+    });
+    const agentA = [point("2026-12-24T06:42:00.000Z", 6, true, 4), point("2026-12-24T06:42:05.000Z", 0, true, 4)];
+    const agentB = [point("2026-12-24T06:42:00.000Z", 6, true, 3), point("2026-12-24T06:42:05.000Z", 0, true, 3)];
+    const merged = mergeControlTrendSeries([agentA, agentB]);
+    expect(merged).toHaveLength(2);
+    // 6 + 6 = 12 个成功样本，足够展示分位；不能因为单个 Agent 不足 10 就整桶隐藏。
+    expect(merged[0].success).toBe(12);
+    expect(merged[0].latencyPercentilesHidden).toBe(false);
+    expect(merged[0].p95).toBe(3000);
+    // 真正没有样本的桶仍然隐藏分位。
+    expect(merged[1].success).toBe(0);
+    expect(merged[1].latencyPercentilesHidden).toBe(true);
+  });
+
+  it("forward-fills a sparse Agent's concurrency instead of dropping it to zero", () => {
+    const base = new Date("2026-12-24T06:42:00.000Z").getTime();
+    const at = (sec: number) => new Date(base + sec * 1000).toISOString();
+    const sparse = [
+      { at: at(0), samples: 8, success: 8, fail: 0, tps: 1.6, avgMs: 20, p95: 30, p99: 40, concurrency: 4 },
+      { at: at(5), samples: 8, success: 8, fail: 0, tps: 1.6, avgMs: 20, p95: 30, p99: 40, concurrency: 4 },
+      // 中间 10s、15s 两个窗口缺失：旧逻辑会把这两个窗口的并发贡献记成 0。
+      { at: at(20), samples: 8, success: 8, fail: 0, tps: 1.6, avgMs: 20, p95: 30, p99: 40, concurrency: 4 }
+    ];
+    const dense = [0, 5, 10, 15, 20].map((sec) => ({
+      at: at(sec),
+      samples: 9,
+      success: 9,
+      fail: 0,
+      tps: 1.8,
+      avgMs: 20,
+      p95: 30,
+      p99: 40,
+      concurrency: 6
+    }));
+    const merged = mergeControlTrendSeries([sparse, dense]);
+    expect(merged.map((point) => point.concurrency)).toEqual([10, 10, 10, 10, 10]);
+    expect(merged.map((point) => point.samples)).toEqual([17, 17, 9, 9, 17]);
+    expect(merged[2].latencyPercentilesHidden).toBe(true);
+  });
+});
+
+describe("controlTrendLooksComplete", () => {
+  const start = new Date("2026-12-24T06:42:00.000Z").getTime();
+  const regular = (count: number, stepSec: number, concurrency: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      at: new Date(start + index * stepSec * 1000).toISOString(),
+      samples: 20,
+      success: 20,
+      fail: 0,
+      tps: 4,
+      avgMs: 400,
+      p95: 3050,
+      p99: 3200,
+      concurrency
+    }));
+
+  it("accepts a regular rebuilt trend with the fixed plan concurrency", () => {
+    expect(controlTrendLooksComplete(regular(12, 5, 10), 60, 10)).toBe(true);
+  });
+
+  it("rejects the old sparse merge with compressed irregular axis", () => {
+    const legacy = [0, 1, 3, 6, 9, 10].map((sec) => ({
+      at: new Date(start + sec * 1000).toISOString(),
+      samples: 12,
+      success: 12,
+      fail: 0,
+      tps: 12,
+      avgMs: 400,
+      p95: 3100,
+      p99: 3200,
+      concurrency: 4
+    }));
+    expect(controlTrendLooksComplete(legacy, 60, 10)).toBe(false);
+  });
+
+  it("rejects a regular trend whose concurrency fluctuates below the fixed plan", () => {
+    const drifting = regular(12, 5, 10).map((point, index) => ({ ...point, concurrency: [10, 6, 7, 4, 3, 10, 6, 7, 4, 3, 10, 10][index] }));
+    expect(controlTrendLooksComplete(drifting, 60, 10)).toBe(false);
+  });
+
+  it("rejects a trend without measured concurrency and one that ends early", () => {
+    const noConcurrency = regular(12, 5, 10).map(({ concurrency: _concurrency, ...rest }) => rest);
+    expect(controlTrendLooksComplete(noConcurrency, 60, 10)).toBe(false);
+    expect(controlTrendLooksComplete(regular(6, 5, 10), 60, 10)).toBe(false);
+    expect(controlTrendLooksComplete([], 60, 10)).toBe(false);
   });
 });

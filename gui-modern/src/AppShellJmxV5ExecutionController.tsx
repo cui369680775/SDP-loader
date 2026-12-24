@@ -41,7 +41,7 @@ import { LoadPlanEditor } from "./loadPlanEditor";
 import { validateBusinessConfiguration, validateBusinessInterfaceUrl } from "./businessValidation";
 import { defaultUnifiedLoadPlan, effectivePlanScenarioIds, equalScenarioAssignments, normalizeUnifiedLoadPlan, planDurationSec, planPeakConcurrency, partitionPlanForAgents, stageScenarioAssignments, type ScenarioAssignment, type UnifiedLoadPlan, type UnifiedLoadStage } from "./loadModel";
 import { buildProjectTemplate } from "./projectTemplate";
-import { parseControlTimelineCsv, mergeControlTrendSeries } from "./timelineParser";
+import { parseControlTimelineCsv, mergeControlTrendSeries, controlTrendLooksComplete } from "./timelineParser";
 import { appendBusinessTrendPoint, buildBusinessTrendPoint, businessAgentRows, businessFailureRows, businessGroupRows, businessOverview, mergeBusinessSummaries, type BusinessTrendPoint } from "./businessResult";
 import { constrainWorkloadAcceptance, migrateLegacyWorkloadPlan, shardWorkloadPlan, workloadNeedsActiveBusinessCapacity, type WorkloadPlan } from "./workloadPlan";
 import { WorkloadSceneEditor } from "./WorkloadSceneEditor";
@@ -631,20 +631,38 @@ export function useAppShellJmxV5ExecutionController(dependencies: AppShellJmxV5E
     // recomputed from a subset of Agent timeline files (for example after the
     // local Agent restarted and lost its finished job).
     const currentTrend = existingTrend || trendPointsRef.current;
-    const expectedSpanMs = Math.max(0, Number(expectedDurationSec || 0)) * 1000;
-    const existingSpanMs = currentTrend.length > 1
-      ? Date.parse(currentTrend[currentTrend.length - 1].at) - Date.parse(currentTrend[0].at)
-      : 0;
-    if (expectedSpanMs > 0 && Number.isFinite(existingSpanMs) && existingSpanMs >= expectedSpanMs * 0.9) return;
+    // 固定并发计划的预期在线数：仅当每个分片的所有阶段并发一致时求和，
+    // 阶梯/变并发计划返回 undefined 不做并发恒定校验。
+    const expectedFixedConcurrency = (() => {
+      let total = 0;
+      for (const job of timelineJobs) {
+        const stages = Array.isArray((job.summary as any)?.load_stages) ? (job.summary as any).load_stages : [];
+        const values = stages
+          .map((stage: any) => Number(stage?.concurrency ?? 0))
+          .filter((value: number) => Number.isFinite(value) && value > 0);
+        if (!values.length) return undefined;
+        if (values.some((value: number) => value !== values[0])) return undefined;
+        total += values[0];
+      }
+      return total > 0 ? total : undefined;
+    })();
+    // 旧版把各 Agent 稀疏的 1s 桶直接拼接：横轴不等距、无样本的秒把该
+    // Agent 的并发贡献丢成 0，P95 在小样本桶上剧烈跳变。这类趋势即使
+    // 时间跨度完整也要从各 Agent 的 timeline.csv 重新聚合。
+    if (controlTrendLooksComplete(currentTrend, expectedDurationSec, expectedFixedConcurrency)) return;
     const customBucketSec = Math.max(1, Number(model.run.remotePullSec || 5));
     const settled = await Promise.allSettled(timelineJobs.map(async (job) => {
       const file = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/file?name=timeline.csv`) as RemoteJobFileResponse;
       return parseControlTimelineCsv(file.content || "", customBucketSec, job.summary);
     }));
+    // 任一 Agent 的 timeline 读取失败都放弃本次重建，避免用缺失分片的
+    // 部分结果覆盖已有趋势（并发会被低估、P95 只覆盖部分流量）。
+    if (settled.some((item) => item.status !== "fulfilled")) return;
     const series = settled
-      .filter((item): item is PromiseFulfilledResult<TrendPoint[]> => item.status === "fulfilled")
-      .map((item) => item.value)
+      .map((item) => (item as PromiseFulfilledResult<TrendPoint[]>).value)
       .filter((points) => points.length);
+    if (!series.length) return;
+    if (currentTrend.length && series.length < timelineJobs.length) return;
     const timelineTrend = mergeControlTrendSeries(series);
     if (!timelineTrend.length) return;
     trendPointsRef.current = timelineTrend;

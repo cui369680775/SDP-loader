@@ -2367,11 +2367,18 @@ export function useAppShellJmxV5BaseController(baseFutureDependencies: { current
               const file = await proxyAgent(job.baseUrl, `/api/run/${job.jobId}/file?name=timeline.csv`) as { content?: string };
               return parseControlTimelineCsv(file.content || "", customBucketSec, job.summary);
             } catch {
-              return [] as TrendPoint[];
+              return null;
             }
           }));
-          const mergedTrend = mergeControlTrendSeries(series);
-          if (mergedTrend.length) trend = mergedTrend;
+          // 任一分片的 timeline 拉取失败时不重建：部分分片的趋势会把并发与
+          // P95 算少，不如保留记录里已有的趋势。
+          if (series.every((points): points is TrendPoint[] => points !== null)) {
+            const nonEmpty = series.filter((points) => points.length);
+            if (nonEmpty.length && (nonEmpty.length === series.length || !(record.trend || []).length)) {
+              const mergedTrend = mergeControlTrendSeries(nonEmpty);
+              if (mergedTrend.length) trend = mergedTrend;
+            }
+          }
         }
         const finalRecord = (record.domain === "control" || !record.domain)
           ? rebuildTerminalControlRecord(record, polled, trend)

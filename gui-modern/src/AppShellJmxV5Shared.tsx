@@ -2170,34 +2170,8 @@ export function buildCsvContentShards(content: string, weights: number[]): CsvSh
   });
 }
 
-export function controlLatencyChartOption(points: TrendPoint[]) {
-  return {
-    tooltip: { ...commonChartTooltip },
-    legend: { data: ["TPS", "平均(ms)", "P95(ms)"], bottom: 0 },
-    grid: { left: 44, right: 50, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: true },
-    yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "ms" }],
-    series: [
-      { name: "TPS", type: "bar", data: points.map((item) => item.tps), barMaxWidth: 22 },
-      { name: "平均(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 2 } },
-      { name: "P95(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.p95), lineStyle: { width: 3 } }
-    ]
-  };
-}
-
-export function controlThroughputChartOption(points: TrendPoint[]) {
-  return {
-    tooltip: { ...commonChartTooltip },
-    legend: { data: ["TPS", "并发数"], bottom: 0 },
-    grid: { left: 44, right: 44, top: 24, bottom: 44 },
-    xAxis: { type: "category", data: points.map((item) => shortTime(item.at)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
-    yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "并发" }],
-    series: [
-      { name: "TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.tps), lineStyle: { width: 3 } },
-      { name: "并发数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => Number.isFinite(Number(item.concurrency)) ? Number(item.concurrency) : null), lineStyle: { width: 2, type: "dashed" } }
-    ]
-  };
-}
+// 控制层趋势图只有一份实现，位于 appShellChartOptions.ts；此处转出以兼容旧引用。
+export { controlLatencyChartOption, controlThroughputChartOption } from "./appShellChartOptions";
 
 export function tunnelThroughputChartOption(samples: TunnelSampleRow[]) {
   const peakMbps = Math.max(0, ...samples.flatMap((item) => [Number(item.sentMbps || 0), Number(item.receivedMbps || 0)]));

@@ -77,6 +77,13 @@ export const commonChartTooltip = {
 
 export function controlLatencyChartOption(points: TrendPoint[]) {
   const multiDay = seriesSpansMultipleDays(points.map((item) => item.at));
+  // 空桶（该采样窗内没有完成样本）和样本不足的桶都不能画成 0ms 的假低谷：
+  // 平均值仅在有样本时输出，P95 还要尊重 latencyPercentilesHidden。
+  const hasSamples = (item: TrendPoint) => Number(item.samples || 0) > 0;
+  const avgData = points.map((item) => (hasSamples(item) && Number.isFinite(Number(item.avgMs)) ? Number(item.avgMs) : null));
+  const p95Data = points.map((item) =>
+    hasSamples(item) && !item.latencyPercentilesHidden && Number.isFinite(Number(item.p95)) ? Number(item.p95) : null
+  );
   return {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "平均(ms)", "P95(ms)"], bottom: 0 },
@@ -84,15 +91,19 @@ export function controlLatencyChartOption(points: TrendPoint[]) {
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at, multiDay)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: true },
     yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "ms" }],
     series: [
-      { name: "TPS", type: "bar", data: points.map((item) => item.tps), barMaxWidth: 22 },
-      { name: "平均(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.avgMs), lineStyle: { width: 2 } },
-      { name: "P95(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => item.p95), lineStyle: { width: 3 } }
+      { name: "TPS", type: "bar", data: points.map((item) => (hasSamples(item) ? item.tps : 0)), barMaxWidth: 22 },
+      { name: "平均(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, connectNulls: false, data: avgData, lineStyle: { width: 2 } },
+      { name: "P95(ms)", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, connectNulls: false, data: p95Data, lineStyle: { width: 3 } }
     ]
   };
 }
 
 export function controlThroughputChartOption(points: TrendPoint[]) {
   const multiDay = seriesSpansMultipleDays(points.map((item) => item.at));
+  const concurrencyData = points.map((item) => {
+    const value = Number(item.concurrency);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  });
   return {
     tooltip: { ...commonChartTooltip },
     legend: { data: ["TPS", "并发数"], bottom: 0 },
@@ -100,8 +111,8 @@ export function controlThroughputChartOption(points: TrendPoint[]) {
     xAxis: { type: "category", data: points.map((item) => shortTime(item.at, multiDay)), axisLabel: timeAxisLabelOption(points.map((item) => item.at)), boundaryGap: false },
     yAxis: [{ type: "value", name: "TPS" }, { type: "value", name: "并发" }],
     series: [
-      { name: "TPS", type: "line", smooth: true, showSymbol: false, data: points.map((item) => item.tps), lineStyle: { width: 3 } },
-      { name: "并发数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, data: points.map((item) => Number.isFinite(Number(item.concurrency)) ? Number(item.concurrency) : null), lineStyle: { width: 2, type: "dashed" } }
+      { name: "TPS", type: "line", smooth: true, showSymbol: false, connectNulls: false, data: points.map((item) => (Number.isFinite(Number(item.tps)) ? Number(item.tps) : null)), lineStyle: { width: 3 } },
+      { name: "并发数", type: "line", yAxisIndex: 1, smooth: true, showSymbol: false, connectNulls: false, data: concurrencyData, lineStyle: { width: 2, type: "dashed" } }
     ]
   };
 }
